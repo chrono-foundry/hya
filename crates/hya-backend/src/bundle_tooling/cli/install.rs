@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleInstallProvenance, BundleRegistry,
-    BundleRegistryError, BundleRegistryRecord, NamespaceInstallPolicy, trust_tier_label,
+    BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, VerifiedInstallCandidate,
+    trust_tier_label,
 };
 use crate::bundle::{PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
@@ -16,22 +18,26 @@ use crate::bundle_tooling::project_install::{
     ProjectBundle, find_project_bundle, plan_project_install, try_project_bundles,
 };
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, SelectedBundle,
-    find_bundle, find_profile, resolve_selected, select,
+    ArtifactTarget, BundleSpec, RegistryClient, RegistryConfig, RegistryEntry, RegistryError,
+    SelectedBundle, find_bundle, find_profile, parse_sha256, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::server::BundleListing;
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use semver::Version;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::{
     FindBackend, ReadScope, RegistryCommand, WriteScope, check, installed_record_if_exists,
-    post_refresh, project_bundles_dir, project_dir, refresh_daemon, report_refresh_errors,
+    post_refresh, project_bundles_dir, project_dir, refresh_daemon, report_refresh_errors_for,
     stage_claude_source,
 };
 
 const BUILTIN_SCOPE: &str = "builtin";
+const DOWNLOAD_CONCURRENCY: usize = 12;
+const UPGRADE_MANIFEST_CONCURRENCY: usize = 12;
 pub(super) struct InstallPreview {
     pub(super) target: String,
     pub(super) action: BundleInstallAction,
@@ -349,16 +355,38 @@ async fn prove_activation(
     scope: WriteScope,
     id: &str,
     digest: &str,
+    reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
-    let disabled = match bundle_admin::existing_registry().await? {
-        Some(r) => r.disabled_bundle_ids().await?.contains(id),
-        None => false,
+    prove_activation_many(db, scope, &[(id.to_owned(), digest.to_owned())], reg, fb).await
+}
+async fn prove_activation_many(
+    db: &str,
+    scope: WriteScope,
+    items: &[(String, String)],
+    reg: Option<&BundleRegistry>,
+    fb: &FindBackend,
+) -> anyhow::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let owned_reg;
+    let reg_ref = match reg {
+        Some(r) => Some(r),
+        None => {
+            owned_reg = bundle_admin::existing_registry().await?;
+            owned_reg.as_ref()
+        }
     };
+    let disabled = match reg_ref {
+        Some(r) => r.disabled_bundle_ids().await?,
+        None => BTreeSet::new(),
+    };
+    let all_disabled = items.iter().all(|(id, _)| disabled.contains(id));
     let Some(found) = fb(db).await else {
         println!(
             "activation: {}",
-            if disabled {
+            if all_disabled {
                 "installed, disabled".into()
             } else {
                 format!("no backend runs for {db}; it loads when one starts")
@@ -373,17 +401,22 @@ async fn prove_activation(
     let body = post_refresh(&found.url, &dir)
         .await
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
-    report_refresh_errors(Some(id), &body.errors)
+    let ids: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+    report_refresh_errors_for(Some(&ids), &body.errors)
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
-    if disabled {
+    if all_disabled {
         println!("activation: installed, disabled");
         return Ok(());
     }
-    if body
-        .bundles
-        .iter()
-        .any(|b| b.id == id && b.prepared_digest == digest)
-    {
+    let missing = items.iter().find_map(|(id, digest)| {
+        (!disabled.contains(id)
+            && !body
+                .bundles
+                .iter()
+                .any(|b| b.id == *id && b.prepared_digest == *digest))
+        .then_some(id.as_str())
+    });
+    if missing.is_none() {
         let idle = body.session_idle_secs.map_or_else(
             || "the configured idle period".into(),
             |s| format!("{s}s idle"),
@@ -400,6 +433,7 @@ async fn prove_activation(
         );
         return Ok(());
     }
+    let id = missing.unwrap_or_default();
     bail!(
         "installed but not activated: backend (pid {}) does not publish {id}",
         found.pid
@@ -483,12 +517,12 @@ async fn install_inspected(
         crate::tool_loader::check_bundle_v3_compatibility(b)?;
         let cur = match &reg {
             Some(r) => r
-                .snapshot_with_catalogs()
-                .await?
-                .bundles
-                .into_iter()
-                .find(|l| l.record.bundle_id == id.id)
-                .map_or("local", |l| trust_tier_label(l.trust_tier)),
+                .installed_summaries()
+                .await
+                .map_err(bundle_admin::store_error)?
+                .1
+                .get(&id.id)
+                .map_or("local", |s| trust_tier_label(s.trust_tier)),
             None => "local",
         };
         println!(
@@ -497,7 +531,7 @@ async fn install_inspected(
             id.version,
             scope.as_str()
         );
-        return prove_activation(db, scope, &id.id, &digest, fb).await;
+        return prove_activation(db, scope, &id.id, &digest, reg.as_ref(), fb).await;
     }
     let act = if prev.action == BundleInstallAction::Unchanged {
         "verify and record provenance".into()
@@ -562,7 +596,7 @@ async fn install_inspected(
         ),
         (None, None) => println!("{verb} {} {}", id.id, id.version),
     }
-    prove_activation(db, scope, &id.id, &digest, fb).await
+    prove_activation(db, scope, &id.id, &digest, reg.as_ref(), fb).await
 }
 pub(super) async fn remove(
     id: &str,
@@ -752,16 +786,22 @@ pub(super) async fn schema(name: &str, scope: ReadScope, is_json: bool) -> anyho
         Ok(())
     }
 }
-async fn user_records() -> anyhow::Result<BTreeMap<String, BundleRegistryRecord>> {
+async fn open_existing_user_state() -> anyhow::Result<(
+    Option<BundleRegistry>,
+    BTreeMap<String, InstalledBundleSummary>,
+)> {
     let Some(r) = bundle_admin::existing_registry().await? else {
-        return Ok(BTreeMap::new());
+        return Ok((None, BTreeMap::new()));
     };
-    Ok(r.snapshot()
-        .await?
-        .bundles
-        .into_iter()
-        .map(|r| (r.bundle_id.clone(), r))
-        .collect())
+    let (_, summaries) = r
+        .installed_summaries()
+        .await
+        .map_err(bundle_admin::store_error)?;
+    Ok((Some(r), summaries))
+}
+async fn user_records() -> anyhow::Result<BTreeMap<String, InstalledBundleSummary>> {
+    let (_, summaries) = open_existing_user_state().await?;
+    Ok(summaries)
 }
 pub(super) async fn reg_manage(cmd: RegistryCommand) -> anyhow::Result<()> {
     let cfg = RegistryConfig::load()?;
@@ -863,56 +903,507 @@ pub(super) async fn install_git(
     .await?;
     install_inspected(bundle_admin::stage_and_inspect(&bytes)?, None, o).await
 }
+struct BundleMeta {
+    id: String,
+    version: String,
+    kind: &'static str,
+    digest: String,
+    agents: Vec<String>,
+    check_cmd: Option<Vec<String>>,
+}
+struct ReadyUserBundle {
+    meta: BundleMeta,
+    candidate: VerifiedInstallCandidate,
+    provenance: Option<BundleInstallProvenance>,
+    self_check_pkg: Option<PublicPackageInspection>,
+}
+struct ReadyProjectBundle {
+    meta: BundleMeta,
+    public: PublicPackageInspection,
+}
+enum AcquiredBundle {
+    Unchanged { id: String, version: String },
+    User(Box<ReadyUserBundle>),
+    Project(Box<ReadyProjectBundle>),
+}
+
+fn prepare_inspected_bundle(
+    public: PublicPackageInspection,
+    selected: &SelectedBundle,
+    scope: WriteScope,
+    provenance: Option<BundleInstallProvenance>,
+    native_cache_dir: Option<&Path>,
+) -> anyhow::Result<AcquiredBundle> {
+    let [b] = public.prepared.bundles() else {
+        bail!("package must contain one bundle");
+    };
+    if selected.artifact.is_some() {
+        selected.check_bundle_identity(b)?;
+    }
+    crate::tool_loader::check_bundle_v3_compatibility(b)?;
+    crate::app::bundle_registry::check_reserved_agents(b, &bundle_admin::reserved_agent_ids())?;
+    let meta = BundleMeta {
+        id: b.identity().id.clone(),
+        version: b.identity().version.clone(),
+        kind: b.kind().as_str(),
+        digest: b.digest().to_string(),
+        agents: b
+            .agents()
+            .iter()
+            .map(|a| a.id.as_str().to_owned())
+            .collect(),
+        check_cmd: b.check().map(|c| c.command.clone()),
+    };
+    match scope {
+        WriteScope::User => {
+            let candidate = bundle_admin::verified_install_candidate(&public, native_cache_dir)?;
+            // Drop `public` (including raw `files` and decoded `Arc<Bundle>`) immediately when no
+            // self-check is declared so peak RSS stays bounded across multi-bundle installs.
+            let self_check_pkg = b.check().is_some().then_some(public);
+            Ok(AcquiredBundle::User(Box::new(ReadyUserBundle {
+                meta,
+                candidate,
+                provenance,
+                self_check_pkg,
+            })))
+        }
+        WriteScope::Project => Ok(AcquiredBundle::Project(Box::new(ReadyProjectBundle {
+            meta,
+            public,
+        }))),
+    }
+}
+
+fn format_user_install_summary(items: &[ReadyUserBundle], plans: &[BundleInstallPlan]) -> String {
+    let target = crate::app::bundle_registry_path().display().to_string();
+    if let ([item], [plan]) = (items, plans) {
+        let tier = trust_tier_label(
+            item.provenance
+                .as_ref()
+                .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
+        );
+        let act = if plan.action == BundleInstallAction::Unchanged {
+            "verify and record provenance".into()
+        } else {
+            action_label(&plan.action)
+        };
+        let mut sum = format!(
+            "Install {} {} ({}) into user scope\n  target: {target}\n  action: {act}\n  trust_tier: {tier}\n",
+            item.meta.id, item.meta.version, item.meta.kind
+        );
+        if !item.meta.agents.is_empty() {
+            let _ = writeln!(sum, "  agents: {}", item.meta.agents.join(","));
+        }
+        if let Some(c) = &item.meta.check_cmd {
+            let _ = writeln!(sum, "  check: {}", c.join(" "));
+        }
+        for d in &plan.displaced {
+            let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
+        }
+        return sum;
+    }
+    let mut sum = format!(
+        "Install {} bundles into user scope\n  target: {target}\n",
+        items.len()
+    );
+    for (item, plan) in items.iter().zip(plans) {
+        let tier = trust_tier_label(
+            item.provenance
+                .as_ref()
+                .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
+        );
+        let act = if plan.action == BundleInstallAction::Unchanged {
+            "verify and record provenance".into()
+        } else {
+            action_label(&plan.action)
+        };
+        let _ = writeln!(
+            sum,
+            "  - {} {} ({}) action={act} trust_tier={tier}",
+            item.meta.id, item.meta.version, item.meta.kind
+        );
+        if !item.meta.agents.is_empty() {
+            let _ = writeln!(sum, "    agents: {}", item.meta.agents.join(","));
+        }
+        if let Some(c) = &item.meta.check_cmd {
+            let _ = writeln!(sum, "    check: {}", c.join(" "));
+        }
+        for d in &plan.displaced {
+            let _ = writeln!(sum, "    removes: {d} (namespace takeover)");
+        }
+    }
+    sum
+}
+
+async fn install_project_ready_list(
+    ready: Vec<ReadyProjectBundle>,
+    o: &RegOpts<'_>,
+) -> anyhow::Result<()> {
+    if ready.is_empty() {
+        return Ok(());
+    }
+    let mut activation_items = Vec::with_capacity(ready.len());
+    for item in ready {
+        let (meta, public) = (item.meta, item.public);
+        let prev = preview_install(&public, o.policy, WriteScope::Project, None).await?;
+        if prev.action == BundleInstallAction::Unchanged {
+            println!(
+                "unchanged {} {} scope=project trust_tier=local",
+                meta.id, meta.version
+            );
+            activation_items.push((meta.id, meta.digest));
+            continue;
+        }
+        let act = action_label(&prev.action);
+        let mut sum = format!(
+            "Install {} {} ({}) into project scope\n  target: {}\n  action: {act}\n  trust_tier: local\n",
+            meta.id, meta.version, meta.kind, prev.target
+        );
+        if !meta.agents.is_empty() {
+            let _ = writeln!(sum, "  agents: {}", meta.agents.join(","));
+        }
+        if let Some(c) = &meta.check_cmd {
+            let _ = writeln!(sum, "  check: {}", c.join(" "));
+        }
+        for d in &prev.displaced {
+            let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
+        }
+        report_self_check(
+            confirm_and_run_self_check(
+                &public,
+                &sum,
+                o.yes,
+                std::io::stdin().lock(),
+                std::io::stderr().lock(),
+            )
+            .await?,
+        );
+        let proj = project_dir()?;
+        let inst = bundle_admin::install_with_provenance(
+            public,
+            o.policy,
+            InstallTarget::Project(&proj),
+            None,
+        )
+        .await?;
+        let verb = match inst.action {
+            BundleInstallAction::Install => "installed",
+            BundleInstallAction::Replace { .. } => "replaced",
+            BundleInstallAction::Unchanged => "unchanged",
+        };
+        if let Some(p) = inst.path {
+            println!(
+                "{verb} {} {} scope=project path={} trust_tier=local",
+                meta.id,
+                meta.version,
+                p.display()
+            );
+        } else {
+            println!("{verb} {} {}", meta.id, meta.version);
+        }
+        activation_items.push((meta.id, meta.digest));
+    }
+    prove_activation_many(o.db, WriteScope::Project, &activation_items, None, o.fb).await
+}
+
+async fn install_user_ready_list(
+    mut ready: Vec<ReadyUserBundle>,
+    reg: Option<BundleRegistry>,
+    o: &RegOpts<'_>,
+) -> anyhow::Result<()> {
+    if ready.is_empty() {
+        return Ok(());
+    }
+    if !o.yes {
+        let resv = bundle_admin::reserved_agent_ids();
+        let plans = if let Some(r) = reg.as_ref() {
+            let cands: Vec<VerifiedInstallCandidate> =
+                ready.iter().map(|item| item.candidate.clone()).collect();
+            r.plan_install_batch_verified(&resv, o.policy, &cands)
+                .await
+                .map_err(bundle_admin::store_error)?
+        } else {
+            ready
+                .iter()
+                .map(|_| BundleInstallPlan {
+                    action: BundleInstallAction::Install,
+                    displaced: Vec::new(),
+                })
+                .collect()
+        };
+        let sum = format_user_install_summary(&ready, &plans);
+        confirm_from(
+            &sum,
+            "install",
+            false,
+            std::io::stdin().lock(),
+            std::io::stderr().lock(),
+        )?;
+    }
+    for item in &mut ready {
+        if let Some(pub_) = item.self_check_pkg.take() {
+            report_self_check(bundle_admin::run_install_check(&pub_).await?);
+        } else {
+            report_self_check(SelfCheck::None);
+        }
+    }
+    let reg = match reg {
+        Some(r) => r,
+        None => bundle_admin::open_registry().await?,
+    };
+    let mut metas_and_tiers = Vec::with_capacity(ready.len());
+    let mut batch_items = Vec::with_capacity(ready.len());
+    for item in ready {
+        let tier = trust_tier_label(
+            item.provenance
+                .as_ref()
+                .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
+        );
+        metas_and_tiers.push((item.meta, tier));
+        batch_items.push((item.candidate, item.provenance));
+    }
+    let installed_outcomes = bundle_admin::install_user_batch(&reg, o.policy, batch_items).await?;
+    let mut activation_items = Vec::with_capacity(metas_and_tiers.len());
+    for ((meta, tier), inst) in metas_and_tiers.into_iter().zip(installed_outcomes) {
+        let verb = match inst.action {
+            BundleInstallAction::Install => "installed",
+            BundleInstallAction::Replace { .. } => "replaced",
+            BundleInstallAction::Unchanged => "unchanged",
+        };
+        if let Some(g) = inst.generation {
+            println!(
+                "{verb} {} {} scope=user generation={g} trust_tier={tier}",
+                meta.id, meta.version
+            );
+        } else {
+            println!("{verb} {} {}", meta.id, meta.version);
+        }
+        activation_items.push((meta.id, meta.digest));
+    }
+    prove_activation_many(o.db, WriteScope::User, &activation_items, Some(&reg), o.fb).await
+}
+
 async fn install_selected_list(
     bundles: Vec<SelectedBundle>,
-    installed: &BTreeMap<String, BundleRegistryRecord>,
+    installed: &BTreeMap<String, InstalledBundleSummary>,
+    reg: Option<BundleRegistry>,
     req_off: bool,
     target: &ArtifactTarget,
     auto_tc: bool,
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
-    let (bo, mut ready) = (
-        BuildOptions {
-            target,
-            rustc: crate::version::RUSTC,
-            yes: o.yes,
-            auto_toolchain: auto_tc,
-            abi_sdk_override: None,
-        },
-        Vec::new(),
-    );
-    for b in bundles {
+    // Pre-fetch advisories once per unique registry before fanning out concurrent downloads.
+    let mut advisory_regs: Vec<(RegistryClient, bool)> = Vec::new();
+    for b in &bundles {
+        let Some(art) = &b.artifact else {
+            continue;
+        };
+        let strict = req_off
+            || b.registry.is_official()
+            || b.manifest.trust_tier == "official"
+            || installed
+                .get(&b.manifest.id)
+                .is_some_and(|r| r.trust_tier == TrustTier::Official);
+        let need_signed = strict || art.sigstore_bundle_url.is_some();
+        if let Some((_, existing_signed)) = advisory_regs
+            .iter_mut()
+            .find(|(c, _)| c.name() == b.registry.name() && c.root_url() == b.registry.root_url())
+        {
+            *existing_signed |= need_signed;
+        } else {
+            advisory_regs.push((b.registry.clone(), need_signed));
+        }
+    }
+    for (client, need_signed) in &advisory_regs {
+        client.prefetch_advisories(*need_signed).await?;
+    }
+
+    let mut slots: Vec<(usize, AcquiredBundle)> = Vec::with_capacity(bundles.len());
+    let mut prebuilt_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
+    let mut source_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
+
+    for (idx, b) in bundles.into_iter().enumerate() {
         let strict = req_off
             || b.registry.is_official()
             || installed
                 .get(&b.manifest.id)
                 .is_some_and(|r| r.trust_tier == TrustTier::Official);
-        if let Some(art) = &b.artifact {
-            let (id, ver) = (&b.manifest.id, &b.version.version);
-            if !strict
-                && b.manifest.trust_tier != "official"
-                && art.sigstore_bundle_url.is_none()
-                && installed.get(id).is_some_and(|ex| {
-                    ex.version == *ver
-                        && hex::encode(ex.source_digest).eq_ignore_ascii_case(&art.sha256)
-                })
+        let strict_eff = strict || b.manifest.trust_tier == "official";
+        if o.scope == WriteScope::User
+            && let Some(art) = &b.artifact
+            && let Some(ex) = installed.get(&b.manifest.id)
+            && ex.version == b.version.version
+            && let Ok(art_sha) = parse_sha256(&art.sha256)
+            && ex.source_digest == art_sha
+        {
+            let needs_official = strict_eff || art.sigstore_bundle_url.is_some();
+            if !needs_official
+                || (ex.trust_tier == TrustTier::Official && ex.archive_sha256 == Some(art_sha))
             {
-                b.registry.check_artifact(id, art, false).await?;
-                println!("unchanged {id} {ver}");
+                let (id, ver) = (&b.manifest.id, &b.version.version);
+                b.registry.check_artifact(id, art, strict_eff).await?;
+                ensure!(
+                    !strict_eff || art.sigstore_bundle_url.is_some(),
+                    "official artifact {id} requires a Sigstore bundle"
+                );
+                b.check_bundle_identity(&ex.bundle)?;
+                crate::tool_loader::check_bundle_v3_compatibility(&ex.bundle)?;
+                slots.push((
+                    idx,
+                    AcquiredBundle::Unchanged {
+                        id: id.clone(),
+                        version: ver.clone(),
+                    },
+                ));
                 continue;
             }
         }
-        let (bytes, prov) = b.acquire(&bo, strict).await?;
-        let pub_ = bundle_admin::stage_and_inspect(&bytes)?;
         if b.artifact.is_some() {
-            b.check_bundle_identity(&pub_.prepared.bundles()[0])?;
+            prebuilt_queue.push((idx, b, strict));
+        } else {
+            source_queue.push((idx, b, strict));
         }
-        ready.push((pub_, prov));
     }
-    for (pub_, prov) in ready {
-        install_inspected(pub_, prov.filter(|_| o.scope == WriteScope::User), o).await?;
+
+    // When user-scope installation is already confirmed (`-y`), pipeline content-addressed
+    // `archives/<sha256>.hyabundle` and `native/<sha256>.so` disk writes directly inside each
+    // download worker and drop the archive/native buffers immediately to slash peak RSS and
+    // overlap disk I/O with concurrent HTTP/2 downloads.
+    let (pre_native_dir, pre_archive_dir) = if o.scope == WriteScope::User && o.yes {
+        if let Some(r) = reg.as_ref() {
+            (
+                Some(Arc::new(r.native_cache_dir())),
+                r.archive_cache_dir().map(|p| Arc::new(p.to_path_buf())),
+            )
+        } else {
+            let (native_dir, arch_dir) = crate::app::bundle_registry::user_registry_cache_dirs();
+            (Some(Arc::new(native_dir)), arch_dir.map(Arc::new))
+        }
+    } else {
+        (None, None)
+    };
+
+    if !prebuilt_queue.is_empty() {
+        // Schedule largest artifacts first (LPT) so big bundles start at t=0 instead of
+        // tail-straggling; results are re-sorted back into original topological order below.
+        prebuilt_queue.sort_by(|(idx_a, a, _), (idx_b, b, _)| {
+            let size_a = a.artifact.as_ref().map_or(0, |art| art.size_bytes);
+            let size_b = b.artifact.as_ref().map_or(0, |art| art.size_bytes);
+            size_b.cmp(&size_a).then_with(|| idx_a.cmp(idx_b))
+        });
+        let verify_permits = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let verify_sem = Arc::new(Semaphore::new(verify_permits));
+        let scope = o.scope;
+        let keep_provenance = scope == WriteScope::User;
+        let acquired_prebuilt: Vec<(usize, AcquiredBundle)> = stream::iter(prebuilt_queue)
+            .map(|(idx, b, strict)| {
+                let sem = Arc::clone(&verify_sem);
+                let native_dir = pre_native_dir.clone();
+                let archive_dir = pre_archive_dir.clone();
+                async move {
+                    let art = b.prebuilt()?.clone();
+                    let reg_client = b.registry.clone();
+                    let id = b.manifest.id.clone();
+                    let tier = b.manifest.trust_tier.clone();
+                    let item = reg_client
+                        .download_with_verify(
+                            &id,
+                            &tier,
+                            &art,
+                            strict,
+                            keep_provenance,
+                            Some(sem),
+                            move |bytes, sha, _sigstore, provenance| {
+                                let archive_slice = bytes
+                                    .as_deref()
+                                    .or_else(|| {
+                                        provenance
+                                            .as_ref()
+                                            .and_then(BundleInstallProvenance::archive_bytes)
+                                    })
+                                    .unwrap_or_default();
+                                let pub_ = bundle_admin::stage_and_inspect_with_digest(
+                                    archive_slice,
+                                    Some(sha),
+                                )?;
+                                drop(bytes);
+                                let mut provenance = provenance.map(|p| {
+                                    p.with_verified_prepared_digest(pub_.prepared.digest().into())
+                                });
+                                if let (Some(p), Some(dir)) =
+                                    (provenance.as_mut(), archive_dir.as_deref())
+                                {
+                                    p.externalize_into(dir);
+                                }
+                                prepare_inspected_bundle(
+                                    pub_,
+                                    &b,
+                                    scope,
+                                    provenance,
+                                    native_dir.as_deref().map(PathBuf::as_path),
+                                )
+                            },
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>((idx, item))
+                }
+            })
+            .buffer_unordered(DOWNLOAD_CONCURRENCY)
+            .try_collect()
+            .await?;
+        slots.extend(acquired_prebuilt);
     }
-    Ok(())
+
+    if !source_queue.is_empty() {
+        let bo = BuildOptions {
+            target,
+            rustc: crate::version::RUSTC,
+            yes: o.yes,
+            auto_toolchain: auto_tc,
+            abi_sdk_override: None,
+        };
+        for (idx, b, strict) in source_queue {
+            let (bytes, prov) = b.acquire(&bo, strict).await?;
+            let pub_ = bundle_admin::stage_and_inspect(&bytes)?;
+            drop(bytes);
+            let mut prov = prov
+                .filter(|_| o.scope == WriteScope::User)
+                .map(|p| p.with_verified_prepared_digest(pub_.prepared.digest().into()));
+            if let (Some(p), Some(dir)) = (prov.as_mut(), pre_archive_dir.as_deref()) {
+                p.externalize_into(dir);
+            }
+            let item = prepare_inspected_bundle(
+                pub_,
+                &b,
+                o.scope,
+                prov,
+                pre_native_dir.as_deref().map(PathBuf::as_path),
+            )?;
+            slots.push((idx, item));
+        }
+    }
+
+    slots.sort_by_key(|(idx, _)| *idx);
+
+    let mut ready_user = Vec::new();
+    let mut ready_project = Vec::new();
+    for (_, item) in slots {
+        match item {
+            AcquiredBundle::Unchanged { id, version } => {
+                println!("unchanged {id} {version}");
+            }
+            AcquiredBundle::User(u) => ready_user.push(*u),
+            AcquiredBundle::Project(p) => ready_project.push(*p),
+        }
+    }
+
+    match o.scope {
+        WriteScope::User => install_user_ready_list(ready_user, reg, o).await,
+        WriteScope::Project => install_project_ready_list(ready_project, o).await,
+    }
 }
 pub(super) async fn reg_install(
     spec: Option<BundleSpec>,
@@ -935,11 +1426,11 @@ pub(super) async fn reg_install(
     } else {
         vec![spec.context("expected a bundle ID")?]
     };
-    let (installed, target) = (
+    let ((existing_reg, installed), target) = (
         if o.scope == WriteScope::User {
-            user_records().await?
+            open_existing_user_state().await?
         } else {
-            BTreeMap::new()
+            (None, BTreeMap::new())
         },
         ArtifactTarget::current()?,
     );
@@ -958,30 +1449,50 @@ pub(super) async fn reg_install(
             }
             e
         })?;
-    install_selected_list(bundles, &installed, req_off, &target, auto_tc, o).await
+    install_selected_list(
+        bundles,
+        &installed,
+        existing_reg,
+        req_off,
+        &target,
+        auto_tc,
+        o,
+    )
+    .await
 }
 pub(super) async fn reg_upgrade(
     id: Option<&str>,
     reg: Option<&str>,
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
-    let installed = user_records().await?;
+    let (existing_reg, installed) = open_existing_user_state().await?;
     if let Some(i) = id {
         check(
             installed.contains_key(i),
             format!("bundle {i} is not installed"),
         )?;
     }
-    let (target, clients, mut roots) = (
+    let (target, clients) = (
         ArtifactTarget::current()?,
         RegistryConfig::load()?.clients(reg)?,
-        Vec::new(),
     );
-    for rec in installed
+    let candidates: Vec<&InstalledBundleSummary> = installed
         .values()
-        .filter(|r| id.is_none_or(|i| i == r.bundle_id))
-    {
-        let (_, man) = match find_bundle(&clients, &rec.bundle_id).await {
+        .filter(|s| id.is_none_or(|i| i == s.bundle_id))
+        .collect();
+    let clients_ref = &clients;
+    let mut fetched: Vec<_> = stream::iter(candidates.into_iter().enumerate())
+        .map(|(idx, summary)| async move {
+            let res = find_bundle(clients_ref, &summary.bundle_id).await;
+            (idx, summary, res)
+        })
+        .buffer_unordered(UPGRADE_MANIFEST_CONCURRENCY)
+        .collect()
+        .await;
+    fetched.sort_by_key(|(idx, _, _)| *idx);
+    let mut roots = Vec::new();
+    for (_, summary, res) in fetched {
+        let (_, man) = match res {
             Err(e)
                 if id.is_none()
                     && matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))) =>
@@ -1006,19 +1517,16 @@ pub(super) async fn reg_upgrade(
             }
             r => r?,
         };
-        let (ver, cur): (Version, Version) = (ver.version.parse()?, rec.version.parse()?);
-        if hex::encode(rec.source_digest).eq_ignore_ascii_case(&art.sha256) {
+        let (ver, cur): (Version, Version) = (ver.version.parse()?, summary.version.parse()?);
+        if hex::encode(summary.source_digest).eq_ignore_ascii_case(&art.sha256) {
             continue;
         }
         let abi_up = ver == cur
             && art.abi_major == Some(3)
-            && crate::app::bundle_registry::native_abi_major(
-                &PreparedCatalog::decode(&rec.prepared_bytes, &rec.prepared_digest)?.bundles()[0],
-            )
-            .is_some_and(|m| matches!(m, 1 | 2));
+            && summary.native_abi_major.is_some_and(|m| matches!(m, 1 | 2));
         if ver > cur || abi_up {
             roots.push(BundleSpec {
-                id: rec.bundle_id.clone(),
+                id: summary.bundle_id.clone(),
                 version: Some(ver),
             });
         }
@@ -1028,7 +1536,16 @@ pub(super) async fn reg_upgrade(
         return Ok(());
     }
     let bundles = resolve_selected(&clients, &roots, &target, false).await?;
-    install_selected_list(bundles, &installed, o.require_official, &target, false, o).await
+    install_selected_list(
+        bundles,
+        &installed,
+        existing_reg,
+        o.require_official,
+        &target,
+        false,
+        o,
+    )
+    .await
 }
 
 #[cfg(test)]

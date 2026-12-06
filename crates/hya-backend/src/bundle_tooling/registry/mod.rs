@@ -1,26 +1,27 @@
 //! Static Registry v2 client, config, dependency resolver, mirrors, ABI replacements, and source builds.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::bundle_registry::{
-    BundleInstallCandidate, BundleInstallProvenance, BundleRegistryRecord, load_bundle_trusted_root,
+    BundleInstallCandidate, BundleInstallProvenance, BundleRegistryRecord, cached_bundle_verifier,
 };
 use crate::bundle::{Bundle, NativeV3Metadata, PreparedRuntimeKind, TrustTier};
-use crate::bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
+use crate::bundle_trust::{AdvisoryList, OfficialPolicy};
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt as _};
 use reqwest::{StatusCode, Url, header};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 macro_rules! reg_doc {
     ($($(#[$sm:meta])* $vis:vis struct $name:ident { $($(#[$a:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
@@ -31,6 +32,7 @@ macro_rules! reg_doc {
 pub(crate) const OFFICIAL_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+const MANIFEST_CONCURRENCY: usize = 12;
 type Extra = Map<String, Value>;
 #[derive(Clone, Debug)]
 pub(crate) struct RegistryClient {
@@ -97,6 +99,7 @@ struct ResolveState<'a> {
     pins: BTreeMap<String, Version>,
     observed: BTreeMap<String, Version>,
     manifests: BTreeMap<String, (RegistryClient, RegistryBundleManifest)>,
+    prefetch_errors: BTreeMap<String, anyhow::Error>,
     nodes: BTreeMap<String, bool>,
     out: Vec<SelectedBundle>,
 }
@@ -232,6 +235,9 @@ impl RegistryClient {
             name: entry.name,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(16)
+                .http2_adaptive_window(true)
                 .redirect(policy)
                 .build()?,
             discovery: Arc::default(),
@@ -241,8 +247,15 @@ impl RegistryClient {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+    pub(crate) fn root_url(&self) -> &str {
+        self.root.as_str()
+    }
     pub(crate) fn is_official(&self) -> bool {
         self.name == "official"
+    }
+    pub(crate) async fn prefetch_advisories(&self, req_signed: bool) -> anyhow::Result<()> {
+        let _ = self.advisories(req_signed).await?;
+        Ok(())
     }
     fn root(&self) -> &Url {
         &self.root
@@ -310,10 +323,14 @@ impl RegistryClient {
                 .map_err(|()| anyhow::anyhow!("bad root"))?
                 .canonicalize()?;
             ensure!(canon.starts_with(root), "registry file escapes root: {url}");
-            let mut b = Vec::new();
-            std::fs::File::open(canon)?
-                .take(limit as u64 + 1)
-                .read_to_end(&mut b)?;
+            let file = std::fs::File::open(canon)?;
+            let cap = file
+                .metadata()
+                .ok()
+                .and_then(|m| usize::try_from(m.len()).ok())
+                .map_or(0, |n| n.min(limit));
+            let mut b = Vec::with_capacity(cap);
+            file.take(limit as u64 + 1).read_to_end(&mut b)?;
             ensure!(b.len() <= limit, "response exceeds {limit} bytes: {url}");
             return Ok(Fetch::Data(b, None));
         }
@@ -327,12 +344,19 @@ impl RegistryClient {
             StatusCode::NOT_MODIFIED if etag.is_some() => return Ok(Fetch::Unchanged),
             st => ensure!(st.is_success(), "GET {url}: HTTP {st}"),
         }
+        if let Some(len) = resp.content_length() {
+            ensure!(len <= limit as u64, "response exceeds {limit} bytes: {url}");
+        }
         let tag = resp
             .headers()
             .get(header::ETAG)
             .map(|v| v.to_str().map(str::to_owned))
             .transpose()?;
-        let mut b = Vec::new();
+        let cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(0, |n| n.min(limit));
+        let mut b = Vec::with_capacity(cap);
         while let Some(c) = resp.chunk().await? {
             ensure!(
                 c.len() <= limit - b.len(),
@@ -466,23 +490,34 @@ impl RegistryClient {
                         .as_deref()
                         .unwrap_or("v2/advisories.json"),
                 )?;
-                let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
+                let (bytes_opt, sig_raw) = if disc.advisories_url.is_some() {
+                    let sig_url = sigstore_sidecar(&url);
+                    tokio::try_join!(
+                        self.bytes(&url, METADATA_LIMIT),
+                        self.bytes(&sig_url, METADATA_LIMIT)
+                    )?
+                } else {
+                    let bytes_opt = self.bytes(&url, METADATA_LIMIT).await?;
+                    let sig_raw = if bytes_opt.is_some() {
+                        self.bytes(&sigstore_sidecar(&url), METADATA_LIMIT).await?
+                    } else {
+                        None
+                    };
+                    (bytes_opt, sig_raw)
+                };
+                let Some(bytes) = bytes_opt else {
                     ensure!(
                         disc.advisories_url.is_none(),
                         "declared advisories are missing: {url}"
                     );
                     return Ok(None);
                 };
-                let sig = self
-                    .bytes(&sigstore_sidecar(&url), METADATA_LIMIT)
-                    .await?
-                    .map(String::from_utf8)
-                    .transpose()?;
+                let sig = sig_raw.map(String::from_utf8).transpose()?;
                 let list = if let Some(s) = &sig {
-                    let list = verify_advisories(
+                    let (verifier, _) = cached_bundle_verifier()?;
+                    let list = verifier.verify_advisories(
                         &bytes,
                         s,
-                        &load_bundle_trusted_root()?,
                         &OfficialPolicy::hya_official_advisories(),
                     )?;
                     let ts = list.generated_at()?;
@@ -537,6 +572,53 @@ impl RegistryClient {
         art: &RegistryArtifact,
         req_off: bool,
     ) -> anyhow::Result<VerifiedArchive> {
+        self.download_with_verify(
+            id,
+            tier,
+            art,
+            req_off,
+            true,
+            None,
+            |bytes, _sha, sigstore, provenance| {
+                let bytes = match bytes {
+                    Some(b) => b,
+                    None => provenance
+                        .as_ref()
+                        .and_then(BundleInstallProvenance::archive_bytes)
+                        .map(<[u8]>::to_vec)
+                        .unwrap_or_default(),
+                };
+                Ok(VerifiedArchive {
+                    bytes,
+                    sigstore,
+                    provenance,
+                })
+            },
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn download_with_verify<T, F>(
+        &self,
+        id: &str,
+        tier: &str,
+        art: &RegistryArtifact,
+        req_off: bool,
+        keep_provenance: bool,
+        verify_sem: Option<Arc<Semaphore>>,
+        transform: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                Option<Vec<u8>>,
+                [u8; 32],
+                Option<String>,
+                Option<BundleInstallProvenance>,
+            ) -> anyhow::Result<T>
+            + Send
+            + 'static,
+    {
         let req_off = req_off || self.is_official() || tier == "official";
         self.check_artifact(id, art, req_off).await?;
         ensure!(
@@ -551,38 +633,107 @@ impl RegistryClient {
             size <= crate::bundle::PUBLIC_PACKAGE_MAX_BYTES,
             "archive exceeds limit: {url}"
         );
-        let bytes = self
-            .bytes(&url, size)
-            .await?
-            .with_context(|| format!("archive not found: {url}"))?;
-        ensure!(bytes.len() == size, "archive size mismatch for {id}");
-        ensure!(
-            Sha256::digest(&bytes)[..] == digest(&art.sha256)?,
-            "archive SHA-256 mismatch for {id}"
-        );
-        let (sigstore, provenance) = if let Some(p) = &art.sigstore_bundle_url {
-            let sig = String::from_utf8(
-                self.bytes(&self.url(p)?, METADATA_LIMIT)
-                    .await?
-                    .context("Sigstore not found")?,
-            )?;
-            let proof = BundleInstallProvenance::verify(bytes.clone(), sig.clone())?;
-            (Some(sig), Some(proof))
-        } else {
-            (None, None)
+        let sig_url = art
+            .sigstore_bundle_url
+            .as_deref()
+            .map(|p| self.url(p))
+            .transpose()?;
+        let expected_sha = digest(&art.sha256)?;
+        let sha_hex = hex::encode(expected_sha);
+        let cache_dir = (url.scheme() != "file" && self.root.scheme() != "file")
+            .then(artifact_cache_dir)
+            .flatten();
+
+        // Try content-addressed verified artifact cache first (non-file:// only).
+        // Cached bytes are never trusted without exact size, SHA-256, and Sigstore verification.
+        if let Some(dir) = &cache_dir {
+            let need_sig = sig_url.is_some();
+            let (arch_path, sig_path) = artifact_cache_paths(dir, &sha_hex);
+            if arch_path.is_file() && (!need_sig || sig_path.is_file()) {
+                let permit = match &verify_sem {
+                    Some(sem) => Some(Arc::clone(sem).acquire_owned().await?),
+                    None => None,
+                };
+                let dir_c = dir.clone();
+                let sha_hex_c = sha_hex.clone();
+                let id_c = id.to_owned();
+                let cached_verified = tokio::task::spawn_blocking(move || {
+                    let (bytes, sigstore) =
+                        read_cached_artifact(&dir_c, &sha_hex_c, size, need_sig)?;
+                    verify_artifact_bytes(
+                        &id_c,
+                        bytes,
+                        sigstore,
+                        size,
+                        expected_sha,
+                        req_off,
+                        keep_provenance,
+                    )
+                    .ok()
+                })
+                .await?;
+                if let Some((bytes, sigstore, provenance)) = cached_verified {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        transform(bytes, expected_sha, sigstore, provenance)
+                    })
+                    .await??;
+                    return Ok(res);
+                }
+                drop(permit);
+            }
+        }
+
+        // Cache miss or disabled: fetch archive and Sigstore sidecar concurrently.
+        let archive_fut = async {
+            self.bytes(&url, size)
+                .await?
+                .with_context(|| format!("archive not found: {url}"))
         };
-        ensure!(
-            !req_off
-                || provenance
-                    .as_ref()
-                    .is_some_and(|p| p.trust_tier() == TrustTier::Official),
-            "official artifact {id} requires verified official provenance"
-        );
-        Ok(VerifiedArchive {
-            bytes,
-            sigstore,
-            provenance,
+        let sig_fut = async {
+            match &sig_url {
+                Some(su) => {
+                    let raw = self
+                        .bytes(su, METADATA_LIMIT)
+                        .await?
+                        .context("Sigstore not found")?;
+                    Ok(Some(String::from_utf8(raw)?))
+                }
+                None => Ok(None),
+            }
+        };
+        let (bytes, sigstore) = tokio::try_join!(archive_fut, sig_fut)?;
+
+        let permit = match verify_sem {
+            Some(sem) => Some(sem.acquire_owned().await?),
+            None => None,
+        };
+        let id_c = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (bytes, sigstore, provenance) = verify_artifact_bytes(
+                &id_c,
+                bytes,
+                sigstore,
+                size,
+                expected_sha,
+                req_off,
+                keep_provenance,
+            )?;
+            if let Some(dir) = &cache_dir {
+                let slice = bytes
+                    .as_deref()
+                    .or_else(|| {
+                        provenance
+                            .as_ref()
+                            .and_then(BundleInstallProvenance::archive_bytes)
+                    })
+                    .unwrap_or_default();
+                persist_cached_artifact(dir, &sha_hex, slice, sigstore.as_deref());
+            }
+            transform(bytes, expected_sha, sigstore, provenance)
         })
+        .await?
     }
 }
 
@@ -734,6 +885,71 @@ impl SelectedBundle {
 }
 
 impl ResolveState<'_> {
+    async fn prefetch(&mut self, roots: &[BundleSpec]) {
+        let mut visited = BTreeSet::new();
+        let mut frontier = Vec::new();
+        let mut spec_pins = self.pins.clone();
+        for r in roots {
+            if visited.insert(r.id.clone()) {
+                frontier.push(r.id.clone());
+            }
+        }
+        while !frontier.is_empty() {
+            let to_fetch: Vec<String> = frontier
+                .iter()
+                .filter(|id| {
+                    !self.manifests.contains_key(id.as_str())
+                        && !self.prefetch_errors.contains_key(id.as_str())
+                })
+                .cloned()
+                .collect();
+            if !to_fetch.is_empty() {
+                let clients = self.clients;
+                let fetched: Vec<(
+                    String,
+                    anyhow::Result<(RegistryClient, RegistryBundleManifest)>,
+                )> = stream::iter(to_fetch)
+                    .map(|id| async move {
+                        let res = find_bundle(clients, &id).await;
+                        (id, res)
+                    })
+                    .buffer_unordered(MANIFEST_CONCURRENCY)
+                    .collect()
+                    .await;
+                for (id, res) in fetched {
+                    match res {
+                        Ok(pair) => {
+                            self.manifests.insert(id, pair);
+                        }
+                        Err(err) => {
+                            self.prefetch_errors.insert(id, err);
+                        }
+                    }
+                }
+            }
+            let mut next_frontier = Vec::new();
+            for id in frontier {
+                let Some((_, man)) = self.manifests.get(&id) else {
+                    continue;
+                };
+                let Ok((ver, _)) =
+                    select_for_install(man, spec_pins.get(&id), self.target, self.from_source)
+                else {
+                    continue;
+                };
+                for raw in &ver.requires {
+                    let Ok(dep) = raw.parse::<BundleSpec>() else {
+                        continue;
+                    };
+                    let _ = add_pin(&mut spec_pins, &dep);
+                    if visited.insert(dep.id.clone()) {
+                        next_frontier.push(dep.id);
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+    }
     fn visit<'a>(&'a mut self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if let Some(&done) = self.nodes.get(id) {
@@ -742,6 +958,9 @@ impl ResolveState<'_> {
             }
             self.nodes.insert(id.into(), false);
             if !self.manifests.contains_key(id) {
+                if let Some(err) = self.prefetch_errors.remove(id) {
+                    return Err(err);
+                }
                 self.manifests
                     .insert(id.into(), find_bundle(self.clients, id).await?);
             }
@@ -819,6 +1038,125 @@ fn digest(v: &str) -> anyhow::Result<[u8; 32]> {
     let mut out = [0; 32];
     hex::decode_to_slice(v, &mut out)?;
     Ok(out)
+}
+pub(crate) fn parse_sha256(v: &str) -> anyhow::Result<[u8; 32]> {
+    digest(v)
+}
+fn artifact_cache_enabled() -> bool {
+    match std::env::var("HYA_REGISTRY_NO_CACHE") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+fn artifact_cache_dir() -> Option<PathBuf> {
+    artifact_cache_enabled()
+        .then(|| hya_cache_dir().ok().map(|d| d.join("registry/artifacts")))
+        .flatten()
+}
+fn artifact_cache_paths(dir: &Path, sha_hex: &str) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("{sha_hex}.hyabundle")),
+        dir.join(format!("{sha_hex}.sigstore.json")),
+    )
+}
+fn atomic_bytes(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let par = path.parent().context("missing parent")?;
+    std::fs::create_dir_all(par)?;
+    let mut f = tempfile::NamedTempFile::new_in(par)?;
+    f.as_file_mut().write_all(data)?;
+    f.persist(path)?;
+    Ok(())
+}
+fn read_cached_artifact(
+    dir: &Path,
+    sha_hex: &str,
+    size: usize,
+    need_sig: bool,
+) -> Option<(Vec<u8>, Option<String>)> {
+    let (arch_path, sig_path) = artifact_cache_paths(dir, sha_hex);
+    let file = std::fs::File::open(&arch_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() != u64::try_from(size).ok()? {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() != size {
+        return None;
+    }
+    let sigstore = if need_sig {
+        let sf = std::fs::File::open(&sig_path).ok()?;
+        let mut sbuf = Vec::new();
+        sf.take(METADATA_LIMIT as u64 + 1)
+            .read_to_end(&mut sbuf)
+            .ok()?;
+        if sbuf.len() > METADATA_LIMIT {
+            return None;
+        }
+        Some(String::from_utf8(sbuf).ok()?)
+    } else {
+        None
+    };
+    Some((bytes, sigstore))
+}
+fn persist_cached_artifact(dir: &Path, sha_hex: &str, bytes: &[u8], sigstore: Option<&str>) {
+    let (arch_path, sig_path) = artifact_cache_paths(dir, sha_hex);
+    if atomic_bytes(&arch_path, bytes).is_ok()
+        && let Some(sig) = sigstore
+    {
+        let _ = atomic_bytes(&sig_path, sig.as_bytes());
+    }
+}
+type VerifiedArtifactParts = (
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<BundleInstallProvenance>,
+);
+
+fn verify_artifact_bytes(
+    id: &str,
+    bytes: Vec<u8>,
+    sigstore: Option<String>,
+    size: usize,
+    expected_sha: [u8; 32],
+    req_off: bool,
+    keep_provenance: bool,
+) -> anyhow::Result<VerifiedArtifactParts> {
+    ensure!(bytes.len() == size, "archive size mismatch for {id}");
+    let (archive_opt, verified_official, provenance) = if let Some(sig) = &sigstore {
+        if keep_provenance {
+            let proof =
+                BundleInstallProvenance::verify_expected_sha256(bytes, expected_sha, sig.clone())?;
+            let is_off = proof.trust_tier() == TrustTier::Official;
+            (None, is_off, Some(proof))
+        } else {
+            ensure!(
+                Sha256::digest(&bytes)[..] == expected_sha,
+                "archive SHA-256 mismatch for {id}"
+            );
+            let (verifier, _) = cached_bundle_verifier()?;
+            verifier.verify_artifact_bundle(
+                expected_sha,
+                sig,
+                &OfficialPolicy::hya_official_bundles(),
+            )?;
+            (Some(bytes), true, None)
+        }
+    } else {
+        ensure!(
+            Sha256::digest(&bytes)[..] == expected_sha,
+            "archive SHA-256 mismatch for {id}"
+        );
+        (Some(bytes), false, None)
+    };
+    ensure!(
+        !req_off || verified_official,
+        "official artifact {id} requires verified official provenance"
+    );
+    Ok((archive_opt, sigstore, provenance))
 }
 fn atomic_json(path: &Path, data: &impl Serialize) -> anyhow::Result<()> {
     let par = path.parent().context("missing parent")?;
@@ -1122,6 +1460,7 @@ pub(crate) async fn resolve_selected(
         pins: root_pins.clone(),
         observed: BTreeMap::new(),
         manifests: BTreeMap::new(),
+        prefetch_errors: BTreeMap::new(),
         nodes: BTreeMap::new(),
         out: Vec::new(),
     };
@@ -1134,6 +1473,7 @@ pub(crate) async fn resolve_selected(
         st.nodes.clear();
         st.out.clear();
         st.observed.clone_from(&root_pins);
+        st.prefetch(roots).await;
         let res: anyhow::Result<()> = async {
             for r in roots {
                 st.visit(&r.id).await?;
@@ -1271,12 +1611,13 @@ pub(crate) async fn stage_native_replacement(
     };
     let req_off = inst.trust_tier == TrustTier::Official;
     let (bytes, prov) = b.acquire(opts, req_off).await?;
+    let public = crate::bundle_tooling::admin::stage_and_inspect(&bytes)?;
+    let prov = prov.map(|p| p.with_verified_prepared_digest(public.prepared.digest().into()));
+    let repl = &public.prepared.bundles()[0];
     if b.artifact.is_some() {
-        b.check_identity(&bytes)?;
+        b.check_bundle_identity(repl)?;
     }
     std::fs::write(path, bytes)?;
-    let public = crate::bundle_tooling::admin::inspect_installable(path)?;
-    let repl = &public.prepared.bundles()[0];
     crate::tool_loader::check_bundle_v3_compatibility(repl)?;
     check_prereqs(
         &repl.identity().id,
@@ -1298,9 +1639,9 @@ pub(crate) mod source_build {
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
-    use crate::app::bundle_registry::load_bundle_trusted_root;
+    use crate::app::bundle_registry::cached_bundle_verifier;
     use crate::bundle::{BundleSource, NativeV3Metadata};
-    use crate::bundle_trust::{OfficialPolicy, verify_artifact_bundle};
+    use crate::bundle_trust::OfficialPolicy;
     use anyhow::{Context as _, bail, ensure};
     use reqwest::Url;
     use serde::Deserialize;
@@ -1901,12 +2242,8 @@ pub(crate) mod source_build {
                 ["https://github.com/chrono-foundry/hya"],
                 "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
             );
-            verify_artifact_bundle(
-                sha,
-                std::str::from_utf8(&proof)?,
-                &load_bundle_trusted_root()?,
-                &policy,
-            )?;
+            let (verifier, _) = cached_bundle_verifier()?;
+            verifier.verify_artifact_bundle(sha, std::str::from_utf8(&proof)?, &policy)?;
         }
         Ok(sha)
     }
@@ -2061,5 +2398,232 @@ mod tests {
         assert!(
             check_prereqs("acme/app", "1.1.0", &["acme/new".into()], Some(&inst), &[]).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_resolve_selected_preserves_topological_order_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write_man = |name: &str, versions: serde_json::Value| {
+            let p = root.join(format!("v2/bundles/acme/{name}.json"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                p,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "id": format!("acme/{name}"),
+                    "publisher": "acme",
+                    "trust_tier": "local",
+                    "versions": versions,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let ver = |v: &str, reqs: &[&str]| {
+            serde_json::json!({
+                "version": v,
+                "requires": reqs,
+                "runtime_kind": "static",
+                "artifacts": [{
+                    "target": "any",
+                    "filename": "pkg.hyabundle",
+                    "download_url": "v2/artifacts/pkg.hyabundle",
+                    "sha256": "0".repeat(64),
+                    "size_bytes": 1,
+                }]
+            })
+        };
+        write_man(
+            "d",
+            serde_json::json!([ver("1.0.0", &[]), ver("2.0.0", &[])]),
+        );
+        write_man("b", serde_json::json!([ver("1.0.0", &["acme/d"])]));
+        write_man("c", serde_json::json!([ver("1.0.0", &["acme/d@1.0.0"])]));
+        write_man(
+            "a",
+            serde_json::json!([ver("1.0.0", &["acme/b", "acme/c"])]),
+        );
+        write_man("cyc1", serde_json::json!([ver("1.0.0", &["acme/cyc2"])]));
+        write_man("cyc2", serde_json::json!([ver("1.0.0", &["acme/cyc1"])]));
+
+        let url = Url::from_directory_path(root).unwrap();
+        let client = RegistryClient::new(RegistryEntry {
+            name: "local".into(),
+            url: url.into(),
+        })
+        .unwrap();
+        let target = ArtifactTarget::current().unwrap();
+        let roots: Vec<BundleSpec> = vec!["acme/a".parse().unwrap()];
+        let resolved = resolve_selected(std::slice::from_ref(&client), &roots, &target, false)
+            .await
+            .unwrap();
+        let summary: Vec<(&str, &str)> = resolved
+            .iter()
+            .map(|b| (b.manifest.id.as_str(), b.version.version.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("acme/d", "1.0.0"),
+                ("acme/b", "1.0.0"),
+                ("acme/c", "1.0.0"),
+                ("acme/a", "1.0.0"),
+            ]
+        );
+        let cyc_roots: Vec<BundleSpec> = vec!["acme/cyc1".parse().unwrap()];
+        let err = resolve_selected(&[client], &cyc_roots, &target, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cyclic registry dependency"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_cache_hit_corruption_recovery_and_no_cache_flag() {
+        const CHILD: &str = "HYA_TEST_ARTIFACT_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bundle_tooling::registry::tests::artifact_cache_hit_corruption_recovery_and_no_cache_flag",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("HYA_HOME")
+                .env_remove("HYA_REGISTRY_NO_CACHE")
+                .env("XDG_CACHE_HOME", temp.path().join("cache"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let payload = b"cached-hyabundle-fixture-bytes".to_vec();
+        let sha_hex = hex::encode(Sha256::digest(&payload));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback({
+            let payload = payload.clone();
+            let hits = Arc::clone(&hits);
+            move |uri: axum::http::Uri| {
+                let payload = payload.clone();
+                let hits = Arc::clone(&hits);
+                async move {
+                    if uri.path() == "/v2/artifacts/demo.hyabundle" {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        (axum::http::StatusCode::OK, payload)
+                    } else {
+                        (axum::http::StatusCode::NOT_FOUND, Vec::new())
+                    }
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = RegistryClient::new(RegistryEntry {
+            name: "test-cache".into(),
+            url: format!("http://{addr}"),
+        })
+        .unwrap();
+        let art = RegistryArtifact {
+            abi_major: None,
+            native_v3: Default::default(),
+            target: "any".into(),
+            abi_digest: None,
+            filename: "demo.hyabundle".into(),
+            download_url: "v2/artifacts/demo.hyabundle".into(),
+            sha256: sha_hex.clone(),
+            size_bytes: payload.len() as u64,
+            sigstore_bundle_url: None,
+        };
+
+        // 1. Cold download populates cache (1 HTTP hit).
+        let first = client
+            .download("acme/demo", "local", &art, false)
+            .await
+            .unwrap();
+        assert_eq!(first.bytes, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 2. Warm download serves from verified cache (still 1 HTTP hit).
+        let second = client
+            .download("acme/demo", "local", &art, false)
+            .await
+            .unwrap();
+        assert_eq!(second.bytes, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 3. Corrupt cached file is detected via SHA-256 mismatch, discarded, and re-fetched (2 HTTP hits).
+        let cache_file = artifact_cache_dir()
+            .unwrap()
+            .join(format!("{sha_hex}.hyabundle"));
+        let mut corrupt = payload.clone();
+        corrupt[0] ^= 0xff;
+        std::fs::write(&cache_file, &corrupt).unwrap();
+        let third = client
+            .download("acme/demo", "local", &art, false)
+            .await
+            .unwrap();
+        assert_eq!(third.bytes, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(&cache_file).unwrap(), payload);
+
+        // 4. HYA_REGISTRY_NO_CACHE=1 bypasses cache (3 HTTP hits).
+        unsafe {
+            std::env::set_var("HYA_REGISTRY_NO_CACHE", "1");
+        }
+        let fourth = client
+            .download("acme/demo", "local", &art, false)
+            .await
+            .unwrap();
+        assert_eq!(fourth.bytes, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // 5. file:// registry never uses artifact cache.
+        unsafe {
+            std::env::remove_var("HYA_REGISTRY_NO_CACHE");
+        }
+        let file_dir = tempfile::tempdir().unwrap();
+        let file_payload = b"file-registry-only-payload".to_vec();
+        let file_sha = hex::encode(Sha256::digest(&file_payload));
+        let art_path = file_dir.path().join("v2/artifacts/local.hyabundle");
+        std::fs::create_dir_all(art_path.parent().unwrap()).unwrap();
+        std::fs::write(&art_path, &file_payload).unwrap();
+        let file_client = RegistryClient::new(RegistryEntry {
+            name: "file-mirror".into(),
+            url: Url::from_directory_path(file_dir.path()).unwrap().into(),
+        })
+        .unwrap();
+        let file_art = RegistryArtifact {
+            download_url: "v2/artifacts/local.hyabundle".into(),
+            sha256: file_sha.clone(),
+            size_bytes: file_payload.len() as u64,
+            ..art
+        };
+        let downloaded = file_client
+            .download("acme/local", "local", &file_art, false)
+            .await
+            .unwrap();
+        assert_eq!(downloaded.bytes, file_payload);
+        assert!(
+            !artifact_cache_dir()
+                .unwrap()
+                .join(format!("{file_sha}.hyabundle"))
+                .exists()
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }
