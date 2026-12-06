@@ -45,7 +45,7 @@ const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
 ];
 
 const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
-const PLAN_STATE_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, length(signed_archive) AS archive_len FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
+const PLAN_STATE_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive IS NOT NULL AS has_inline_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NamespaceInstallPolicy {
@@ -133,10 +133,7 @@ macro_rules! reg_structs {
 #[derive(Clone, Debug)]
 enum ProvenanceArchive {
     Inline(Vec<u8>),
-    Staged {
-        file: Arc<tempfile::NamedTempFile>,
-        len: usize,
-    },
+    Staged { file: Arc<tempfile::NamedTempFile> },
 }
 
 reg_structs! {
@@ -173,9 +170,15 @@ reg_structs! {
 pub struct BundleRegistry {
     pool: sqlx::SqlitePool,
     native_cache_dir: PathBuf,
-    archive_cache_dir: Option<PathBuf>,
+    archive_store: Option<ArchiveStore>,
     #[cfg(test)]
     trusted_root_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveStore {
+    dir: PathBuf,
+    lock_path: PathBuf,
 }
 
 pub(crate) struct StagedNativeAbi {
@@ -206,10 +209,16 @@ struct ExtractedNativeMeta {
     ino: i64,
 }
 
+enum PlanArchive {
+    Inline,
+    External,
+    Pending,
+}
+
 struct PlanStateRow {
     source_digest: [u8; 32],
     prepared_digest: String,
-    archive_len: Option<i64>,
+    archive: PlanArchive,
     trust_tier: TrustTier,
     archive_sha256: Option<[u8; 32]>,
     sigstore_bundle_json: Option<String>,
@@ -221,6 +230,7 @@ struct LightweightPlanState {
     generation: u64,
     bundles: BTreeMap<String, PlanStateRow>,
     unreadable: BTreeMap<String, UnreadableBundleRegistryRecord>,
+    official_ids: BTreeSet<String>,
 }
 
 pub(crate) const fn trust_tier_label(t: TrustTier) -> &'static str {
@@ -350,13 +360,6 @@ impl BundleInstallProvenance {
         }
     }
 
-    pub(crate) fn archive_len(&self) -> usize {
-        match &self.archive {
-            ProvenanceArchive::Inline(bytes) => bytes.len(),
-            ProvenanceArchive::Staged { len, .. } => *len,
-        }
-    }
-
     /// Stages verified bytes on disk to bound batch memory. Commit publishes the archive
     /// under its digest while holding the lock that excludes reclamation.
     pub(crate) fn externalize_into(&mut self, dir: &Path) -> bool {
@@ -368,7 +371,6 @@ impl BundleInstallProvenance {
             Ok(file) => {
                 self.archive = ProvenanceArchive::Staged {
                     file: Arc::new(file),
-                    len: bytes.len(),
                 };
                 true
             }
@@ -487,7 +489,7 @@ impl BundleRegistry {
         self.native_cache_dir.clone()
     }
     pub(crate) fn archive_cache_dir(&self) -> Option<&Path> {
-        self.archive_cache_dir.as_deref()
+        self.archive_store.as_ref().map(|store| store.dir.as_path())
     }
     pub fn native_library_path(&self, sha: &str) -> Option<PathBuf> {
         crate::bundle::native_library_path_in(&self.native_cache_dir, sha)
@@ -522,13 +524,17 @@ impl BundleRegistry {
             return Err(e);
         }
         let native_cache_dir = resolve_native_cache_dir(path);
-        let archive_cache_dir = resolve_archive_cache_dir(path);
+        let db_filename: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&pool)
+                .await?;
+        let archive_store = resolve_archive_store(Path::new(&db_filename));
         #[cfg(unix)]
         crate::tool_loader::register_native_cache_dir(native_cache_dir.clone());
         Ok(Self {
             pool,
             native_cache_dir,
-            archive_cache_dir,
+            archive_store,
             #[cfg(test)]
             trusted_root_dir: None,
         })
@@ -672,13 +678,20 @@ impl BundleRegistry {
     pub async fn snapshot_with_catalogs(
         &self,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
-        self.verified_snapshot(None).await
+        self.verified_snapshot(
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 
     async fn verified_snapshot(
         &self,
         native_cache_dir: Option<PathBuf>,
+        #[cfg(test)] after_capture: Option<&(tokio::sync::Notify, tokio::sync::Notify)>,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
+        let archive_lock = self.lock_archives(false).await?;
         let mut tx = self.pool.begin().await?;
         let generation = Self::generation_in(&mut tx).await?;
         let records = sqlx::query(INSTALLED_ROWS)
@@ -689,10 +702,17 @@ impl BundleRegistry {
             .collect::<Result<Vec<_>, _>>()?;
         tx.commit().await?;
 
+        #[cfg(test)]
+        if let Some((captured, resume)) = after_capture {
+            captured.notify_one();
+            resume.notified().await;
+        }
+
         let verified = verify_records_parallel(
             records,
-            self.archive_cache_dir.clone(),
+            self.archive_cache_dir().map(Path::to_path_buf),
             native_cache_dir,
+            archive_lock,
             #[cfg(test)]
             self.trusted_root_dir.clone(),
         )
@@ -751,7 +771,12 @@ impl BundleRegistry {
         plan_registry_batch(
             self.read_plan_state().await?,
             pol,
-            decoded.iter().zip(cands),
+            decoded
+                .iter()
+                .zip(cands)
+                .map(|(bundle, cand)| (bundle, cand, false)),
+            &[],
+            false,
         )
     }
 
@@ -771,14 +796,12 @@ impl BundleRegistry {
         policy: NamespaceInstallPolicy,
         candidates: &[&VerifiedInstallCandidate],
     ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        let state = self.read_plan_state().await?;
-        if state.bundles.is_empty() && state.unreadable.is_empty() {
-            return Self::plan_install_batch_empty(reserved_agents, policy, candidates);
-        }
-        plan_verified_batch(state, reserved_agents, policy, candidates)
+        let items: Vec<_> = candidates
+            .iter()
+            .map(|&candidate| (candidate, false))
+            .collect();
+        self.plan_install_batch_checked(reserved_agents, policy, &items, &[], false)
+            .await
     }
 
     pub fn plan_install_batch_empty(
@@ -786,35 +809,59 @@ impl BundleRegistry {
         policy: NamespaceInstallPolicy,
         candidates: &[&VerifiedInstallCandidate],
     ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+        let items: Vec<_> = candidates
+            .iter()
+            .map(|&candidate| (candidate, false))
+            .collect();
+        Self::plan_install_batch_empty_checked(reserved_agents, policy, &items, &[], false)
+    }
+
+    /// The item flag denotes verified official provenance. Skipped bundles must
+    /// retain their requested prepared digests, and receive no plan entries.
+    pub async fn plan_install_batch_checked(
+        &self,
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        items: &[(&VerifiedInstallCandidate, bool)],
+        required_unchanged: &[(String, String)],
+        enforce_official_replacement: bool,
+    ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+        if items.is_empty() && required_unchanged.is_empty() {
+            return Ok(Vec::new());
+        }
+        plan_verified_batch(
+            self.read_plan_state().await?,
+            reserved_agents,
+            policy,
+            items,
+            required_unchanged,
+            enforce_official_replacement,
+        )
+    }
+
+    /// Applies the checked preview rules to a registry with no installed bundles.
+    pub fn plan_install_batch_empty_checked(
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        items: &[(&VerifiedInstallCandidate, bool)],
+        required_unchanged: &[(String, String)],
+        enforce_official_replacement: bool,
+    ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
         plan_verified_batch(
             LightweightPlanState::default(),
             reserved_agents,
             policy,
-            candidates,
+            items,
+            required_unchanged,
+            enforce_official_replacement,
         )
     }
 
     async fn read_plan_state(&self) -> Result<LightweightPlanState, BundleRegistryError> {
-        let snap = self.snapshot_with_catalogs().await?;
-        Ok(LightweightPlanState {
-            generation: snap.generation,
-            bundles: snap
-                .bundles
-                .into_iter()
-                .map(|loaded| {
-                    let record = &loaded.record;
-                    (
-                        record.bundle_id.clone(),
-                        plan_state_row(record, &loaded.prepared, None),
-                    )
-                })
-                .collect(),
-            unreadable: snap
-                .unreadable
-                .into_iter()
-                .map(|row| (row.bundle_id.clone(), row))
-                .collect(),
-        })
+        let mut tx = self.pool.begin().await?;
+        let state = Self::load_plan_state_in_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(state)
     }
 
     pub(crate) async fn install_batch_verified(
@@ -834,7 +881,27 @@ impl BundleRegistry {
         items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
-        if items.is_empty() {
+        self.install_batch_with_provenance_and_unchanged(
+            reserved_agents,
+            policy,
+            items,
+            &[],
+            enforce_official_replacement,
+        )
+        .await
+    }
+
+    /// Checks skipped bundles in the write transaction. Outcomes correspond to
+    /// incoming items only.
+    pub async fn install_batch_with_provenance_and_unchanged(
+        &self,
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
+        required_unchanged: &[(String, String)],
+        enforce_official_replacement: bool,
+    ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
+        if items.is_empty() && required_unchanged.is_empty() {
             return Ok(Vec::new());
         }
         let mut validated = Vec::with_capacity(items.len());
@@ -848,8 +915,13 @@ impl BundleRegistry {
                 prov,
             });
         }
-        self.commit_validated_install_batch(policy, validated, enforce_official_replacement)
-            .await
+        self.commit_validated_install_batch(
+            policy,
+            validated,
+            required_unchanged,
+            enforce_official_replacement,
+        )
+        .await
     }
 
     pub(crate) async fn install_batch_with_provenance(
@@ -941,6 +1013,7 @@ impl BundleRegistry {
         &self,
         pol: NamespaceInstallPolicy,
         validated: Vec<ValidatedInstallItem>,
+        required_unchanged: &[(String, String)],
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
         let archive_lock = self.lock_archives(false).await?.map(Arc::new);
@@ -950,16 +1023,9 @@ impl BundleRegistry {
             Err(e) => return refuse(tx, e).await,
         };
         let initial_generation = state.generation;
-        let official_ids: BTreeSet<String> = if enforce_official_replacement {
-            sqlx::query_scalar(
-                "SELECT bundle_id FROM installed_bundle WHERE trust_tier = 'official'",
-            )
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect()
-        } else {
-            BTreeSet::new()
+        let mut requested = match required_batch_members(&state, required_unchanged) {
+            Ok(requested) => requested,
+            Err(e) => return refuse(tx, e).await,
         };
 
         struct PlannedItem {
@@ -973,7 +1039,6 @@ impl BundleRegistry {
 
         let mut planned = Vec::with_capacity(validated.len());
         let mut write_count = 0usize;
-        let mut requested = BTreeMap::new();
         let mut removed_or_replaced = false;
         for item in validated {
             let plan =
@@ -988,35 +1053,34 @@ impl BundleRegistry {
             {
                 return refuse(tx, e).await;
             }
-            let unchanged_and_same_prov = plan.action == BundleInstallAction::Unchanged
-                && plan.displaced.is_empty()
-                && item.prov.as_ref().is_none_or(|p| {
-                    state.bundles.get(bid).is_some_and(|existing| {
-                        provenance_already_recorded(
-                            existing,
+            let needs_write = plan.action != BundleInstallAction::Unchanged
+                || !plan.displaced.is_empty()
+                || match &item.prov {
+                    Some(p) => {
+                        !provenance_already_recorded(
+                            &mut tx,
+                            bid,
+                            &state.bundles[bid],
                             &item.cand,
                             p,
-                            self.archive_cache_dir.as_deref(),
+                            self.archive_cache_dir(),
                         )
-                    })
-                });
-            let needs_write = !unchanged_and_same_prov;
-            if needs_write
-                && item
-                    .prov
-                    .as_ref()
-                    .is_none_or(|p| p.trust_tier() != TrustTier::Official)
-                && let Some(id) = std::iter::once(bid)
-                    .chain(&plan.displaced)
-                    .find(|id| official_ids.contains(*id))
-            {
-                return refuse(
-                    tx,
-                    data_err(format!(
-                        "replacing official bundle {id} requires official provenance"
-                    )),
+                        .await?
+                    }
+                    None => false,
+                };
+            if enforce_official_replacement
+                && needs_write
+                && let Err(e) = check_official_replacement(
+                    &state,
+                    bid,
+                    &plan,
+                    item.prov
+                        .as_ref()
+                        .is_some_and(|p| p.trust_tier() == TrustTier::Official),
                 )
-                .await;
+            {
+                return refuse(tx, e).await;
             }
             removed_or_replaced |= needs_write
                 && (plan.action != BundleInstallAction::Install || !plan.displaced.is_empty());
@@ -1026,26 +1090,20 @@ impl BundleRegistry {
             if needs_write {
                 write_count += 1;
                 let id = item.stripped.identity();
-                let (trust_tier, archive_sha256, sigstore_bundle_json, archive_len) =
-                    match &item.prov {
-                        Some(p) => (
-                            p.trust_tier,
-                            Some(p.archive_sha256),
-                            Some(p.sigstore_bundle_json.clone()),
-                            if self.archive_cache_dir.is_some() {
-                                None
-                            } else {
-                                i64::try_from(p.archive_len()).ok()
-                            },
-                        ),
-                        None => (TrustTier::Local, None, None, None),
-                    };
+                let (trust_tier, archive_sha256, sigstore_bundle_json) = match &item.prov {
+                    Some(p) => (
+                        p.trust_tier,
+                        Some(p.archive_sha256),
+                        Some(p.sigstore_bundle_json.clone()),
+                    ),
+                    None => (TrustTier::Local, None, None),
+                };
                 state.bundles.insert(
                     id.id.clone(),
                     PlanStateRow {
                         source_digest: item.cand.source_digest,
                         prepared_digest: item.cand.prepared_digest.clone(),
-                        archive_len,
+                        archive: PlanArchive::Pending,
                         trust_tier,
                         archive_sha256,
                         sigstore_bundle_json,
@@ -1078,7 +1136,7 @@ impl BundleRegistry {
         }
 
         let native_cache_dir = self.native_cache_dir.clone();
-        let archive_cache_dir = self.archive_cache_dir.clone();
+        let archive_cache_dir = self.archive_cache_dir().map(Path::to_path_buf);
         let disk_worker_lock = archive_lock.clone();
         let prepared_writes: Result<Vec<_>, BundleRegistryError> = tokio::task::spawn_blocking(
             move || {
@@ -1289,8 +1347,7 @@ impl BundleRegistry {
                     let sha = p.archive_sha256;
                     let sig = p.sigstore_bundle_json.clone();
                     let tier = p.trust_tier;
-                    let inline = match p.into_archive_for_storage(self.archive_cache_dir.as_deref())
-                    {
+                    let inline = match p.into_archive_for_storage(self.archive_cache_dir()) {
                         Ok(inline) => inline,
                         Err(e) => return refuse(tx, data_err(e)).await,
                     };
@@ -1377,10 +1434,10 @@ impl BundleRegistry {
     }
 
     async fn lock_archives(&self, exclusive: bool) -> Result<Option<File>, BundleRegistryError> {
-        let Some(dir) = self.archive_cache_dir.as_deref() else {
+        let Some(store) = &self.archive_store else {
             return Ok(None);
         };
-        let path = dir.with_file_name(".archives.lock");
+        let path = store.lock_path.clone();
         tokio::task::spawn_blocking(move || {
             let mut options = File::options();
             options.read(true).write(true).create(true).truncate(false);
@@ -1407,7 +1464,7 @@ impl BundleRegistry {
     }
 
     pub(crate) async fn reclaim_unreferenced_archives(&self) -> Result<(), BundleRegistryError> {
-        let Some(dir) = self.archive_cache_dir.clone() else {
+        let Some(dir) = self.archive_cache_dir().map(Path::to_path_buf) else {
             return Ok(());
         };
         let lock = self.lock_archives(true).await?;
@@ -1427,8 +1484,11 @@ impl BundleRegistry {
                     let entry = entry?;
                     let name = entry.file_name();
                     if let Some(name) = name.to_str()
-                        && name.ends_with(".hyabundle")
-                        && !name.starts_with(".archive-")
+                        && let Some(stem) = name.strip_suffix(".hyabundle")
+                        && stem.len() == 64
+                        && stem
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
                         && !referenced.contains(name)
                         && !entry.file_type()?.is_dir()
                     {
@@ -1460,7 +1520,11 @@ impl BundleRegistry {
         BundleRegistryError,
     > {
         let snap = self
-            .verified_snapshot(Some(self.native_cache_dir.clone()))
+            .verified_snapshot(
+                Some(self.native_cache_dir.clone()),
+                #[cfg(test)]
+                None,
+            )
             .await?;
         let catalogs = snap
             .bundles
@@ -1500,12 +1564,14 @@ impl BundleRegistry {
         };
         for row in sqlx::query(PLAN_STATE_ROWS).fetch_all(&mut **tx).await? {
             let rec = record_from_row_without_archive(&row)?;
+            if rec.trust_tier == TrustTier::Official {
+                state.official_ids.insert(rec.bundle_id.clone());
+            }
             match decode_record(&rec) {
                 Ok(prepared) => {
-                    let archive_len = row.try_get("archive_len")?;
                     state.bundles.insert(
                         rec.bundle_id.clone(),
-                        plan_state_row(&rec, &prepared, archive_len),
+                        plan_state_row(&rec, &prepared, row.try_get("has_inline_archive")?),
                     );
                 }
                 Err(e) => {
@@ -1741,31 +1807,42 @@ fn plan_verified_batch(
     state: LightweightPlanState,
     reserved_agents: &[&str],
     policy: NamespaceInstallPolicy,
-    candidates: &[&VerifiedInstallCandidate],
+    items: &[(&VerifiedInstallCandidate, bool)],
+    required_unchanged: &[(String, String)],
+    enforce_official_replacement: bool,
 ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
-    for item in candidates {
+    for (item, _) in items {
         check_reserved_agents(&item.stripped_bundle, reserved_agents)?;
     }
     plan_registry_batch(
         state,
         policy,
-        candidates
+        items
             .iter()
-            .map(|item| (&item.stripped_bundle, &item.candidate)),
+            .map(|(item, official)| (&item.stripped_bundle, &item.candidate, *official)),
+        required_unchanged,
+        enforce_official_replacement,
     )
 }
 
 fn plan_registry_batch<'a>(
     mut state: LightweightPlanState,
     policy: NamespaceInstallPolicy,
-    candidates: impl Iterator<Item = (&'a Bundle, &'a BundleInstallCandidate)>,
+    candidates: impl Iterator<Item = (&'a Bundle, &'a BundleInstallCandidate, bool)>,
+    required_unchanged: &[(String, String)],
+    enforce_official_replacement: bool,
 ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
     let mut plans = Vec::new();
-    let mut requested = BTreeMap::new();
-    for (bundle, cand) in candidates {
+    let mut requested = required_batch_members(&state, required_unchanged)?;
+    for (bundle, cand, incoming_is_official) in candidates {
         let id = &bundle.identity().id;
         let plan = plan_registry_step(&mut state, policy, bundle, &cand.source_digest)?;
         record_batch_member(&mut requested, id, &cand.prepared_digest, &plan)?;
+        if enforce_official_replacement
+            && (plan.action != BundleInstallAction::Unchanged || !plan.displaced.is_empty())
+        {
+            check_official_replacement(&state, id, &plan, incoming_is_official)?;
+        }
         for loser in &plan.displaced {
             state.bundles.remove(loser);
         }
@@ -1775,7 +1852,7 @@ fn plan_registry_batch<'a>(
                 PlanStateRow {
                     source_digest: cand.source_digest,
                     prepared_digest: cand.prepared_digest.clone(),
-                    archive_len: None,
+                    archive: PlanArchive::Pending,
                     trust_tier: TrustTier::Local,
                     archive_sha256: None,
                     sigstore_bundle_json: None,
@@ -1787,6 +1864,44 @@ fn plan_registry_batch<'a>(
     }
     validate_batch_state(&state, &requested)?;
     Ok(plans)
+}
+
+fn check_official_replacement(
+    state: &LightweightPlanState,
+    id: &str,
+    plan: &BundleInstallPlan,
+    incoming_is_official: bool,
+) -> Result<(), BundleRegistryError> {
+    if !incoming_is_official
+        && let Some(target) = std::iter::once(id)
+            .chain(plan.displaced.iter().map(String::as_str))
+            .find(|target| state.official_ids.contains(*target))
+    {
+        return Err(data_err(format!(
+            "replacing official bundle {target} requires official provenance"
+        )));
+    }
+    Ok(())
+}
+
+fn required_batch_members(
+    state: &LightweightPlanState,
+    required_unchanged: &[(String, String)],
+) -> Result<BTreeMap<String, String>, BundleRegistryError> {
+    let mut requested = BTreeMap::new();
+    for (id, digest) in required_unchanged {
+        if state
+            .bundles
+            .get(id)
+            .is_none_or(|row| &row.prepared_digest != digest)
+        {
+            return Err(data_err(format!(
+                "requested content for bundle {id} is missing or has changed"
+            )));
+        }
+        requested.insert(id.clone(), digest.clone());
+    }
+    Ok(requested)
 }
 
 fn record_batch_member(
@@ -1855,24 +1970,35 @@ fn plan_registry_step(
     Ok(plan)
 }
 
-fn provenance_already_recorded(
+async fn provenance_already_recorded(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
     existing: &PlanStateRow,
     cand: &BundleInstallCandidate,
     prov: &BundleInstallProvenance,
     archive_cache_dir: Option<&Path>,
-) -> bool {
+) -> Result<bool, BundleRegistryError> {
     if existing.trust_tier != prov.trust_tier
         || existing.archive_sha256 != Some(prov.archive_sha256)
         || existing.sigstore_bundle_json.as_deref() != Some(prov.sigstore_bundle_json.as_str())
         || existing.prepared_digest != cand.prepared_digest
     {
-        return false;
+        return Ok(false);
     }
-    match existing.archive_len {
-        Some(inline_len) => i64::try_from(prov.archive_len()).ok() == Some(inline_len),
-        None => archive_cache_dir
+    Ok(match existing.archive {
+        PlanArchive::Inline => {
+            let bytes: Vec<u8> = sqlx::query_scalar(
+                "SELECT signed_archive FROM installed_bundle WHERE bundle_id = ?",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+            Sha256::digest(bytes)[..] == prov.archive_sha256
+        }
+        PlanArchive::External => archive_cache_dir
             .is_some_and(|dir| load_signed_archive(dir, &prov.archive_sha256).is_ok()),
-    }
+        PlanArchive::Pending => true,
+    })
 }
 
 fn record_from_row(
@@ -1921,12 +2047,16 @@ fn record_from_row_without_archive(
 fn plan_state_row(
     rec: &BundleRegistryRecord,
     prepared: &PreparedCatalog,
-    archive_len: Option<i64>,
+    has_inline_archive: bool,
 ) -> PlanStateRow {
     PlanStateRow {
         source_digest: rec.source_digest,
         prepared_digest: rec.prepared_digest.clone(),
-        archive_len,
+        archive: if has_inline_archive {
+            PlanArchive::Inline
+        } else {
+            PlanArchive::External
+        },
         trust_tier: rec.trust_tier,
         archive_sha256: rec.archive_sha256,
         sigstore_bundle_json: rec.sigstore_bundle_json.clone(),
@@ -1938,12 +2068,14 @@ async fn verify_records_parallel(
     records: Vec<BundleRegistryRecord>,
     archive_cache_dir: Option<PathBuf>,
     native_cache_dir: Option<PathBuf>,
+    archive_lock: Option<File>,
     #[cfg(test)] trusted_root_dir: Option<PathBuf>,
 ) -> Result<
     Vec<Result<LoadedBundleRegistryRecord, UnreadableBundleRegistryRecord>>,
     BundleRegistryError,
 > {
     tokio::task::spawn_blocking(move || {
+        let _archive_lock = archive_lock;
         let policy = OfficialPolicy::hya_official_bundles();
         let load_verifier = || {
             #[cfg(test)]
@@ -2125,12 +2257,10 @@ fn is_memory_db(path: &str) -> bool {
 }
 
 pub(crate) fn user_registry_cache_dirs() -> (PathBuf, Option<PathBuf>) {
-    let path = crate::app::bundle_registry_path()
-        .to_string_lossy()
-        .into_owned();
+    let path = crate::app::bundle_registry_path();
     (
-        resolve_native_cache_dir(&path),
-        resolve_archive_cache_dir(&path),
+        resolve_native_cache_dir(&path.to_string_lossy()),
+        resolve_archive_store(&path).map(|store| store.dir),
     )
 }
 
@@ -2147,12 +2277,21 @@ fn resolve_native_cache_dir(path: &str) -> PathBuf {
     }
 }
 
-fn resolve_archive_cache_dir(path: &str) -> Option<PathBuf> {
-    if is_memory_db(path) {
-        None
-    } else {
-        Path::new(path).parent().map(|p| p.join("archives"))
+fn resolve_archive_store(path: &Path) -> Option<ArchiveStore> {
+    let db_name = path.file_name()?;
+    let mut dir_name = std::ffi::OsString::new();
+    if db_name != "registry.sqlite3" {
+        dir_name.push(db_name);
+        dir_name.push(".");
     }
+    dir_name.push("archives");
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(&dir_name);
+    lock_name.push(".lock");
+    Some(ArchiveStore {
+        dir: path.with_file_name(dir_name),
+        lock_path: path.with_file_name(lock_name),
+    })
 }
 
 #[cfg(unix)]
@@ -2934,9 +3073,14 @@ mod tests {
         writer
             .install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
             .await?;
-        let mut old_result =
-            verify_records_parallel(vec![record], reader.archive_cache_dir.clone(), None, None)
-                .await?;
+        let mut old_result = verify_records_parallel(
+            vec![record],
+            reader.archive_cache_dir().map(Path::to_path_buf),
+            None,
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(
             old_result.remove(0).unwrap().prepared.bundles()[0].cli()[0].name,
             "old-cli"
@@ -3364,6 +3508,11 @@ mod tests {
         let summary = &reg.installed_summaries().await?.1["test/arch"];
         assert_eq!(summary.trust_tier, TrustTier::Local);
         assert!(summary.requires_official_replacement);
+        assert!(matches!(
+            reg.plan_install_batch_checked(&[], policy, &[(&verified, false)], &[], true)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+        ));
         let err = reg
             .install_batch_with_provenance_checked(
                 &[],
@@ -3385,6 +3534,208 @@ mod tests {
         )
         .await?;
         assert_eq!(reg.generation().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checked_batch_rejects_unsigned_displacement_and_protects_skipped_members()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reg = BundleRegistry::connect(":memory:").await?;
+        let (_, prep, cand, prov) = archive_fixture("1.0.0");
+        let policy = NamespaceInstallPolicy::OverwriteConflicts;
+        let required = [(String::from("test/arch"), cand.prepared_digest.clone())];
+        reg.install_with_provenance(&[], policy, cand, Some(prov))
+            .await?;
+
+        let other = |namespace| {
+            let cand = agent_candidate("test/other", "1.0.0", namespace, "other", None, [2; 32]);
+            let prep =
+                PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, &[], 2, None)
+                .unwrap()
+        };
+        let collision = other(prep.bundles()[0].namespace());
+        assert!(matches!(
+            reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &[], true)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+        ));
+        assert!(matches!(
+            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision.clone(), None)], &[], true)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+        ));
+        assert!(matches!(
+            reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &required, false)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
+        ));
+        assert!(matches!(
+            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision, None)], &required, false)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
+        ));
+        assert_eq!(reg.generation().await?, 1);
+        assert!(
+            BundleRegistry::plan_install_batch_empty_checked(&[], policy, &[], &required, true)
+                .is_err()
+        );
+
+        let nonconflicting = other("unrelated");
+        let plans = reg
+            .plan_install_batch_checked(&[], policy, &[(&nonconflicting, false)], &required, true)
+            .await?;
+        assert_eq!(plans[0].action, BundleInstallAction::Install);
+        let (_, _, replacement, _) = archive_fixture("1.1.0");
+        reg.install(&[], policy, replacement).await?;
+        assert!(matches!(
+            reg.plan_install_batch_checked(&[], policy, &[(&nonconflicting, false)], &required, true)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+        ));
+        assert!(matches!(
+            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(nonconflicting, None)], &required, true)
+                .await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+        ));
+        assert!(
+            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![], &required, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(reg.generation().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_reclamation_is_namespaced_and_preserves_unmanaged_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let a = BundleRegistry::connect(&dir.path().join("a.sqlite3").to_string_lossy()).await?;
+        let mut b =
+            BundleRegistry::connect(&dir.path().join("b.sqlite3").to_string_lossy()).await?;
+        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (root, sig) = sign_archive_fixture(&archive);
+        std::fs::write(dir.path().join("trusted_root.json"), root)?;
+        b.trusted_root_dir = Some(dir.path().to_path_buf());
+        prov.sigstore_bundle_json = sig;
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        a.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+            .await?;
+        let sha = cand.source_digest;
+        b.install_with_provenance(&[], policy, cand, Some(prov))
+            .await?;
+
+        let a_dir = a.archive_cache_dir().unwrap();
+        let b_dir = b.archive_cache_dir().unwrap();
+        assert_eq!(a_dir, dir.path().join("a.sqlite3.archives"));
+        assert_eq!(b_dir, dir.path().join("b.sqlite3.archives"));
+        let unmanaged = [
+            a_dir.join("backup.hyabundle"),
+            a_dir.join(format!("{}.hyabundle", "A".repeat(64))),
+            a_dir.join(format!("{}.hyabundle", "g".repeat(64))),
+        ];
+        for path in &unmanaged {
+            std::fs::write(path, b"backup")?;
+        }
+        // B's shared lock must allow A's exclusive reclamation.
+        let _b_lock = b.lock_archives(false).await?;
+        tokio::time::timeout(Duration::from_secs(5), a.uninstall("test/arch")).await??;
+        assert!(!archive_path_in(a_dir, &sha).exists());
+        assert_eq!(std::fs::read(archive_path_in(b_dir, &sha))?, archive);
+        for path in unmanaged {
+            assert_eq!(std::fs::read(path)?, b"backup");
+        }
+        assert_archive_tier(&b, TrustTier::Official).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reader_holds_archive_through_verification_after_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let mut reader = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let writer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (root, sig) = sign_archive_fixture(&archive);
+        std::fs::write(dir.path().join("trusted_root.json"), root)?;
+        reader.trusted_root_dir = Some(dir.path().to_path_buf());
+        prov.sigstore_bundle_json = sig;
+        let archive_path =
+            archive_path_in(reader.archive_cache_dir().unwrap(), &cand.source_digest);
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        reader
+            .install_with_provenance(&[], policy, cand, Some(prov))
+            .await?;
+
+        let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let snapshot = tokio::spawn({
+            let pause = pause.clone();
+            let reader = reader.clone();
+            async move { reader.verified_snapshot(None, Some(&pause)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), pause.0.notified()).await?;
+        let (_, _, replacement, _) = archive_fixture("1.1.0");
+        let upgrade = tokio::spawn(async move { writer.install(&[], policy, replacement).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reader.generation().await.unwrap() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let exclusive = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".archives.lock"))?;
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(archive_path.is_file());
+        assert!(!upgrade.is_finished());
+        pause.1.notify_one();
+
+        let old = tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
+        assert_eq!(old.generation, 1);
+        assert_eq!(old.bundles[0].trust_tier, TrustTier::Official);
+        tokio::time::timeout(Duration::from_secs(5), upgrade).await???;
+        assert!(!archive_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reinstall_repairs_same_length_inline_archive_corruption()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut reg = BundleRegistry::connect(":memory:").await?;
+        let dir = tempfile::tempdir()?;
+        let (mut archive, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (root, sig) = sign_archive_fixture(&archive);
+        std::fs::write(dir.path().join("trusted_root.json"), root)?;
+        reg.trusted_root_dir = Some(dir.path().to_path_buf());
+        prov.sigstore_bundle_json = sig;
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        reg.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+            .await?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        archive[0] ^= 1;
+        sqlx::query("UPDATE installed_bundle SET signed_archive = ? WHERE bundle_id = 'test/arch'")
+            .bind(archive)
+            .execute(&reg.pool)
+            .await?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        assert_eq!(
+            reg.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+                .await?,
+            BundleInstallOutcome::Replaced { generation: 2 },
+        );
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+        assert_eq!(
+            reg.install_with_provenance(&[], policy, cand, Some(prov))
+                .await?,
+            BundleInstallOutcome::Unchanged { generation: 2 },
+        );
         Ok(())
     }
 
@@ -3451,7 +3802,7 @@ mod tests {
         assert!(arch_path.is_file());
         let (_, _, replacement, proof) = archive_fixture("1.1.0");
         let replacement_path = archive_path_in(arch_dir, &replacement.source_digest);
-        let orphan_path = arch_dir.join("abandoned.hyabundle");
+        let orphan_path = archive_path_in(arch_dir, &[0xab; 32]);
         let staging_path = arch_dir.join(".archive-active.hyabundle");
         std::fs::write(&orphan_path, b"abandoned")?;
         std::fs::write(&staging_path, b"staged")?;
@@ -3527,7 +3878,6 @@ mod tests {
         let arch_dir = dir.path().join("archives");
         assert!(pre_ext_prov.externalize_into(&arch_dir));
         assert!(pre_ext_prov.archive_bytes().is_none());
-        assert_eq!(pre_ext_prov.archive_len(), archive.len());
         let verified_cand = VerifiedInstallCandidate::from_prepared(
             sha,
             &prep,
