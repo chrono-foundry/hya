@@ -3,15 +3,19 @@
 
 Design principles:
 1. Asymmetric dependency (Frontend -> Backend):
-   - Pure Bun/TUI frontend changes run `frontend` + `build-bin` + `tui` and skip
-     heavy Rust-only checks (`lint`, `test`, `e2e`).
+   - Pure Bun/TUI frontend changes (including existing `packages/*/package.json`
+     dependency edits; ring rules are validated in `changes` by
+     `check_repo_text.py`) run `frontend` + `build-bin` (cache-restored when
+     Rust inputs are unchanged) + `tui` and skip heavy Rust-only checks
+     (`lint`, `test`, `e2e`).
    - Pure Rust internal changes run `lint`, `test`, `build-bin`, `e2e`, and
      keep `tui` (real `hya` binary <-> precompiled TUI integration) so implicit
-     backend behavioral breaks are always caught.
+     backend behavioral breaks are always caught, while skipping mock-backend
+     `frontend` unit tests unless a cross-boundary contract/adapter path changed.
    - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
-     `hya-native-v3-wire` domain, `hya-backend` and the host crates split from it,
-     `hya-plugin*`, `versions.toml`, generated
-     contract files, `packages/*/package.json`) trigger both Rust and Frontend.
+     `hya-native-v3-wire` domain, `hya-backend` server/plugin/frontend/permission
+     seams, `hya-plugin*`, `versions.toml`, generated contract files, or any
+     new unmapped `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
    - `public/**` (root landing page) and `docs/**` (Starlight documentation
      mounted under `/docs/`, excluding generated `docs/protocol/*`) form one
@@ -28,6 +32,7 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import os
 import posixpath
 import subprocess
@@ -101,10 +106,17 @@ GENERATED_PROTOCOL_DOCS = {
 }
 
 # Cross-boundary Rust crates / plugin adapters where backend & frontend meet.
+# Internal `crates/hya-backend/` modules (store, provider, engine, bundle,
+# relay_net, code_mode, etc.) still trigger `rust=True` and real-binary `tui`
+# integration tests; they only skip mock-backend `frontend` unit tests.
 CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
-    "crates/hya-backend/",
+    "crates/hya-backend/src/server/",
+    "crates/hya-backend/src/plugin/",
+    "crates/hya-backend/src/frontend.rs",
+    "crates/hya-backend/src/tool/permission/",
+    "crates/hya-backend/tests/fixtures/plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
     "crates/hya-native-v3-wire/src/domain/",
@@ -121,15 +133,22 @@ CONTRACT_EXACT_FILES = {
     "crates/xtask/src/gen_plugin.rs",
 }
 
+# Existing client package manifests whose ring boundaries are validated in
+# `changes` (`check_repo_text.py`) and whose runtime/build behavior is covered
+# by `frontend` + `tui` without needing full Rust `lint`/`test`/`e2e`.
+KNOWN_FRONTEND_PACKAGE_MANIFESTS = {
+    "packages/hya-tui/package.json",
+    "packages/hya-tui-web/package.json",
+    "packages/hya-tui-sdk/package.json",
+}
+
 ABI_V3_PREFIXES = (
+    ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
+    "crates/hya-abi-v3-conformance/",
     "crates/hya-backend/src/tool_loader/",
-    "crates/hya-backend/src/bin/hya-abi-v3-conformance.rs",
-    "crates/hya-backend/tests/it/v3_conformance.rs",
-    "crates/hya-backend/tests/fixtures/abi-v3.0/",
     "crates/hya-backend/tests/fixtures/build_v3.rs",
-    "crates/hya-backend/tests/fixtures/conformance.",
     "crates/hya-backend/tests/fixtures/test_v3_bundle.c",
     "crates/hya-backend/tests/fixtures/v3_exception.cc",
     "crates/hya-backend/tests/fixtures/v3_extensions.c",
@@ -139,6 +158,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-bundle-sdk/",
     "crates/hya-backend/src/app/native_v3",
     "crates/hya-backend/src/bundle/native_v3",
+    ".github/actions/setup-rust/",
 )
 
 ABI_V3_FILES = {
@@ -149,13 +169,16 @@ ABI_V3_FILES = {
     "Cargo.toml",
     "rust-toolchain.toml",
     "versions.toml",
-    "crates/xtask/src/package_abi_v3_kit.rs",
+    "crates/xtask/src/package_abi_v3_sdk.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep
 # `tui` via `rust=True` so implicit backend <-> TUI regressions are caught).
 RUST_ONLY_PREFIXES = (
+    ".cargo/",
     ".config/",
+    ".github/actions/setup-nextest/",
+    ".github/actions/setup-rust/",
     "crates/",
     "proto/",
     "scripts/",
@@ -181,9 +204,14 @@ def normalize_path(raw: str) -> str:
     return posixpath.normpath(cleaned) if cleaned else ""
 
 
-def is_package_manifest(path: str) -> bool:
+def is_unknown_package_manifest(path: str) -> bool:
     parts = path.split("/")
-    return len(parts) == 3 and parts[0] == "packages" and parts[2] == "package.json"
+    return (
+        len(parts) == 3
+        and parts[0] == "packages"
+        and parts[2] == "package.json"
+        and path not in KNOWN_FRONTEND_PACKAGE_MANIFESTS
+    )
 
 
 def classify_paths(paths: list[str]) -> ScopeResult:
@@ -209,6 +237,12 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             continue
 
         # 3. GitHub Pages site (`public/` landing page + `docs/` Starlight site).
+        # `public/schema/` is embedded into `hya-backend` via `include_str!`,
+        # so schema edits must trigger both Rust and Docs.
+        if path.startswith("public/schema/"):
+            rust = True
+            docs = True
+            continue
         if (
             path == ".github/scripts/check_web.py"
             or path == ".github/workflows/docs.yml"
@@ -236,11 +270,11 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             docs = True
             continue
 
-        # 8. Cross-boundary contract / adapter / manifest files -> Rust + Frontend.
+        # 8. Cross-boundary contract / adapter / new-package manifest files -> Rust + Frontend.
         if (
             path in CONTRACT_EXACT_FILES
             or path.startswith(CONTRACT_PREFIXES)
-            or is_package_manifest(path)
+            or is_unknown_package_manifest(path)
         ):
             rust = True
             frontend = True
@@ -332,13 +366,58 @@ def collect_changed_files(
     return None, f"unhandled event '{event_name}' (fail-safe: run all)"
 
 
-def write_outputs(result: ScopeResult, reason: str, files: list[str] | None) -> None:
+CI_BINS_CACHE_VERSION = "v2"
+RUST_HASH_PATHSPECS = (
+    ".cargo",
+    ".config",
+    ".github/actions/setup-rust",
+    ".github/workflows/ci.yml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "versions.toml",
+    "proto",
+    "vendor",
+    "crates",
+    "public/schema",
+    "scripts/hya-install.sh",
+    ":!crates/hya-plugin-bun/adapter/**",
+    ":!crates/hya-plugin-claude/adapter/**",
+)
+RUST_HASH_ENV_KEYS = (
+    "RUSTFLAGS",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+)
+
+
+def compute_rust_inputs_hash(env: Mapping[str, str] | None = None) -> str:
+    """Compute a fast deterministic hash of all tracked inputs and build recipe settings affecting `ci-bins`."""
+    import hashlib
+
+    res = run_git(["ls-files", "-s", "--", *RUST_HASH_PATHSPECS])
+    if res.returncode != 0 or not res.stdout.strip():
+        return ""
+    src = os.environ if env is None else env
+    recipe_env = "\n".join(f"{key}={src.get(key, '')}" for key in RUST_HASH_ENV_KEYS)
+    payload = f"{CI_BINS_CACHE_VERSION}\n{recipe_env}\n---\n{res.stdout}"
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return digest[:32]
+
+
+def write_outputs(
+    result: ScopeResult,
+    reason: str,
+    files: list[str] | None,
+    rust_hash: str = "",
+) -> None:
     outputs = result.as_dict()
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as fh:
             for key, val in outputs.items():
                 fh.write(f"{key}={'true' if val else 'false'}\n")
+            fh.write(f"rust_hash={rust_hash}\n")
 
     summary_lines = [
         "### CI Scope Selection",
@@ -347,6 +426,8 @@ def write_outputs(result: ScopeResult, reason: str, files: list[str] | None) -> 
         "- **Selected jobs**: "
         + ", ".join(f"`{k}={str(v).lower()}`" for k, v in outputs.items()),
     ]
+    if rust_hash:
+        summary_lines.append(f"- **Rust inputs hash**: `{rust_hash}`")
     if files is not None:
         summary_lines.append(f"- **Changed files ({len(files)})**:")
         for path in files[:50]:
@@ -363,28 +444,40 @@ def write_outputs(result: ScopeResult, reason: str, files: list[str] | None) -> 
             fh.write(summary_text)
 
 
-def main() -> int:
+def resolve_head_sha(env: Mapping[str, str] | None = None) -> str:
+    src = os.environ if env is None else env
+    return src.get("PR_HEAD_SHA") or src.get("GITHUB_SHA", "")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     parser.add_argument("--base", default=os.environ.get("PR_BASE_SHA", ""))
-    parser.add_argument("--head", default=os.environ.get("PR_HEAD_SHA", os.environ.get("GITHUB_SHA", "")))
+    parser.add_argument("--head", default=resolve_head_sha())
     parser.add_argument("--before", default=os.environ.get("PUSH_BEFORE_SHA", ""))
-    parser.add_argument("--dispatch-scope", default=os.environ.get("DISPATCH_SCOPE", "all"))
-    args = parser.parse_args()
+    parser.add_argument("--dispatch-scope", default=os.environ.get("DISPATCH_SCOPE") or "all")
+    args = parser.parse_args(argv)
+
+    rust_hash = compute_rust_inputs_hash()
 
     if args.event == "workflow_dispatch":
         explicit = scope_from_dispatch(args.dispatch_scope)
         if explicit is not None:
-            write_outputs(explicit, f"workflow_dispatch scope={args.dispatch_scope}", None)
+            write_outputs(
+                explicit,
+                f"workflow_dispatch scope={args.dispatch_scope}",
+                None,
+                rust_hash=rust_hash,
+            )
             return 0
 
     files, reason = collect_changed_files(args.event, args.base, args.head, args.before)
     if files is None:
-        write_outputs(ALL_SCOPES, reason, None)
+        write_outputs(ALL_SCOPES, reason, None, rust_hash=rust_hash)
         return 0
 
     result = classify_paths(files)
-    write_outputs(result, reason, files)
+    write_outputs(result, reason, files, rust_hash=rust_hash)
     return 0
 
 

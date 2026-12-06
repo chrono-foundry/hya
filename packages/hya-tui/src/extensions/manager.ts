@@ -18,7 +18,7 @@ const emptyCtx: ExtensionContext = { terminal: { columns: 0, rows: 0 } }, basicB
 const lruGet = <K, V>(m: Map<K, V>, k: K) => { const v = m.get(k); if (v !== undefined) { m.delete(k); m.set(k, v) } return v }, lruSet = <K, V>(m: Map<K, V>, k: K, v: V, cap: number, onEvict?: (e: K) => void) => { if (m.has(k)) m.delete(k); else while (m.size >= cap) { const o = m.keys().next().value; if (o === undefined) break; m.delete(o); onEvict?.(o) } m.set(k, v) }
 
 export class ExtensionManager {
-  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}; private options: ManagerOptions; private readonly running = new Map<string, Running>(); private context: ExtensionContext = emptyCtx; private contextTimer?: Timer; private host?: HostChannel; private hostStart?: Promise<HostChannel>; private hostIsolated = false; private hostWarning?: string; private requestId = 0; private loadSeq = 0; private loaded = false; private catalogError?: string; private settledWaiters: (() => void)[] = []
+  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}; private options: ManagerOptions; private readonly running = new Map<string, Running>(); private context: ExtensionContext = emptyCtx; private contextTimer?: Timer; private host?: HostChannel; private hostStart?: Promise<HostChannel>; private hostIsolated = false; private hostWarning?: string; private requestId = 0; private loadSeq = 0; private lifecycle: Promise<void> = Promise.resolve(); private loaded = false; private catalogError?: string; private settledWaiters: (() => void)[] = []
   private readonly files = new ExtensionFiles((ext, w, evs) => void this.fsEvent(ext, w, evs)); private readonly formatCache = new Map<string, string>(); private readonly formatInflight = new Set<string>(); private readonly keyQueues = new Map<string, Promise<void>>(); private readonly toolSlots = new Map<string, { read: Accessor<number>; bump: () => void; refs: number }>()
   readonly listVersion: Accessor<number>; private readonly bumpList: () => void; readonly surfaceVersion: Accessor<number>; private readonly bumpSurfaces: () => void; readonly hookVersion: Accessor<number>; private readonly bumpHooks: () => void; readonly toolRegistryVersion: Accessor<number>; private readonly bumpToolRegistry: () => void; readonly formatVersion: Accessor<number>; private readonly bumpFormat: () => void
 
@@ -26,6 +26,7 @@ export class ExtensionManager {
     this.options = options; const [lv, bl] = sig(); this.listVersion = lv; this.bumpList = () => { bl(); if (this.settledWaiters.length && this.isSettled()) for (const r of this.settledWaiters.splice(0)) r() }
     ;[this.surfaceVersion, this.bumpSurfaces] = sig(); [this.hookVersion, this.bumpHooks] = sig(); [this.toolRegistryVersion, this.bumpToolRegistry] = sig(); [this.formatVersion, this.bumpFormat] = sig()
   }
+  private runLifecycle<T>(work: () => Promise<T>): Promise<T> { const next = this.lifecycle.then(work, work); this.lifecycle = next.then(() => undefined, () => undefined); return next }
   private maxCached = () => Math.max(1, this.options.maxCachedSurfaces ?? 500); private isSettled = () => this.loaded && this.running.get(basicBundle)?.state !== "starting"
   private ensureSlot(id: string) { let s = this.toolSlots.get(id); if (!s) { const cap = this.maxCached() * 2; if (this.toolSlots.size >= cap) for (const [k, c] of this.toolSlots) { if (!c.refs) this.toolSlots.delete(k); if (this.toolSlots.size < cap) break } const [read, bump] = sig(); s = { read, bump, refs: 0 }; this.toolSlots.set(id, s) } return s }
   retainToolSlot(id: string) { this.ensureSlot(id).refs += 1 }; releaseToolSlot(id: string) { const s = this.toolSlots.get(id); if (s && (s.refs = Math.max(0, s.refs - 1)) === 0) this.toolSlots.delete(id) }
@@ -36,30 +37,36 @@ export class ExtensionManager {
   sdkVersion = () => this.options.sdk?.version; sandboxPolicy = (): SandboxPolicy => this.options.sandbox ?? "best-effort"; catalogStatus() { this.listVersion(); return defined({ loaded: this.loaded, error: this.catalogError }) }
   list(): ExtensionInfo[] { this.listVersion(); return [...this.running.values()].map((e) => defined({ id: e.catalog.bundleId, version: e.catalog.bundleVersion, state: e.state, reason: e.reason, isolated: e.isolated, jit: e.jit, permissions: e.catalog.permissions, contributions: e.contributions, warnings: e.warnings, log: e.log })) }
 
-  async load(entries: readonly unknown[], opts: LoadOptions): Promise<string[]> {
-    const seq = ++this.loadSeq, rejected: string[] = [], wanted = new Map<string, CatalogExtension>()
-    for (const raw of entries) { const p = parseCatalogEntry(raw); if (typeof p === "string") rejected.push(p); else wanted.set(p.bundleId, p) }
-    for (const [id, e] of this.running) { const next = wanted.get(id); if (next && next.preparedDigest === e.catalog.preparedDigest && this.allowed(id, opts) === (e.state !== "disabled" && e.state !== "blocked") && (opts.trusted(next.bundleId) ?? (next.firstParty && !opts.remote)) === e.jit) { wanted.delete(id); continue } this.running.delete(id); await this.shutdown(e) }
-    if (seq !== this.loadSeq) return rejected
-    const starts: Promise<void>[] = []
-    for (const catalog of [...wanted.values()].sort((a, b) => a.bundleId.localeCompare(b.bundleId))) {
-      const e: Running = { catalog, state: "starting", isolated: false, jit: opts.trusted(catalog.bundleId) ?? (catalog.firstParty && !opts.remote), warnings: [], log: [], starts: [], generation: 0, toolGeneration: 0, watchGenerations: {}, sentWatched: {}, surfaces: new Map(), toolSurfaces: new Map(), latestKeys: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
-      this.running.set(catalog.bundleId, e)
-      if (!this.allowed(catalog.bundleId, opts)) { e.state = opts.remote && opts.enabled(catalog.bundleId) === undefined ? "blocked" : "disabled"; e.reason = e.state === "blocked" ? `from a remote backend: run /extensions enable ${catalog.bundleId} to trust it` : "disabled by preference" } else starts.push(this.start(e))
-    }
-    const sorted = [...this.running.entries()].sort(([a], [b]) => a.localeCompare(b)); this.running.clear(); for (const [k, v] of sorted) this.running.set(k, v)
-    this.loaded = true; this.catalogError = undefined; this.bumpAll(); await Promise.all(starts)
-    if (seq === this.loadSeq && ![...this.running.values()].some((e) => e.state === "running" || e.state === "starting")) await this.stopHost()
-    return rejected
+  load(entries: readonly unknown[], opts: LoadOptions): Promise<string[]> {
+    const seq = ++this.loadSeq
+    return this.runLifecycle(async () => {
+      const rejected: string[] = [], wanted = new Map<string, CatalogExtension>()
+      for (const raw of entries) { const p = parseCatalogEntry(raw); if (typeof p === "string") rejected.push(p); else wanted.set(p.bundleId, p) }
+      if (seq !== this.loadSeq) return rejected
+      for (const [id, e] of this.running) { const next = wanted.get(id); if (next && next.preparedDigest === e.catalog.preparedDigest && this.allowed(id, opts) === (e.state !== "disabled" && e.state !== "blocked") && (opts.trusted(next.bundleId) ?? (next.firstParty && !opts.remote)) === e.jit) { wanted.delete(id); continue } this.running.delete(id); await this.shutdown(e) }
+      if (seq !== this.loadSeq) return rejected
+      const starts: Promise<void>[] = []
+      for (const catalog of [...wanted.values()].sort((a, b) => a.bundleId.localeCompare(b.bundleId))) {
+        const e: Running = { catalog, state: "starting", isolated: false, jit: opts.trusted(catalog.bundleId) ?? (catalog.firstParty && !opts.remote), warnings: [], log: [], starts: [], generation: 0, toolGeneration: 0, watchGenerations: {}, sentWatched: {}, surfaces: new Map(), toolSurfaces: new Map(), latestKeys: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
+        this.running.set(catalog.bundleId, e)
+        if (!this.allowed(catalog.bundleId, opts)) { e.state = opts.remote && opts.enabled(catalog.bundleId) === undefined ? "blocked" : "disabled"; e.reason = e.state === "blocked" ? `from a remote backend: run /extensions enable ${catalog.bundleId} to trust it` : "disabled by preference" } else starts.push(this.start(e))
+      }
+      const sorted = [...this.running.entries()].sort(([a], [b]) => a.localeCompare(b)); this.running.clear(); for (const [k, v] of sorted) this.running.set(k, v)
+      this.loaded = true; this.catalogError = undefined; this.bumpAll(); await Promise.all(starts)
+      if (seq === this.loadSeq && ![...this.running.values()].some((e) => e.state === "running" || e.state === "starting")) await this.stopHost()
+      return rejected
+    })
   }
   async prewarm() { if (this.options.sdk) await this.ensureHost(this.options.sdk).catch(() => undefined) }
   setContext(ctx: ExtensionContext) { this.context = ctx; if (!this.contextTimer) this.contextTimer = setTimeout(() => { this.contextTimer = undefined; const s = new Map<string, { context: ExtensionContext; json: string }>(); for (const e of this.running.values()) void this.pushContext(e, s) }, this.options.contextIntervalMs ?? 200) }
   setRoots(roots: readonly string[]) { this.files.setRoots(roots) }
-  async stopAll() { clearTimeout(this.contextTimer); this.contextTimer = undefined; const all = [...this.running.values()]; this.running.clear(); this.toolSlots.clear(); this.bumpAll(); await Promise.all(all.map((e) => this.shutdown(e))); await this.stopHost() }
-  async reset() { await this.stopAll(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }
-  async reload(id: string) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); await this.shutdown(e); e.starts = []; await this.start(e) }
-  async setEnabled(id: string, enabled: boolean) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (!enabled) { await this.shutdown(e); e.state = "disabled"; e.reason = "disabled by preference"; this.bumpAll() } else if (e.state === "disabled" || e.state === "blocked" || e.state === "failed") { e.starts = []; await this.start(e) } }
-  async setTrusted(id: string, trusted: boolean) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (e.jit !== trusted) { e.jit = trusted; this.bumpList(); if (e.state === "running" || e.state === "starting" || e.state === "failed") await this.reload(id) } }
+  private async stopAllLocked() { this.loadSeq += 1; clearTimeout(this.contextTimer); this.contextTimer = undefined; const all = [...this.running.values()]; this.running.clear(); this.toolSlots.clear(); this.bumpAll(); await Promise.all(all.map((e) => this.shutdown(e))); await this.stopHost() }
+  stopAll() { return this.runLifecycle(() => this.stopAllLocked()) }
+  reset() { return this.runLifecycle(async () => { await this.stopAllLocked(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }) }
+  private async reloadLocked(id: string) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); await this.shutdown(e); if (this.running.get(id) !== e) return; e.starts = []; await this.start(e) }
+  reload(id: string) { return this.runLifecycle(() => this.reloadLocked(id)) }
+  setEnabled(id: string, enabled: boolean) { return this.runLifecycle(async () => { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (!enabled) { await this.shutdown(e); e.state = "disabled"; e.reason = "disabled by preference"; this.bumpAll() } else if (e.state === "disabled" || e.state === "blocked" || e.state === "failed") { e.starts = []; await this.start(e) } }) }
+  setTrusted(id: string, trusted: boolean) { return this.runLifecycle(async () => { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (e.jit !== trusted) { e.jit = trusted; this.bumpList(); if (e.state === "running" || e.state === "starting" || e.state === "failed") await this.reloadLocked(id) } }) }
 
   private collect<T extends { readonly id?: string; readonly name?: string }>(pick: (c: Contributions) => readonly T[], filterPane = false) { this.listVersion(); const out: (T & { key: string; extension: string })[] = []; for (const e of this.running.values()) if (e.state === "running" && e.contributions) for (const item of pick(e.contributions)) { const key = `${e.catalog.bundleId}#${item.id ?? item.name}`; if (!filterPane || this.paneEnabled(key)) out.push({ ...item, key, extension: e.catalog.bundleId }) } return out }
   panels = (): PanelEntry[] => this.collect((c) => c.panels, true); panes = (): PaneEntry[] => this.collect((c) => c.panes, true); commands = (): CommandEntry[] => this.collect((c) => c.commands).sort((a, b) => a.name.localeCompare(b.name) || a.extension.localeCompare(b.extension))
@@ -183,6 +190,7 @@ export class ExtensionManager {
   private async stopHost() { const h = this.host ?? await this.hostStart?.catch(() => undefined); this.host = this.hostStart = undefined; await h?.stop() }
   private async start(e: Running) {
     const { catalog } = e, ext = catalog.bundleId, now = Date.now(), win = this.options.restartWindowMs ?? 60_000
+    if (this.running.get(ext) !== e) return
     e.starts = e.starts.filter((t) => now - t < win); if (e.starts.length >= (this.options.restartBudget ?? 3)) return this.fail(e, `restart budget exhausted (${e.starts.length} starts in ${win / 1000}s)`)
     e.starts.push(now); e.state = "starting"; e.reason = undefined; e.warnings = []; const attempt = e.starts.length, ready = Promise.withResolvers<void>(); e.ready = ready.promise; this.bumpList()
     const sdk = this.options.sdk; if (!sdk) return this.fail(e, "the TUI extension SDK is not installed next to this TUI")
@@ -200,7 +208,7 @@ export class ExtensionManager {
       this.bumpAll()
     } catch (err) { if (superseded()) return; const log = e.log.at(-1), reason = `${err instanceof Error ? err.message : String(err)}${log ? ` · ${log}` : ""}`; this.fail(e, reason); if (host && !host.failure) await host.request("host/unload", { ext }).catch(() => undefined); this.options.notice?.(`Extension ${ext} failed: ${reason}`) } finally { ready.resolve() }
   }
-  private restartLater(e: Running) { if (this.running.get(e.catalog.bundleId) === e) e.restartTimer = setTimeout(() => { e.restartTimer = undefined; if (this.running.get(e.catalog.bundleId) === e && e.state === "failed") void this.start(e) }, this.options.restartDelayMs ?? 1_000) }
+  private restartLater(e: Running) { if (this.running.get(e.catalog.bundleId) === e) e.restartTimer = setTimeout(() => { e.restartTimer = undefined; void this.runLifecycle(async () => { if (this.running.get(e.catalog.bundleId) === e && e.state === "failed") await this.start(e) }) }, this.options.restartDelayMs ?? 1_000) }
   private async serveHost(method: string, p: Readonly<Record<string, unknown>>): Promise<unknown> {
     const ext = typeof p.ext === "string" ? p.ext : "", e = this.running.get(ext); if (!e || (e.state !== "running" && e.state !== "starting")) throw new Error("extension not running")
     if (method === "bundle/api") { if (!e.catalog.permissions.includes("tui.bundle_api")) throw new Error("missing permission tui.bundle_api"); const res = resolveBundleApiRequest(ext, p, (t) => this.isAuth(ext, t, "bundle_api")); if (typeof res === "string") throw new Error(res); if (!this.options.invokeBundleApi) throw new Error("bundle API host unavailable"); return (await this.options.invokeBundleApi(res, { extension: ext })) ?? null }

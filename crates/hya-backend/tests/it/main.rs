@@ -42,8 +42,6 @@ mod tool;
 #[cfg(unix)]
 mod update_abi;
 mod v2_no_process_cwd;
-#[cfg(unix)]
-mod v3_conformance;
 mod workflow_cli;
 
 #[test]

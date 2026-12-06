@@ -34,6 +34,7 @@ export type LaunchOptions = {
 }
 
 export const terminalDriver = process.env.HYA_TUI_DRIVER === "pty" ? "pty" : "browser"
+export const pollIntervals = [20, 50, 100]
 
 export type Pointer = {
   move(x: number, y: number, options?: { steps?: number }): Promise<void>
@@ -100,7 +101,7 @@ export class Tui {
       .poll(async () => {
         const text = await this.text()
         return typeof pattern === "string" ? text.includes(pattern) : pattern.test(text)
-      }, { timeout, message: `screen never showed ${pattern}` })
+      }, { timeout, intervals: pollIntervals, message: `screen never showed ${pattern}` })
       .toBe(true)
   }
 
@@ -109,6 +110,7 @@ export class Tui {
     await expect
       .poll(async () => (await this.text()).includes("Esc to interrupt"), {
         timeout,
+        intervals: pollIntervals,
         message: "conversation never became idle",
       })
       .toBe(false)
@@ -164,12 +166,12 @@ export class Tui {
   async resize(width: number, height: number): Promise<{ cols: number; rows: number }> {
     const before = await this.size()
     await this.page.setViewportSize({ width, height })
-    await expect.poll(async () => JSON.stringify(await this.size())).not.toBe(JSON.stringify(before))
+    await expect.poll(async () => JSON.stringify(await this.size()), { intervals: pollIntervals }).not.toBe(JSON.stringify(before))
     return this.size()
   }
 
   async waitForExit(timeout = 10_000): Promise<number> {
-    await expect.poll(() => this.page.evaluate(() => window.hyaTerm.exitCode), { timeout }).not.toBeNull()
+    await expect.poll(() => this.page.evaluate(() => window.hyaTerm.exitCode), { timeout, intervals: pollIntervals }).not.toBeNull()
     return (await this.page.evaluate(() => window.hyaTerm.exitCode))!
   }
 
@@ -210,7 +212,7 @@ const browserTest = base.extend<{ tui: (command: string[], options?: LaunchOptio
       const clientPage = options.independent ? await page.context().newPage() : page
       if (options.viewport) await clientPage.setViewportSize(options.viewport)
       await clientPage.goto(url)
-      await expect.poll(() => clientPage.evaluate(() => window.hyaTerm?.connected ?? false)).toBe(true)
+      await expect.poll(() => clientPage.evaluate(() => window.hyaTerm?.connected ?? false), { intervals: pollIntervals }).toBe(true)
       last = new Tui(clientPage, url)
       return last
     })
@@ -228,6 +230,10 @@ export function fixture(name: string): string[] {
   return ["bun", fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))]
 }
 
+export function shouldAttachPtyArtifacts(testInfo: TestInfo): boolean {
+  return process.env.HYA_TUI_EXP_ALWAYS_ATTACH === "1" || (testInfo.status !== undefined && testInfo.status !== testInfo.expectedStatus)
+}
+
 // The PTY fixture never requests page/browser, so Playwright runs assertions and
 // fixture lifetimes without starting Chromium. Bun supplies the real PTY API.
 const ptyTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) => Promise<Tui> }>({
@@ -238,10 +244,10 @@ const ptyTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) 
     const { PtyTui } = await import("../tui-exp/driver")
     const clients: InstanceType<typeof PtyTui>[] = []
     let active: InstanceType<typeof PtyTui> | undefined
+    let threw = false
     try {
       await use(async (command, options = {}) => {
         if (!options.independent && active) {
-          await active.attach(testInfo, `client-${clients.indexOf(active)}-final-screen`)
           await active.close()
         }
         const client = new PtyTui(command, options)
@@ -249,9 +255,13 @@ const ptyTest = base.extend<{ tui: (command: string[], options?: LaunchOptions) 
         clients.push(client)
         return client
       })
+    } catch (error) {
+      threw = true
+      throw error
     } finally {
+      const attach = threw || shouldAttachPtyArtifacts(testInfo)
       for (const [index, client] of clients.entries()) {
-        try { await client.attach(testInfo, `client-${index}-final-screen`).catch(() => {}) }
+        try { if (attach) await client.attach(testInfo, `client-${index}-final-screen`).catch(() => {}) }
         finally { await client.close() }
       }
     }

@@ -1,13 +1,22 @@
 #![allow(clippy::unwrap_used)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use super::*;
-use crate::tool_loader::v3::generation::{Anchor, executor};
+use crate::executor;
+use crate::payload::{Slabs, alloc_slab};
 
 const HEADER_BYTES: u64 = size_of::<ConduitRecordHeader>() as u64;
+
+fn poll_pending<F: Future>(fut: Pin<&mut F>) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    fut.poll(&mut cx).is_pending()
+}
 
 fn item(session_id: u64, seq: u64) -> ConduitItem {
     ConduitItem {
@@ -173,7 +182,7 @@ async fn batch_conduit_wakeups_fairness_and_backpressure() {
     assert_eq!(producer_push(&reader.queue, stalled), SHARE);
     let pending = reader.wait_readable(2);
     tokio::pin!(pending);
-    assert!(futures::poll!(&mut pending).is_pending());
+    assert!(poll_pending(pending.as_mut()));
     let healthy = (2..=1_000)
         .flat_map(|id| [item(id, 1), item(id, 2)])
         .collect();
@@ -212,7 +221,7 @@ async fn batch_conduit_wakeups_fairness_and_backpressure() {
     {
         let wait = writer.wait_writable(batch.front().unwrap());
         tokio::pin!(wait);
-        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(poll_pending(wait.as_mut()));
         writer.queue.drain(HOST_TO_BUNDLE, 2, 1).unwrap();
         wait.await.unwrap();
     }
@@ -220,9 +229,9 @@ async fn batch_conduit_wakeups_fairness_and_backpressure() {
     let next = item(1, 2);
     let waiting = writer.wait_writable(&next);
     tokio::pin!(waiting);
-    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(poll_pending(waiting.as_mut()));
     writer.queue.drain(HOST_TO_BUNDLE, 3, 1).unwrap();
-    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(poll_pending(waiting.as_mut()));
     assert_eq!(writer.close(), 1);
     assert_eq!(waiting.await, Err(STATUS_CLOSED));
     edges.shutdown(&conduits).await;
@@ -259,7 +268,7 @@ async fn batch_conduit_wakeups_fairness_and_backpressure() {
             {
                 let wait = endpoint.wait_writable(batch.front().unwrap());
                 tokio::pin!(wait);
-                assert!(futures::poll!(&mut wait).is_pending());
+                assert!(poll_pending(wait.as_mut()));
                 assert_eq!(endpoint.push_batch(&mut shrink_and_grow()).0, STATUS_OK);
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(2), wait)
@@ -274,15 +283,12 @@ async fn batch_conduit_wakeups_fairness_and_backpressure() {
     edges.shutdown(&conduits).await;
 }
 
-unsafe extern "C" fn quiet_log(_: *mut c_void, _: u32, _: Bytes, _: Bytes, _: Bytes) {}
-
 #[tokio::test]
 async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
     let reclaimed = Arc::new(AtomicUsize::new(0));
-    let (lease, _inbound, _) = Anchor::open("stress/conduit", quiet_log).unwrap();
-    let anchor = lease.get();
-    anchor.allocating.store(true, Ordering::Release);
-    let edges = Edges::bind(&anchor.conduits);
+    let slabs = Arc::new(Slabs::new(1));
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
 
     const ROUNDS: usize = 256;
     const WIDTH: usize = 32;
@@ -298,14 +304,13 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
         (Exit::Fault, 1),
     ] {
         for _ in 0..rounds {
-            let id = anchor
-                .conduits
+            let id = conduits
                 .open(
                     config(BUNDLE_TO_HOST, WIDTH, 2 * WIDTH),
                     executor().unwrap().handle(),
                 )
                 .unwrap();
-            let reader = anchor.conduits.take(id).unwrap();
+            let reader = conduits.take(id).unwrap();
             let queue = Arc::clone(&reader.queue);
             let mut batch = Vec::with_capacity(WIDTH);
             for seq in 0..WIDTH {
@@ -313,18 +318,11 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
                 let mut data = ptr::null_mut();
                 // Exercise the production allocation table and ingress transfer.
                 assert_eq!(
-                    unsafe {
-                        anchor.table.alloc_batch_buf.unwrap()(
-                            anchor.table.ctx,
-                            16,
-                            &mut record.slab_id,
-                            &mut data,
-                        )
-                    },
+                    unsafe { alloc_slab(&slabs, true, 16, &mut record.slab_id, &mut data) },
                     STATUS_OK
                 );
-                anchor.slabs.with_entries(|slabs| {
-                    slabs.get_mut(&record.slab_id).unwrap().1 = Some(Arc::clone(&reclaimed));
+                slabs.with_entries(|entries| {
+                    entries.get_mut(&record.slab_id).unwrap().1 = Some(Arc::clone(&reclaimed));
                 });
                 record.payload_len = 16;
                 batch.push(record);
@@ -333,8 +331,9 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
             let mut out = ConduitPushBatchResult::default();
             assert_eq!(
                 unsafe {
-                    anchor.table.conduit_push_batch.unwrap()(
-                        anchor.table.ctx,
+                    raw::push_batch(
+                        &conduits,
+                        &slabs,
                         id,
                         batch.as_ptr().cast(),
                         batch.len(),
@@ -345,10 +344,10 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
                 STATUS_OK
             );
             assert_eq!(out.consumed, WIDTH);
-            assert_eq!(anchor.slabs.outstanding(), 0);
+            assert_eq!(slabs.outstanding(), 0);
             let waiter = queue.wait(BUNDLE_TO_HOST, |state| state.sessions.contains_key(&2));
             tokio::pin!(waiter);
-            assert!(futures::poll!(&mut waiter).is_pending());
+            assert!(poll_pending(waiter.as_mut()));
             match exit {
                 Exit::Close => assert_eq!(reader.close(), WIDTH as u64),
                 Exit::Unwind => assert!(
@@ -359,18 +358,16 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
                     .is_err()
                 ),
                 Exit::Fault => {
-                    let code = anchor.guarded(STATUS_INTERNAL, || {
-                        std::panic::resume_unwind(Box::new("caught host panic"));
-                    });
-                    assert_eq!(code, STATUS_INTERNAL);
+                    conduits.close_all();
                     assert!(matches!(reader.drain_batch(0, WIDTH), Err(STATUS_CLOSED)));
                     let cfg = config(BUNDLE_TO_HOST, WIDTH, 2 * WIDTH);
                     let mut id = 0;
                     assert_eq!(
                         unsafe {
-                            anchor.table.conduit_open_batch.unwrap()(
-                                anchor.table.ctx,
-                                0,
+                            raw::open_batch(
+                                &conduits,
+                                executor().unwrap().handle(),
+                                false,
                                 &cfg,
                                 &mut id,
                             )
@@ -383,10 +380,9 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
             assert_eq!(reclaimed.load(Ordering::Relaxed), allocated);
         }
     }
-    edges.shutdown(&anchor.conduits).await;
+    edges.shutdown(&conduits).await;
     assert_eq!(edges.count(CONDUIT_CLOSED), ROUNDS * 2 + 1);
-    assert_eq!(anchor.slabs.outstanding(), 0);
-    lease.reclaim();
+    assert_eq!(slabs.outstanding(), 0);
 
     // Observation routes exist only while the session has pending records.
     let conduits = Arc::new(Conduits::default());

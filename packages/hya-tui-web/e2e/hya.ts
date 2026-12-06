@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { startFakeModel, type FakeModel, type Protocol, type Step } from "./fake-model"
-import { expect, test as base, type LaunchOptions, type Tui } from "./harness"
+import { expect, pollIntervals, shouldAttachPtyArtifacts, terminalDriver, test as base, type LaunchOptions, type Tui } from "./harness"
 
 import {
   api, hyaTui, bunAdapterMain, fakeModelRef, hyaBin, prepareBackend, requireHya, startBackend, tuiMain,
@@ -199,7 +199,17 @@ export const launchTest = withOptions.extend<{ workspace: Workspace }>({
     requireHya()
     const root = await mkdtemp(join(tmpdir(), "hya-tui-launch-"))
     const { dir, env } = await prepareBackend(root, setupOf(fakeModel, model, projectBundles))
-    const workspace = { root, dir, env: { ...env, HYA_BIN: hyaBin, ...(fakeModel ? { HYA_MODEL: fakeModelRef } : {}) } }
+    const workspace = {
+      root,
+      dir,
+      env: {
+        ...env,
+        HYA_BIN: hyaBin,
+        HYA_TUI_RECONNECT_GAP_MS: "50",
+        HYA_TUI_RECONNECT_POLL_MS: "50",
+        ...(fakeModel ? { HYA_MODEL: fakeModelRef } : {}),
+      },
+    }
     await use(workspace)
     // The TUIs' backend daemon outlives them (ADR-0023): stop it with the workspace.
     await daemon(workspace, ["stop", "--force", "--timeout", "10"]).catch(() => undefined)
@@ -208,11 +218,20 @@ export const launchTest = withOptions.extend<{ workspace: Workspace }>({
   // Capture the final screen while the fake model (a workspace dependency) still runs.
   tui: async ({ tui, workspace, preset }, use, testInfo) => {
     let last: Tui | undefined
-    await use(async (command, options) => {
-      await writePreset(join(workspace.env.XDG_CONFIG_HOME!, "hya", "tui.toml"), preset)
-      return (last = await tui(command, options))
-    })
-    if (last) await last.attach(testInfo, "final-screen").catch(() => {})
+    let threw = false
+    try {
+      await use(async (command, options) => {
+        await writePreset(join(workspace.env.XDG_CONFIG_HOME!, "hya", "tui.toml"), preset)
+        return (last = await tui(command, options))
+      })
+    } catch (error) {
+      threw = true
+      throw error
+    } finally {
+      if (last && (terminalDriver !== "pty" || threw || shouldAttachPtyArtifacts(testInfo))) {
+        await last.attach(testInfo, "final-screen").catch(() => {})
+      }
+    }
   },
 })
 
@@ -240,25 +259,34 @@ export const test = withOptions.extend<Fixtures>({
   // at the backend's isolated config directory unless the spec sets one.
   tui: async ({ tui, backend, preset }, use, testInfo) => {
     let last: Tui | undefined
+    let threw = false
     const isolated = {
       HYA_TUI_CONFIG: join(dirname(backend.dir), "config", "hya", "tui.json"),
       HYA_DISABLE_LOCAL_DISCOVERY: "1",
       HYA_DISABLE_MODELS_FETCH: "1",
     }
-    await use(async (command, options = {}) => {
-      const env: Record<string, string> = { ...isolated, ...options.env }
-      await writePreset(env.HYA_TUI_TOML ?? join(dirname(env.HYA_TUI_CONFIG!), "tui.toml"), preset)
-      last = await tui(command, { ...options, env })
-      // Plain v1 TUI starts create their initial session asynchronously.
-      // Wait for admission before tests immediately issue commands or API reads.
-      if (command.includes("--server") && !command.includes("--continue") && !command.includes("--remote") && !command.includes("--session")) await waitForSession(backend)
-      return last
-    })
-    if (last) await last.attach(testInfo, "final-screen").catch(() => {})
+    try {
+      await use(async (command, options = {}) => {
+        const env: Record<string, string> = { ...isolated, ...options.env }
+        await writePreset(env.HYA_TUI_TOML ?? join(dirname(env.HYA_TUI_CONFIG!), "tui.toml"), preset)
+        last = await tui(command, { ...options, env })
+        // Plain v1 TUI starts create their initial session asynchronously.
+        // Wait for admission before tests immediately issue commands or API reads.
+        if (command.includes("--server") && !command.includes("--continue") && !command.includes("--remote") && !command.includes("--session")) await waitForSession(backend)
+        return last
+      })
+    } catch (error) {
+      threw = true
+      throw error
+    } finally {
+      if (last && (terminalDriver !== "pty" || threw || shouldAttachPtyArtifacts(testInfo))) {
+        await last.attach(testInfo, "final-screen").catch(() => {})
+      }
+    }
   },
 })
 
-export { expect } from "./harness"
+export { expect, pollIntervals } from "./harness"
 export { hangStep, httpErrorStep, reasoningStep, startFakeModel, textStep, toolStep, toolsStep, type FakeModel, type Protocol, type Step } from "./fake-model"
 
 /** The isolated backend's hya config directory (`$XDG_CONFIG_HOME/hya`: config.toml, models.toml). */
@@ -271,7 +299,7 @@ export async function waitForSession(backend: Backend, timeout = 15_000): Promis
   await expect.poll(async () => {
     const result = await api<{ sessions?: unknown[] }>(backend, "GET", "/v2/sessions")
     return result.sessions?.length ?? 0
-  }, { timeout }).toBeGreaterThan(0)
+  }, { timeout, intervals: pollIntervals }).toBeGreaterThan(0)
 }
 
 /**
@@ -294,7 +322,7 @@ async function statusRows(term: Tui): Promise<string[] | undefined> {
   const at = lines.findIndex((line) => /Version {5}\d+\./.test(line))
   if (at < 0) return undefined
   const left = lines[at]!.indexOf("Version")
-  return lines.slice(Math.max(0, at - 1)).map((line) => line.slice(left).replace(/│.*$/, "").trimEnd())
+  return lines.slice(Math.max(0, at - 1)).map((line) => line.slice(left).replace(/│.*$/, "").replace(/(?:^|\s{2,})█\s*$/, "").trimEnd())
 }
 
 /** Open the explicit metadata view (`/status`); startup can finish after the first frame. */
@@ -305,6 +333,7 @@ export async function showStatusView(term: Tui): Promise<void> {
     if (!/Version {5}\d+\./.test(await term.text())) {
       await term.type("/status")
       await term.press("Enter")
+      await term.waitForText(/Version {5}\d+\./, 1_500).catch(() => {})
     }
     return /Version {5}\d+\./.test(await term.text())
   }, { timeout: 30_000 }).toBe(true)
@@ -332,7 +361,7 @@ async function statusField(term: Tui, field: string): Promise<string> {
 async function showConversation(term: Tui): Promise<void> {
   await term.type("/layout show")
   await term.press("Enter")
-  await expect.poll(() => term.find("Version     ")).toBeNull()
+  await expect.poll(() => term.find("Version     "), { intervals: pollIntervals }).toBeNull()
 }
 
 /** Read the untitled selected session, then return to Conversation. */

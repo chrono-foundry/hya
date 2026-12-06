@@ -1,12 +1,13 @@
 //! Run the published Native ABI v3 conformance entry points against good and faulty peers.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(unix)]
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use hya_backend::tool_loader::conformance::RUN_TIMEOUT;
+use hya_abi_v3_conformance::conformance::{RUN_TIMEOUT, supervise_with, supervise_with_env};
 
 fn runner() -> PathBuf {
     // Nextest remaps the path when it runs the prebuilt CI archive.
@@ -15,7 +16,7 @@ fn runner() -> PathBuf {
         .into()
 }
 
-fn compile(dir: &Path, fault: &str) -> PathBuf {
+fn prepare_sources(dir: &Path) -> PathBuf {
     // Embed the sources so this also runs from the archived CI test binary.
     let source = dir.join("conformance.c");
     std::fs::write(&source, include_str!("../fixtures/conformance.c")).unwrap();
@@ -24,6 +25,10 @@ fn compile(dir: &Path, fault: &str) -> PathBuf {
         include_str!("../../../hya-native-v3-wire/include/hya_bundle.h"),
     )
     .unwrap();
+    source
+}
+
+fn compile_from(dir: &Path, source: &Path, fault: &str) -> PathBuf {
     let path = dir.join(format!("{fault}{}", std::env::consts::DLL_SUFFIX));
     let output = Command::new("cc")
         .args([
@@ -43,10 +48,18 @@ fn compile(dir: &Path, fault: &str) -> PathBuf {
     path
 }
 
+fn compile(dir: &Path, fault: &str) -> PathBuf {
+    let source = prepare_sources(dir);
+    compile_from(dir, &source, fault)
+}
+
 fn run_child(path: &Path, timeout: Duration) -> (Output, bool) {
     // The outer process exercises the runner's real supervision code.
-    hya_backend::tool_loader::conformance::supervise_with(&runner(), &["--worker"], path, timeout)
-        .unwrap()
+    supervise_with(&runner(), &["--worker"], path, timeout).unwrap()
+}
+
+fn run_child_with_env(path: &Path, timeout: Duration, envs: &[(&str, &str)]) -> (Output, bool) {
+    supervise_with_env(&runner(), &["--worker"], path, timeout, envs).unwrap()
 }
 
 fn assert_conforms(path: &Path) {
@@ -67,7 +80,8 @@ fn c_fixture_conforms() {
 #[test]
 fn detects_protocol_faults() {
     let dir = tempfile::tempdir().unwrap();
-    for (fault, expected) in [
+    let source = prepare_sources(dir.path());
+    let cases = [
         ("DOUBLE_COMPLETE", "double completion"),
         ("LATE_FRAME", "frame after terminal completion"),
         ("OVER_CREDIT", "frame exceeds granted credits"),
@@ -82,25 +96,44 @@ fn detects_protocol_faults() {
         ("NO_HANDLE_RELEASE", "returned status 0, expected 5"),
         ("NONEMPTY_TERMINAL", "nonempty stream terminal message"),
         ("MISSING_TERMINAL", "timed out waiting for a callback"),
-    ] {
-        let (output, timed_out) = run_child(&compile(dir.path(), fault), RUN_TIMEOUT);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !timed_out && output.status.code() == Some(101),
-            "{fault}: {output:?}"
-        );
-        assert!(stderr.contains(expected), "{fault}: {stderr}");
-        if fault == "MISSING_TERMINAL" {
-            assert!(stderr.contains("fixture: finish joined worker"), "{stderr}");
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(fault, expected)| {
+                let dir_path = dir.path();
+                let source_path = source.as_path();
+                scope.spawn(move || {
+                    let lib = compile_from(dir_path, source_path, fault);
+                    let envs: &[(&str, &str)] = if fault == "MISSING_TERMINAL" {
+                        &[("HYA_CONFORMANCE_CALLBACK_TIMEOUT_MS", "400")]
+                    } else {
+                        &[]
+                    };
+                    let (output, timed_out) = run_child_with_env(&lib, RUN_TIMEOUT, envs);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        !timed_out && output.status.code() == Some(101),
+                        "{fault}: {output:?}"
+                    );
+                    assert!(stderr.contains(expected), "{fault}: {stderr}");
+                    if fault == "MISSING_TERMINAL" {
+                        assert!(stderr.contains("fixture: finish joined worker"), "{stderr}");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
         }
-    }
+    });
 }
 
 #[test]
 fn blocking_invoke_is_killed_and_reaped() {
     let dir = tempfile::tempdir().unwrap();
     let path = compile(dir.path(), "BLOCKING_INVOKE");
-    let (output, timed_out) = run_child(&path, Duration::from_secs(3));
+    let (output, timed_out) = run_child(&path, Duration::from_millis(500));
     assert!(timed_out, "{output:?}");
     assert_eq!(output.status.signal(), Some(libc::SIGKILL));
     assert!(String::from_utf8_lossy(&output.stderr).contains("fixture: blocking inside invoke"));

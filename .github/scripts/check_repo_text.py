@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TICK = re.compile(r"`((?:crates|packages|proto|\.github|\.agents)/[A-Za-z0-9_./-]+)")
@@ -72,11 +74,81 @@ USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.M)
 
 def unpinned_actions() -> list[str]:
     bad = []
-    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+    files = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    files += sorted((ROOT / ".github/actions").glob("*/action.yml"))
+    for wf in files:
+        rel = wf.relative_to(ROOT).as_posix()
         for ref in USES.findall(wf.read_text()):
             if not ref.startswith("./") and not re.search(r"@[0-9a-f]{40}$", ref):
-                bad.append(f"{wf.name}: pin {ref} to a commit SHA")
+                bad.append(f"{rel}: pin {ref} to a commit SHA")
     return bad
+
+
+def package_ring_violations(root: pathlib.Path = ROOT) -> list[str]:
+    """Mirror `xtask::rings` checks for `packages/*/package.json` in `changes`."""
+    boundary = root / "crates/xtask/boundary.toml"
+    packages_dir = root / "packages"
+    if not boundary.is_file() or not packages_dir.is_dir():
+        return []
+    rings = tomllib.loads(boundary.read_text(encoding="utf-8")).get("rings", {})
+    places: dict[str, str] = {}
+    for group in ("r0", "r1", "r2", "entry", "clients", "bundle_sdk", "repo_tooling"):
+        for d in rings.get(group, []):
+            places[d] = "native_wire" if d == "crates/hya-native-v3-wire" else group
+
+    def may_depend_on(own: str, dep: str) -> bool:
+        if own in ("repo_tooling", "entry") or (own == "bundle_sdk" and dep == "native_wire"):
+            return True
+        if own in ("bundle_sdk", "native_wire") or dep == "bundle_sdk":
+            return False
+        if dep == "native_wire":
+            return True
+        if own in ("r0", "r1", "r2"):
+            return dep in ("r0", "r1", "r2") and int(dep[1]) <= int(own[1])
+        if own == "clients":
+            return dep in ("r0", "r1", "r2", "clients")
+        return False
+
+    problems: list[str] = []
+    pkg_dirs = sorted(p for p in packages_dir.iterdir() if p.is_dir())
+    by_pkg: dict[str, str] = {}
+    parsed: list[tuple[str, dict]] = []
+    for p in pkg_dirs:
+        rel = f"packages/{p.name}"
+        if rel not in places:
+            problems.append(f"{rel}: not mapped in crates/xtask/boundary.toml [rings]")
+            continue
+        manifest = p / "package.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            problems.append(f"{rel}/package.json: invalid JSON ({exc})")
+            continue
+        if isinstance(data.get("name"), str):
+            by_pkg[data["name"]] = places[rel]
+        parsed.append((rel, data))
+
+    root_resolved = root.resolve()
+    for rel, data in parsed:
+        own = places[rel]
+        for sec in ("dependencies", "optionalDependencies", "peerDependencies"):
+            deps = data.get(sec)
+            if not isinstance(deps, dict):
+                continue
+            for name, spec in deps.items():
+                dep = by_pkg.get(name)
+                if dep is None and isinstance(spec, str) and spec.startswith("file:"):
+                    target = (root / rel / spec.removeprefix("file:")).resolve()
+                    try:
+                        target_rel = target.relative_to(root_resolved).as_posix()
+                    except ValueError:
+                        target_rel = ""
+                    dep = places.get(target_rel)
+                if dep is not None and not may_depend_on(own, dep):
+                    problems.append(f"{rel}/package.json: {own} may not depend on {name} ({dep})")
+    return problems
 
 
 def bad_commits(span: str) -> list[str]:
@@ -97,7 +169,7 @@ def unrequested_release(span: str, labels: set[str]) -> list[str]:
     if "release" in labels:
         return []
     base, head = span.split("..")
-    changed = set(git("diff", "--name-only", f"{base}...{head}").split())
+    changed = set(git("diff", "--no-renames", "--name-only", f"{base}...{head}").split())
     return [f"{f} changed without the maintainer's `release` PR label" for f in RELEASE_FILES if f in changed]
 
 
@@ -106,7 +178,7 @@ def main() -> int:
     parser.add_argument("--commits", help="rev-list span, e.g. origin/main..HEAD")
     parser.add_argument("--labels", default="", help="comma-separated PR labels")
     args = parser.parse_args()
-    problems = broken_refs() + unpinned_actions()
+    problems = broken_refs() + unpinned_actions() + package_ring_violations()
     if args.commits:
         labels = {label.strip() for label in args.labels.split(",") if label.strip()}
         problems += bad_commits(args.commits) + unrequested_release(args.commits, labels)
