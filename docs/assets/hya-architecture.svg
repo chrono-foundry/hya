@@ -1,129 +1,139 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 780" width="1160" height="780" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 516" width="960" height="516" role="img" aria-labelledby="hya-arch-title hya-arch-desc">
+  <title id="hya-arch-title">Hya Architecture</title>
+  <desc id="hya-arch-desc">Three-tier overview of Hya: interactive and headless surfaces at the top, connected over the hya.v2 API and optional encrypted relay to the persistent local daemon in the middle, backed by project files, model providers, and the SQLite event log at the bottom.</desc>
+
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    <linearGradient id="crest-grad" x1="43" y1="40" x2="213" y2="211" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8cd6f2"/>
+      <stop offset="100%" stop-color="#2589b5"/>
+    </linearGradient>
+    <radialGradient id="daemon-glow" cx="50%" cy="52%" r="52%">
+      <stop offset="0%" stop-color="#73c8e8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#090e17" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#73c8e8"/>
     </marker>
-    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4b6b88"/>
     </marker>
-    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
-    </marker>
+    <style>
+      .sans { font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .disp { font-family: "Bricolage Grotesque", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
   </defs>
 
-  <!-- Background -->
-  <rect width="1160" height="780" rx="14" fill="#0f172a"/>
-  <rect x="12" y="12" width="1136" height="756" rx="10" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="515" rx="14" fill="#090e17" stroke="#1b2838" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="514" rx="14" fill="url(#daemon-glow)"/>
 
-  <!-- Header -->
-  <text x="36" y="46" fill="#f8fafc" font-size="20" font-weight="700">hya  —  Event-Sourced Multi-Agent Coding Runtime Architecture</text>
-  <text x="36" y="68" fill="#94a3b8" font-size="12.5">Single canonical Event stream · Persistent backend daemon · Consolidated hya.v2 HTTP/SSE/WS &amp; gRPC · Modular ABI v2 bundles</text>
+  <!-- Editorial Header -->
+  <g transform="translate(27.2, 19.2) scale(0.11)">
+    <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest-grad)"/>
+    <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z" fill="#090e17"/>
+    <path d="M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="#090e17"/>
+    <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="#ffffff" stroke-width="12"/>
+  </g>
+  <text x="58" y="38" class="disp" fill="#e8edf3" font-size="15" font-weight="600" letter-spacing="-0.01em">Hya Runtime Architecture</text>
+  <text x="928" y="38" class="mono" fill="#64748b" font-size="11" text-anchor="end">Local-first · Event-sourced · Modular</text>
+  <line x1="32" y1="54" x2="928" y2="54" stroke="#162232" stroke-width="1"/>
 
-  <!-- LAYER 1: CLIENTS & FRONTENDS -->
-  <rect x="28" y="88" width="1104" height="112" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="44" y="108" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="0.08em">1. CLIENT &amp; INTERACTIVE SURFACES (NO BACKEND RENDERING)</text>
+  <!-- TIER 1: SURFACES -->
+  <text x="32" y="78" class="mono" font-size="10.5" letter-spacing="0.08em"><tspan fill="#73c8e8" font-weight="600">01</tspan><tspan fill="#64748b">  SURFACES · YOUR INTERFACES</tspan></text>
 
-  <rect x="44" y="120" width="235" height="66" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="58" y="141" fill="#f1f5f9" font-size="13" font-weight="600">Terminal TUI (packages/hya-tui)</text>
-  <text x="58" y="159" fill="#94a3b8" font-size="11">Bun + OpenTUI · Started by bare hya</text>
-  <text x="58" y="174" fill="#64748b" font-size="10.5">/project · /key · /subagents · @hya/tui-sdk</text>
+  <!-- Card 1.1: Terminal TUI -->
+  <rect x="32" y="90" width="212" height="70" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <circle cx="50" cy="116" r="3" fill="#73c8e8"/>
+  <text x="61" y="120" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Terminal TUI</text>
+  <text x="50" y="143" class="mono" fill="#94a3b8" font-size="11"><tspan fill="#73c8e8">hya</tspan> · OpenTUI</text>
 
-  <rect x="295" y="120" width="255" height="66" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="309" y="141" fill="#f1f5f9" font-size="13" font-weight="600">Browser WebUI (packages/hya-tui-web)</text>
-  <text x="309" y="159" fill="#94a3b8" font-size="11">Real PTY + xterm.js (:3250) · tui-exp E2E</text>
-  <text x="309" y="174" fill="#64748b" font-size="10.5">PtyClientFrame/PtyServerFrame · OSC 0/9/777</text>
+  <!-- Card 1.2: Browser WebUI -->
+  <rect x="260" y="90" width="212" height="70" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <circle cx="278" cy="116" r="3" fill="#73c8e8"/>
+  <text x="289" y="120" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Browser WebUI</text>
+  <text x="278" y="143" class="mono" fill="#94a3b8" font-size="11"><tspan fill="#73c8e8">127.0.0.1:3250</tspan> · xterm.js</text>
 
-  <rect x="566" y="120" width="245" height="66" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.2"/>
-  <text x="580" y="141" fill="#f1f5f9" font-size="13" font-weight="600">Headless CLI &amp; SDK Clients</text>
-  <text x="580" y="159" fill="#94a3b8" font-size="11">hya exec · hya -p · hya loop · workflow</text>
-  <text x="580" y="174" fill="#64748b" font-size="10.5">hya-sdk (SessionMirror) · gRPC stubs</text>
+  <!-- Card 1.3: Code Editors -->
+  <rect x="488" y="90" width="212" height="70" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <circle cx="506" cy="116" r="3" fill="#79c9c0"/>
+  <text x="517" y="120" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Code Editors</text>
+  <text x="506" y="143" class="mono" fill="#94a3b8" font-size="11"><tspan fill="#79c9c0">hya acp</tspan> · Zed &amp; ACP v1</text>
 
-  <rect x="827" y="120" width="289" height="66" rx="8" fill="#0f172a" stroke="#a78bfa" stroke-width="1.2"/>
-  <text x="841" y="141" fill="#f1f5f9" font-size="13" font-weight="600">Remote Client Bridge &amp; Relay</text>
-  <text x="841" y="159" fill="#c4b5fd" font-size="11">hya --connect / hya bridge ─ hya proxy</text>
-  <text x="841" y="174" fill="#64748b" font-size="10.5">Noise_NKpsk0 E2EE over gRPC / WS (t=auto)</text>
+  <!-- Card 1.4: CLI & Automation -->
+  <rect x="716" y="90" width="212" height="70" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <circle cx="734" cy="116" r="3" fill="#79c9c0"/>
+  <text x="745" y="120" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">CLI &amp; Automation</text>
+  <text x="734" y="143" class="mono" fill="#94a3b8" font-size="11"><tspan fill="#79c9c0">exec</tspan> · <tspan fill="#79c9c0">goal</tspan> · <tspan fill="#79c9c0">loop</tspan> · SDK</text>
 
-  <!-- Arrows Layer 1 -> Layer 2 -->
-  <line x1="162" y1="186" x2="162" y2="222" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
-  <line x1="422" y1="186" x2="422" y2="222" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
-  <line x1="688" y1="186" x2="688" y2="222" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="971" y1="186" x2="971" y2="222" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <!-- Connectors: Surfaces -> hya.v2 API -> Local Daemon -->
+  <path d="M 138 160 L 138 182 Q 138 188 144 188 L 266 188" fill="none" stroke="#294660" stroke-width="1.4"/>
+  <line x1="366" y1="160" x2="366" y2="175" stroke="#294660" stroke-width="1.4"/>
+  <line x1="594" y1="160" x2="594" y2="175" stroke="#294660" stroke-width="1.4"/>
+  <path d="M 822 160 L 822 182 Q 822 188 816 188 L 694 188" fill="none" stroke="#294660" stroke-width="1.4"/>
 
-  <!-- LAYER 2: SERVER & PROTOCOL BOUNDARY -->
-  <rect x="28" y="224" width="1104" height="96" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="44" y="244" fill="#34d399" font-size="11" font-weight="700" letter-spacing="0.08em">2. PERSISTENT BACKEND DAEMON &amp; CONSOLIDATED hya.v2 CONTRACT (hya-server · hya-api · hya-relay)</text>
+  <rect x="266" y="175" width="428" height="26" rx="13" fill="#0d1826" stroke="#284863" stroke-width="1"/>
+  <text x="480" y="192" class="mono" font-size="11" text-anchor="middle"><tspan fill="#73c8e8" font-weight="600">hya.v2 API</tspan><tspan fill="#64748b">  ·  </tspan><tspan fill="#94a3b8">HTTP / SSE / gRPC</tspan><tspan fill="#64748b">  ·  </tspan><tspan fill="#79c9c0">E2EE hya:// Relay</tspan></text>
 
-  <rect x="44" y="254" width="750" height="52" rx="8" fill="#0f172a" stroke="#34d399" stroke-width="1.2"/>
-  <text x="60" y="275" fill="#f1f5f9" font-size="13" font-weight="600">Single-Port Dual Router: /v2 HTTP/JSON + SSE + WebSocket &amp; V2Grpc (17 Services · 104 RPCs)</text>
-  <text x="60" y="294" fill="#94a3b8" font-size="11">Detached daemon (&lt;db&gt;.runtime-owner.lock + .server.json) · Host allowlist guard · Ephemeral session reaper · No server cwd</text>
+  <line x1="480" y1="201" x2="480" y2="217" stroke="#73c8e8" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
 
-  <rect x="810" y="254" width="306" height="52" rx="8" fill="#0f172a" stroke="#a78bfa" stroke-width="1.2"/>
-  <text x="826" y="275" fill="#f1f5f9" font-size="13" font-weight="600">Relay Host Connector (relay_host)</text>
-  <text x="826" y="294" fill="#94a3b8" font-size="11">Ed25519 Room auth · Noise responder · Origin::Relay</text>
+  <!-- TIER 2: LOCAL DAEMON -->
+  <rect x="32" y="220" width="896" height="144" rx="14" fill="#0b1320" stroke="#243b53" stroke-width="1.2"/>
+  <text x="50" y="245" class="mono" font-size="10.5" letter-spacing="0.06em"><tspan fill="#73c8e8" font-weight="600">02</tspan><tspan fill="#e8edf3" font-weight="600">  LOCAL DAEMON</tspan><tspan fill="#64748b">  ·  </tspan><tspan fill="#73c8e8">hya server</tspan></text>
+  <text x="910" y="245" class="sans" fill="#64748b" font-size="11.5" text-anchor="end">Persistent background process · shared sessions across surfaces</text>
 
-  <!-- Arrows Layer 2 -> Layer 3 -->
-  <line x1="340" y1="320" x2="340" y2="350" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
-  <line x1="820" y1="320" x2="820" y2="350" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
+  <!-- Card 2.1: Agent & Context Kernel -->
+  <rect x="50" y="260" width="276" height="86" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="68" y1="260" x2="112" y2="260" stroke="#73c8e8" stroke-width="2" stroke-linecap="round"/>
+  <text x="68" y="287" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Agent &amp; Context Kernel</text>
+  <text x="68" y="308" class="sans" fill="#94a3b8" font-size="11.5">3-primitive loop · auto-compaction</text>
+  <text x="68" y="328" class="mono" fill="#64748b" font-size="11">80% rewrite · <tspan fill="#73c8e8">/undo</tspan> file &amp; chat</text>
 
-  <!-- LAYER 3: COMPOSITION & WORKFLOW CONTROL -->
-  <rect x="28" y="352" width="1104" height="98" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="44" y="372" fill="#fbbf24" font-size="11" font-weight="700" letter-spacing="0.08em">3. COMPOSITION, CATALOG SCOPES &amp; WORKFLOW CONTROL (hya-app · hya-bundle · hya-workflow)</text>
+  <!-- Card 2.2: Subagents & Workflows -->
+  <rect x="342" y="260" width="276" height="86" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="360" y1="260" x2="404" y2="260" stroke="#73c8e8" stroke-width="2" stroke-linecap="round"/>
+  <text x="360" y="287" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Subagents &amp; Workflows</text>
+  <text x="360" y="308" class="sans" fill="#94a3b8" font-size="11.5">Isolated helpers · verified autonomy</text>
+  <text x="360" y="328" class="mono" fill="#64748b" font-size="11"><tspan fill="#73c8e8">goal</tspan> · <tspan fill="#73c8e8">loop</tspan> · <tspan fill="#79c9c0">*.hya.md</tspan></text>
 
-  <rect x="44" y="382" width="348" height="54" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.2"/>
-  <text x="58" y="403" fill="#f1f5f9" font-size="12.5" font-weight="600">Config, Auth &amp; Model Catalog</text>
-  <text x="58" y="421" fill="#94a3b8" font-size="10.8">config.yaml · OAuth · model_cache.db merge · Categories</text>
+  <!-- Card 2.3: Modular Bundles -->
+  <rect x="634" y="260" width="276" height="86" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="652" y1="260" x2="696" y2="260" stroke="#79c9c0" stroke-width="2" stroke-linecap="round"/>
+  <text x="652" y="287" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Modular Bundles</text>
+  <text x="652" y="308" class="sans" fill="#94a3b8" font-size="11.5">Tools, Skills, MCP &amp; custom UI</text>
+  <text x="652" y="328" class="mono" fill="#64748b" font-size="11"><tspan fill="#79c9c0">.hyabundle</tspan> · Native ABI v3</text>
 
-  <rect x="406" y="382" width="356" height="54" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.2"/>
-  <text x="420" y="403" fill="#f1f5f9" font-size="12.5" font-weight="600">Bundles &amp; Per-Project CatalogScope</text>
-  <text x="420" y="421" fill="#94a3b8" font-size="10.8">12 First-Party Presets · .hyabundle v4 · &lt;root&gt;/.hya/{bundles,plugins}</text>
+  <!-- Connectors: Local Daemon -> External & Local State -->
+  <text x="32" y="391" class="mono" font-size="10.5" letter-spacing="0.08em"><tspan fill="#79c9c0" font-weight="600">03</tspan><tspan fill="#64748b">  STATE &amp; I/O</tspan></text>
 
-  <rect x="776" y="382" width="340" height="54" rx="8" fill="#0f172a" stroke="#fbbf24" stroke-width="1.2"/>
-  <text x="790" y="403" fill="#f1f5f9" font-size="12.5" font-weight="600">WorkflowControl &amp; Compiler</text>
-  <text x="790" y="421" fill="#94a3b8" font-size="10.8">*.hya.md flowchart TD → Immutable Stage DAG &amp; Revisions</text>
+  <line x1="176" y1="364" x2="176" y2="407" stroke="#355570" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+  <text x="188" y="391" class="mono" fill="#64748b" font-size="10.5">guarded file &amp; shell I/O</text>
 
-  <!-- Arrows Layer 3 -> Layer 4 -->
-  <line x1="580" y1="450" x2="580" y2="480" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="480" y1="364" x2="480" y2="407" stroke="#355570" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+  <text x="492" y="391" class="mono" fill="#64748b" font-size="10.5">direct provider streams</text>
 
-  <!-- LAYER 4: CORE AGENT RUNTIME -->
-  <rect x="28" y="482" width="1104" height="122" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="44" y="502" fill="#f472b6" font-size="11" font-weight="700" letter-spacing="0.08em">4. AGENT RUNTIME &amp; EPISODIC SUBAGENT SUBSTRATE (hya-core)</text>
+  <line x1="784" y1="364" x2="784" y2="407" stroke="#355570" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+  <text x="796" y="391" class="mono" fill="#64748b" font-size="10.5">append &amp; replay</text>
 
-  <rect x="44" y="514" width="350" height="76" rx="8" fill="#0f172a" stroke="#f472b6" stroke-width="1.2"/>
-  <text x="58" y="535" fill="#f1f5f9" font-size="13" font-weight="600">SessionEngine &amp; Turn Loop</text>
-  <text x="58" y="553" fill="#94a3b8" font-size="11">TurnBinding snapshot · 5-stage Compaction</text>
-  <text x="58" y="570" fill="#64748b" font-size="10.5">Live seq:0 deltas + durable batches · Snapshots/Revert</text>
+  <!-- TIER 3: EXTERNAL & LOCAL STATE -->
+  <!-- Pillar 3.1: Your Project Files -->
+  <rect x="32" y="410" width="288" height="84" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="50" y1="410" x2="94" y2="410" stroke="#79c9c0" stroke-width="2" stroke-linecap="round"/>
+  <text x="50" y="437" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Your Project Files</text>
+  <text x="50" y="458" class="sans" fill="#94a3b8" font-size="11.5">Multi-root checkout trust</text>
+  <text x="50" y="476" class="mono" fill="#64748b" font-size="11"><tspan fill="#79c9c0">permissions.toml</tspan> boundary guard</text>
 
-  <rect x="408" y="514" width="368" height="76" rx="8" fill="#0f172a" stroke="#f472b6" stroke-width="1.2"/>
-  <text x="422" y="535" fill="#f1f5f9" font-size="13" font-weight="600">Episodic Resident Actors &amp; Channels</text>
-  <text x="422" y="553" fill="#94a3b8" font-size="11">spawn → work/mail → report + handoff + archive → revive</text>
-  <text x="422" y="570" fill="#64748b" font-size="10.5">Vertical #announce-{8} &amp; #DM-{8} · MAX_DEPTH=2 · Governor</text>
+  <!-- Pillar 3.2: Model Providers -->
+  <rect x="336" y="410" width="288" height="84" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="354" y1="410" x2="398" y2="410" stroke="#73c8e8" stroke-width="2" stroke-linecap="round"/>
+  <text x="354" y="437" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Model Providers</text>
+  <text x="354" y="458" class="sans" fill="#94a3b8" font-size="11.5">Anthropic · OpenAI · Gemini · Grok</text>
+  <text x="354" y="476" class="mono" fill="#64748b" font-size="11">Local (Ollama / vLLM) · <tspan fill="#73c8e8">hya/offline</tspan></text>
 
-  <rect x="790" y="514" width="326" height="76" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.2"/>
-  <text x="804" y="535" fill="#f1f5f9" font-size="13" font-weight="600">Engine-Owned Stop Governance</text>
-  <text x="804" y="553" fill="#94a3b8" font-size="11">Goal Evaluator · Loop Verifier &amp; Shell Predicates</text>
-  <text x="804" y="570" fill="#64748b" font-size="10.5">Durable Workflow Stage runner · EventBus &amp; Hooks</text>
-
-  <!-- Arrows Layer 4 -> Layer 5 -->
-  <line x1="218" y1="604" x2="218" y2="634" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="580" y1="604" x2="580" y2="634" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="948" y1="604" x2="948" y2="634" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
-
-  <!-- LAYER 5: EXECUTION, PERSISTENCE & DOMAIN FOUNDATION -->
-  <rect x="28" y="636" width="1104" height="118" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="44" y="656" fill="#94a3b8" font-size="11" font-weight="700" letter-spacing="0.08em">5. MODEL ROUTES, PERMISSION-GATED TOOL PLANE &amp; EVENT-SOURCED STORAGE</text>
-
-  <rect x="44" y="668" width="320" height="72" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="58" y="689" fill="#f1f5f9" font-size="12.5" font-weight="600">ProviderRouter (hya-provider)</text>
-  <text x="58" y="707" fill="#94a3b8" font-size="10.8">OpenAI Chat / Responses / Codex · Grok Build</text>
-  <text x="58" y="723" fill="#64748b" font-size="10.5">Anthropic · Google Gemini · Offline DevProvider</text>
-
-  <rect x="378" y="668" width="388" height="72" rx="8" fill="#0f172a" stroke="#fbbf24" stroke-width="1.2"/>
-  <text x="392" y="689" fill="#f1f5f9" font-size="12.5" font-weight="600">Tool &amp; Permission Plane (hya-tool · mcp · plugin)</text>
-  <text x="392" y="707" fill="#94a3b8" font-size="10.8">25 registry tools (4 native dylibs) · ProjectScope multi-root guard</text>
-  <text x="392" y="723" fill="#64748b" font-size="10.5">MCP (mcp__srv__tool) · Out-of-process Rust / Bun / Claude</text>
-
-  <rect x="780" y="668" width="336" height="72" rx="8" fill="#0f172a" stroke="#34d399" stroke-width="1.2"/>
-  <text x="794" y="689" fill="#f1f5f9" font-size="12.5" font-weight="600">SQLite WAL Store &amp; Projection (hya-store · proto)</text>
-  <text x="794" y="707" fill="#94a3b8" font-size="10.8">event_log · Projection reducer · projection_snapshot</text>
-  <text x="794" y="723" fill="#64748b" font-size="10.5">project_root · bundle_state · bundle_claim · pending_resume</text>
+  <!-- Pillar 3.3: Event Log -->
+  <rect x="640" y="410" width="288" height="84" rx="12" fill="#0f1724" stroke="#1e2d40" stroke-width="1"/>
+  <line x1="658" y1="410" x2="702" y2="410" stroke="#79c9c0" stroke-width="2" stroke-linecap="round"/>
+  <text x="658" y="437" class="sans" fill="#e8edf3" font-size="13.5" font-weight="600">Event Log (sessions.db)</text>
+  <text x="658" y="458" class="sans" fill="#94a3b8" font-size="11.5">SQLite WAL · single source of truth</text>
+  <text x="658" y="476" class="mono" fill="#64748b" font-size="11">Deterministic projections &amp; snapshots</text>
 </svg>

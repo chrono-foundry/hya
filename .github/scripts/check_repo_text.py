@@ -51,7 +51,7 @@ def checked_docs() -> list[str]:
         f
         for f in git("ls-files").splitlines()
         if f in ("AGENTS.md", "CLAUDE.md", "CONTEXT.md")
-        or (f.endswith(".md") and f.startswith((".agents/", "docs/architecture/", "docs/contributing/")))
+        or (f.endswith(".md") and f.startswith((".agents/", "docs/developers/")))
     ]
 
 

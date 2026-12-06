@@ -1,0 +1,294 @@
+# Native ABI v3 & Rust Bundle SDK
+
+Native ABI v3 lets compiled `.hyabundle` packages extend Hya in-process with tools, stateful reducers, hooks, background services, HTTP/gRPC endpoints, custom LLM providers, and context rewriters—without coupling your bundle to Hya's compiler version or host internals.
+
+---
+
+## When to Write a Native Bundle
+
+Reach for a **Native ABI v3 bundle** instead of a [static skill/workflow bundle](authoring-skills-and-workflows.md) or an out-of-process [plugin/MCP server](plugins-and-hooks.md) when your extension needs:
+
+- **In-process speed and zero sidecar startup** for high-frequency tools, file formatters, or workspace indexers.
+- **Durable event-sourced state** folded directly into `SessionInfo.extensions` via a deterministic `ProjectionReducer`.
+- **Deep runtime integration** such as custom upstream LLM wire codecs (`provider.Protocol`), context compaction (`bundle.Rewriter`), depth-tiered stream admission, or fenced multi-agent orchestration.
+
+If you only need prompt templates, `*.hya.md` workflows, or a quick TypeScript hook, start with [Bundles](bundles.md) or [Plugins & Hooks](plugins-and-hooks.md) first—they are platform-independent and require no native compilation.
+
+---
+
+## How the ABI v3 Boundary Works
+
+A native bundle is a standard dynamic library (`.so` on Linux, `.dylib` on macOS) loaded into the Hya daemon across a strict C11 boundary defined in `crates/hya-native-v3-wire/include/hya_bundle.h` and `proto/hya/native/v3`:
+
+1. **One stable C entry point (`hya_v3_entry`)** — The library exports a single symbol:
+   ```c
+   hya_v3_status_code_t hya_v3_entry(const hya_v3_host_table_t *host,
+                                    hya_v3_bundle_table_t *bundle);
+   ```
+   Both function tables begin with `abi_major` (`3`), `struct_size`, and an opaque `ctx` pointer. Optional newer slots are appended to table tails and guarded by `HYA_V3_HAS_FIELD`, keeping the binary layout stable.
+2. **Versioned Protobuf / ProtoJSON control RPCs** — After `hya_v3_entry` returns, the host runs `Handshake.Describe` (side-effect-free capability discovery) followed by `Handshake.Negotiate` (granting requested host interface revisions and choosing binary Protobuf or canonical ProtoJSON encoding). Large JSON documents, file bodies, and transcripts travel out-of-line as zero-based `AttachmentRef` entries in the call packet rather than bloating control messages.
+3. **High-throughput batched conduits (`hya_v3_conduit_*`)** — Streaming tool completions, hook observations, filtered event feeds, and SSE model decoding move across one-way FIFO conduits (`conduit_open_batch`, `conduit_push_batch`, `conduit_drain_batch`, `conduit_close`, and edge-triggered `conduit_notify`) backed by host-owned memory slabs (`alloc_batch_buf` / `release_batch_bufs`). Each conduit chooses a delivery class:
+   - `LOSSLESS_ORDERED` — FIFO per session; returns `TRY_AGAIN` and arms a `WRITABLE` edge on backpressure.
+   - `CONFLATABLE` — Replaces unread records sharing `(session_id, conflation_key)` in $O(1)$ while keeping FIFO order.
+   - `DROPPABLE` — Best-effort telemetry; drops excess records when capacity fills and reports the `dropped` count.
+
+Because Rust structs, traits, and Tokio executors never cross the FFI boundary:
+- **Compiler independence:** You can build a bundle with Rust `1.91` (or C11, Zig, or Go against `hya_bundle.h`) and load it into a host built with a newer Rust toolchain.
+- **Fault & runtime isolation:** `crates/hya-bundle-sdk` gives each loaded bundle generation its own lightweight Tokio worker, catches panics at the ABI shim (`panic = "unwind"`), and manages borrowed callback lifetimes and slab releases automatically.
+- **Zero host-internal linking:** Native bundles **never** link host internals (`crates/hya-backend` modules like `store`, `engine`, or `server`, `sqlx`, `axum`, or `tonic`). All persistence, permission checks, and session operations go through scoped v3 host RPCs, keeping execution authority in the host planes.
+
+---
+
+## Quickstart with the Rust Bundle SDK
+
+### 1. Get `hya-bundle-sdk`
+
+Every Hya GitHub Release publishes a target-specific `hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz` archive (alongside `ABI-SDK-SHA256SUMS` and a detached `.sigstore.json` bundle). From a Hya source checkout, you can also package the standalone SDK archive yourself:
+
+```sh
+cargo run --locked -p xtask -- package-abi-v3-sdk --out dist-sdk
+mkdir -p sdk && tar -xzf dist-sdk/hya-abi-v3-sdk-*.tar.gz -C sdk
+cp sdk/Cargo.lock.abi sdk/Cargo.lock
+```
+
+*(When iterating locally beside a Hya checkout, you can also point Cargo straight at `crates/hya-bundle-sdk`.)*
+
+### 2. Write a minimal native tool crate
+
+Create `Cargo.toml` for a `cdylib` crate (keep unwinding enabled so the SDK can catch panics cleanly at the C boundary):
+
+```toml
+[package]
+name = "acme-hello-native"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hya-bundle-sdk = { path = "../sdk/crates/hya-bundle-sdk" }
+```
+
+Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:
+
+```rust,ignore
+use hya_bundle_sdk::dispatch::bundle::tool;
+use hya_bundle_sdk::tools::{Tool, ToolOutput, ToolRequest, Tools};
+use hya_bundle_sdk::wire::{
+    self, ToolSchema, bundle as b,
+    handshake::{DescribeResponse, Registration, registration::Descriptor},
+};
+use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+
+struct HelloBundle {
+    tools: Tools<GreetTool>,
+}
+
+impl BundleAuthor for HelloBundle {
+    fn new() -> Self {
+        Self { tools: Tools::new(GreetTool) }
+    }
+
+    fn describe(&self) -> DescribeResponse {
+        DescribeResponse {
+            registrations: vec![Registration {
+                handle: 1,
+                interface_id: tool::ID,
+                descriptor: Some(Descriptor::Tool(b::ToolRegistration {
+                    schema: Some(ToolSchema {
+                        name: "greet".into(),
+                        description: "Return a JSON greeting".into(),
+                        ..Default::default()
+                    }),
+                    conduit_completions: true,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn route(router: &mut Router<Self>) {
+        Tools::register(router, |bundle| &bundle.tools);
+    }
+}
+
+struct GreetTool;
+
+impl Tool for GreetTool {
+    async fn effects(
+        &self,
+        req: Packet<b::EffectsRequest, AttachmentData>,
+    ) -> Result<b::EffectsResponse, CallError> {
+        Ok(b::EffectsResponse {
+            footprints: vec![
+                b::EffectFootprint {
+                    effect_class: b::EffectClass::ReadOnly as i32,
+                    ..Default::default()
+                };
+                req.message.arguments.len()
+            ],
+        })
+    }
+
+    async fn execute(
+        &self,
+        _ctx: &CallContext<'_>,
+        _handle: u64,
+        _req: ToolRequest<'_>,
+    ) -> Result<ToolOutput, CallError> {
+        Ok(ToolOutput {
+            bytes: br#"{"greeting":"hello from native v3"}"#.to_vec(),
+            opaque: false,
+            notices: wire::NoticesPolicy::Unspecified,
+        })
+    }
+}
+
+hya_bundle_sdk::export_native_bundle_v3!(HelloBundle, id = "acme/hello", version = "0.1.0");
+```
+
+### 3. Add `bundle.yaml`, pack, and install
+
+Place the compiled library (`.so` on Linux, `.dylib` on macOS), `bundle.yaml`, and tool schema together:
+
+```yaml
+kind: Bundle
+schema_version: 2
+identity:
+  id: acme/hello
+  version: 0.1.0
+  publisher: acme
+runtime:
+  kind: native
+  abi_version: 3
+  library: libacme_hello_native.so
+  encoding: protobuf
+  capabilities: [tools]
+resources:
+  tools:
+    - { id: greet, path: tools/greet.json }
+```
+
+Create `tools/greet.json`, verify the bundle directory, pack a `.hyabundle`, and install it:
+
+```sh
+mkdir -p bundle/tools
+cat > bundle/tools/greet.json <<'EOF'
+{
+  "schema_version": 1,
+  "name": "greet",
+  "description": "Return a JSON greeting",
+  "parameters": { "type": "object", "properties": {} },
+  "entrypoint": { "native": "greet" }
+}
+EOF
+
+hya bundle verify bundle
+hya bundle pack bundle acme-hello.hyabundle
+hya bundle install acme-hello.hyabundle -y
+```
+
+For fast unit tests without launching a daemon, instantiate `hya_bundle_sdk::test_host::TestHost::new("acme/hello")`, script expected host replies with `host.script(method, reply)`, and invoke your handlers directly against `&host.context()`.
+
+---
+
+## What a Native v3 Bundle Can Register
+
+All interfaces live under `hya_bundle_sdk::{dispatch, wire}` (generated from `proto/hya/native/v3` into `crates/hya-native-v3-wire`). Keep `bundle.yaml` `runtime.capabilities` and `required_interfaces` / `optional_interfaces` aligned with what `BundleAuthor::describe` declares.
+
+### 1. Tools (`bundle.Tool` & `host.ToolHost`)
+
+Native tools participate in the host's parallel step scheduler, permission prompts, and file-reservation locks:
+
+- **Effect classification (`Effects`):** Given up to 128 candidate call argument attachments and the session `workdir`, return one side-effect-free `EffectFootprint` per call (`effect_class` such as `ReadOnly`, `WorkspaceWrite`, `ProcessExec`, or `NetworkExternal`, plus `read_set`, `write_set`, and `exclusive`).
+- **Authorized batch execution (`SubmitBatch` & `CancelBatch`):** The host checks permissions, acquires workspace reservations, and submits conflict-free batches with a per-call `context_token` and `staging_token`. With `conduit_completions: true` (the default in `Tools<T>`), `SubmitBatch` acknowledges immediately and streams terminal `ToolOutput` records back over a host-owned `LOSSLESS_ORDERED` completion conduit while respecting cooperative cancellation (`ctx.cancellation()`).
+- **Scoped reverse effects (`host.ToolHost`, ID `13`):** Using the call's `context_token`, a tool can invoke `ApplyEffects` (dynamic target/redirect reservations, file locks for post-write normalization, user `permission` / `ask` prompts, URI reads), `ListNested` / `CallNested`, `WorkspaceState`, `RunAgent`, `ReadSkill`, `ReadContext` (parent session & authorized agent roster), and `StoreArtifact`. A nonzero `staging_token` also lets the tool stage an atomic `Event::Extension` alongside the tool result via `SessionStore.StageExtensionEvent`.
+
+### 2. Projection Reducers (`bundle.Reducer`)
+
+State in Hya is event-sourced. Instead of maintaining a side database that can drift on `/undo` or fork, register a `ReducerRegistration` (`owner_bundle`, `schema_version`, and optional `observed_bundles`) wrapped in `hya_bundle_sdk::reducer::Reducers<R>`:
+
+- **`Init` → `Apply` → `Read` → `Release`:** `Init` seeds state (at watermark `0` or from a JSON checkpoint snapshot). `Apply` folds ordered batches of up to 32 `Event::Extension` envelopes into a new immutable generation lease (`StateHandle` reporting `retained_bytes` for the host's projection cache budget) and can emit `tool_output_overrides` folded before the next model turn.
+- **Deterministic & pure:** `Apply` must be side-effect-free and depend only on its input state and event batch (never make reverse projection calls inside a reducer).
+- **Automatic `/v2` exposure:** `Read` serializes the folded JSON view, which appears automatically under `SessionInfo.extensions["<bundle-id>"]` for [TUI extensions](tui-extensions.md) and [SDK clients](protocol-and-sdk.md).
+
+### 3. Hooks, Filtered Event Conduits & Stream Admission
+
+- **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches.
+- **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs when the host needs a synchronous decision:
+  - `permission.ask` / `permission.approve` / `tool.visibility` (with `CALL`, `TURN`, or `SESSION` decision caching)
+  - `tool.execute.before` (rewrite arguments, veto, or issue a turn-scoped grant) and `tool.execute.after` (stage extension events with optional `CommitObserver` receipts)
+  - `chat.params` (patch `model`, `system`, `temperature`, `messages`, `tools`, etc. using `PARAMS_ONLY`, `LAST_MESSAGE`, or `FULL_HISTORY` views)
+  - `turn.admit` (admit, refuse, steer, or park on an asynchronous `AwaitReadiness` handle), `command.execute.before`, `message.user.before`, `model.fallback`, `compaction.before`, `turn.stop`, `run.headless`, `session.restore`, and `session.close.before`
+  - Custom bundle-defined points (`<bundle-id>:<point>`) via `Hook.InvokeDeclared`.
+- **Filtered live & replay feeds (`host.EventBus.Subscribe`):** Open a `HOST_TO_BUNDLE` conduit filtered by `sessions`, `event_kinds`, and `owner_bundles`. Pass `after_seq` on a single session to replay durable events from SQLite and seamlessly tail live events.
+- **Depth-tiered stream governor (`host.StreamGovernor.Configure`):** Installed orchestration bundles can request `StreamGovernor` and configure three reserved provider-stream tiers for root (`0`), child (`1`), and nested (`2+`) agent depths (administrators can override effective caps via `[admission]` in `config.toml`; see [Configuration](../reference/configuration.md)).
+
+### 4. Host & Bundle RPC Services
+
+Through `ctx.host().call(method, packet)` (or counted streams), bundles call authenticated host services scoped to their identity and call token:
+
+| Host Service (`hya.native.v3.host.*`) | ID | Capabilities |
+| --- | ---: | --- |
+| `SessionStore` | `1` | Read/append events and batches, paged `ReadProjection` / `ReadExtensionState`, stage tool-bound extension events, query `ProjectChanges` and `AllowedWorkspaceRoots`. |
+| `BundleStorage` | `2` | Per-bundle durable CAS key-value state (`GetState`/`PutState`), fenced distributed leases (`AcquireClaim`/`RenewClaim`/`ReleaseClaim`), and conflated transient state watches. |
+| `TurnRunner` | `3` | `RunTurn`, `RunTurnWithAdmission` (paired with `bundle.Admission`), `SpawnSessionAndRun`, `StopFencedSidecar`, `CancelTurn`, and `TurnStatus`. |
+| `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
+| `EventBus` | `5` | Filtered `Subscribe` conduits and `PublishExtension`. |
+| `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, and check agent/permission authorization. |
+| `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
+
+Conversely, bundles can export:
+- **`bundle.Service` (`101`):** Background lifecycle (`Start`, `Stop`, `Health`, plus optional `CancelSession` and `WaitSessionIdle`). Spawn background tasks with `ctx.spawn_service(...)` and await `ServiceTask::stop()` on shutdown.
+- **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`.
+- **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
+- **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.
+
+### 5. Custom Model Providers, OAuth & Context Rewrites
+
+- **Provider wire codecs (`provider.Protocol`):** Declare `capabilities: [providers]` and register a `ProtocolRegistration` (e.g. `kind = "acme-messages"`). The host owns HTTP, TLS, credentials, and raw SSE framing; your bundle implements stateful `Encode` (reusing unchanged prompt/history `body_slices` across turns), lossless-conduit `OpenDecoder` / `DecodeRead` (emitting normalized model events per upstream read and flushing at `eof`), `CatalogRequest` / `CatalogParse`, and optional `CompactRequest` / `CompactReply`. Users then select your `kind` in `models.toml`:
+  ```toml
+  schema_version = 1
+
+  [providers.acme]
+  kind = "acme-messages"
+  base_url = "https://api.example.com/v1"
+
+  [[providers.acme.models]]
+  id = "acme-coder-1"
+  ```
+- **Provider OAuth (`provider.OAuth` & `OAuthHost`):** Implement PKCE/device/loopback login, refresh, and token revocation (`Start`, `Advance`, `Revoke`, `Release`) without raw tokens leaking into logs—`OAuthHost.Post` talks only to declared `http_origins`, strips secret fields from public JSON, and persists credentials into `auth.json` via `OAuthHost.SaveCredential`.
+- **Context Rewriters & Post-Write Normalizers (`bundle.Rewriter`, `host.RewriteHost`, `bundle.PostWrite`):** Register a `Rewriter` (`BeforeRound` / `RewriteNow`) to inspect full-transcript token sizes (`Measure`), page messages (`ReadTranscript`), spill large tool outputs to `.hya/tool-output` (`Spill` → `artifact://`), and atomically append summary/eviction events (`Append` + `Complete`). Register `PostWrite.Normalize` to run formatters or linters on written files before the host releases the write reservation.
+
+---
+
+## Verifying & Checking Compatibility
+
+Native ABI v3 evolves strictly additively within major version `3`: new methods and fields bump an interface's `revision`, unknown fields are ignored, and deprecated methods/fields carry a `Deprecation` notice in `Negotiate` with a `removed_after` window of **at least three host minor releases**. Gate optional newer methods at runtime with `ctx.has_interface(interface_id, min_revision)`.
+
+Use these commands to inspect host interfaces and validate native bundles:
+
+```sh
+# 1. Inspect the running host's ABI v3 interfaces, revisions, and deprecation status
+hya abi info
+hya abi info --json
+
+# 2. Verify a bundle directory's manifest, exported hya_v3_entry symbol, and handshake
+hya bundle verify ./my-bundle
+
+# 3. Run the supervised ABI v3 conformance suite (for reference peers implementing the kit profile,
+#    such as crates/hya-bundle-sdk/examples/native_v3.rs or the C11 conformance.c kit)
+hya bundle verify --conformance target/debug/examples/libnative_v3.so
+```
+
+When contributing changes to `proto/hya/native/v3` or `crates/hya-native-v3-wire` inside the Hya repository, regenerate bindings and run the offline compatibility and drift gates:
+
+```sh
+cargo run -p xtask -- gen-native
+CARGO_NET_OFFLINE=true cargo run -p xtask -- check-abi-v3
+cargo run -p xtask -- check-native
+```
+
+For cross-compiler binary matrix testing (`1.91.0` ↔ pinned host toolchain), run `bash .github/scripts/abi-v3-matrix.sh --cross-compiler`. For packaging, signing, and publishing `.hyabundle` archives, continue to [Bundles](bundles.md).

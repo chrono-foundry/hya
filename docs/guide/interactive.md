@@ -1,0 +1,88 @@
+# Interactive Mode (TUI & WebUI)
+
+Running `hya` in a terminal gives you two live interfaces attached to the same local background server:
+
+- **Terminal TUI** right where you ran `hya`.
+- **Browser WebUI** at `http://127.0.0.1:3250` (pick another port with `hya --web-port 8000`, or let the OS choose one with `hya --web-port 0`).
+
+Both draw the exact same workspace over Hya's `hya.v2` API and stay synchronized in real time. You can start a task in your terminal, drag a screenshot into the browser tab, and close either window without interrupting a running turn.
+
+## Starting, resuming, and switching sessions
+
+```sh
+hya                  # Open a fresh session in the current folder
+hya -c               # Continue the most recent session in this folder (--continue)
+hya -r               # Pick any past session from an interactive list (--resume)
+hya -r hysec_01J...  # Reopen a specific session by ID
+```
+
+Once inside Hya, you can switch or clean up chats anytime:
+
+- **`/new`** (or **`/clear`**) starts a clean session in the current Project.
+- **`/new --temp`** opens a throwaway scratch chat in a temporary directory without touching any Project.
+- **`/sessions`** opens the searchable session picker: press **`F2`** to rename, **`Ctrl+D`** to delete, **`Ctrl+A`** to show or hide archived chats, or **`F3`** to search across all Projects.
+- **`/exit`** (or pressing **`Ctrl+C` twice**) closes the UI and archives the current session.
+- **`Ctrl+D`** on an empty input box (or `/to-background`) detaches your terminal while leaving background work alive. In the browser, just close the tab.
+
+## Everyday prompting
+
+The composer at the bottom handles files, shell commands, images, and queued follow-ups out of the box:
+
+- **Mention files with `@`:** Type `@` followed by part of a filename (like `@auth`), then use **Up/Down** and **Tab** to insert `@src/auth.ts` so Hya reads the exact file you mean.
+- **Run quick shell commands with `!`:** Start a line with `!` (such as `!git status` or `!cargo test -p api`) to run a command directly in your session without spending a model round-trip.
+- **Paste screenshots and long snippets:** Press **`Ctrl+V`** (or run `/paste`) to attach a clipboard image as `[image #1]`, or drag files and screenshots straight onto the WebUI tab (up to 20 MiB per file). Pastes longer than 10 lines automatically fold into a compact chip so your composer stays readable.
+- **Queue follow-ups while Hya works:** You don't need to wait for a reply to finish. Type your next instruction and press **Enter**—Hya queues it (or steers the active turn) automatically. Press **`Esc`** on an empty composer if you want to stop the current turn instead.
+- **Draft comfortably:** Turn on Vim motions with `/vim on`, open `$EDITOR` for a long prompt with `/editor`, or press **`Ctrl+X` then `/`** to run a slash command without losing a half-written message.
+
+## Reviewing changes, rewinding, and branching
+
+Every edit Hya makes is snapshotted per turn so you can inspect or roll back fearlessly:
+
+- **`/diff`** opens an interactive Git diff viewer for uncommitted changes and new files (`n` / `p` steps through files, `r` refreshes).
+- **`/undo`** rewinds one turn: it removes the last prompt and reply, **restores every file Hya edited, created, or deleted** during that turn, and places your prompt back in the composer so you can reword it. Run `/undo` again to step back further.
+- **`/redo`** reapplies a turn you just undid (available until you send a new message).
+- **`/fork`** branches the conversation into a brand-new session—either from the latest message or from an earlier turn—so you can test a second approach side by side.
+
+## Layouts, themes, and management views
+
+By default, Hya uses the single-column `statusline` layout: conversation on top, boxed composer underneath, and a compact status bar showing your model, permission mode, Git branch, and context usage.
+
+On a wide monitor (150+ columns), try the multi-pane workspace:
+
+```text
+/set preset workspace
+```
+
+| Preset | Best for | What it shows |
+| --- | --- | --- |
+| `statusline` *(default)* | Everyday terminal & browser work | Conversation, boxed input, and a one-line status bar |
+| `minimal` | Small windows, zero chrome | Conversation and input only (model & mode sit on the input border) |
+| `dock` | Borderless terminal feel | Borderless `╰─` prompt with active todos and helpers stacked above |
+| `workspace` | Wide monitors | Resizable sidebars for Projects, Sessions, Todos, and Context (`Alt+Arrows` switches panes) |
+
+To save your layout, theme, and shortcut preferences permanently, run `/config init` (or `/config edit`) to edit `~/.config/hya/tui.toml`:
+
+```toml
+version = 2
+preset = "workspace"
+theme = "auto"
+vim = false
+notifications = true
+```
+
+- **Themes & clipboard:** Preview color themes (`auto`, `hya`, `light`, `contrast`, `ember`) with **`/theme`**. Drag your mouse across any chat text to copy it automatically, or run **`/copy`** to grab Hya's last reply. Toggle desktop alerts for background turns with **`/notifications on|off`**.
+- **Search every shortcut with `?`:** Press **`?`** on an empty composer (or run `/help`) to search all active keybindings and slash commands live.
+
+### Built-in management views
+
+Press **`Esc`** to close any overlay and jump right back to your chat:
+
+| Command | What you manage there |
+| --- | --- |
+| `/key` | Add model providers, paste or rotate API keys, refresh models, and send a quick test ping |
+| `/permissions` | Switch permission modes (`Shift+Tab` cycles inline); pair with `/rules` to inspect or revoke grants |
+| `/subagents` | Watch live helper transcripts, inspect finished helpers (`Ctrl+A`), or steer a helper (`s`) |
+| `/project` | Switch Projects, group multiple folders into one Project, or start a scratch session |
+| `/mcp` · `/skills` · `/bundles` | Connect MCP servers, browse `SKILL.md` playbooks, and manage `.hyabundle` packages |
+
+For the complete list of slash commands and custom keybindings (`/keybind`), see [Slash Commands & Keybindings](../reference/commands-and-keybindings.md). To learn how approval prompts and folder rules work, head next to [Projects, Permissions & Trust](projects-and-permissions.md).

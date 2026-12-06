@@ -29,9 +29,9 @@ checks cannot catch.
   how to use it, and its exact interface. Place pages per `docs/README.md`.
 - Check TUI output in the browser, not tmux. Against the mock backend, with
   reload on save: `cd packages/hya-tui && bun run dev`
-  ([docs](docs/contributing/tui-dev.md)). Against the real backend:
+  ([docs](docs/developers/contributing.md#tui-development)). Against the real backend:
   `HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- bun packages/hya-tui/src/main.ts --dir "$PWD"`.
   Put UI tests in `packages/hya-tui/test` (`testRender`); real-PTY specs in
   `packages/hya-tui-web/e2e` only for terminal, daemon, transport, or bundle seams.
 - Do not bump versions or edit `CHANGELOG.md` unless the user asks for a
-  release; then follow `docs/contributing/release.md`.
+  release; then follow `docs/developers/contributing.md#releasing`.

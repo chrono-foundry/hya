@@ -24,7 +24,7 @@ export function resolveDocsBase(env = process.env) {
 export function isDocumentation(relativePath) {
   return relativePath.endsWith('.md') &&
     !relativePath.startsWith('../') &&
-    !/^(changes|examples|site)\//.test(relativePath);
+    !/^(changes|examples|site|templates)\//.test(relativePath);
 }
 
 export function documentId(relativePath) {

@@ -1,441 +1,176 @@
 # Configuration Reference
 
-The backend reads a TOML base configuration for model routing, agent pins,
-and extension settings. Set `--config <path>` on a command
-to select a file, or set `HYA_CONFIG` for multiple commands. Hya uses the
-flag first, then the environment variable, then `config.toml` in the
-[resolved config directory](env-and-paths.md). Bundle files resolve beside
-the selected file.
+Authoritative reference for Hya's TOML configuration files, profile inheritance, Project overrides, model declarations, permission rules, TUI layout settings, and per-bundle configuration.
 
-First-run startup writes a starter config when the default file is missing.
-If the default file is missing and a sibling `config.yaml` exists, startup
-reports the legacy path and stops. See [Migrating from Config v2 to v3](../guide/migration-v2-to-v3.md).
+---
 
-## Core Backend Configuration (`config.toml` v3)
+## File overview & precedence
 
-Set `schema_version = 3`. Unknown keys fail parsing except inside
-bundle-owned and plugin-owned settings tables. For example, save the
-following as `offline.toml` and run `hya --config ./offline.toml models`.
+### Configuration files
+
+All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/hya` / `$HYA_HOME/config`; see [Troubleshooting, Paths & Environment](troubleshooting.md)).
+
+| File | Schema Header / Version | Purpose |
+| --- | --- | --- |
+| `config.toml` | `schema_version = 3` (`schema/v3/config.json`) | Core backend config: default model/agent, roles, bundle selection, MCP, plugins, Code Mode, context, and admission limits. |
+| `profiles/<name>.toml` | `schema/v3/profile.json` *(no `schema_version`)* | Composable overrides (`extends = "default"`) selected via `--profile <name>` or `$HYA_PROFILE`. |
+| `models.toml` | `schema_version = 1` (`schema/v3/models.json`) | Provider endpoints, catalog discovery settings, compatibility flags, and model metadata overrides. |
+| `permissions.toml` | `schema_version = 1` (`schema/v3/permissions.json`) | Global and per-Project `allow`/`ask`/`deny` rules, named presets, remembered grants, and checkout trust. |
+| `tui.toml` | `version = 2` (`schema/v3/tui.json`) | Declarative TUI layout preset, theme, statusline segments, composer behavior, and default shortcuts. |
+| `bundles/<publisher>/<name>.toml` | Extension-owned TOML | External per-bundle settings merged underneath inline `[bundles."<publisher>/<name>"]` tables. |
+| `<project>/.hya/config.toml` | Subset of `config.toml` | Shared repository overrides (loaded only when Project checkout trust is `all`). |
+| `<project>/.hya/config.local.toml` | Subset of `config.toml` | Machine-local gitignored repository overrides (loaded only when Project checkout trust is `all`). |
+
+### Merge & layer precedence (lowest → highest)
+
+1. External bundle defaults (`bundles/<publisher>/<name>.toml`)
+2. User base `config.toml` (`--config` > `$HYA_CONFIG` > `<config-dir>/config.toml`)
+3. Active `profiles/<name>.toml` chain (parent `extends` first, selected profile last)
+4. Registered Project `.hya/config.toml` (`all` trust only; primary root last)
+5. Registered Project `.hya/config.local.toml` (`all` trust only; primary root last)
+6. Environment variables (`$HYA_MODEL`, `$HYA_BUILTIN_BUNDLES`, `$HYA_TOKEN_ACCOUNTING`, etc.)
+7. CLI flags (`--model`, `--bare`, `--bundles`, `--yolo`, `--profile`)
+
+Tables merge recursively; scalars and arrays replace values from lower layers. Inspect the merged result and per-key provenance anytime with `hya config show --effective`.
+
+---
+
+## Core backend configuration (`config.toml`)
+
+`config.toml` requires `schema_version = 3` and rejects unknown keys outside bundle and plugin config tables. First-run startup creates a starter file automatically when missing.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
 schema_version = 3
-default_model = "hya/offline"
-
-[bundles.builtin]
-profile = "bare"
+default_model = "anthropic/claude-sonnet-4-6"
+reasoning = "medium"
 ```
-
-For worked capacity settings, overload behavior, and diagnostics, see
-[Limits and Tuning](../guide/limits-and-tuning.md).
 
 ### Top-level keys
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `schema_version` | `u32` | **Required (`3`)** | Format version of the base backend configuration. |
-| `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (optional `#effort` suffix) when no agent pin or `--model` flag applies. |
-| `default_agent` | `string` | The `default_agent` of the enabled bundle that declares one (`hya-main` from `hya/core-agents`), else `"hya-bare"` (for example under `--bare`) | Default root Agent ID (`hya-main`, `hya-plan`, or an installed bundle agent). |
-| `reasoning` | `string` | — | Global fallback thinking effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
-| `profile` | `string` | `default` | Select a standalone profile. |
-| `models_file` | `string` | Sibling `models.toml` | Override the provider and model declarations file. |
-| `permissions_file` | `string` | Sibling `permissions.toml` | Select a user-local permission and trust file. |
-| `permission_preset` | `string` | — | Select a named preset from the permissions file. |
-| `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
-| `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
-| `roles` | `map<name, string \| string[]>` | `{}` | Named model references, role aliases, and ordered failover candidates. |
-| `categories` | `map<name, string \| string[]>` | `{}` | Compatibility entries. A role with the same name takes precedence. |
-| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Selects installed user bundles at startup, including provider bundles. |
-| `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
-| `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
-| `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
-| `catalog_scopes` | Table | See [catalog scope caching](#catalog_scopes) | Directory and Project overlay capacities and idle timeout. |
-| `projection_cache_budget_bytes` | `Option<NonZeroUsize>` | `1610612736` | Estimated heap budget for cached session projections. |
-| `admission` | `Admission` | See [admission](#admission) | Host limits for model streams, steps, and leaf tool executions. |
-| `context` | `{token_accounting?: auto \| provider \| estimate, compact_max_context?: u32}` | `{token_accounting: auto, compact_max_context: 400000}` | `token_accounting` controls how window occupancy is measured (`HYA_TOKEN_ACCOUNTING` wins). `compact_max_context` caps the effective window used for 60% Goal checkpoint and 80% auto-compaction thresholds (and acts as a fallback when a route reports `max_context = 0`), while hard prompt admission always uses raw `max_context`; set `0` to disable the cap (`HYA_COMPACT_MAX_CONTEXT` wins). Applies whatever bundles are enabled; an unknown value or key fails startup. |
+| `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
+| `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
+| `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
+| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
+| `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
+| `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |
+| `permission_preset` | `string` | — | Active `[presets.<name>]` entry from `permissions.toml`. |
+| `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). |
+| `categories` | `map<name, string \| string[]>` | `{}` | Compatibility model category map (`roles` takes precedence on matching names). |
+| `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
+| `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
+| `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
+| `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
+| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`) and optional Jev classifier settings. |
+| `context` | `{token_accounting?, compact_max_context?}` | `{token_accounting = "auto", compact_max_context = 400000}` | Context window occupancy accounting and auto-compaction window cap. |
+| `provider_retry` | `{max_attempts?, backoff_base_ms?, backoff_max_ms?}` | Engine defaults | Global retry budget for upstream provider routes. |
+| `catalog_scopes` | `{directory_max?, project_max?, max?, idle_ttl_secs?}` | `{directory_max = 1024, project_max = 32, idle_ttl_secs = 1800}` | Cached Directory and Project catalog overlay limits. |
+| `projection_cache_budget_bytes` | `u64` (`>= 1`) | `1610612736` (1.5 GiB) | In-memory byte budget for folded session projections. |
+| `admission` | `AdmissionFile` | See [`admission`](#admission) | Depth-reserved concurrency pools for streams, steps, and leaf tools. |
 
----
+### `bundles.builtin`
 
-### `catalog_scopes`
-
-The daemon caches catalog overlays to reuse them across binds. Directory
-overlays are lightweight and have a larger capacity. Project overlays can own
-plugin and bundle child processes, so their smaller capacity limits idle
-processes. Binds and periodic sweeps evict the oldest idle overlays in each tier
-when its capacity or idle timeout is exceeded. Active scopes can temporarily
-exceed the configured capacity. The idle clock starts when the final lease ends.
-
-Add this table to `config.toml` or to the selected profile. This example keeps
-up to 2,048 Directory overlays and 16 Project overlays, with a 10-minute idle
-timeout. A capacity of zero lets the next bind or sweep reclaim every idle
-overlay in that tier.
+Control which installed bundles load at startup (see [Built-in Tools, Agents & Bundles](tools-and-bundles.md)):
 
 ```toml
-[catalog_scopes]
-directory_max = 2048
-project_max = 16
-idle_ttl_secs = 600
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[bundles]
+session_idle_secs = 3600
+
+[bundles.builtin]
+profile = "full"
+enable = []
+disable = ["hya/network", "hya/session-title"]
 ```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `directory_max` | Non-negative integer (`usize`) | `max` if set, otherwise `1024` | Directory overlay capacity. |
-| `project_max` | Non-negative integer (`usize`) | `max` if set, otherwise `32` | Project overlay capacity. Evicting an idle Project releases its sidecars. |
-| `max` | Non-negative integer (`usize`) | Unset | Legacy capacity used for each tier without an explicit tier limit. |
-| `idle_ttl_secs` | Non-negative integer (`u64`) | `1800` | Idle timeout in seconds for both tiers. Zero expires an overlay on the next bind or sweep after it goes idle. |
-
----
+| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | `"full"` enables all installed bundles; `"bare"` starts empty. |
+| `bundles.builtin.enable` | `string[]` | `[]` | Bundle IDs (`publisher/name`) to add when `profile = "bare"`. |
+| `bundles.builtin.disable` | `string[]` | `[]` | Bundle IDs to exclude (e.g. `["hya/network"]` for air-gapped hosts or `["hya/hashline"]` for core file tools). |
 
 ### `bundles.session_idle_secs`
 
-A session tree activates the latest published stateless bundles when a new
-root session opens, when you run `/reload` or `/reload-bundles`, or when the
-root starts another turn after the whole tree has been idle for longer than
-this setting. A turn, scoped background work, or service lease in any child
-keeps the tree busy. The default is 3600 seconds. A value of zero allows
-activation after any positive idle interval.
+`bundles.session_idle_secs` (`u64`, default `3600`) sets how many seconds a session tree must remain idle before its next root turn automatically activates newly published stateless bundles (`0` activates after any idle pause; `/reload` activates immediately when idle).
+
+### Roles & `agents.<id>`
+
+Define `@role` aliases with ordered failover candidates and pin specific agents to models or roles:
 
 ```toml
-[bundles]
-session_idle_secs = 3600
-```
-
-Reload activates immediately if the tree is idle. While the tree is busy,
-reload schedules activation for the next root turn. In-flight work retains
-its admitted bundle versions. Stateful bundles follow the latest
-publication for each new turn. Bundle selections are held in memory and
-start fresh when the server restarts. An archived session keeps its
-selection, and the bundle versions it holds, until the session is deleted
-or the server restarts.
-
-### `bundles.builtin` (Selecting installed bundles)
-
-Install bundles with `hya bundle install`. The [official `default` profile](../extend/registry-protocol.md) installs 21 bundles. The `bundles.builtin` configuration controls which installed bundles the runtime loads.
-
-```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
 schema_version = 3
+default_model = "@coding"
 
-[bundles.builtin]
-profile = "full"                          # "full" selects all installed user bundles
-enable = []                               # Bundle IDs to select on top of profile = "bare"
-disable = ["hya/network", "hya/hashline"] # Exclude network tools or fall back to hya-bare file tools
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | Base installed bundle profile. `full` selects all installed user bundles; `bare` starts with an empty selection. Passing `--bare` on the CLI overrides this to `bare` with empty `enable` and skips project bundles. |
-| `bundles.builtin.enable` | `string[]` | `[]` | Installed bundle IDs (`publisher/name`) to select when `profile = "bare"` (for example `enable = ["hya/loop"]`). |
-| `bundles.builtin.disable` | `string[]` | `[]` | Installed bundle IDs to exclude (for example `["hya/network"]` for air-gapped environments or `["hya/hashline"]` to use standard core file tools). |
-
-See [Tools and presets](tools-and-presets.md) for the official bundle IDs. When a selected bundle requires another bundle, select that prerequisite as well.
-
-**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts. It calls the `hya-title` agent from `hya/core-agents` and bills the call as `purpose: title`. A title the user set before the call returns wins. Hya skips the bundle when its prerequisite is unavailable. To keep the default session title, disable the bundle as follows.
-
-```toml
-[bundles.builtin]
-disable = ["hya/session-title"]
-```
-
----
-
-### `agents.<id>`
-
-Each agent ID can have an optional `model` string and optional `reasoning`
-effort string. An agent ID applies across built-in and bundle agents. Hya writes saved model pins back to the base file while preserving its comments and formatting.
-
-A model string may name `provider/model#effort` or `@role`. A role
-accepts one model string, one alias, or an array of candidates including
-aliases. Hya expands aliases in list order, rejects cycles and unknown
-aliases, and allows up to eight role levels. The first servable candidate
-is used and later candidates remain available for failover.
-
-```toml
 [roles]
-deep = ["anthropic/claude-opus-4-6#high", "openai/gpt-5"]
-review = "@deep"
+coding = ["anthropic/claude-sonnet-4-6", "openai/gpt-5"]
+deep = ["anthropic/claude-opus-4-6#high", "openai/gpt-5#high"]
+fast = "openai/gpt-5-mini"
 
 [agents.hya-main]
-model = "@review"
-reasoning = "high"
+model = "@coding"
+reasoning = "medium"
+
+[agents.hya-plan]
+model = "@deep"
 
 [agents.hya-scout]
-model = "openai/gpt-5-mini"
+model = "@fast"
 reasoning = "low"
 ```
 
----
-
-### User-local permissions and Project trust
-
-Set permission rules and Project trust in `permissions.toml` beside the user
-`config.toml`. In the base config or a user profile, set `permissions_file` to
-choose a different file. Relative paths resolve beside the file that declares
-them. A nonempty `HYA_PERMISSIONS_CONFIG` takes precedence. Use
-`permission_preset = "review"` in the base config or the active profile to
-apply the preset in this example. If you selected it in
-`profiles/review.toml`, use `hya --profile review permissions show --json`
-from the Project directory to inspect the effective policy.
-
-```toml
-#:schema https://hya.ed-aisys.com/schema/v3/permissions.json
-schema_version = 1
-default_mode = "default"
-deny = ["Read(.env)"]
-
-[presets.review]
-default_mode = "plan"
-allow = ["Bash(git status)", "Bash(git diff *)"]
-
-[projects."/home/alex/src/app"]
-trust = "all"
-ask = ["Bash(git push *)"]
-```
-
-| Field | Type | Default and behavior |
-| --- | --- | --- |
-| `schema_version` | `u32` | Required. Set to `1`. |
-| `default_mode` | `string` | `"default"`. See the [supported modes](../guide/projects-and-permissions.md#choose-a-permission-mode). |
-| `bypass_ignores_deny` | `boolean` | `false`. Only `bypass` can skip explicit denials when this is `true`. |
-| `allow`, `ask`, `deny` | `string[]` | Empty arrays. Supply [Claude Code-style rule strings](../guide/projects-and-permissions.md#write-rules-in-permissionstoml). Evaluation order is `deny`, `ask`, then `allow`. |
-| `remembered` | `{rule: string, action: string, pattern?: string}[]` | Empty array. The daemon writes grouped selectors that need exact matching, e.g. `{rule = "Bash(git status *)", action = "bash_simple"}`. Available at user and Project scope. |
-| `additional_directories` | `string[]` | Empty array. Supply absolute directory paths for external directory access. Missing directories are skipped with a warning. |
-| `[presets.<name>]` | Table | Optional named policy with the same mode, bypass, rule, and directory keys. Select it with `permission_preset`. |
-| `[projects."<canonical-path>"]` | Table | Optional policy for a canonical absolute root, with the same keys as a preset plus `trust` and `updated_at`. |
-| `projects."<canonical-path>".trust` | `"none" \| "limited" \| "all"` | Omit for an undecided root. This decision gates repository resources independently of the permission mode. |
-| `projects."<canonical-path>".updated_at` | `string` | Optional RFC 3339 timestamp written when trust changes. |
-
-Rule and directory arrays extend the global lists. Scalar overrides apply
-from the global file to the selected preset to matching Project roots.
-Among roots that set a mode, Hya picks the earliest mode in this order.
-`dont_ask`, `strict`, `plan`, `default`, `accept_edits`, `allow`,
-`bypass`. If roots set `bypass_ignores_deny`, every explicit root value
-must be `true` for the effective value to be `true`. The CLI's `--yolo`
-overrides the mode with `bypass`. A missing permissions file uses defaults.
-The runtime reloads policy at binding and retains its last valid policy if
-a file edit is invalid.
-
-A remembered entry preserves the prompt's pattern inside `rule`. The
-`action` records the selector semantics. `bash_simple` matches the normalized
-simple command group, `bash_exact` matches full command text,
-`webfetch_origin` matches a normalized HTTP(S) origin, and `websearch_exact`
-matches the normalized query. Other values name the exact permission
-action, including `externaldirectory` for an exact canonical directory, such as
-`ExternalDir(/tmp/output)`. The older `ExternalDir(/tmp/output/*)` spelling
-also matches that directory. Tool and MCP entries
-can also carry a `pattern` field with the exact invocation identifier when
-the display text uses a different spelling.
-Use `hya permissions list` and `hya permissions revoke ID` to manage these
-entries. An explicit deny or blocked Project still takes precedence.
-Temporary grants are visible with `hya permissions show --session ID`
-and leave this file unchanged.
-
-### `provider_retry`
-
-The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
-and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
-Per-provider retry fields override it field by field, and the
-[retry environment variables](env-and-paths.md) take precedence.
-
-### `projection_cache_budget_bytes`
-
-The backend caches folded session state so repeated reads can replay only new
-events. A shared byte budget gives small sessions room to coexist and limits
-how much heap the in-process cache retains when sessions grow.
-
-Set this top-level field in `config.toml` or the selected profile, then restart
-the backend. For example, to give the cache 2 GiB, use this `config.toml`.
-
-```toml
-schema_version = 3
-projection_cache_budget_bytes = 2147483648
-```
-
-The field is an optional positive integer in bytes and defaults to
-`1610612736` (1.5 GiB). The backend evicts least recently used idle sessions
-first. When pinned projections reach 90% of the budget, new turns can receive
-the host overload error until active demand falls. The cache charges cached
-projections, versions still held by readers after replacement, and oversized
-pinned entries awaiting a checkpoint. Replay allocates memory separately.
-
-### Workspace and upstream HTTP limits
-
-A Linux daemon shares native workspace notifications across sessions. An HTTPS
-provider that negotiates HTTP/2 can serve concurrent requests over the same
-connection. The limits below bound the watches, request slots, and stream
-buffers retained by these paths.
-
-Sessions use these limits automatically. To run 1,000 simultaneous model
-streams against one provider, use the root stream and step settings in the
-[admission example](#admission) and an upstream that advertises at least 80
-concurrent HTTP/2 streams per connection. The route spreads that load over 16
-client shards. Concurrent HTTP/1.1 requests spread across shards and can
-establish connections in parallel. Linux falls back to checking known files if a native watch cannot be
-established.
-
-| Resource | Scope | Limit and behavior |
-| --- | --- | --- |
-| Native workspace notifications | Linux process | Up to 4 inotify instances, each with one checkpoint marker, 512 monitors, 65,536 directory subscriptions, and 65,536 pending path changes. Up to 16 blocking watch jobs run across the process. |
-| Cached workspace roots | Engine | Up to 1,024 workspace roots and 16 Git roots. Least-recently-used roots can be evicted once no checkpoint is using them. |
-| Workspace cursors | Root | Up to 4,096 readers. Cursors expire after 30 minutes without a reader checkpoint. Archiving or deleting a session removes its cursor immediately. After expiry or eviction, the next turn performs a full root reconciliation against the durable file record. |
-| Upstream HTTP request slots | Route and process | 16 client shards per configured route with 80 requests each (1,280 per route), and 2,048 requests across HTTP routes in a process. A slot covers request setup through response consumption or cancellation. Saturated requests wait for capacity up to the route’s response-header timeout (60 seconds by default). A slot wait that times out returns a retryable transport error. The header deadline for each HTTP attempt starts separately. |
-| HTTP connection reuse | Client shard, origin and proxy | Reqwest pools connections by origin using its proxy policy. The least busy shard takes the next request. Each shard establishes one connection at a time. HTTP/2 uses adaptive flow-control windows, and each shard retains at most one idle connection per origin. |
-| SSE frame and queue | Active stream | One response reader task uses one idle timer. The frame-size limit and the queued-event accounting budget are each 1 MiB. |
-
-These transport and watcher limits require no additional configuration keys.
-The existing [projection cache budget](#projection_cache_budget_bytes) and
-[admission settings](#admission) control cached session memory and runtime
-concurrency.
-
-The original HT-11.4 load-driver comparison used 1,000 sessions across 160
-roots with one SSE subscriber per session. Values are the medians of three
-short runs per build, divided by 1,000, and include daemon overhead. These
-historical samples predate the current 80-slot shards and queueing behavior.
-
-| Per-session resource | Before idle | Shared pools idle | Before active | Shared pools active |
-| --- | ---: | ---: | ---: | ---: |
-| RSS (bytes) | 203,862 | 199,045 | 431,395 | 382,071 |
-| Tokio tasks | 1.021 | 1.021 | 5.996 | 4.046 |
-| Active timers | 0.964 | 0.998 | 2.977 | 2.993 |
-| File descriptors | 1.074 | 1.074 | 3.098 | 2.072 |
-| Upstream TLS sockets | 0 | 0 | 1.000 | 0.016 |
-
-### `admission`
-
-The host reserves separate capacity for root sessions, direct children, and
-grandchildren. Busy children cannot consume root slots, and a parent can wait
-for a child while holding its own depth's step slot. Each session runs one turn
-at a time, so it can hold at most one turn step and one model stream at a time.
-Model calls outside a turn use the depth-1 stream pool. A side call with
-active child context uses that child's depth. The root pool is reserved for root turns.
-
-Set `[admission]` in the base `config.toml`, then restart
-the backend. For example, a benchmark with 1,000 simultaneous root turns and
-additional room for child turns can use the following `config.toml` settings.
-The three stream reservations sum to 1,192 and fit within a single HTTP
-route's 1,280 slots.
-
-```toml
-schema_version = 3
-
-[admission]
-streams = [1000, 128, 64]
-steps = [1000, 128, 64]
-tools = [256, 64, 32]
-session_tools = 8
-queue_capacity = 128
-wait_timeout_ms = 10000
-```
-
-All fields are optional. Each array has exactly three entries in depth order
-(0, 1, 2). The process limit for a resource is the sum of its entries. Each
-entry is reserved for that depth. Turn admission at a greater depth returns
-overload. Integers fit an unsigned 32-bit value.
-
-| Field | Type | Default | Contract |
-| --- | --- | --- | --- |
-| `streams` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Concurrent model streams, from provider open through collection. To reach a stream limit with turns, set the corresponding step limit at least as high. |
-| `steps` | `Option<[NonZeroU32; 3]>` | `[56, 100, 100]` | Concurrent steps, including request preparation and the tool batch. User-issued shell steps also consume a slot. |
-| `tools` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Concurrent leaf tool executions. Task-class tools, `wait`, `workflow`, and `code-mode__run` are orchestrators. A tool using the nested tool plane releases its own slot before delegation. Delegated leaf calls consume slots. |
-| `session_tools` | `Option<NonZeroU32>` | `8` | Concurrent leaf tool executions in a single session, also subject to its depth limit. |
-| `queue_capacity` | `Option<u32>` | `1024` | Maximum waiting entries per depth in each of the step and stream queues. Zero rejects immediately when a pool is full. |
-| `wait_timeout_ms` | `Option<NonZeroU32>` | `30000` | Maximum admission wait for a step or stream, in milliseconds. |
-
-The event pipeline sheds droppable telemetry, conflates live deltas, and
-backpressures lossless work. Saturated step and stream pools queue requests in
-arrival order. A full queue or expired wait produces an overload error. A
-client prompt or command `CreateTurn` takes its first step's slot, or a place
-in the step queue, before it admits the prompt; a shell turn does not. When both are full, HTTP returns `429 overloaded`
-and gRPC returns `RESOURCE_EXHAUSTED`, and the session records nothing.
-Saturated leaf pools reject before requesting user approval and recheck
-capacity after approval. Rejections use a structured `overloaded` result,
-including when an uncaught nested overload exits a Code Mode script. A turn waits 50 ms and seeks admission for one model round to recover
-from a rejected tool. Consecutive rounds with rejected tools end the turn.
-
-Turn cancellation, interaction replies, and permission-mode-only updates
-use reserved request capacity shared by HTTP and gRPC. File-backed reads for
-these requests use a reserved SQLite pool, and permission mode updates use
-the reserved write queue. Deferred cancellation targets the descendant turns
-captured when the request arrived. Pending approvals are resolved only while
-the sweep and the mode revision it evaluated are current.
-
-The Rust host exposes `SessionEngine::configure_stream_governor(StreamGovernorPolicy)`
-and `stream_governor_metrics()`. Policy replacement affects new admissions
-and preserves running permits. The snapshot reports admitted, queued, rejected,
-and timed-out counts, active permits and queue depth, and cumulative and
-maximum completed wait time in microseconds, per resource and depth. An explicit `streams` value selects host-owned stream admission and takes
-precedence over the [ABI v3 startup policy](../extend/native-v3-hooks.md#stream-governor).
-Without either override, the host uses its default stream policy.
-
 ### `mcp.<server>`
 
-Each MCP entry accepts `command` (string array for stdio), `url` (string for a
-remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
-(nonnegative integer), `enabled` (boolean), `description` (string),
-`exposure` (string), and `tool_exposure` (table of strings). `timeout_ms` is
-`Option<u64>` and defaults to `30000`. Ordinary in-flight requests are capped
-at 64 per connection.
+Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`.
 
-`exposure` decides how the server's tools reach the model:
-
-| Value | Behavior |
-| --- | --- |
-| `code` *(default)* | Where an agent is offered `code-mode__run`, the tools are not offered; scripts call them, and the Code Mode description lists the server's namespace with its `description`. A direct model call is refused. Where Code Mode is off (`tools.code.mode = "normal"`, `--pure`, or an agent without it), the tools are offered as usual. |
-| `direct` | The tools are offered to the model, and scripts can call them too. |
-| `hidden` | The tools are not registered. |
-
-`tool_exposure` sets one tool's exposure by the name the server lists, or by a
-pattern in which `*` matches any characters. An exact name wins over
-patterns, and a longer pattern over a shorter one. Bundles cannot set these
-three fields; a bundle chooses its agents' tools with `advertise`.
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command` | `string[]` | — | Command and arguments for a local stdio MCP server. |
+| `url` | `string` | — | Endpoint URL for a remote HTTP/SSE MCP server. |
+| `transport` | `string` | Auto | Optional transport hint (e.g. `"sse"`). |
+| `env` | `map<string, string>` | `{}` | Environment variables for stdio servers (supports `{env:VAR}` and `{file:path}`). |
+| `enabled` | `bool` | `true` | Enable or disable this server. |
+| `timeout_ms` | `u64` | `30000` | Per-request timeout in milliseconds (up to 64 concurrent requests per connection). |
+| `description` | `string` | — | Summary shown in the Code Mode namespace index. |
+| `exposure` | `"code" \| "direct" \| "hidden"` | `"code"` | `"code"` exposes tools through `code-mode__run` when Code Mode is active (or directly when Code Mode is `"normal"`). `"direct"` always advertises tools directly to the model. `"hidden"` suppresses registration. |
+| `tool_exposure` | `map<pattern, exposure>` | `{}` | Per-tool or `*` glob override on top of `exposure` (exact names beat globs; longer globs beat shorter ones). |
 
 ```toml
-[mcp.local-stdio]
-command = ["npx", "-y", "@modelcontextprotocol/server-memory"]
-env = { API_TOKEN = "{env:MY_TOKEN}" }
-timeout_ms = 30000
-enabled = true
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
 
-[mcp.remote-http]
-url = "https://mcp.example.com/mcp"
-transport = "sse"
+[mcp.memory]
+command = ["npx", "-y", "@modelcontextprotocol/server-memory"]
+env = { API_TOKEN = "{env:MEMORY_TOKEN}" }
+timeout_ms = 30000
 
 [mcp.github]
 url = "https://api.githubcopilot.com/mcp/"
 description = "GitHub repositories, issues, and pull requests"
+exposure = "code"
 tool_exposure = { search_code = "direct", "delete_*" = "hidden" }
 ```
 
 ### `tools.code` and `tools.code.judge`
 
-Code Mode runs TypeScript scripts inside Hya so an agent can combine multiple
-tool calls and return a single result. The
-[Code Mode guide](../guide/skills-commands-and-mcp.md#4-optional-code-mode-toolscodemode)
-includes a worked tool call.
+Configure native TypeScript Code Mode (`code-mode__run`) and the optional Jev classifier (`models.classify`):
 
-| Field | Type | Default | Behavior |
+| Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mode` | String enum | `"normal"` | `normal` leaves Code Mode disabled. `with_tools` offers `code-mode__run` alongside the agent's other tools, except MCP tools of [`exposure = "code"`](#mcpserver). `only` offers `code-mode__run` as the sole tool and routes other tool calls through scripts. |
-| `judge` | Optional table | Omitted | Configures the Jev judge used by `models.classify`. |
-
-The `[tools.code.judge]` table accepts these fields.
-
-| Field | Type | Default | Constraints |
-| --- | --- | --- | --- |
-| `endpoint` | String | `"https://api.typesafe.ai/v1/systemone"` | Nonblank Jev request URL. |
-| `model` | String | `"jev-1.14.0"` | Nonblank Jev model identifier. |
-| `api_key` | String | None | Nonblank literal credential, `{env:VAR}` environment reference, or `{file:path}` file reference. |
-| `api_key_file` | String | None | Absolute path to the credential file. |
-| `timeout_ms` | Integer | `20000` | Request timeout in milliseconds, from `1` through `3000000` inclusive. |
-
-Set exactly one of `api_key` and `api_key_file` when the judge table is present.
-Hya resolves the credential when the judge is called and requires a nonblank
-value. Credential files must be regular UTF-8 files no larger than 64 KiB.
-Hya trims whitespace from file contents. Both tables reject unknown fields.
-
-For example, set `JEV_API_KEY` in the backend's environment and add this to
-`config.toml` to enable tool composition and use the default judge.
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables Code Mode; `"with_tools"` offers `code-mode__run` alongside standard tools; `"only"` offers `code-mode__run` as the sole tool. |
+| `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
+| `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |
+| `tools.code.judge.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (set **exactly one** of `api_key` or `api_key_file`). |
+| `tools.code.judge.api_key_file` | `string` | — | Absolute path to a UTF-8 key file (`<= 64` KiB; mutually exclusive with `api_key`). |
+| `tools.code.judge.timeout_ms` | `u64` (`1..=3000000`) | `20000` | Classifier timeout in milliseconds. |
 
 ```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
 schema_version = 3
 
 [tools.code]
@@ -443,218 +178,187 @@ mode = "with_tools"
 
 [tools.code.judge]
 api_key = "{env:JEV_API_KEY}"
+timeout_ms = 20000
 ```
-
-When the judge table is omitted, Hya looks for legacy judge settings beside
-`config.toml`, first in `code-mode/config.yml` and then in
-`bundles/hya%2Fcode-mode/config.yml`. Legacy settings are read-only and log a
-deprecation warning when loaded. Move the settings into `[tools.code.judge]` to
-use the v3 configuration.
-
----
 
 ### `plugins.<id>`
 
-Use `command` (array of strings) or `plugin_dir` (path string for a
-Claude adapter) to declare a process. A Bun declaration can select the
-bundled adapter with `kind = "bun"`. Other optional fields are `kind`
-(`rust`, `bun`, or `claude`), `enabled` (boolean, default true for a new process),
-`timeout_ms` (`Option<u64>`, default `30000`), and `env` (table of strings). The `config` table
-reaches the child process as a JSON object in `HYA_PLUGIN_CONFIG_JSON`.
-A project plugin keeps its manifest command when the base config only
-provides `enabled` and/or `config` for its ID. Omitted enablement preserves
-the manifest value. Ordinary in-flight requests are capped at 64 per connection.
+Configure sidecar JSON-RPC 2.0 plugins (`kind` = `"rust"`, `"bun"`, `"claude"`, or `"other"`, `command` or `plugin_dir`, `enabled`, `timeout_ms`, `env`, and arbitrary `config` passed via `HYA_PLUGIN_CONFIG_JSON`; see [Plugins & Hooks](../developers/plugins-and-hooks.md)):
 
 ```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
 [plugins.analyzer]
+kind = "bun"
+command = ["bun", "run", "/opt/plugins/analyzer.ts"]
 enabled = true
+timeout_ms = 15000
 
 [plugins.analyzer.config]
 strict = true
 max_files = 500
 ```
 
-## Per-bundle configuration
+### `context` & `provider_retry`
 
-Put bundle settings under `[bundles."<namespace>/<name>"]` in the base
-file. Hya also reads an external TOML table from
-`bundles/<namespace>/<name>.toml` beside the base file, or
-`<project>/.hya/bundles/<dir>/config.toml` for a project bundle.
-Both ID segments must be nonempty, use ASCII letters, digits, dots,
-underscores, or hyphens, and cannot be `.` or `..`.
-
-Tables merge recursively. Inline scalar and array values replace external
-values. Set `[bundles."hya/network".webfetch]` and `enabled = false`
-to override just the external `webfetch.enabled` value.
-
-Native code receives the merged table as JSON through
-`host.CatalogReader.BundleConfig`. Bundle subprocesses receive
-`HYA_BUNDLE_CONFIG_FILE`, which points to the external file or a private
-copy of the merged TOML when inline values or interpolation are applied.
-`HYA_BUNDLE_CONFIG_DIR` identifies the external file's directory.
-Use `{env:VAR}` or `{file:/path/to/secret}` as a whole string in bundle
-settings, MCP environment values, or provider keys. Relative file
-references resolve from the backend's working directory. File contents are trimmed.
-
-| Built-in Bundle | Config Path | Keys & Defaults |
-| --- | --- | --- |
-| `hya/network` | `~/.config/hya/bundles/hya/network.toml` | `webfetch: { enabled: true, allow_private_networks: false }`, `websearch: { enabled: true, provider: exa \| parallel, endpoint?, key? }` |
-| `hya/workspace-files` | `~/.config/hya/bundles/hya/workspace-files.toml` | Optional `references:` map of local paths or Git repositories injected into prompts as `<available_references>` and auto-approved for `ExternalDirectory` |
-| `hya/coding-extras` | `~/.config/hya/bundles/hya/coding-extras.toml` | `formatter: false \| true \| map<name, { command, extensions, environment?, disabled? }>`, `lsp: true \| false \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
-| `hya/compaction` | `~/.config/hya/bundles/hya/compaction.toml` | `compaction: { keep_recent: 6 }` (`token_accounting` moved to `config.toml` `context.token_accounting`; leaving it here fails each turn) |
-| `hya/goal` | `~/.config/hya/bundles/hya/goal.toml` | `goal: { evaluator_model?: "provider/model" }` |
-| `hya/loop` | `~/.config/hya/bundles/hya/loop.toml` | `loop: { evaluator_model?: "provider/model" }` (falls back to `hya/goal`'s `goal.evaluator_model` when unset) |
-| `hya/multi-agent` | `~/.config/hya/bundles/hya/multi-agent.toml` | `subagents: { per_run_budget: 1024, per_team_turn_budget: 1024, per_team_message_budget: 1024 }` (each `Option<u64>`); terminal handoff `summary_max_tokens` (`u32`, default `4096`) at the top level or under `[compaction]`. See the [migration example](../guide/limits-and-tuning.md#configuration-interface). |
-
-Example (`~/.config/hya/bundles/hya/network.toml`):
+Control context window occupancy accounting, automatic compaction thresholds (60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
 
 ```toml
-[webfetch]
-enabled = true
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
 
-[websearch]
-enabled = true
-provider = "exa"
-key = "{env:EXA_API_KEY}"
+[context]
+token_accounting = "auto"      # "auto" | "provider" | "estimate"
+compact_max_context = 400000   # 0 disables the cap and uses raw model max_context
+
+[provider_retry]
+max_attempts = 4
+backoff_base_ms = 500
+backoff_max_ms = 10000
+```
+
+### `catalog_scopes`
+
+Bound cached Directory/Project catalog overlays and in-memory folded session projections (see [Limits & Tuning](../advanced/tuning.md)):
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `projection_cache_budget_bytes` | `u64` (`>= 1`) | `1610612736` | Byte budget (1.5 GiB default) for cached session projections; evicts LRU idle sessions first. |
+| `catalog_scopes.directory_max` | `usize` | `1024` | Maximum cached idle Directory overlays. |
+| `catalog_scopes.project_max` | `usize` | `32` | Maximum cached idle Project overlays (evicting an idle Project stops its sidecars). |
+| `catalog_scopes.max` | `usize` | — | Fallback capacity for any tier without an explicit limit. |
+| `catalog_scopes.idle_ttl_secs` | `u64` | `1800` | Seconds before an idle overlay expires (`0` reclaims on next sweep). |
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+projection_cache_budget_bytes = 2147483648
+
+[catalog_scopes]
+directory_max = 2048
+project_max = 16
+idle_ttl_secs = 600
+```
+
+### `admission`
+
+Reserve independent concurrency pools for root sessions (depth `0`), direct child subagents (depth `1`), and grandchildren (depth `2`) so busy subagents can never starve root turns:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `streams` | `[u32; 3]` (`>= 1`) | `[28, 50, 50]` | Concurrent upstream model streams at `[depth0, depth1, depth2]`. |
+| `steps` | `[u32; 3]` (`>= 1`) | `[56, 100, 100]` | Concurrent turn steps at `[depth0, depth1, depth2]` (keep `>= streams`). |
+| `tools` | `[u32; 3]` (`>= 1`) | `[28, 50, 50]` | Concurrent leaf tool executions at `[depth0, depth1, depth2]`. |
+| `session_tools` | `u32` (`>= 1`) | `8` | Maximum concurrent leaf tools within a single session. |
+| `queue_capacity` | `u32` (`>= 0`) | `1024` | Waiting queue slots per depth (`0` fails fast with `429 overloaded`). |
+| `wait_timeout_ms` | `u32` (`>= 1`) | `30000` | Max queue wait time in milliseconds for a step or stream slot. |
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[admission]
+streams = [64, 128, 64]
+steps = [128, 256, 128]
+tools = [64, 128, 64]
+session_tools = 8
+queue_capacity = 256
+wait_timeout_ms = 15000
 ```
 
 ---
 
-## TUI configuration and saved state
-
-`~/.config/hya/tui.toml` controls which UI panels and status bars the TUI draws (`version = 2`). Run `/config init` inside Hya to generate a commented template, and `/config reload` after editing.
-
-The state file is `tui-state.json` in the [state directory](env-and-paths.md).
-Saved values override TOML field by field, with saved `keybindings` replacing
-the whole `[keys]` table. It stores optional `theme`, `vim`, `notifications`,
-`permissionMode`, and `keybindings` (which accepts `null` to disable a
-shortcut), a version-4 `paneLayout` tree, `seenNotices` (string array),
-`extensionEnabled` and `extensionTrusted` (bundle ID to boolean maps), and
-`extensionSandbox` (`required`, `best-effort`, or `disabled`).
-
-The TOML accepts `theme` (`auto`, `hya`, `light`, `contrast`, or `ember`),
-boolean `vim` and `notifications`, and a nonblank `permission_mode` string.
-Each `[keys]` entry maps a shortcut to a slash `command` and a `scope` of
-`workspace` or `conversation`. A `[panes."<bundle>#<pane>"]` table accepts
-boolean `enabled` and preserves additional pane settings. Named
-`[presets.<name>]` accept component and pane tables and can use `extends`
-with cycle detection and a depth limit of eight. Top-level pane fields win
-over inherited fields. Component tables include `startup`, `todos`,
-`subagents`, `statusline`, `composer`, `sidebar`, and `commands`.
-
-```toml
-#:schema https://hya.ed-aisys.com/schema/v3/tui.json
-version = 2
-preset = "statusline"
-theme = "ember"
-vim = true
-notifications = false
-permission_mode = "default"
-
-[keys]
-F6 = { command = "/layout focus left", scope = "workspace" }
-
-[startup]
-enabled = true
-resources = "compact"   # "compact" | "full"
-sections = ["context", "skills", "commands", "mcp", "bundles", "extensions"]
-quiet = false           # true shows only warnings/errors
-
-[statusline]
-enabled = true
-placement = "below"     # "below" | "band"
-segments = ["model", "mode", "cwd", "git", "ctx", "tokens"]
-
-[composer]
-style = "box"           # "box" | "band"
-border_info = []        # e.g. ["model", "mode"] in minimal preset
-
-[composer.paste]
-collapse_lines = 10     # Fold pasted text longer than N lines into a chip (0 disables)
-collapse_chars = 1000   # Fold pasted text longer than N characters
-wrap = true             # Wrap chips in <attachment> tags
-image_resize = true     # Auto-convert/downscale large pasted images
-
-[todos]
-enabled = false         # Show open todo rows above input in single-column presets
-max_rows = 3            # 1..=6
-
-[panes."hya/multi-agent#subagents"]
-enabled = false         # Dynamic bundle pane contributed by hya/multi-agent
-
-[sidebar]
-enabled = false         # true enables the tiled workspace layout
-
-[commands]
-skill_commands = true   # Show /skill:<name> entries in the "/" completion menu
-```
-
-### Valid statusline segments
-
-`model`, `mode`, `ctx`, `connection`, `agent`, `cwd`, `git`, `tokens`, `session`. When the terminal window narrows, `session`, `tokens`, `git`, `cwd`, and `agent` drop first so `model`, `mode`, `ctx`, and `connection` always remain visible.
-
 ## Profiles and registered Projects
 
-Profiles are TOML files in `profiles/` beside the active `config.toml`.
-Hya automatically selects `default`, whose file is optional. An explicitly
-selected non-default profile and its ancestors must exist. The highest
-precedence selection comes from `--profile`, then `HYA_PROFILE`, then
-`profile` from the highest applicable Project or user layer. Names use ASCII
-letters, digits, dots, underscores, or hyphens, excluding `.` and `..`.
-Profiles accept the base config keys, including `permissions_file` and
-`permission_preset`, except `schema_version` and `profile`,
-plus the optional string fields `description` and `extends`. Hya rejects
-inheritance cycles and chains longer than eight profiles.
+### Standalone profiles (`profiles/*.toml`)
 
-Save this as `profiles/review.toml` alongside a `profiles/default.toml`, then
-run `hya config show --profile review --effective`.
+Profiles live in `~/.config/hya/profiles/<name>.toml` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). They accept every `config.toml` key **except** `schema_version` and `profile`, plus `description` and `extends` (up to 8 inheritance levels, cycle-checked). `default` is selected automatically and its file is optional.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/profile.json
-description = "Use the review role for the main agent"
-extends = "default"
-
-[agents.hya-main]
-model = "@review"
+description = "Everyday default profile"
+default_model = "anthropic/claude-sonnet-4-6"
+reasoning = "medium"
 ```
 
-Hya loads `.hya/config.toml` and `.hya/config.local.toml` only from the
-roots of a registered Project with `all` trust. A saved `none` on any
-root blocks the Project. The layer order, from lowest to highest, is
+Create task-specific profiles that inherit from `default`:
 
-1. User `config.toml`.
-2. Selected profile chain, parent first.
-3. Shared Project config, primary root last.
-4. Local Project config, primary root last.
-5. Supported environment overrides and CLI flags, with flags taking precedence.
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/profile.json
+description = "Read-only code review profile"
+extends = "default"
+permission_preset = "review"
+reasoning = "high"
 
-Tables merge recursively. Scalars and arrays replace earlier values. External bundle
-files supply defaults underneath the effective inline bundle table.
+[agents.hya-main]
+model = "anthropic/claude-opus-4-6"
+```
 
-Both Project files forbid `[permission]`, `[permissions]`,
-`permissions_file`, and `permission_preset`. User `config.toml` and profiles also reject the legacy
-`[permission]` table. Project files allow only `default_model`, `default_agent`, `reasoning`,
-`profile`, `roles`, `categories`, `agents`, `mcp`, `tools`,
-`context`, `bundles`, and `plugins`. A Project-selected profile must exist
-in the user profile directory. Shared Project config cannot select a profile
-with a preset that switches to `bypass` or `allow` or enables `bypass_ignores_deny`. Under `bundles.builtin`, Project config can
-enable known first-party bundle IDs but cannot set the built-in `profile` or
-use a nonempty `disable` list. Other bundle entries must be tables keyed by
-bundle ID. Project plugin entries allow only `enabled` and `config` for IDs
-declared in user configuration or a Project plugin manifest.
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/profile.json
+description = "Air-gapped profile with network tools disabled"
+extends = "default"
 
-> **Runtime scope note:** `hya config show` and `hya config validate` evaluate
-> the full merged Project layer for a registered Project root. In the live
-> daemon runtime, per-Project scope currently applies project-layered
-> `bundles` and `plugins` per registered Project root while process-wide
-> startup settings (`default_model`, `mcp`, `tools`, `context`, etc.) are
-> resolved from user configuration and active profile layers.
+[bundles.builtin]
+profile = "full"
+disable = ["hya/network"]
+
+[bundles."hya/network"]
+webfetch = { enabled = false }
+```
+
+### Project `.hya/config.toml` & `.hya/config.local.toml`
+
+Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project):
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Safety restrictions:**
+  - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
+  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` / `allow` or sets `bypass_ignores_deny = true`.
+  - Under `bundles.builtin`, Project files may only add known first-party IDs to `enable` (cannot change `profile` or set `disable`).
+  - Under `plugins.<id>`, Project files may only set `enabled` and `config` for plugins already declared by the user or a Project plugin manifest.
+
+---
 
 ## Provider and model declarations (`models.toml`)
 
-The file beside the base config is the default. `HYA_MODELS_CONFIG` takes
-precedence over `models_file`. A relative `models_file` resolves beside the
-base or profile file that declared it.
+`~/.config/hya/models.toml` uses `schema_version = 1` (see [Models & Auth](../guide/models-and-auth.md)). Credentials saved via `/key` or `hya auth login` (`auth.json`) always take precedence over `api_key` in `models.toml`.
+
+### Built-in provider presets
+
+When `<id>` matches a preset below, `kind`, `base_url`, and environment variable lookup work out of the box without declaring a table unless you want custom overrides:
+
+| Preset ID | Protocol `kind` | Default `base_url` | Auto-detected env vars |
+| --- | --- | --- | --- |
+| `anthropic` | `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| `openai` | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `google` | `google` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `grok` | `openai` | `https://api.x.ai/v1` | `XAI_API_KEY` |
+| `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `ollama` | `openai` | `http://127.0.0.1:11434/v1` | *(local discovery)* |
+| `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | *(local discovery)* |
+
+### `[catalog]` & `[providers.<id>]` keys
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `catalog.models_dev` | `bool` | `true` | Sync model metadata from `models.dev`. |
+| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours before background catalog refresh. |
+| `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
+| `providers.<id>.kind` | `string` | Preset default | Protocol codec (`anthropic`, `openai`, `google`, `grok`, etc.). Required for custom provider IDs. |
+| `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs. |
+| `providers.<id>.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (`auth.json` takes priority). |
+| `providers.<id>.enabled` | `bool` | `true` | Enable or disable this provider route. |
+| `providers.<id>.headers` | `map<string, string>` | `{}` | Extra HTTP headers sent on requests to this provider. |
+| `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
+| `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
+| `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |
+| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). |
+| `providers.<id>.models` | `array` or `table` | — | Model IDs/objects array or `[providers.<id>.models."<model-id>"]` override tables (`name`, `kind`, `limit`, `reasoning`, `modalities`, `tools`, `prompt_cache`, `cost`, `compat`). |
+
+### `models.toml` examples
+
+Cloud presets and catalog settings:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/models.json
@@ -673,48 +377,272 @@ models = [
 ]
 ```
 
-`schema_version` must be `1`. Catalog flags are booleans and
-`refresh_ttl_hours` is an unsigned integer. The values above are the defaults.
-See the [provider guide](../guide/models-and-providers.md) for preset endpoints
-and catalog precedence.
+Custom OpenAI-compatible gateway with glob filters and wire compatibility:
 
-| Provider key | Contract |
-| --- | --- |
-| `kind`, `base_url`, `api_key` | Optional strings. Presets can supply kind and endpoint defaults. A saved credential takes priority over the configured key. |
-| `enabled` | Boolean, default `true`. |
-| `headers` | String-to-string table. |
-| `prompt_cache` | Boolean override of the route's prompt caching. |
-| `retry` | Optional integer fields `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. Omitted fields inherit `[provider_retry]` in the base configuration. |
-| `include`, `exclude` | Arrays of model ID globs using `*` and `?`. |
-| `compat` | Optional protocol compatibility table described below. |
-| `models` | Array of model ID strings or objects with an `id` string, or a table keyed by model ID. Quote table keys containing dots or slashes. |
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
 
-Detailed model entries accept `name` and `kind` strings, a `limit` table
-with positive integer `context` and `output` token counts, and `reasoning`
-as a boolean or a table with `default` (string) and `variants` (string array).
-`modalities.input` and `modalities.output` are string arrays. `tools` and
-`prompt_cache` are booleans. `cost` specifies numeric `input` and `output`
-prices and optional `cache_read` and `cache_write` prices, all in USD per
-million tokens. A model may declare its own `compat` table.
-
-The `compat` fields are `reasoning_field` (`reasoning_content`, `reasoning`,
-or `none`), `max_tokens_field` (`max_tokens` or `max_completion_tokens`),
-boolean `require_reasoning_replay`, `supports_stream_options`, and
-`supports_developer_role`, and a string map `headers`.
-
-## Schemas and validation
-
-The Draft 2020-12 schemas ship in `public/schema/v3/` with canonical IDs
-`https://hya.ed-aisys.com/schema/v3/{config,models,profile,tui,permissions}.json`. Use the
-matching `#:schema` comment in each TOML file for editor validation. Backend
-config and model declarations reject unknown fields in their defined tables.
-Bundle settings and plugin `config` are extension-owned tables.
-
-```sh
-hya config schema models --output models.schema.json
-hya config validate --profile review
-hya config show --effective --profile review
+[providers.corp]
+kind = "openai"
+base_url = "https://llm.corp.example.com/v1"
+api_key = "{env:CORP_LLM_KEY}"
+include = ["gpt-*", "qwen-*"]
+exclude = ["*-preview"]
+headers = { "X-Team" = "platform" }
+compat = { reasoning_field = "reasoning_content", max_tokens_field = "max_completion_tokens" }
+retry = { max_attempts = 5, backoff_base_ms = 400 }
 ```
 
-See the [CLI reference](cli.md#configuration-and-profiles) for command outputs
-and validation scope.
+Detailed per-model token limits, reasoning variants, modalities, and USD/1M token costs:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
+
+[providers.corp]
+kind = "openai"
+base_url = "https://llm.corp.example.com/v1"
+
+[providers.corp.models."deepseek-r1"]
+name = "DeepSeek R1 (Internal)"
+limit = { context = 131072, output = 16384 }
+reasoning = { default = "high", variants = ["low", "medium", "high"] }
+modalities = { input = ["text"], output = ["text"] }
+tools = true
+prompt_cache = true
+cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
+```
+
+Local Ollama model pin:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
+
+[providers.ollama]
+models = ["qwen3-coder:30b"]
+```
+
+---
+
+## User-local permissions and Project trust
+
+`~/.config/hya/permissions.toml` uses `schema_version = 1` (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)). Rules evaluate in strict **`deny` → `ask` → `allow`** order across global, active preset, and matching Project layers.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `schema_version` | `u32` | **Required (`1`)** | Permissions file schema version. |
+| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
+| `bypass_ignores_deny` | `bool` | `false` | When `true`, `bypass` (`--yolo`) also skips explicit `deny` rules. |
+| `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"mcp__docs__*"`. |
+| `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |
+| `remembered` | `RememberedRule[]` | `[]` | Daemon-managed `"Always allow"` entries (`{rule, action, pattern?}`). |
+| `[presets.<name>]` | `table` | — | Named policy (`default_mode`, `bypass_ignores_deny`, `allow`, `ask`, `deny`, `additional_directories`) selected via `permission_preset`. |
+| `[projects."<canonical-path>"]` | `table` | — | Per-root policy with preset fields plus `trust` (`"none" \| "limited" \| "all"`), `updated_at`, and `remembered`. |
+
+Global baseline rules:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/permissions.json
+schema_version = 1
+default_mode = "default"
+allow = ["Bash(git status)", "Bash(git diff *)"]
+ask = ["Bash(git push *)"]
+deny = ["Read(.env)", "Read(*.pem)"]
+additional_directories = ["/opt/shared-schemas"]
+```
+
+Named presets for code review and headless CI:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/permissions.json
+schema_version = 1
+
+[presets.review]
+default_mode = "plan"
+allow = ["Bash(cargo check *)", "Bash(git log *)"]
+deny = ["Write", "Edit"]
+
+[presets.ci]
+default_mode = "dont_ask"
+allow = ["Edit", "Write", "Bash(cargo test *)"]
+deny = ["Read(.env)"]
+```
+
+Per-Project checkout trust and remembered rules:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/permissions.json
+schema_version = 1
+
+[projects."/home/alex/src/hya-app"]
+trust = "all"
+default_mode = "accept_edits"
+allow = ["Bash(bun test *)", "mcp__docs__search"]
+ask = ["WebFetch"]
+remembered = [{ rule = "Bash(git status *)", action = "bash_simple" }]
+
+[projects."/home/alex/Downloads/untrusted-repo"]
+trust = "limited"
+```
+
+---
+
+## TUI configuration (`tui.toml`)
+
+`~/.config/hya/tui.toml` declares layout, theme, statusline, composer, and keybinding defaults (`version = 2`; see [Interactive Mode](../guide/interactive.md)). Run `/config init` in the TUI to create a starter file and `/config reload` after edits. Interactive runtime toggles (`/theme`, `/vim`, `/keybind`, pane splits) are saved separately in `~/.local/state/hya/tui-state.json` and override `tui.toml` field by field.
+
+| Key / Table | Values / Fields | Description |
+| --- | --- | --- |
+| `version` | `2` | TUI config schema version. |
+| `preset` | `"statusline"`, `"minimal"`, `"dock"`, `"workspace"`, or custom `[presets.<name>]` | Active layout preset. |
+| `theme` | `"auto" \| "hya" \| "light" \| "contrast" \| "ember"` | Color theme. |
+| `vim` | `bool` | Enable Vim modal editing in the composer. |
+| `notifications` | `bool` | Desktop notifications when background turns finish or request approval. |
+| `permission_mode` | `string` | Initial TUI permission mode override. |
+| `[keys]` | `<Key> = { command = "/...", scope = "workspace" \| "conversation" }` | Declarative keyboard shortcuts (overridden if `tui-state.json` has saved `/keybind` customizations). |
+| `[startup]` | `enabled`, `resources` (`"compact" \| "full"`), `sections` (`context`, `skills`, `commands`, `mcp`, `bundles`, `extensions`), `quiet` | Startup banner visibility and resource summary. |
+| `[statusline]` | `enabled`, `placement` (`"below" \| "band"`), `segments` (`model`, `mode`, `ctx`, `connection`, `agent`, `cwd`, `git`, `tokens`, `session`) | Bottom status bar placement and ordered segments (`model`, `mode`, `ctx`, `connection` stay pinned on narrow terminals). |
+| `[composer]` | `style` (`"box" \| "band"`), `border_info` (`Segment[]`), `paste` (`collapse_lines`, `collapse_chars`, `wrap`, `image_resize`) | Prompt box framing and large-paste folding behavior. |
+| `[todos]` | `enabled` (`bool`), `max_rows` (`1..=6`) | Inline open-todo preview above the composer. |
+| `[subagents]` / `[sidebar]` | `enabled` (`bool`) | Toggle subagent bar or right session sidebar (`sidebar.enabled = true` activates tiled workspace mode). |
+| `[commands]` | `skill_commands` (`bool`) | Include `/skill:<name>` entries in the `/` completion menu. |
+| `[panes."<bundle>#<pane>"]` | `enabled` (`bool`) | Enable or disable dynamic panes contributed by TUI v2 bundles. |
+| `[presets.<name>]` | `extends` + component/pane tables | Custom named layout presets (up to 8 `extends` levels). |
+
+Full `tui.toml` layout configuration:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/tui.json
+version = 2
+preset = "statusline"
+theme = "hya"
+vim = true
+notifications = true
+permission_mode = "default"
+
+[startup]
+enabled = true
+resources = "compact"
+sections = ["context", "skills", "commands", "mcp", "bundles", "extensions"]
+quiet = false
+
+[statusline]
+enabled = true
+placement = "below"
+segments = ["model", "mode", "cwd", "git", "ctx", "tokens"]
+
+[composer]
+style = "box"
+border_info = []
+
+[composer.paste]
+collapse_lines = 10
+collapse_chars = 1000
+wrap = true
+image_resize = true
+
+[todos]
+enabled = true
+max_rows = 4
+
+[sidebar]
+enabled = false
+
+[commands]
+skill_commands = true
+```
+
+Declarative shortcuts and bundle pane toggles:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/tui.json
+version = 2
+
+[keys]
+F6 = { command = "/layout focus left", scope = "workspace" }
+"Alt+G" = { command = "/diff", scope = "conversation" }
+
+[panes."hya/multi-agent#subagents"]
+enabled = true
+```
+
+Custom layout preset extending `dock`:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/tui.json
+version = 2
+preset = "focus"
+
+[presets.focus]
+extends = "dock"
+statusline = { placement = "band", segments = ["model", "connection", "ctx"] }
+
+[presets.focus.startup]
+quiet = true
+
+[presets.focus.todos]
+max_rows = 6
+```
+
+---
+
+## Per-bundle configuration
+
+Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher>/<name>.toml` (or `<project>/.hya/bundles/<dir>/config.toml` for Project bundles) or inline under `[bundles."<publisher>/<name>"]` in `config.toml` / `profiles/*.toml`. Inline values merge on top of external files; `{env:VAR}` and `{file:path}` references resolve when read.
+
+| Official Bundle | External File | Supported Settings |
+| --- | --- | --- |
+| `hya/network` | `bundles/hya/network.toml` | `webfetch = { enabled = true, allow_private_networks = false }`, `websearch = { enabled = true, provider = "exa" \| "parallel", endpoint?, key? }` |
+| `hya/coding-extras` | `bundles/hya/coding-extras.toml` | `formatter = bool \| map<name, { command, extensions, environment?, disabled? }>`, `lsp = bool \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
+| `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |
+| `hya/compaction` | `bundles/hya/compaction.toml` | `compaction = { keep_recent = 6 }` |
+| `hya/multi-agent` | `bundles/hya/multi-agent.toml` | `subagents = { max_concurrency?, per_run_budget = 1024, per_team_turn_budget = 1024, per_team_message_budget = 1024 }`, `summary_max_tokens = 4096` |
+| `hya/goal` | `bundles/hya/goal.toml` | `goal = { evaluator_model? = "provider/model" }` |
+| `hya/loop` | `bundles/hya/loop.toml` | `loop = { evaluator_model? = "provider/model" }` (falls back to `goal.evaluator_model`) |
+
+Example `~/.config/hya/bundles/hya/network.toml`:
+
+```toml
+[webfetch]
+enabled = true
+allow_private_networks = false
+
+[websearch]
+enabled = true
+provider = "exa"
+key = "{env:EXA_API_KEY}"
+```
+
+Example `~/.config/hya/bundles/hya/coding-extras.toml`:
+
+```toml
+[formatter.rustfmt]
+command = ["rustfmt", "$FILE"]
+extensions = [".rs"]
+
+[lsp.rust-analyzer]
+command = ["rust-analyzer"]
+extensions = [".rs"]
+```
+
+---
+
+## JSON Schemas & validation
+
+Add a `#:schema` header line (Taplo / Even Better TOML) to get live autocompletion and validation in your editor:
+
+| File | Schema URL |
+| --- | --- |
+| `config.toml` | `https://hya.ed-aisys.com/schema/v3/config.json` |
+| `models.toml` | `https://hya.ed-aisys.com/schema/v3/models.json` |
+| `permissions.toml` | `https://hya.ed-aisys.com/schema/v3/permissions.json` |
+| `profiles/*.toml` | `https://hya.ed-aisys.com/schema/v3/profile.json` |
+| `tui.toml` | `https://hya.ed-aisys.com/schema/v3/tui.json` |
+
+```sh
+hya config validate --dir "$PWD"
+hya config show --effective
+hya config schema config --output config.schema.json
+```

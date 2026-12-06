@@ -4,7 +4,7 @@ Process-level agent E2E harness: real `hya` + scripted FakeLlm.
 
 Maintainer docs live under the project docs tree (not duplicated here):
 
-- [Testing & Verification Guide](../../docs/contributing/testing.md)
+- [Testing & Verification Guide](../../docs/developers/contributing.md#testing)
 - Machine registry: [`matrix.toml`](matrix.toml)
 
 ## Quick run

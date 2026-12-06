@@ -13,7 +13,7 @@ import {
 } from '../src/lib/paths.mjs';
 import remarkDocs from '../src/lib/remark-docs.mjs';
 
-const source = path.join(docsRoot, 'architecture/overview.md');
+const source = path.join(docsRoot, 'developers/contributing.md');
 
 test('resolvePagesBase and resolveDocsBase nest Starlight under /docs', () => {
   assert.equal(resolvePagesBase({}), '');
@@ -25,9 +25,9 @@ test('resolvePagesBase and resolveDocsBase nest Starlight under /docs', () => {
 });
 
 test('sidebar groups include pages loaded outside Starlight’s default content directory', () => {
-  assert.ok(documentLinks('architecture').some(({ slug }) => slug === 'architecture/overview'));
-  assert.ok(documentLinks('protocol').some(({ slug }) => slug === 'protocol/index'));
-  assert.ok(documentLinks('contributing').some(({ slug }) => slug === 'contributing/development'));
+  assert.ok(documentLinks('guide').some(({ slug }) => slug === 'guide/interactive'));
+  assert.ok(documentLinks('advanced').some(({ slug }) => slug === 'advanced/automation'));
+  assert.ok(documentLinks('developers').some(({ slug }) => slug === 'developers/contributing'));
 });
 
 test('README routes and links work at the root and under a Pages base path', () => {
@@ -35,9 +35,9 @@ test('README routes and links work at the root and under a Pages base path', () 
   assert.equal(documentId('protocol/README.md'), 'protocol/index');
   assert.equal(rewriteLink('../README.md', source), '/');
   assert.equal(rewriteLink('../README.md', source, '/hya'), '/hya/');
-  assert.equal(rewriteLink('../protocol/README.md#routes', source, '/hya/'), '/hya/protocol/#routes');
+  assert.equal(rewriteLink('protocol-and-sdk.md#routes', source, '/hya/'), '/hya/developers/protocol-and-sdk/#routes');
   assert.equal(rewriteLink('../reference/cli.md?view=all#exec', source, '/hya'), '/hya/reference/cli/?view=all#exec');
-  assert.equal(rewriteLink('codebase-map.md', source, '/hya'), '/hya/architecture/codebase-map/');
+  assert.equal(rewriteLink('native-abi.md', source, '/hya'), '/hya/developers/native-abi/');
 });
 
 test('assets and the OpenAPI schema remain downloadable on subpath deployments', () => {
@@ -45,11 +45,12 @@ test('assets and the OpenAPI schema remain downloadable on subpath deployments',
   assert.equal(rewriteLink('../protocol/openapi.json', source, '/hya'), '/hya/protocol/openapi.json');
 });
 
-test('repository files, examples, and archived notes link to their GitHub sources', () => {
+test('repository files, examples, templates, and archived notes link to their GitHub sources', () => {
   assert.equal(rewriteLink('../../Cargo.toml', source, '/hya'), `${repository}/blob/main/Cargo.toml`);
   assert.equal(rewriteLink('../examples/', source, '/hya'), `${repository}/tree/main/docs/examples`);
   assert.equal(rewriteLink('../examples/bundle.hya.md', source), `${repository}/blob/main/docs/examples/bundle.hya.md`);
   assert.equal(isDocumentation('changes/CHANGELOG_0.47.0.md'), false);
+  assert.equal(isDocumentation('templates/plan.md'), false);
   assert.equal(isDocumentation('site/node_modules/example.md'), false);
 });
 

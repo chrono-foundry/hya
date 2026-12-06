@@ -1,0 +1,161 @@
+# Built-in Tools, Agents & Bundles
+
+Lookup tables for every core tool, bundle-provided tool, built-in agent role, official Registry v2 profile, and optional `hya-extra/*` package.
+
+---
+
+## Core `hya-bare` tools & Code Mode
+
+These tools live in the core runtime and are available even under `hya --bare` (`profile = "bare"`).
+
+| Tool | Default permission | What it does |
+| --- | --- | --- |
+| `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
+| `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
+| `edit` | Ask | Exact text replacement on an existing file (`hya/hashline` upgrades this to `LINE#HASH` anchor edits in full mode). |
+| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`), enforcing output caps and `--time-budget` supervision. |
+| `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
+| `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
+| `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
+| `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
+| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+
+---
+
+## Full-mode tools from official bundles
+
+With the `default` profile installed and `bundles.builtin.profile = "full"`, Native ABI v3 bundles extend and override the core toolset. Disable any bundle in `config.toml` under `bundles.builtin.disable` to remove its tools cleanly.
+
+### `hya/hashline` (`overrides: hya/bare`)
+
+Replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[bundles.builtin]
+profile = "full"
+disable = ["hya/hashline"]
+```
+
+| Tool | Default permission | What it does |
+| --- | --- | --- |
+| `read` | Allow | Read UTF-8 text with `LINE#HASH` anchors (or `raw: true`), directories, images/PDFs, and custom URI schemes. |
+| `write` | Ask | Atomic file write (strips copied `LINE#HASH` prefixes when requested) and `local://` / custom URI writes. |
+| `edit` | Ask | Hashline-verified `replace`, `append`, `prepend`, or `replace_text` with stale-anchor recovery. |
+| `grep` | Allow | Regex or literal content search returning `LINE#HASH`-anchored matches. |
+
+### `hya/coding-extras` (Search, Patching, Questions, LSP & Formatters)
+
+Provides 7 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
+
+| Tool | Default permission | What it does |
+| --- | --- | --- |
+| `ls` | Allow | Compact directory tree listing (respects ignore files). |
+| `glob` | Allow | Fast breadth-first filename glob search (up to 100 matches). |
+| `find` | Allow | Structured file and directory search. |
+| `apply_patch` | Ask *(alias `patch`)* | Multi-file unified patch application (advertised automatically to `gpt*` / `*codex*` models). |
+| `ask_user` | Interactive *(alias `question`)* | Structured multiple-choice or free-text prompt (auto-hidden in headless runs). |
+| `lsp` | Allow | Query language servers (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`). |
+| `project_activity` | Allow | Summarize recent work across sessions in the active Project. |
+
+### `hya/multi-agent` & `hya/agent-channels` (Subagents & Team Mail)
+
+See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patterns.
+
+| Tool | Bundle | Default permission | What it does |
+| --- | --- | --- | --- |
+| `list_agents` | `hya/multi-agent` | Allow | List spawnable agent roles in the active catalog. |
+| `search_agent` | `hya/multi-agent` | Allow | Search available agents by keyword. |
+| `task` | `hya/multi-agent` | Allow | Spawn one or more resident child subagents in parallel (`tasks[]`, `wait?: boolean`). |
+| `wait` | `hya/multi-agent` | Allow | Wait for direct child subagents (`any` or `all`) or incoming channel mail. |
+| `archive` | `hya/multi-agent` | Allow | Stop and archive a child subagent (revives automatically on follow-up mail). |
+| `report` | `hya/multi-agent` | Allow *(subagents only)* | Submit a subagent's final report (`done` or `failed`) and end its turn. |
+| `send` | `hya/agent-channels` | Allow | Send mail to a child DM, `^parent`, or a `#announce` channel (read history via `read channel://<id>?last=N`). |
+| `list_channel` | `hya/agent-channels` | Allow | List visible channels, unread message counts, and direct-child heartbeats. |
+
+### `hya/plan`, `hya/network` & `hya/workflow`
+
+| Tool | Bundle | Default permission | What it does |
+| --- | --- | --- | --- |
+| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
+| `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
+| `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
+| `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
+
+---
+
+## Built-in agent roles
+
+`hya/core-agents` sets `default_agent: hya-main`. Under `--bare` (when no bundle defines a default agent), the compiled-in `hya-bare` agent is used.
+
+| Agent ID | Source | Kind | Tool access | Purpose |
+| --- | --- | --- | --- | --- |
+| `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset (`can_spawn: ["*"]`) | Everyday coding, debugging, refactoring, and delegating subtasks. |
+| `hya-bare` | Core runtime | Main *(`--bare` default)* | Core `hya-bare` tools only | Minimal single-agent kernel mode with zero bundles. |
+| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `apply_patch`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
+| `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation, testing, or multi-step subtasks via `task`. |
+| `hya-scout` | `hya/multi-agent` | Subagent | Read-only (denies file edits, `bash`, `task`, `archive`) | Fast parallel codebase search and inspection. |
+| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`, `apply_patch`) | Code review and running test/lint commands without editing files. |
+
+*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, and `plan-impl-review`.)*
+
+---
+
+## Official Registry v2 profiles
+
+Install any profile with `hya bundle install --profile <name> -y` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). Every built-in bundle has zero hard `requires:` dependencies and can be enabled or disabled independently.
+
+### Profile comparison (`default` · `minimal` · `providers` · `tui`)
+
+| Profile | Count | Included bundles |
+| --- | ---: | --- |
+| **`default`** | **22** | All 22 first-party bundles listed in the table below. |
+| **`minimal`** | **12** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/hashline`, `hya/coding-extras`, `hya/workspace-files`. |
+| **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
+| **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
+
+### All 22 bundles in `default`
+
+| Bundle ID | Runtime | What it provides |
+| --- | --- | --- |
+| `hya/hashline` | Native ABI v3 | Content-hashed `read`, `write`, `edit`, and `grep` (`overrides: hya/bare`). |
+| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. |
+| `hya/multi-agent` | Native ABI v3 + TUI v2 | Subagent supervisor, `task`/`wait`/`report`/`archive`/`list_agents`/`search_agent`, `hya-task`/`hya-scout`/`hya-reviewer`, and `/subagents` UI panes. |
+| `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
+| `hya/network` | Native ABI v3 | `webfetch` and `websearch` tools with SSRF protection and Exa/Parallel search. |
+| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, and plan card renderer. |
+| `hya/goal` | Native ABI v3 | Autonomous `hya goal` driver, evaluator loop, and goal skills. |
+| `hya/loop` | Native ABI v3 | Autonomous `hya loop` (`--until` / `--while`) verifier/planner driver. |
+| `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
+| `hya/compaction` | Native ABI v3 | Automatic 80% context window `Rewriter` (`shake` + `remote` summarization) before kernel `Rewrite`. |
+| `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |
+| `hya/session-title` | Native ABI v3 | Automatic root session titling from the first prompt via `hya-title`. |
+| `hya/direct-shell` | Native ABI v3 | Interactive `!<command>` user shell execution hook. |
+| `hya/core-agents` | Static | Default `hya-main` agent and private `hya-title` agent. |
+| `hya/core-skills` | Static | Built-in `agent-bundle-authoring` and `secure-self-update` skills. |
+| `hya/core-commands` | Static | Built-in `/init` and `/review` slash command templates. |
+| `hya/basic-tui-components` | Static + TUI v2 | Projects, Sessions, Todos, Context, and Jobs TUI panels. |
+| `hya/provider-anthropic` | Native ABI v3 | Anthropic Messages API provider codec (`anthropic`). |
+| `hya/provider-openai` | Native ABI v3 | OpenAI Chat Completions & Responses provider codec (`openai`). |
+| `hya/provider-google` | Native ABI v3 | Google Gemini API provider codec (`google`). |
+| `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |
+| `hya/openai-oauth` | Native ABI v3 | ChatGPT subscription OAuth provider and loopback sign-in flow (`chatgpt-plan`). |
+
+---
+
+## Optional `hya-extra/*` & example bundles
+
+Browse all community and optional official packages with `hya bundle search --remote ""`, and install any package with `hya bundle install <id> -y` (see [Authoring & Publishing Bundles](../developers/bundles.md)).
+
+| Bundle ID | Runtime | What it adds |
+| --- | --- | --- |
+| `hya-extra/zvec-grep` | Static | `zvec-grep` semantic code search MCP configuration and usage skill. |
+| `hya-extra/scout` | Static | Read-only `scout` subagent combining `zvec-grep` with `read`, `grep`, and `glob`. |
+| `hya-extra/jev-model-router` | JS | `chat.params` hook classifying prompt difficulty via TypeSafe Jev to route models dynamically. |
+| `hya-extra/model-fallback` | JS | `model.fallback` hook defining custom per-model failover chains before streaming begins. |
+| `hya-extra/token-summary` | JS | `token-summary__token_summary` tool and `/usage` session API aggregating token spend across a team tree. |
+| `hya-extra/orchestrator` | JS | `orchestrator` lead agent coordinating `orchestrator-scout`, `orchestrator-editor`, and `orchestrator-runner` via traced JS programs. |
+| `hya-extra/disk-inspector` | JS + TUI v2 | Disk usage inspection backend API (`/info`) and custom `@hya/tui-sdk` v2 panel. |
+| `hya/argus-example` / `hya/cli-driver-example` | Native / JS | Reference SDK example bundles demonstrating custom tools, CLI drivers, and Native ABI v3 bindings. |

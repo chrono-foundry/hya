@@ -1,101 +1,88 @@
 # 5-Minute Quickstart
 
-This guide walks you from a fresh install to your first real task in Hya. If you haven't installed `hya` yet, follow [Installation](installation.md) first.
+Go from a fresh install to reading, editing, and undoing real code changes in five minutes. If you haven't installed `hya` yet, start with [Installation](installation.md).
 
----
+## 1. Open Hya in a project
 
-## 1. Open Hya in a project folder
-
-`cd` into any code folder on your computer (or make a scratch folder to try it out) and run `hya`:
+Navigate into any project directory (or create an empty test folder) and run `hya`:
 
 ```sh
 cd ~/my-project
 hya
 ```
 
-Three things happen right away:
+Running `hya` does three things automatically:
 
-1. Hya starts a small **background server** so your chats stay safe even if you close the terminal.
-2. The **Terminal UI (TUI)** opens in front of you.
-3. The **WebUI** starts at `http://127.0.0.1:3250`—open that address in your browser if you prefer clicking around in a browser tab.
+1. Starts your local background daemon (`hya server`) if it isn't already running.
+2. Opens the **Terminal TUI** in your terminal.
+3. Serves the **Browser WebUI** at `http://127.0.0.1:3250`—open that URL if you prefer working in a browser tab.
 
-Try typing `hello` and pressing **Enter**. Because you haven't added an API key yet, Hya replies using its built-in offline echo model (`hya/offline`). That confirms everything is working.
+If this is your first time opening the folder and it contains `.hya/` project files, Hya asks whether to trust repository extensions (`all` or `limited`). Before you connect a real AI provider, Hya starts on its built-in **`hya/offline`** echo model so you can test the prompt right away.
 
----
+## 2. Connect a model
 
-## 2. Connect an AI model
+Add an API key directly inside the TUI:
 
-You can add an API key without ever leaving Hya:
+1. Type `/key` and press **Enter** to open the Provider screen.
+2. Press **`a`** to add a provider, choose a protocol (`anthropic`, `openai-response` for OpenAI, `google` for Gemini, `grok`, or `openai` for OpenRouter, Ollama, and vLLM), and paste your API key.
+3. Pick your default model from the fetched list, then press **Esc** to return to your chat.
 
-1. Type `/key` and press **Enter** to open the **Provider View**.
-2. Press **`a`** to add a provider:
-   - **Name:** pick any short nickname, like `anthropic` or `openai`.
-   - **Protocol:** pick `anthropic`, `openai-response` (for OpenAI), `openai` (for OpenAI-compatible servers like OpenRouter, DeepSeek, or Ollama/vLLM), or `google` (for Gemini). Every protocol but `openai` comes from a provider bundle, all enabled by default; `hya --bare` offers only `openai` (see [Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)).
-   - **Base URL:** e.g. `https://api.anthropic.com/v1` or `https://api.openai.com/v1`.
-   - **API key:** paste your key and press **Enter** (your key is hidden as bullets).
-3. Hya fetches the model list automatically and opens a picker so you can select your model. Press **Esc** twice to return to your chat.
-
-Prefer setting it up from the terminal or signing in with a subscription instead? Quit Hya (`Ctrl+C` twice) and run one of these:
+Prefer configuring credentials from your shell or signing in with an OAuth subscription? Quit Hya (`Ctrl+C` twice) and run:
 
 ```sh
-# Guided terminal wizard
+# Interactive terminal setup wizard
 hya provider add
 
 # Or sign in with a ChatGPT or Grok subscription
-hya auth login chatgpt --oauth chatgpt-plan  # Requires hya/openai-oauth
+hya auth login chatgpt --oauth chatgpt-plan
 hya auth login grok --oauth grok-build
 ```
 
----
+See [Models & Authentication](../guide/models-and-auth.md) for local servers, environment variables, and custom `models.toml` setups.
 
-## 3. Ask Hya to read and change code
+## 3. Read and edit files with `@file`
 
-Now type a real request in the message box and press **Enter**:
-
-```text
-Read this folder and tell me how the project is structured.
-```
-
-Want to point Hya at a specific file? Type `@` followed by part of the filename (for example `@README.md`). A file menu pops up—press **Tab** or **Enter** to insert it:
+Ask Hya to explore the codebase in plain English:
 
 ```text
-Add a short troubleshooting section to @README.md
+Summarize how this project is organized and where entry points live.
 ```
 
-### Approving actions
+To point Hya at specific files, type **`@`** followed by part of a filename. Use the arrow keys and **Tab** or **Enter** to pick from the fuzzy file menu:
 
-When Hya wants to edit a file or run a terminal command, a yellow permission prompt appears above the input box:
+```text
+Add a short Quick Test section to @README.md based on @package.json
+```
 
-- Press **`1`** to **Allow once**.
-- Press **`2`** to **Always allow** this command in the future.
-- Press **`3`** (or **Esc**) to **Deny** it.
+## 4. Approve permission prompts
 
----
+Whenever Hya wants to edit a file or run a shell command that isn't pre-approved, a permission bar appears above the input box:
 
-## 4. Check changes or undo them
+- Press **`1`** — **Allow once** for this action only.
+- Press **`2`** — **Always allow** matching actions in this project.
+- Press **`3`** (or **Esc**) — **Deny** and tell Hya what to do instead.
 
-- Type `/diff` to see every line changed in your Git folder side-by-side. Press **Esc** to close it.
-- Don't like what Hya just changed? Type `/undo`. Hya removes the last turn *and* puts your edited files back the way they were before. (`/redo` brings them back if you change your mind.)
+You can adjust modes (`Shift+Tab`) or edit saved rules anytime—see [Projects & Permissions](../guide/projects-and-permissions.md).
 
----
+## 5. Review `/diff` and `/undo`
 
-## 5. Handy keys to remember
+- **Inspect changes:** Type `/diff` and press **Enter** to open a side-by-side Git diff of your working tree (`Esc` closes the view).
+- **Rewind safely:** Not happy with the last change? Run `/undo`. Hya rolls back both the last conversation turn *and* every file edit it made on disk (`/redo` brings it right back).
 
-You don't need to memorize everything—press **`?`** on an empty input box anytime to search every key and command. Here are the ones you'll use every day:
+## Everyday cheat sheet
 
-| Input | What it does |
+Press **`?`** on an empty input box anytime to search every command and shortcut.
+
+| Input | Action |
 | --- | --- |
-| `Enter` | Send your message |
-| `Shift+Enter` or `Ctrl+J` | Add a new line without sending |
-| `@filename` | Pick a file from your project to mention |
-| `!git status` | Run a shell command directly inside the chat |
-| `/` (on empty input) | Open the slash-command menu |
-| `/model` | Switch AI models |
-| `/effort` | Change how hard the model thinks (`low`, `high`, `max`) |
-| `/new` | Start a fresh chat |
-| `/sessions` | Switch between past chats (`Ctrl+A` shows archived ones) |
-| `Esc` | Stop a running turn, or close an open menu |
-| `Ctrl+C` twice (or `/exit`) | Close Hya and archive the current chat |
-| `Ctrl+D` (on empty input) | Close Hya while leaving the chat running in the background |
+| `Enter` / `Shift+Enter` (`Ctrl+J`) | Send message / insert a newline |
+| `@filename` | Mention a project file with fuzzy search |
+| `!git status` | Run a shell command directly in the chat |
+| `/model` · `/effort` | Switch AI models or adjust reasoning effort (`low` … `max`) |
+| `/diff` · `/undo` · `/redo` | Inspect Git changes or rewind/restore turns and file edits |
+| `/new` · `/sessions` | Start a fresh chat or switch between saved sessions |
+| `Esc` | Interrupt a running turn or close an open panel |
+| `Ctrl+D` (empty input) | Detach TUI while leaving the session active in the background |
+| `Ctrl+C` twice (or `/exit`) | Exit Hya and archive the current session |
 
-Next up: see **[Common Workflows](common-workflows.md)** for practical ways to use Hya on real tasks.
+Ready to go deeper? Continue to **[Interactive Mode](../guide/interactive.md)** or browse **[Slash Commands & Keybindings](../reference/commands-and-keybindings.md)**.
