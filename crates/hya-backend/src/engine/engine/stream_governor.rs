@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use hya_native_v3_wire::domain::SessionId;
 use tokio::sync::Notify;
+use tokio::time::Instant as Deadline;
 use tokio_util::sync::CancellationToken;
 
 use super::{SessionEngine, tool_completion::lock};
@@ -13,6 +14,7 @@ use crate::tool::{ResolvedTool, ToolError, ToolPermission};
 
 const DEPTH_COUNT: usize = 3;
 const HASHLINE_READERS: u32 = 32;
+const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub struct DepthCapacity {
@@ -43,21 +45,36 @@ impl Default for StreamGovernorPolicy {
             tools: 128,
         };
         let d1 = DepthCapacity {
-            streams: cpus.saturating_mul(8).clamp(16, 256),
-            steps: cpus.saturating_mul(12).clamp(24, 512),
-            tools: cpus.saturating_mul(16).clamp(32, 512),
+            streams: cpus.saturating_mul(16).clamp(200, 256),
+            steps: cpus.saturating_mul(24).clamp(400, 512),
+            tools: cpus.saturating_mul(24).clamp(400, 512),
         };
         let d2 = DepthCapacity {
-            streams: cpus.saturating_mul(6).clamp(12, 128),
-            steps: cpus.saturating_mul(8).clamp(16, 256),
-            tools: cpus.saturating_mul(12).clamp(24, 256),
+            streams: cpus.saturating_mul(8).clamp(64, 128),
+            steps: cpus.saturating_mul(12).clamp(128, 256),
+            tools: cpus.saturating_mul(16).clamp(128, 256),
         };
         Self {
             depths: [d0, d1, d2],
             queue_capacity: 4096,
-            wait_timeout: Duration::from_secs(30),
+            wait_timeout: DEFAULT_WAIT_TIMEOUT,
             session_tools: 32,
         }
+    }
+}
+
+impl StreamGovernorPolicy {
+    fn deadline(&self, depth: u32) -> Option<Deadline> {
+        // Descendants can queue behind model requests that outlast the default timeout.
+        (depth == 0 || self.wait_timeout != DEFAULT_WAIT_TIMEOUT)
+            .then(|| Deadline::now() + self.wait_timeout)
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Deadline>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -137,7 +154,7 @@ impl StreamGovernor {
         if c.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let dl = tokio::time::Instant::now() + lock(&self.0).policy.wait_timeout;
+        let dl = lock(&self.0).policy.deadline(d);
         self.redeem(self.enter(pool_key(r, d)?)?, dl, c).await
     }
 
@@ -175,9 +192,12 @@ impl StreamGovernor {
     async fn redeem(
         self: &Arc<Self>,
         entry: Entry,
-        dl: tokio::time::Instant,
+        dl: Option<Deadline>,
         c: &CancellationToken,
     ) -> Result<Permit, ToolError> {
+        if c.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         let Entry::Queued(w) = entry else {
             let Entry::Granted(p) = entry else {
                 unreachable!()
@@ -203,14 +223,12 @@ impl StreamGovernor {
         tokio::select! {
             biased;
             () = c.cancelled() => Err(ToolError::Cancelled),
-            r = tokio::time::timeout_at(dl, fut) => match r {
-                Ok(p) => Ok(p),
-                Err(_) => {
-                    let mut st = lock(&self.0);
-                    let p = st.pool(w.key);
-                    p.metrics.timed_out += 1;
-                    Err(reject(p, w.key, "admission timed out"))
-                }
+            p = fut => Ok(p),
+            () = wait_for_deadline(dl) => {
+                let mut st = lock(&self.0);
+                let p = st.pool(w.key);
+                p.metrics.timed_out += 1;
+                Err(reject(p, w.key, "admission timed out"))
             }
         }
     }
@@ -286,7 +304,7 @@ impl StreamGovernor {
         }
         let (key, hr) = (pool_key(Resource::Tool, d)?, tool.is_hashline_reader());
         let mut waiting: Option<LeafWaiter> = None;
-        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut deadline = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
@@ -296,10 +314,9 @@ impl StreamGovernor {
             notified.as_mut().enable();
             {
                 let mut st = lock(&self.0);
-                let (cap, qcap, timeout, session_tools) = (
+                let (cap, qcap, session_tools) = (
                     st.cap(key),
                     st.policy.queue_capacity as usize,
-                    st.policy.wait_timeout,
                     st.policy.session_tools,
                 );
                 let (sc, hc) = st.session_counts.get(&s).copied().unwrap_or((0, 0));
@@ -326,21 +343,19 @@ impl StreamGovernor {
                         key,
                         started: Instant::now(),
                     });
-                    deadline = Some(tokio::time::Instant::now() + timeout);
+                    deadline = st.policy.deadline(d);
                 }
             }
-            let dl = deadline.unwrap_or_else(tokio::time::Instant::now);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(ToolError::Cancelled),
-                r = tokio::time::timeout_at(dl, notified) => {
-                    if r.is_err() {
-                        let mut st = lock(&self.0);
-                        let p = st.pool(key);
-                        p.metrics.timed_out += 1;
-                        return Err(reject(p, key, "leaf admission timed out"));
-                    }
+                () = wait_for_deadline(deadline) => {
+                    let mut st = lock(&self.0);
+                    let p = st.pool(key);
+                    p.metrics.timed_out += 1;
+                    return Err(reject(p, key, "leaf admission timed out"));
                 }
+                () = notified => {}
             }
         }
     }
@@ -440,7 +455,7 @@ enum Entry {
 
 pub struct StepReservation {
     entry: Entry,
-    deadline: tokio::time::Instant,
+    deadline: Option<Deadline>,
 }
 
 impl fmt::Debug for StepReservation {
@@ -487,20 +502,29 @@ impl SessionEngine {
         c: &CancellationToken,
     ) -> Result<impl Drop + Send + use<>, ToolError> {
         let d = match super::turn_gate::held_session() {
-            Some(s) => self
-                .session_lineage(s)
-                .await
-                .map_err(|e| ToolError::Other(e.to_string()))?
-                .1
-                .max(1),
-            None => 1,
+            Some(s) => {
+                self.session_lineage(s)
+                    .await
+                    .map_err(|e| ToolError::Other(e.to_string()))?
+                    .1
+            }
+            None => 0,
         };
+        if d == 0 {
+            // Unbound calls use the depth-1 stream pool without inheriting descendant waits.
+            let gov = &self.stream_governor;
+            if c.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let dl = lock(&gov.0).policy.deadline(0);
+            return gov.redeem(gov.enter((1, Resource::Stream))?, dl, c).await;
+        }
         self.stream_governor.acquire(Resource::Stream, d, c).await
     }
 
     pub async fn reserve_turn_step(&self, s: SessionId) -> Result<StepReservation, CoreError> {
         let d = self.session_lineage(s).await?.1;
-        let dl = tokio::time::Instant::now() + lock(&self.stream_governor.0).policy.wait_timeout;
+        let dl = lock(&self.stream_governor.0).policy.deadline(d);
         Ok(StepReservation {
             entry: self.stream_governor.enter(pool_key(Resource::Step, d)?)?,
             deadline: dl,
@@ -545,5 +569,138 @@ impl SessionEngine {
                 tools: r(Resource::Tool),
             }
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::core_kernel::kernel::tools::bash_tool;
+
+    #[tokio::test]
+    async fn defaults_admit_200_depth_one_streams_and_steps() {
+        let gov = Arc::new(StreamGovernor::default());
+        let cancel = CancellationToken::new();
+        let mut permits = Vec::new();
+        for _ in 0..200 {
+            for resource in [Resource::Step, Resource::Stream] {
+                let mut admission = std::pin::pin!(gov.acquire(resource, 1, &cancel));
+                let std::task::Poll::Ready(Ok(permit)) = futures::poll!(&mut admission) else {
+                    panic!("{resource:?} did not grant immediately");
+                };
+                permits.push(permit);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_descendants_keep_their_queue_slots_until_admission_or_cancellation() {
+        let gov = Arc::new(StreamGovernor::default());
+        {
+            let mut state = lock(&gov.0);
+            state.policy.depths[1] = DepthCapacity {
+                streams: 1,
+                steps: 1,
+                tools: 1,
+            };
+            state.policy.queue_capacity = 2;
+        }
+        let cancel = CancellationToken::new();
+        for resource in [Resource::Step, Resource::Stream] {
+            let active = gov.acquire(resource, 1, &cancel).await.unwrap();
+            let next_cancel = CancellationToken::new();
+            let mut first = std::pin::pin!(gov.acquire(resource, 1, &cancel));
+            let mut second = std::pin::pin!(gov.acquire(resource, 1, &next_cancel));
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            tokio::time::advance(DEFAULT_WAIT_TIMEOUT * 2).await;
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            let mut overflow = std::pin::pin!(gov.acquire(resource, 1, &cancel));
+            assert!(matches!(
+                futures::poll!(&mut overflow),
+                std::task::Poll::Ready(Err(ToolError::Overloaded(reason)))
+                    if reason.contains("queue full")
+            ));
+            drop(active);
+            let admitted = first.await.unwrap();
+            next_cancel.cancel();
+            assert!(matches!(
+                futures::poll!(&mut second),
+                std::task::Poll::Ready(Err(ToolError::Cancelled))
+            ));
+            drop(admitted);
+            let mut state = lock(&gov.0);
+            let pool = state.pool((1, resource));
+            assert!(pool.waiting.is_empty());
+            assert_eq!(pool.metrics.timed_out, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_descendant_leaf_waits_past_the_interval_and_cancels() {
+        let gov = Arc::new(StreamGovernor::default());
+        lock(&gov.0).policy.depths[1].tools = 1;
+        let tool = ResolvedTool::new(bash_tool(), ToolPermission::Command);
+        let cancel = CancellationToken::new();
+        let active = gov
+            .acquire_leaf(&tool, SessionId::new(), 1, &cancel)
+            .await
+            .unwrap();
+        let next_cancel = CancellationToken::new();
+        let mut first = std::pin::pin!(gov.acquire_leaf(&tool, SessionId::new(), 1, &cancel));
+        let mut second = std::pin::pin!(gov.acquire_leaf(&tool, SessionId::new(), 1, &next_cancel));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::time::advance(DEFAULT_WAIT_TIMEOUT * 2).await;
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(active);
+        let admitted = first.await.unwrap();
+        next_cancel.cancel();
+        assert!(matches!(
+            futures::poll!(&mut second),
+            std::task::Poll::Ready(Err(ToolError::Cancelled))
+        ));
+        drop(admitted);
+        assert_eq!(lock(&gov.0).pool((1, Resource::Tool)).leaf_waiters, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn root_default_and_custom_descendant_timeouts_reject_saturated_admission() {
+        let gov = Arc::new(StreamGovernor::default());
+        {
+            let mut state = lock(&gov.0);
+            state.policy.depths[0].steps = 1;
+            state.policy.depths[1].steps = 1;
+            state.policy.depths[1].tools = 1;
+        }
+        let cancel = CancellationToken::new();
+        let _root = gov.acquire(Resource::Step, 0, &cancel).await.unwrap();
+        assert!(matches!(
+            gov.acquire(Resource::Step, 0, &cancel).await,
+            Err(ToolError::Overloaded(reason)) if reason.contains("timed out")
+        ));
+
+        lock(&gov.0).policy.wait_timeout = Duration::from_millis(5);
+        let _child = gov.acquire(Resource::Step, 1, &cancel).await.unwrap();
+        let reservation = StepReservation {
+            entry: gov.enter((1, Resource::Step)).unwrap(),
+            deadline: lock(&gov.0).policy.deadline(1),
+        };
+        assert!(matches!(
+            gov.redeem_step(reservation, &cancel).await,
+            Err(CoreError::Tool(e)) if matches!(*e, ToolError::Overloaded(_))
+        ));
+        let tool = ResolvedTool::new(bash_tool(), ToolPermission::Command);
+        let _leaf = gov
+            .acquire_leaf(&tool, SessionId::new(), 1, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            gov.acquire_leaf(&tool, SessionId::new(), 1, &cancel).await,
+            Err(ToolError::Overloaded(reason)) if reason.contains("timed out")
+        ));
     }
 }
