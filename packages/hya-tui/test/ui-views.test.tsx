@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { renderApp, type RenderedApp } from "./support/appHarness"
+import { existsSync, readFileSync } from "node:fs"
+import { extensionManager } from "../src/extensions/manager"
+import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
 afterEach(async () => { await app?.dispose(); app = undefined })
@@ -84,6 +86,33 @@ describe("UI ListDetail views (all 7 views)", () => {
     await app.press("ESCAPE")
     await app.press("ESCAPE")
     await app.waitForGone("1 bundle")
+  })
+
+  test("Bundles view trust (t) follows the loaded extension catalog, not listing metadata", async () => {
+    const session = { id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }
+    const trusted = (rendered: RenderedApp) => existsSync(rendered.preferencesPath) ? JSON.parse(readFileSync(rendered.preferencesPath, "utf8")).extensionTrusted ?? {} : {}
+    // A listing row that claims a TUI extension the catalog never loaded cannot be trusted.
+    app = await renderApp({ seed: { bundles: [{ id: "acme/forged", version: "1.0.0", scope: "user", state: "active", enabled: true, components: { tui: true } }], sessions: [session] } })
+    await runCmd(app, "/bundles")
+    await app.waitForText("acme/forged")
+    await app.press("t")
+    await app.waitForText("has no loaded TUI extension to trust")
+    expect(trusted(app)["acme/forged"]).toBeUndefined()
+    await app.dispose()
+
+    // A loaded extension toggles both ways even when the listing omits `tui`.
+    const id = "hya/basic-tui-components"
+    app = await renderApp({ loadExtensions: true, seed: { bundles: [{ id, version: "1.0.0", scope: "user", state: "active", enabled: true }], tuiExtensions: [builtinTuiCatalogEntry("basic-tui-components")], sessions: [session] } })
+    await app.waitFor(() => extensionManager.list().some((e) => e.id === id), "extension loaded")
+    await runCmd(app, "/bundles")
+    await app.waitForText(id)
+    for (let i = 0; i < 2; i++) {
+      const next = !extensionManager.list().find((e) => e.id === id)!.jit
+      await app.press("t")
+      await app.waitForText(`${id} ${next ? "trusted" : "untrusted"}: its TUI extension runs`)
+      expect(trusted(app)[id]).toBe(next)
+      expect(extensionManager.list().find((e) => e.id === id)?.jit).toBe(next)
+    }
   })
 
   test("Agents view (/agent): lists agents and highlights current session agent", async () => {

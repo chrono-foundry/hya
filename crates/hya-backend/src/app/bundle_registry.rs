@@ -52,11 +52,11 @@ const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
 const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
 // Reads only the columns stored before `prepared_bytes`, plus its length, so
 // cache hits never traverse the multi-megabyte overflow pages of the row.
-const LISTING_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.prepared_digest, c.bundle_json FROM installed_bundle ib LEFT JOIN bundle_listing_cache c ON c.bundle_id = ib.bundle_id AND c.version = ib.version AND c.publisher = ib.publisher AND c.source_digest = ib.source_digest AND c.prepared_digest = ib.prepared_digest AND c.prepared_len = length(ib.prepared_bytes) AND c.host_version = ? ORDER BY ib.bundle_id COLLATE BINARY";
+const LISTING_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.prepared_digest, c.bundle_json FROM installed_bundle ib LEFT JOIN bundle_listing_cache c ON c.bundle_id = ib.bundle_id AND c.version = ib.version AND c.publisher = ib.publisher AND c.source_digest = ib.source_digest AND c.prepared_digest = ib.prepared_digest AND c.prepared_len = length(ib.prepared_bytes) AND c.host_version = ? AND typeof(c.bundle_json) = 'blob' ORDER BY ib.bundle_id COLLATE BINARY";
 const LISTING_MISS_ROW: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json FROM installed_bundle WHERE bundle_id = ?";
 // Writes only while the `installed_bundle` row still matches the snapshot the
 // metadata was decoded from, so a stale reader cannot cache over a newer row.
-const STORE_LISTING: &str = "INSERT INTO bundle_listing_cache (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len, host_version, bundle_json) SELECT bundle_id, version, publisher, source_digest, prepared_digest, length(prepared_bytes), ?, ? FROM installed_bundle WHERE bundle_id = ? AND version = ? AND publisher = ? AND source_digest = ? AND prepared_digest = ? AND length(prepared_bytes) = ? ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_len = excluded.prepared_len, host_version = excluded.host_version, bundle_json = excluded.bundle_json";
+const STORE_LISTING: &str = "INSERT INTO bundle_listing_cache (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len, host_version, bundle_json) SELECT bundle_id, version, publisher, source_digest, prepared_digest, length(prepared_bytes), ?, ? FROM installed_bundle WHERE bundle_id = ? AND version = ? AND publisher = ? AND source_digest = ? AND prepared_digest = ? AND prepared_bytes = ? ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_len = excluded.prepared_len, host_version = excluded.host_version, bundle_json = excluded.bundle_json";
 const PLAN_STATE_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive IS NOT NULL AS has_inline_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1651,7 +1651,7 @@ impl BundleRegistry {
                     .map_err(|error| unreadable_record_ref(&record, &error))?
                     .without_native_library_payload();
                 let json = listing_json(&prepared.bundles()[0]);
-                Ok((ListingKey::of(&record), prepared, json))
+                Ok((record, prepared, json))
             })
         })
         .await
@@ -1659,8 +1659,8 @@ impl BundleRegistry {
         let (mut fills, mut unreadable) = (Vec::new(), Vec::new());
         for item in decoded {
             match item {
-                Ok((key, prepared, json)) => {
-                    fills.push((key, json?));
+                Ok((record, prepared, json)) => {
+                    fills.push((record, json?));
                     catalogs.push(prepared);
                 }
                 Err(row) => unreadable.push(row),
@@ -1676,12 +1676,15 @@ impl BundleRegistry {
 
     async fn backfill_listings(
         &self,
-        fills: &[(ListingKey, Vec<u8>)],
+        fills: &[(BundleRegistryRecord, Vec<u8>)],
     ) -> Result<(), BundleRegistryError> {
+        if fills.is_empty() {
+            return Ok(());
+        }
         let mut tx = begin_immediate(&self.pool).await?;
         let mut wrote = false;
-        for (key, json) in fills {
-            wrote |= store_listing(&mut tx, key, json).await?;
+        for (record, json) in fills {
+            wrote |= store_listing(&mut tx, record, json).await?;
         }
         tx.commit().await?;
         if wrote {
@@ -2753,46 +2756,22 @@ async fn write_registry_record(
     r: BundleRegistryRecord,
     bundle: &Bundle,
 ) -> Result<(), BundleRegistryError> {
-    let key = ListingKey::of(&r);
     sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
-        .bind(r.bundle_id)
-        .bind(r.version)
-        .bind(r.publisher)
-        .bind(r.source_digest.to_vec())
-        .bind(r.prepared_digest)
-        .bind(r.prepared_bytes)
+        .bind(&r.bundle_id)
+        .bind(&r.version)
+        .bind(&r.publisher)
+        .bind(r.source_digest.as_slice())
+        .bind(&r.prepared_digest)
+        .bind(r.prepared_bytes.as_slice())
         .bind(r.installed_at)
         .bind(trust_tier_label(r.trust_tier))
         .bind(r.archive_sha256.map(|s| s.to_vec()))
-        .bind(r.sigstore_bundle_json)
-        .bind(r.signed_archive)
+        .bind(r.sigstore_bundle_json.as_deref())
+        .bind(r.signed_archive.as_deref())
         .execute(&mut **tx)
         .await?;
-    store_listing(tx, &key, &listing_json(bundle)?).await?;
+    store_listing(tx, &r, &listing_json(bundle)?).await?;
     Ok(())
-}
-
-struct ListingKey {
-    bundle_id: String,
-    version: String,
-    publisher: String,
-    source_digest: [u8; 32],
-    prepared_digest: String,
-    prepared_len: i64,
-}
-
-impl ListingKey {
-    fn of(r: &BundleRegistryRecord) -> Self {
-        Self {
-            bundle_id: r.bundle_id.clone(),
-            version: r.version.clone(),
-            publisher: r.publisher.clone(),
-            source_digest: r.source_digest,
-            prepared_digest: r.prepared_digest.clone(),
-            // A Vec never exceeds isize::MAX bytes.
-            prepared_len: r.prepared_bytes.len() as i64,
-        }
-    }
 }
 
 fn listing_json(bundle: &Bundle) -> Result<Vec<u8>, BundleRegistryError> {
@@ -2801,21 +2780,22 @@ fn listing_json(bundle: &Bundle) -> Result<Vec<u8>, BundleRegistryError> {
 }
 
 /// Returns whether a row was written: false when `installed_bundle` no longer
-/// matches `key`.
+/// holds exactly `r` (byte-for-byte `prepared_bytes`), so a stale backfill
+/// cannot resurrect metadata the invalidation triggers dropped.
 async fn store_listing(
     tx: &mut Transaction<'_, Sqlite>,
-    key: &ListingKey,
+    r: &BundleRegistryRecord,
     bundle_json: &[u8],
 ) -> Result<bool, BundleRegistryError> {
     Ok(sqlx::query(STORE_LISTING)
         .bind(crate::version::VERSION)
         .bind(bundle_json)
-        .bind(&key.bundle_id)
-        .bind(&key.version)
-        .bind(&key.publisher)
-        .bind(key.source_digest.as_slice())
-        .bind(&key.prepared_digest)
-        .bind(key.prepared_len)
+        .bind(&r.bundle_id)
+        .bind(&r.version)
+        .bind(&r.publisher)
+        .bind(r.source_digest.as_slice())
+        .bind(&r.prepared_digest)
+        .bind(r.prepared_bytes.as_slice())
         .execute(&mut **tx)
         .await?
         .rows_affected()
@@ -3378,17 +3358,26 @@ mod tests {
         let (_dir, reg) = listing_registry().await;
         let (_, verified, _) = reg.verified_catalogs().await?;
         let expected = listing_view(&verified);
-        let agent_json: Vec<u8> = sqlx::query_scalar(
-            "SELECT bundle_json FROM bundle_listing_cache WHERE bundle_id = 'test/agent'",
-        )
-        .fetch_one(&reg.pool)
-        .await?;
+        let cached_json = || {
+            sqlx::query_as::<_, (String, Vec<u8>)>(
+                "SELECT bundle_id, bundle_json FROM bundle_listing_cache ORDER BY bundle_id",
+            )
+            .fetch_all(&reg.pool)
+        };
+        let authentic = cached_json().await?;
+        let agent_json = authentic
+            .iter()
+            .find(|(id, _)| id == "test/agent")
+            .map(|(_, json)| json.clone())
+            .unwrap();
         for forge in [
             "UPDATE bundle_listing_cache SET host_version = '0.0.0'",
             "UPDATE bundle_listing_cache SET prepared_len = prepared_len + 1",
             "UPDATE bundle_listing_cache SET source_digest = zeroblob(32)",
             "UPDATE bundle_listing_cache SET bundle_json = ?1",
             "UPDATE bundle_listing_cache SET bundle_json = X'7B7D'",
+            // The table is not STRICT, so a non-BLOB value must read as a miss.
+            "UPDATE bundle_listing_cache SET bundle_json = 123",
         ] {
             let mut query = sqlx::query(forge);
             if forge.contains("?1") {
@@ -3405,6 +3394,7 @@ mod tests {
             .fetch_one(&reg.pool)
             .await?;
             assert_eq!(fresh, 2, "{forge} was not repaired");
+            assert_eq!(cached_json().await?, authentic, "{forge}");
         }
         // Any write to the installed row drops its metadata atomically.
         sqlx::query("UPDATE installed_bundle SET installed_at = installed_at + 1")
@@ -3426,7 +3416,7 @@ mod tests {
         let old = record_from_row(&row)?;
         assert_eq!(old.bundle_id, "test/agent");
         let old_bundle = decode_record(&old)?.bundles()[0].clone();
-        let stale = [(ListingKey::of(&old), listing_json(&old_bundle)?)];
+        let stale = [(old, listing_json(&old_bundle)?)];
 
         let newer = agent_candidate("test/agent", "1.1.0", "agentns", "helper2", None, [9; 32]);
         reg.install(&[], NamespaceInstallPolicy::DenyConflicts, newer)
@@ -3449,6 +3439,33 @@ mod tests {
             .find(|c| c.bundles()[0].identity().id == "test/agent")
             .unwrap();
         assert_eq!(agent.bundles()[0].identity().version, "1.1.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_backfill_cannot_survive_a_same_length_prepared_bytes_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
+        let old = record_from_row(&row)?;
+        assert_eq!(old.bundle_id, "test/agent");
+        let old_bundle = decode_record(&old)?.bundles()[0].clone();
+        let stale = [(old, listing_json(&old_bundle)?)];
+
+        // Same length, version, publisher, and digests; different bytes.
+        sqlx::query(
+            "UPDATE installed_bundle SET prepared_bytes = zeroblob(length(prepared_bytes)) WHERE bundle_id = 'test/agent'",
+        )
+        .execute(&reg.pool)
+        .await?;
+        assert_eq!(listing_cache_rows(&reg).await, 1);
+        reg.backfill_listings(&stale).await?;
+        assert_eq!(listing_cache_rows(&reg).await, 1);
+        let (listed, unreadable) = reg.listing_catalogs().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].bundles()[0].identity().id, "test/native");
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].bundle_id, "test/agent");
         Ok(())
     }
 
