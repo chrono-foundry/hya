@@ -407,7 +407,7 @@ async fn shared_bash_span_and_file_tool_keep_revert_attribution() {
     let mut script = vec![vec![
         FakeStep::ToolCall {
             name: "bash".into(),
-            input: json!({"command": "true", "cwd": "target"}),
+            input: json!({"command": "sh -c true", "cwd": "target"}),
         },
         FakeStep::ToolCall {
             name: "bash".into(),
