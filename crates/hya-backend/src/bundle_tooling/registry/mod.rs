@@ -1790,7 +1790,7 @@ pub(crate) mod source_build {
         let mut libs = BTreeSet::new();
         for line in std::io::BufReader::new(child.stdout.take().context("cargo stdout")?).lines() {
             let line = line?;
-            let Ok(m) = serde_json::from_str::<serde_json::Value>(&line) else {
+            let Ok(m) = serde_json::from_slice::<serde_json::Value>(line.as_bytes()) else {
                 eprintln!("{line}");
                 continue;
             };

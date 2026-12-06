@@ -7,7 +7,10 @@ mod fixture_catalogs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{Router, extract::OriginalUri, http::StatusCode};
+use axum::{
+    Router,
+    http::{StatusCode, Uri},
+};
 use futures::StreamExt;
 use hya_api::sdk::{Client, ClientError, Sdk, SdkError, SessionMirror};
 use hya_api::v2 as pb;
@@ -68,8 +71,8 @@ async fn serve_backend() -> String {
 #[tokio::test]
 async fn transport_encoding_errors_and_prompt_validation() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let app = Router::new().fallback(move |uri: OriginalUri| {
-        tx.send(uri.0.path().to_owned()).unwrap();
+    let app = Router::new().fallback(move |uri: Uri| {
+        tx.send(uri.path().to_owned()).unwrap();
         async { axum::Json(serde_json::json!({})) }
     });
     let (base, server) = serve_router(app).await;
@@ -153,8 +156,8 @@ async fn transport_encoding_errors_and_prompt_validation() {
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (base, srv) = serve_router(Router::new().fallback(move |uri: OriginalUri| {
-        tx.send(uri.0.path().to_owned()).unwrap();
+    let (base, srv) = serve_router(Router::new().fallback(move |uri: Uri| {
+        tx.send(uri.path().to_owned()).unwrap();
         async { axum::Json(serde_json::json!({"turn": {}})) }
     }))
     .await;

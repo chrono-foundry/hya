@@ -81,7 +81,7 @@ impl CategoryRegistry {
             .iter()
             .map(|(k, e)| (k.clone(), e.chain()))
             .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out
     }
     pub fn resolve(&self, cat: &str) -> Option<ResolvedCategory> {

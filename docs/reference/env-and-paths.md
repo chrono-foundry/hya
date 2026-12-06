@@ -104,15 +104,19 @@ Built-in bundle selection and development overrides are listed in the
 | --- | --- | --- |
 | `HYA_VERSION` | Latest stable | Version tag to install (same as `--version`). |
 | `HYA_INSTALL_DIR` | `$HOME/.local` | Target prefix directory (same as `--prefix`). |
-| `HYA_RELEASES_URL` | `https://github.com/chrono-foundry/hya/releases` | Mirror URL for release archives and `SHA256SUMS`. |
+| `HYA_RELEASES_URL` | `https://github.com/chrono-foundry/hya/releases` | Mirror URL for release archives (`.tar.xz` preferred, `.tar.gz` fallback) and `SHA256SUMS`. |
 | `HYA_REPO` | `chrono-foundry/hya` | GitHub `owner/repo` used to construct the default releases URL. |
+| `HYA_BUN_PATH` | — | Local Bun `1.4.2` executable copied into `<prefix>/lib/hya/bin/bun` when the prefix does not already have a matching Bun binary. |
+| `HYA_BUN_RELEASES_URL` | `https://github.com/oven-sh/bun/releases/download/bun-v1.4.2` | Mirror URL (including `file://`) for the official pinned Bun `1.4.2` zip archive, verified against hardcoded SHA-256 checksums. |
+| `HYA_OPENTUI_PATH` | — | Local `@opentui/core` `0.5.12` native library (`libopentui.so` or `libopentui.dylib`) copied when the prefix does not already have a matching library. |
+| `HYA_OPENTUI_TARBALL_URL` | Official npm `@opentui/core-<target>@0.5.12` tarball URL | Mirror URL (including `file://`) for the official pinned `@opentui/core` `0.5.12` `.tgz` package, verified against hardcoded SHA-256 checksums. |
 | `HYA_TARGET` | Auto-detected | Override target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`). |
 
 ### Advanced, developer & diagnostic variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BUN` | Bundled `lib/hya/bin/bun`, else `PATH` | Path to the `bun` executable used for TUI, WebUI, and Bun extensions. |
+| `BUN` | Installer-managed `lib/hya/bin/bun` (`1.4.2`), else `PATH` | Path to the `bun` executable used for TUI, WebUI, and Bun extensions. |
 | `HYA_BIN` | `PATH` | Path to `hya` binary used when launching `packages/hya-tui` directly from source. |
 | `HYA_TUI_DIR` / `HYA_TUI_WEB_DIR` | `<prefix>/lib/hya/{tui,tui-web}` | Override frontend package directories for bare `hya`. |
 | `HYA_BUN_ADAPTER_DIR` / `HYA_CLAUDE_ADAPTER_DIR` | `<prefix>/lib/hya/{bun,claude}-adapter` | Override adapter directories. |

@@ -499,7 +499,7 @@ impl RuntimeSource {
         self
     }
     pub fn with_permission_modes(mut self, mut modes: Vec<RuntimePermissionMode>) -> Self {
-        modes.sort_by(|a, b| a.id.cmp(&b.id));
+        modes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         self.permission_modes = modes;
         self
     }
@@ -508,7 +508,7 @@ impl RuntimeSource {
         mut apis: Vec<SourceApi>,
         provider: Arc<dyn BundleApiProvider>,
     ) -> Self {
-        apis.sort_by(|a, b| a.id.cmp(&b.id));
+        apis.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         self.apis = (!apis.is_empty()).then(|| SourceApis {
             apis,
             provider,
@@ -897,7 +897,7 @@ impl RuntimeCandidate {
                 cs.push((BUILTIN.into(), name.clone()));
             }
             if cs.len() >= 2 {
-                cs.sort_by_key(|(l, _)| (u8::from(l != BUILTIN), l.clone()));
+                cs.sort_unstable_by_key(|(l, _)| (u8::from(l != BUILTIN), l.clone()));
                 if let Some((_, w)) = cs.last() {
                     masks.insert(name, w.clone());
                 }
@@ -951,7 +951,7 @@ impl RuntimeCandidate {
         let schemes = claims
             .into_iter()
             .filter_map(|(k, mut cs)| {
-                cs.sort_by(|a, b| a.0.cmp(&b.0));
+                cs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 cs.pop().map(|(_, b)| (k, b))
             })
             .collect();
@@ -1172,7 +1172,7 @@ impl RuntimeRegistry {
     }
     pub fn scope_keys(&self) -> Vec<ScopeKey> {
         let mut ks: Vec<_> = lock(&self.scopes).keys().cloned().collect();
-        ks.sort();
+        ks.sort_unstable();
         ks
     }
     pub fn publish_agent_model_preferences(&self, p: BTreeMap<String, ModelRef>) {

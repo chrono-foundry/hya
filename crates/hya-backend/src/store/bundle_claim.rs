@@ -576,7 +576,7 @@ fn decode_claim(row: sqlx::sqlite::SqliteRow) -> Result<BundleClaim, StoreError>
         .filter(|value| *value > 0)
         .ok_or_else(|| StoreError::BundleClaimData("invalid claim epoch".to_string()))?;
     let metadata_str: String = row.try_get("metadata")?;
-    let metadata = serde_json::from_str(&metadata_str).map_err(|err| {
+    let metadata = serde_json::from_slice(metadata_str.as_bytes()).map_err(|err| {
         StoreError::BundleClaimData(format!("invalid claim metadata JSON: {err}"))
     })?;
     Ok(BundleClaim {

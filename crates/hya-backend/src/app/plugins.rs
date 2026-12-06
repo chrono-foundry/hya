@@ -31,7 +31,7 @@ fn sorted_plugin_dirs(root: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
     let mut dirs: Vec<_> = entries
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<_, _>>()?;
-    dirs.sort();
+    dirs.sort_unstable();
     Ok(Some(dirs))
 }
 

@@ -332,7 +332,7 @@ fn source_apis(
             .ok_or_else(|| {
                 CoreError::Invalid(format!("bundle `{id}` API schema `{path}` is not packaged"))
             })?;
-        serde_json::from_str(&res.content)
+        serde_json::from_slice(res.content.as_bytes())
             .map(Some)
             .map_err(|e| CoreError::Invalid(format!("bundle `{id}` API schema `{path}`: {e}")))
     };
@@ -710,8 +710,8 @@ pub(crate) async fn prepare_source(
             owner.plugin = Some(adapter);
         }
         for res in bundle.mcp() {
-            let mut mc: McpServerConfig =
-                serde_json::from_str(&res.content).map_err(|e| invalid("decode bundle MCP", e))?;
+            let mut mc: McpServerConfig = serde_json::from_slice(res.content.as_bytes())
+                .map_err(|e| invalid("decode bundle MCP", e))?;
             if mc.enabled == Some(false) {
                 continue;
             }

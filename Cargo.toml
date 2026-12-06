@@ -45,15 +45,15 @@ tokio-tungstenite = "0.29"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio"] }
 # TLS for the relay proxy (`hya proxy --tls-cert/--tls-key`): ring provider only, no aws-lc.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 # Relay client trust roots: the OS store plus Mozilla's bundle.
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 futures = "0.3"
-rquickjs = { version = "0.15", features = ["futures", "parallel"] }
+rquickjs = { version = "0.15", features = ["futures", "parallel", "disable-assertions"] }
 oxc_allocator = "0.116"
 oxc_ast = "0.116"
 oxc_ast_visit = "0.116"
@@ -73,7 +73,7 @@ ed25519-dalek = "2"
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
 secrecy = "0.8"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
@@ -98,12 +98,12 @@ regex = "1"
 # Unifies `rand_core/std` (and `getrandom/std`) across `hya-backend`, `xtask`, and bundles.
 rand_core = { version = "0.9", features = ["os_rng", "std"] }
 libc = "0.2"
+log = { version = "0.4", features = ["release_max_level_warn"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "migrate"] }
 thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
-time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
-tracing = "0.1"
+tracing = { version = "0.1", features = ["release_max_level_warn"] }
 clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
 # Matches `toml`'s feature set on `toml_edit` so `hya-backend` and `xtask` share one hash.
@@ -217,6 +217,11 @@ split-debuginfo = "unpacked"
 # verification, dyld fixups) that scales with binary size; stripping local
 # symbols cuts the release binary ~22% with no runtime behavior change.
 strip = "symbols"
+# Optimize the binary for size by default to shrink `.text` (and cold-start
+# page-in / 64 KiB fault-around RSS), while pinning hot inner-loop crates below
+# to `opt-level = 2` so streaming, SQLite, crypto, regex, and codecs stay fast.
+# Keep `panic = "unwind"` (required by ABI v3 FFI isolation).
+opt-level = "z"
 # Code executed at startup is scattered across the binary, and the kernel
 # maps executable pages in 64 KiB fault-around windows, so text size drives
 # resident memory. Whole-program LTO in one unit cuts `.text` ~25% and bare
@@ -226,3 +231,30 @@ strip = "symbols"
 # on hya-backend grow `.text` ~6%.
 lto = "fat"
 codegen-units = 1
+
+[profile.release.package.bytes]
+opt-level = 2
+
+[profile.release.package.flate2]
+opt-level = 2
+
+[profile.release.package.h2]
+opt-level = 2
+
+[profile.release.package.hyper]
+opt-level = 2
+
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"
+
+[profile.release.package.memchr]
+opt-level = 2
+
+[profile.release.package.regex-automata]
+opt-level = 2
+
+[profile.release.package.ring]
+opt-level = 2
+
+[profile.release.package.sha2]
+opt-level = 2

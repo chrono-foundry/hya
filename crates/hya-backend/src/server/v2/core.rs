@@ -661,7 +661,7 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
         .filter(|l| l.len() >= 4)
         .map(|l| (l[3..].to_owned(), l[..2].to_owned()))
         .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(items)
 }
 

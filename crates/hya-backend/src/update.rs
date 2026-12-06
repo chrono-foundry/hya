@@ -108,7 +108,7 @@ impl ReleaseSwap {
             );
             names.push(ent.file_name());
         }
-        names.sort();
+        names.sort_unstable();
         for name in names {
             let rel = PathBuf::from("bin").join(name);
             let has = exists_kind(&prefix.join(&rel), false)?;
@@ -182,6 +182,21 @@ impl ReleaseSwap {
     }
 }
 
+fn opentui_lib_rel(target: &str) -> Option<&'static str> {
+    match target {
+        "x86_64-unknown-linux-gnu" => {
+            Some("lib/hya/tui/node_modules/@opentui/core-linux-x64/libopentui.so")
+        }
+        "aarch64-unknown-linux-gnu" => {
+            Some("lib/hya/tui/node_modules/@opentui/core-linux-arm64/libopentui.so")
+        }
+        "aarch64-apple-darwin" => {
+            Some("lib/hya/tui/node_modules/@opentui/core-darwin-arm64/libopentui.dylib")
+        }
+        _ => None,
+    }
+}
+
 fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
     let prefix = match &args.prefix {
         Some(p) => p.clone(),
@@ -215,6 +230,34 @@ fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
         .env("HYA_INSTALL_CURRENT_PREFIX", &staged.prefix)
         .args(["-s", "--", "--prefix"])
         .arg(&staged.dir);
+    if std::env::var_os("HYA_REUSE_BUN_PATH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && std::env::var_os("HYA_BUN_PATH")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        let bun = staged.prefix.join("lib/hya/bin/bun");
+        if bun.is_file() {
+            cmd.env("HYA_REUSE_BUN_PATH", bun);
+        }
+    }
+    if std::env::var_os("HYA_REUSE_OPENTUI_PATH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && std::env::var_os("HYA_OPENTUI_PATH")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        let target = std::env::var("HYA_TARGET").ok().filter(|v| !v.is_empty());
+        let target = target.as_deref().unwrap_or(crate::version::TARGET);
+        if let Some(rel) = opentui_lib_rel(target) {
+            let lib = staged.prefix.join(rel);
+            if lib.is_file() {
+                cmd.env("HYA_REUSE_OPENTUI_PATH", lib);
+            }
+        }
+    }
     if let Some(v) = &args.version {
         cmd.args(["--version", v]);
     }

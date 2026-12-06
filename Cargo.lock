@@ -245,7 +245,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -264,7 +263,6 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -1468,6 +1466,7 @@ dependencies = [
  "image-webp",
  "libc",
  "libsqlite3-sys",
+ "log",
  "memchr",
  "notify",
  "oxc_allocator",
@@ -1509,7 +1508,6 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -3448,7 +3446,6 @@ version = "0.23.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

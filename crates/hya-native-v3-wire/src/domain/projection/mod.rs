@@ -395,8 +395,10 @@ impl Projection {
         bundle: &str,
         snapshot: &serde_json::value::RawValue,
     ) -> Result<(), serde_json::Error> {
-        self.extensions
-            .insert(bundle.to_owned(), serde_json::from_str(snapshot.get())?);
+        self.extensions.insert(
+            bundle.to_owned(),
+            serde_json::from_slice(snapshot.get().as_bytes())?,
+        );
         Ok(())
     }
 

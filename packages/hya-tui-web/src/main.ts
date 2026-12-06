@@ -1,10 +1,45 @@
 // Generic PTY WebUI host + CLI entrypoint (no domain knowledge of the spawned program).
-import type { Server, ServerWebSocket, Subprocess } from "bun"
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import type { HTMLBundle, Server, ServerWebSocket, Subprocess } from "bun"
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
-import page from "../web/index.html"
+import { extname, join, resolve } from "node:path"
 import { decodeClientFrame, encodeServerFrame, type ServerFrame, type Upload } from "./protocol"
+
+type StaticAsset = { body: Uint8Array<ArrayBuffer>; type: string; immutable: boolean }
+const pkgRoot = resolve(import.meta.dir, "..")
+const defaultDistWeb = join(pkgRoot, "dist/web")
+const mimeByExt: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+}
+
+export function loadStaticWeb(dir: string): Map<string, StaticAsset> {
+  const assets = new Map<string, StaticAsset>()
+  const indexPath = join(dir, "index.html")
+  if (!existsSync(indexPath)) return assets
+  assets.set("/", { body: new Uint8Array(readFileSync(indexPath)), type: mimeByExt[".html"]!, immutable: false })
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isFile()) continue
+    const ext = extname(ent.name).toLowerCase()
+    assets.set(`/${ent.name}`, {
+      body: new Uint8Array(readFileSync(join(dir, ent.name))),
+      type: mimeByExt[ext] ?? "application/octet-stream",
+      immutable: ent.name !== "index.html",
+    })
+  }
+  return assets
+}
+
+const usePrebuiltWeb = existsSync(join(defaultDistWeb, "index.html")) && (!existsSync(join(pkgRoot, "web/index.html")) || !existsSync(join(pkgRoot, "test")))
+const prebuiltWeb = usePrebuiltWeb ? loadStaticWeb(defaultDistWeb) : undefined
+const devPage: HTMLBundle | undefined = usePrebuiltWeb ? undefined : (createRequire(import.meta.url)("../web/index.html") as HTMLBundle)
 
 export const maxUploadBytes = 20 * 1024 * 1024, maxUploadsPerConnection = 32
 export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
@@ -32,7 +67,7 @@ export class UploadStore {
   clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
 }
 
-export type HostOptions = { command: string[]; cwd?: string; env?: Record<string, string>; hostname?: string; port?: number; stopGraceMs?: number; shiftEnterLf?: boolean }
+export type HostOptions = { command: string[]; cwd?: string; env?: Record<string, string>; hostname?: string; port?: number; stopGraceMs?: number; shiftEnterLf?: boolean; staticDir?: string }
 export type Host = { url: string; stop(): Promise<void> }
 type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore }
 
@@ -43,13 +78,26 @@ const alive = (p: Subprocess): boolean => p.exitCode === null && p.signalCode ==
 export function startHost(options: HostOptions): Host {
   const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
+  const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
   let ids = 0
   const close = (ws: ServerWebSocket<Conn>) => { conns.delete(ws); ws.data.uploads?.clear(); if (ws.data.proc?.exitCode === null) ws.data.proc.kill("SIGHUP") }
 
   const server: Server<Conn> = Bun.serve<Conn>({
-    hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false, routes: { "/": page },
+    hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false,
+    ...(staticAssets ? {} : { routes: { "/": devPage! } }),
     fetch(req, srv) {
       const url = new URL(req.url)
+      if (staticAssets && (req.method === "GET" || req.method === "HEAD")) {
+        const asset = staticAssets.get(url.pathname)
+        if (asset) {
+          return new Response(req.method === "HEAD" ? null : asset.body, {
+            headers: {
+              "content-type": asset.type,
+              "cache-control": asset.immutable ? "public, max-age=31536000, immutable" : "no-cache",
+            },
+          })
+        }
+      }
       if (url.pathname !== "/input-config" && url.pathname !== "/pty") return new Response("Not found", { status: 404 })
       if (!sameOrigin(req)) return new Response("Forbidden", { status: 403 })
       if (url.pathname === "/input-config") return Response.json({ shiftEnterLf: options.shiftEnterLf === true })

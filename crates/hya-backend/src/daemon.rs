@@ -77,7 +77,7 @@ pub(crate) fn log_path(db: &str) -> Option<PathBuf> {
     paths(db).map(|p| p.log)
 }
 pub(crate) fn read_discovery(p: &Path) -> Option<Discovery> {
-    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
 struct DbLock {
@@ -299,7 +299,7 @@ pub(crate) async fn start_with_relay(
             let read = tokio::task::spawn_blocking(move || {
                 let mut line = String::new();
                 let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
-                serde_json::from_str::<Discovery>(&line).ok()
+                serde_json::from_slice::<Discovery>(line.as_bytes()).ok()
             });
             if let Ok(Ok(Some(discovery))) = tokio::time::timeout_at(dl, read).await {
                 reap(ours);
@@ -753,7 +753,7 @@ pub(crate) async fn cmd_serve(
             let reason = stop_path
                 .as_ref()
                 .and_then(|p| {
-                    let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+                    let v: Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
                     if v["pid"].as_u64() != Some(u64::from(std::process::id())) {
                         return None;
                     }

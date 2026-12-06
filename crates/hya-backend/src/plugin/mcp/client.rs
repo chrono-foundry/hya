@@ -302,7 +302,7 @@ fn sse_response(ev: &eventsource_stream::Event) -> Option<Result<JsonRpcResponse
     if data.is_empty() || !(ev.event.is_empty() || ev.event == "message") {
         return None;
     }
-    Some(serde_json::from_str(data).map_err(|e| McpError::Json(e.to_string())))
+    Some(serde_json::from_slice(data.as_bytes()).map_err(|e| McpError::Json(e.to_string())))
 }
 
 impl HttpTransport {

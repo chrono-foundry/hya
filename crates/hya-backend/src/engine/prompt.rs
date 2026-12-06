@@ -15,8 +15,7 @@ fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 pub(crate) fn today() -> String {
-    let n = time::OffsetDateTime::now_utc();
-    format!("{:04}-{:02}-{:02}", n.year(), u8::from(n.month()), n.day())
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 pub(crate) fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
     context_chain(&canon(workdir))

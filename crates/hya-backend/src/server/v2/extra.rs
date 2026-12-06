@@ -684,7 +684,7 @@ pub(super) async fn list_bundle_apis(
             })
         })
         .collect();
-    apis.sort_by(|a, b| a.bundle.cmp(&b.bundle).then_with(|| a.api.cmp(&b.api)));
+    apis.sort_unstable_by(|a, b| a.bundle.cmp(&b.bundle).then_with(|| a.api.cmp(&b.api)));
     Ok(Json(pb::ListBundleApisResponse { apis }))
 }
 pub(super) async fn invoke_session_bundle(
@@ -1072,7 +1072,8 @@ async fn pty_ws_loop(st: ServerState, id: String, cursor: Option<i64>, sock: Web
         tokio::select! {
             m = rx.next() => match m {
                 Some(Ok(Message::Text(t))) => {
-                    if let Ok(pb::PtyClientFrame { frame: Some(f) }) = serde_json::from_str::<pb::PtyClientFrame>(&t)
+                    if let Ok(pb::PtyClientFrame { frame: Some(f) }) =
+                        serde_json::from_slice::<pb::PtyClientFrame>(t.as_bytes())
                         && let Some(reply) = pty_handle_frame(&st, &id, f).await
                         && tx.send(send(reply)).await.is_err() { break; }
                 }

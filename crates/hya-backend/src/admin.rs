@@ -148,7 +148,7 @@ pub(crate) async fn cmd_agent(cmd: AgentCommand, rt: &crate::app::RuntimeFlags) 
     if rt.pure {
         list.retain(|a| matches!(a.origin, crate::engine::AgentOrigin::Builtin));
     }
-    list.sort_by(|a, b| a.stable_id.cmp(b.stable_id));
+    list.sort_unstable_by(|a, b| a.stable_id.cmp(b.stable_id));
     let orig = |o: &crate::engine::AgentOrigin| {
         if matches!(o, crate::engine::AgentOrigin::Builtin) {
             "builtin"
@@ -255,7 +255,7 @@ pub(crate) fn cmd_models(
         .iter()
         .filter(|m| provider.as_deref().is_none_or(|p| m.provider_id == p))
         .collect();
-    rows.sort_by(|a, b| (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id)));
+    rows.sort_unstable_by(|a, b| (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id)));
     ensure!(
         !rows.is_empty(),
         "Provider not found: {}",
@@ -1076,7 +1076,7 @@ pub(crate) fn render_completions(shell: CompletionShell, root: &ClapCommand) -> 
             })
             .chain(["--help".into()])
             .collect();
-        f.sort();
+        f.sort_unstable();
         f.dedup();
         f
     };

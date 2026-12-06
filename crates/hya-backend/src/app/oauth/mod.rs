@@ -13,7 +13,7 @@ use crate::provider::{
     SecretString,
 };
 
-const DEFAULT_SKEW: time::Duration = time::Duration::minutes(5);
+const DEFAULT_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
     static CLIENT: OnceLock<Arc<dyn OAuthHttpClient>> = OnceLock::new();
@@ -43,16 +43,18 @@ pub(crate) fn id_token_email(id_token: &str) -> Option<String> {
     )
 }
 
-pub(crate) fn parse_expires_at(expires_at: &str) -> Result<time::OffsetDateTime, OAuthError> {
-    time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+pub(crate) fn parse_expires_at(
+    expires_at: &str,
+) -> Result<chrono::DateTime<chrono::FixedOffset>, OAuthError> {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
         .map_err(|e| OAuthError::Protocol(format!("invalid expires_at '{expires_at}': {e}")))
 }
 
 pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuthError> {
     let exp = parse_expires_at(expires_at)?;
-    let skew = time::Duration::try_from(skew)
+    let skew = chrono::TimeDelta::from_std(skew)
         .map_err(|_| OAuthError::Protocol("invalid refresh skew".into()))?;
-    Ok(time::OffsetDateTime::now_utc() >= exp - skew)
+    Ok(chrono::Utc::now() >= exp - skew)
 }
 
 #[derive(Debug, Clone)]
@@ -462,14 +464,12 @@ mod tests {
 
     #[test]
     fn expiry_skew_and_jwt_email() {
-        let fmt = |d: time::Duration| {
-            (time::OffsetDateTime::now_utc() + d)
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap()
+        let fmt = |d: chrono::TimeDelta| {
+            (chrono::Utc::now() + d).to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
         };
         let skew = Duration::from_secs(60);
-        assert!(!is_expired(&fmt(time::Duration::hours(1)), skew).unwrap());
-        assert!(is_expired(&fmt(time::Duration::seconds(30)), skew).unwrap());
+        assert!(!is_expired(&fmt(chrono::TimeDelta::hours(1)), skew).unwrap());
+        assert!(is_expired(&fmt(chrono::TimeDelta::seconds(30)), skew).unwrap());
         assert!(is_expired("bad", skew).is_err());
         use base64::Engine as _;
         let payload =

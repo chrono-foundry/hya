@@ -643,8 +643,7 @@ fn rem_match(v: &toml_edit::Value, rule: &str, act: Option<&Action>) -> bool {
 
 pub fn set_project_trust(cfg: &Path, dir: &Path, trust: PT) -> anyhow::Result<PathBuf> {
     let key = project_key(dir)?;
-    let now =
-        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
     Ok(edit(cfg, |doc| {
         let t = scope_table(doc, Some(&key))?;
         super::set_value(t, "trust", trust.as_str());

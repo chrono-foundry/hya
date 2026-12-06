@@ -1437,7 +1437,7 @@ fn splice(
     mut plans: Vec<Plan>,
     req_def: Option<ModelRef>,
 ) -> (ProviderRouter, Arc<Snap>) {
-    plans.sort_by(|a, b| a.state.provider_id.cmp(&b.state.provider_id));
+    plans.sort_unstable_by(|a, b| a.state.provider_id.cmp(&b.state.provider_id));
     let (mut states, mut models) = match cur {
         Some((c, _)) => (
             c.providers()
@@ -1457,7 +1457,7 @@ fn splice(
         states.push(p.state.clone());
         models.extend(p.models.iter().cloned());
     }
-    states.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+    states.sort_unstable_by(|a, b| a.provider_id.cmp(&b.provider_id));
     let catalog = Arc::new(Snap::build(
         models,
         states,

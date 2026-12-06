@@ -656,7 +656,7 @@ async fn exec_skill(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
 fn collect_skill_files(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut ps: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-    ps.sort();
+    ps.sort_unstable();
     for p in ps {
         if out.len() >= limit {
             return;

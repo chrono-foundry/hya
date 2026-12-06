@@ -786,7 +786,7 @@ fn apply_projection(body: &str, proj: &Projection) -> Result<String, HandleError
             Ok(join(&mut body.lines().filter(|l| re.is_match(l))))
         }
         Projection::Query { path } => {
-            let value: Value = serde_json::from_str(body).map_err(|e| {
+            let value: Value = serde_json::from_slice(body.as_bytes()).map_err(|e| {
                 HandleError::MalformedQuery(format!("q={path}: body is not JSON: {e}"))
             })?;
             let mut cur = &value;

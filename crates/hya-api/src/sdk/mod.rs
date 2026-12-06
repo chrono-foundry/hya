@@ -365,7 +365,9 @@ impl Sdk {
             .filter_map(|ev| async move {
                 match ev {
                     Ok(e) if e.event == "error" || e.data.is_empty() => None,
-                    Ok(e) => Some(serde_json::from_str(&e.data).map_err(SdkError::StreamDecode)),
+                    Ok(e) => Some(
+                        serde_json::from_slice(e.data.as_bytes()).map_err(SdkError::StreamDecode),
+                    ),
                     Err(e) => Some(Err(SdkError::Stream(e.to_string()))),
                 }
             });

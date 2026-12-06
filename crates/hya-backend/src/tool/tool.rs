@@ -594,7 +594,7 @@ impl ToolRegistrySnapshot {
             .filter(|(_, r)| r.tool.name() == c)
             .map(|(a, _)| a.clone())
             .collect();
-        v.sort();
+        v.sort_unstable();
         v
     }
 }
