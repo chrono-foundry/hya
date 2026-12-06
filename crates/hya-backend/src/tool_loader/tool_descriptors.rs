@@ -56,7 +56,7 @@ struct ToolDescriptor {
 pub(crate) fn descriptor_value(resource: &PreparedResource) -> Result<Value, String> {
     let path = &resource.source_path;
     let mut value: Value = if path.ends_with(".json") {
-        serde_json::from_str(&resource.content).map_err(|e| format!("{path}: {e}"))?
+        serde_json::from_slice(resource.content.as_bytes()).map_err(|e| format!("{path}: {e}"))?
     } else {
         serde_norway::from_str(&resource.content).map_err(|e| format!("{path}: {e}"))?
     };

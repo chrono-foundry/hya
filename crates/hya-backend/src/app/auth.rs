@@ -714,7 +714,7 @@ impl JsonFileCredentialStore {
 pub(crate) struct CachedCredential {
     id: u32,
     credential: AC,
-    expiry: Option<Result<time::OffsetDateTime, String>>,
+    expiry: Option<Result<chrono::DateTime<chrono::FixedOffset>, String>>,
 }
 
 impl CachedCredential {
@@ -734,14 +734,14 @@ impl CachedCredential {
 
     pub(crate) fn expired(
         &self,
-        skew: time::Duration,
+        skew: chrono::TimeDelta,
     ) -> Result<bool, crate::provider::OAuthError> {
         let Some(expiry) = &self.expiry else {
             return Ok(false);
         };
         expiry
             .as_ref()
-            .map(|expires| time::OffsetDateTime::now_utc() + skew >= *expires)
+            .map(|expires| chrono::Utc::now() + skew >= *expires)
             .map_err(|detail| crate::provider::OAuthError::Protocol(detail.clone()))
     }
 

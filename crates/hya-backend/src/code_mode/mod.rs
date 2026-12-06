@@ -433,7 +433,7 @@ impl Options {
                     .map(|n| n as u64)
                     .ok_or_else(|| format!("{f} must be an integer in 1..={max}"))
             };
-            let map = serde_json::from_str::<Value>(raw).map_err(|e| e.to_string())?;
+            let map = serde_json::from_slice::<Value>(raw.as_bytes()).map_err(|e| e.to_string())?;
             for (k, v) in map.as_object().ok_or("@options must be a JSON object")? {
                 match k.as_str() {
                     "timeout_ms" => opt.timeout_ms = bint(v, 3_000_000, k)?,
@@ -512,7 +512,7 @@ fn all_meta(dir: &Path) -> Result<Vec<Metadata>, ToolError> {
         .map(|e| Ok(e?.path()))
         .collect::<Result<_, std::io::Error>>()?;
     ps.retain(|p| p.extension().is_some_and(|e| e == "json"));
-    ps.sort();
+    ps.sort_unstable();
     ps.iter()
         .map(|p| Ok(serde_json::from_slice(&std::fs::read(p)?)?))
         .collect()
@@ -808,7 +808,7 @@ async fn drive_host(
                 let Some((idx, kind, name, raw)) = req else { return };
                 let (tool, nested, dl, send) = (&tool, &nested, &dl, &send);
                 let mut fut = Box::pin(async move {
-                    let (inp, res) = match serde_json::from_str::<Value>(&raw) {
+                    let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
                         Ok(inp) => (inp.clone(), match kind {
                             Kind::Tool if !inp.is_object() => Err(ToolError::Other(format!("tools.{name} expects an argument object"))),
                             Kind::Tool => nested.call(&name, inp).await,
@@ -1059,7 +1059,7 @@ fn agent_output(o: NestedAgentRunOutcome, input: &Value) -> Value {
                 .unwrap_or(l)
                 .strip_prefix("RESULT:")
         })
-        .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .and_then(|l| serde_json::from_slice::<Value>(l.trim().as_bytes()).ok())
         .filter(|v| {
             v.as_object()
                 .is_some_and(|fs| req.is_none_or(|r| r.keys().all(|k| fs.contains_key(k))))
@@ -1145,7 +1145,7 @@ async fn classify(
     if !(200..300).contains(&st) {
         return Err(format!("Jev request failed: HTTP {st}"));
     }
-    let resp: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let resp: Value = serde_json::from_slice(raw.as_bytes()).map_err(|e| e.to_string())?;
     let sup = resp["answers"]
         .as_object()
         .ok_or("Jev response has no answers mapping")?;

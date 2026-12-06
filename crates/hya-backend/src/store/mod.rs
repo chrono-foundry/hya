@@ -1580,7 +1580,7 @@ pub(crate) fn decode_event(
     session: SessionId,
     seq: i64,
 ) -> Result<Event, StoreError> {
-    serde_json::from_str(payload).map_err(|source| StoreError::EventDecode {
+    serde_json::from_slice(payload.as_bytes()).map_err(|source| StoreError::EventDecode {
         session,
         seq,
         source: Arc::new(source),

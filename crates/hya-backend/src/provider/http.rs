@@ -1512,7 +1512,7 @@ fn decode_frame(
         first
     };
     if data.contains("\"error\"")
-        && let Ok(val) = serde_json::from_str::<Value>(data)
+        && let Ok(val) = serde_json::from_slice::<Value>(data.as_bytes())
         && let Some(err) = val.get("error").filter(|e| e.is_object() || e.is_string())
     {
         return Err(classify_error_frame(

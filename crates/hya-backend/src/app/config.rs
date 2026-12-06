@@ -612,7 +612,7 @@ fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
             out.push(n.into());
         }
     }
-    out.sort();
+    out.sort_unstable();
     Ok(out)
 }
 

@@ -21,12 +21,18 @@ hya --web-port 0       # Picks a free port; check /status to see the URL
 
 ### `Bun is required...` or `the TUI is not installed`
 
-- If you copied only the `hya` binary out of `~/.local/bin` to another folder without `~/.local/lib/hya` and `~/.local/bundles`, reinstall cleanly with `hya update --force` (or re-run the `curl ... | sh` installer).
+- If you copied only the `hya` binary out of `~/.local/bin` to another folder without `~/.local/lib/hya`, reinstall cleanly with `hya update --force` (or re-run the `curl ... | sh` installer). The installer provisions pinned Bun `1.4.2` into `~/.local/lib/hya/bin/bun`.
 - If you are running from a Git source checkout (`./target/debug/hya`), install frontend dependencies once first:
   ```sh
   (cd packages/hya-tui && bun install --frozen-lockfile)
   (cd packages/hya-tui-web && bun install --frozen-lockfile)
   ```
+
+### Installer or `hya update` fails on `.tar.xz`, pinned Bun `1.4.2`, or `@opentui/core` `0.5.12`
+
+- **`hya update` from `0.58.0` or earlier says `has no archive for <target>`:** Releases after `0.58.0` use `.tar.xz` archives. Run the one-line installer once (`curl -fsSL https://hya.ed-aisys.com/install.sh | sh`); it automatically reuses your existing `<prefix>/lib/hya/bin/bun` (`1.4.2`) and `@opentui/core` (`0.5.12`) library if they match, and future `hya update` runs work normally.
+- **`xz is required for .tar.xz releases`:** On minimal Linux containers without `xz`, install `xz-utils` (Debian/Ubuntu) or `xz` (Fedora/Arch) and re-run the installer.
+- **`unzip, python3, or bsdtar is required` or offline/airgapped runtime download fails:** Install `unzip` (or `python3`), or for offline environments supply local binaries via `HYA_BUN_PATH=/path/to/bun` and `HYA_OPENTUI_PATH=/path/to/libopentui.so` or local mirrors via `HYA_BUN_RELEASES_URL=file:///path/to/bun-mirror` and `HYA_OPENTUI_TARBALL_URL=file:///path/to/core-linux-x64-0.5.12.tgz` (see [Install from an offline mirror](../getting-started/installation.md#install-from-an-offline-mirror)).
 
 ### Where do I find Hya's crash or error logs?
 

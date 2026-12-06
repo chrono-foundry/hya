@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Contract tests for the curl-pipe release installer (`scripts/hya-install.sh`)
-# that installs unified `v<version>` releases (`hya-<version>-<target>.tar.gz`).
+# that installs unified `v<version>` releases (`.tar.xz` preferred, `.tar.gz` fallback)
+# and provisions pinned Bun 1.4.2 and @opentui/core 0.5.12 when absent from the archive.
 set -Eeuo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -11,7 +12,9 @@ target=x86_64-unknown-linux-gnu
 releases="$scratch/releases"
 prefix="$scratch/prefix"
 export profile_log="$scratch/profile.log"
-unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE
+unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE \
+  HYA_BUN_PATH HYA_REUSE_BUN_PATH HYA_BUN_RELEASES_URL HYA_BUN_SHA256 \
+  HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256
 mkdir -p "$releases"
 
 fail() { printf 'hya installer contract: %s\n' "$*" >&2; exit 1; }
@@ -28,7 +31,7 @@ make_release() {
     "$scratch/$package/lib/hya/bin" \
     "$scratch/$package/lib/hya/bun-adapter/src" \
     "$scratch/$package/lib/hya/tui/src" \
-    "$scratch/$package/lib/hya/tui/node_modules" \
+    "$scratch/$package/lib/hya/tui/node_modules/@opentui/core-linux-x64" \
     "$scratch/$package/lib/hya/tui-web/src" \
     "$scratch/$package/lib/hya/tui-web/web" \
     "$scratch/$package/lib/hya/tui-web/node_modules" \
@@ -53,6 +56,9 @@ EOF
 if [ "\${1:-}" = --version ]; then printf '1.4.2\\n'; else printf 'bun\\n'; fi
 EOF
   chmod 755 "$scratch/$package/lib/hya/bin/bun"
+  printf 'legacy-opentui\n' >"$scratch/$package/lib/hya/tui/node_modules/@opentui/core-linux-x64/libopentui.so"
+  printf '{"name":"@opentui/core-linux-x64","version":"0.5.12"}\n' \
+    >"$scratch/$package/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json"
   printf '%s\n' backend >"$scratch/$package/lib/hya/bun-adapter/src/main.ts"
   if [[ ${5:-0} == 1 ]]; then
     mkdir -p "$scratch/$package/lib/hya/claude-adapter/src"
@@ -220,5 +226,269 @@ grep -Fq -- '--force --bare' <<<"$out" || fail "missing bare recovery: $out"
 grep -Fq 'HYA_REGISTRY_URL=file:///path/to/mirror' <<<"$out" || fail "missing mirror recovery: $out"
 [[ "$("$prefix/bin/hya" --version)" == 'hya 9.9.6' ]] || fail 'profile failure rolled back verified core'
 [[ "$(cat "$prefix/bundles/my-own.hyabundle")" == mine ]] || fail 'slim archive removed a foreign bundle'
+
+# --- .tar.xz release & installer-managed pinned Bun 1.4.2 + @opentui/core 0.5.12 tests ---
+
+make_xz_release() {
+  local version=$1 reported=${2:-$1}
+  local package="hya-${version}-${target}" archive="$releases/hya-${version}-${target}.tar.xz"
+  rm -rf "${scratch:?}/$package"
+  mkdir -p \
+    "$scratch/$package/bin" \
+    "$scratch/$package/lib/hya/bun-adapter/src" \
+    "$scratch/$package/lib/hya/claude-adapter/src" \
+    "$scratch/$package/lib/hya/tui/dist" \
+    "$scratch/$package/lib/hya/tui-web/src" \
+    "$scratch/$package/lib/hya/tui-web/dist/web" \
+    "$scratch/$package/lib/hya/tui-sdk/src"
+  cat >"$scratch/$package/bin/hya" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  --version) printf '%s %s\\n' "\$(basename "\$0")" '$reported' ;;
+  bundle)
+    printf '%s\\n' "\$0" "\$@" >"\$profile_log"
+    exit "\${PROFILE_STATUS:-0}"
+    ;;
+  *) printf 'hya\\n' ;;
+esac
+EOF
+  chmod 755 "$scratch/$package/bin/hya"
+  ln "$scratch/$package/bin/hya" "$scratch/$package/bin/hya-migration"
+  printf '{}\n' >"$scratch/$package/lib/hya/bun-adapter/package.json"
+  printf '%s\n' backend >"$scratch/$package/lib/hya/bun-adapter/src/main.ts"
+  printf '%s\n' claude >"$scratch/$package/lib/hya/claude-adapter/src/main.ts"
+  printf 'export const frontendVersion = "%s"\n' "$reported" >"$scratch/$package/lib/hya/tui/frontend-version.ts"
+  printf '%s\n' app >"$scratch/$package/lib/hya/tui/dist/app.js"
+  printf '%s\n' web >"$scratch/$package/lib/hya/tui-web/src/main.ts"
+  printf '%s\n' '<html></html>' >"$scratch/$package/lib/hya/tui-web/dist/web/index.html"
+  printf '%s\n' sdk >"$scratch/$package/lib/hya/tui-sdk/src/main.ts"
+  tar -cf - -C "$scratch" "$package" | xz -1 >"$archive"
+  mkdir -p "$releases/download/v$version"
+  cp "$archive" "$releases/download/v$version/"
+  (cd "$releases/download/v$version" && sha256 "./$(basename "$archive")" >SHA256SUMS)
+}
+
+make_stub_bun() {
+  local dest=$1 ver=$2 marker=${3:-stub}
+  cat >"$dest" <<EOF
+#!/bin/sh
+# marker: $marker
+if [ "\${1:-}" = --version ]; then printf '%s\\n' '$ver'; else printf 'bun\\n'; fi
+EOF
+  chmod 755 "$dest"
+}
+
+if [[ -r /proc/cpuinfo ]] && grep -qiw avx2 /proc/cpuinfo; then
+  bun_zip_name=bun-linux-x64.zip
+  bun_zip_entry=bun-linux-x64/bun
+else
+  bun_zip_name=bun-linux-x64-baseline.zip
+  bun_zip_entry=bun-linux-x64-baseline/bun
+fi
+
+make_bun_zip() {
+  local out_zip=$1 ver=$2 marker=${3:-zip}
+  local staging="$scratch/bun-zip-stage"
+  rm -rf "$staging"
+  mkdir -p "$staging/$(dirname "$bun_zip_entry")"
+  make_stub_bun "$staging/$bun_zip_entry" "$ver" "$marker"
+  chmod 644 "$staging/$bun_zip_entry" # verify installer sets +x after extract
+  python3 - "$staging/$bun_zip_entry" "$bun_zip_entry" "$out_zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[3], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+  zf.write(sys.argv[1], arcname=sys.argv[2])
+PY
+}
+
+make_opentui_tgz() {
+  local out_tgz=$1 ver=$2 marker=${3:-tgz}
+  local staging="$scratch/opentui-tgz-stage"
+  rm -rf "$staging"
+  mkdir -p "$staging/package"
+  printf 'opentui-marker: %s\n' "$marker" >"$staging/package/libopentui.so"
+  printf '{"name":"@opentui/core-linux-x64","version":"%s"}\n' "$ver" >"$staging/package/package.json"
+  printf 'MIT\n' >"$staging/package/LICENSE"
+  tar -czf "$out_tgz" -C "$staging" package
+}
+
+good_bun="$scratch/good-bun"
+old_bun="$scratch/old-bun"
+make_stub_bun "$good_bun" 1.4.2 from-path
+make_stub_bun "$old_bun" 1.4.1 old-version
+
+opentui_rel="lib/hya/tui/node_modules/@opentui/core-linux-x64/libopentui.so"
+good_opentui_dir="$scratch/good-opentui"
+old_opentui_dir="$scratch/old-opentui"
+mkdir -p "$good_opentui_dir" "$old_opentui_dir"
+good_opentui="$good_opentui_dir/libopentui.so"
+old_opentui="$old_opentui_dir/libopentui.so"
+printf 'opentui-marker: from-path\n' >"$good_opentui"
+printf '{"name":"@opentui/core-linux-x64","version":"0.5.12"}\n' >"$good_opentui_dir/package.json"
+printf 'MIT\n' >"$good_opentui_dir/LICENSE"
+printf 'opentui-marker: old-version\n' >"$old_opentui"
+printf '{"name":"@opentui/core-linux-x64","version":"0.5.11"}\n' >"$old_opentui_dir/package.json"
+
+# 1. .tar.xz install using HYA_BUN_PATH + HYA_OPENTUI_PATH (offline, neither in archive).
+make_xz_release 10.0.1
+out="$(HYA_BUN_PATH="$good_bun" HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
+  HYA_OPENTUI_PATH="$good_opentui" HYA_OPENTUI_TARBALL_URL="file://$scratch/missing-opentui.tgz" \
+  install_into "$scratch/xz-path" --bare --version 10.0.1 2>&1)" ||
+  fail ".tar.xz install with HYA_BUN_PATH + HYA_OPENTUI_PATH failed: $out"
+[[ "$("$scratch/xz-path/bin/hya" --version)" == 'hya 10.0.1' ]] || fail '.tar.xz version mismatch'
+[[ "$("$scratch/xz-path/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail '.tar.xz Bun version mismatch'
+grep -q 'marker: from-path' "$scratch/xz-path/lib/hya/bin/bun" || fail 'HYA_BUN_PATH binary was not copied'
+grep -q 'opentui-marker: from-path' "$scratch/xz-path/$opentui_rel" || fail 'HYA_OPENTUI_PATH library was not copied'
+grep -q '"0.5.12"' "$scratch/xz-path/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'missing OpenTUI version metadata'
+[[ -f "$scratch/xz-path/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'missing OpenTUI LICENSE'
+[[ -f "$scratch/xz-path/lib/hya/tui-web/dist/web/index.html" ]] || fail 'missing prebuilt tui-web asset'
+
+# Standalone HYA_OPENTUI_PATH without sibling package.json synthesizes 0.5.12 package.json.
+bare_opentui="$scratch/bare-libopentui.so"
+printf 'opentui-marker: bare-file\n' >"$bare_opentui"
+out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$bare_opentui" \
+  install_into "$scratch/xz-bare-opentui" --bare --version 10.0.1 2>&1)" ||
+  fail "standalone HYA_OPENTUI_PATH failed: $out"
+grep -q 'opentui-marker: bare-file' "$scratch/xz-bare-opentui/$opentui_rel" || fail 'standalone OpenTUI not copied'
+grep -q '"0.5.12"' "$scratch/xz-bare-opentui/lib/hya/tui/node_modules/@opentui/core-linux-x64/package.json" || fail 'standalone OpenTUI missing synthesized package.json'
+
+# Invalid HYA_BUN_PATH or HYA_OPENTUI_PATH fails clearly without touching prefix.
+if out="$(HYA_BUN_PATH="$old_bun" HYA_OPENTUI_PATH="$good_opentui" install_into "$scratch/xz-bad-bun" --bare --version 10.0.1 2>&1)"; then
+  fail 'wrong-version HYA_BUN_PATH succeeded'
+fi
+grep -Fq "expected 1.4.2" <<<"$out" || fail "unclear HYA_BUN_PATH version error: $out"
+[[ ! -e "$scratch/xz-bad-bun/bin/hya" ]] || fail 'failed HYA_BUN_PATH touched target prefix'
+
+if out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$scratch/does-not-exist.so" install_into "$scratch/xz-bad-opentui" --bare --version 10.0.1 2>&1)"; then
+  fail 'missing HYA_OPENTUI_PATH succeeded'
+fi
+grep -Fq 'not a readable file' <<<"$out" || fail "unclear HYA_OPENTUI_PATH error: $out"
+[[ ! -e "$scratch/xz-bad-opentui/bin/hya" ]] || fail 'failed HYA_OPENTUI_PATH touched target prefix'
+
+# 2. When both .tar.gz and .tar.xz exist in SHA256SUMS, prefer .tar.xz.
+make_release 10.0.2
+make_xz_release 10.0.2
+(
+  cd "$releases/download/v10.0.2"
+  sha256 "./hya-10.0.2-$target.tar.gz" "./hya-10.0.2-$target.tar.xz" >SHA256SUMS
+)
+out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_PATH="$good_opentui" install_into "$scratch/xz-preferred" --bare --version 10.0.2 2>&1)" ||
+  fail '.tar.xz preference install failed'
+[[ -f "$scratch/xz-preferred/lib/hya/tui-web/dist/web/index.html" ]] || fail 'installer did not prefer .tar.xz over .tar.gz'
+
+# 3. .tar.xz install fetching & SHA-256 verifying Bun zip + OpenTUI tgz from local file:// mirrors.
+bun_mirror="$scratch/bun-mirror"
+mkdir -p "$bun_mirror"
+make_bun_zip "$bun_mirror/$bun_zip_name" 1.4.2 from-mirror
+bun_zip_sha="$(sha256 "$bun_mirror/$bun_zip_name" | awk '{print $1}')"
+
+opentui_mirror="$scratch/opentui-mirror"
+mkdir -p "$opentui_mirror"
+opentui_tgz="$opentui_mirror/core-linux-x64-0.5.12.tgz"
+make_opentui_tgz "$opentui_tgz" 0.5.12 from-mirror
+opentui_tgz_sha="$(sha256 "$opentui_tgz" | awk '{print $1}')"
+
+# Reject Bun zip when checksum does not match the hardcoded official Bun 1.4.2 SHA-256.
+if out="$(HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_OPENTUI_PATH="$good_opentui" install_into "$scratch/xz-bad-hardcoded-sha" --bare --version 10.0.1 2>&1)"; then
+  fail 'mismatched hardcoded Bun SHA-256 succeeded'
+fi
+grep -qi 'checksum mismatch' <<<"$out" || fail "unclear Bun checksum error: $out"
+[[ ! -e "$scratch/xz-bad-hardcoded-sha/bin/hya" ]] || fail 'Bun checksum failure touched prefix'
+
+# Reject OpenTUI tgz when checksum does not match the hardcoded official @opentui/core 0.5.12 SHA-256.
+if out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_TARBALL_URL="file://$opentui_tgz" install_into "$scratch/xz-bad-opentui-sha" --bare --version 10.0.1 2>&1)"; then
+  fail 'mismatched hardcoded OpenTUI SHA-256 succeeded'
+fi
+grep -qi 'checksum mismatch' <<<"$out" || fail "unclear OpenTUI checksum error: $out"
+[[ ! -e "$scratch/xz-bad-opentui-sha/bin/hya" ]] || fail 'OpenTUI checksum failure touched prefix'
+
+# Succeed when mirrored Bun zip + OpenTUI tgz match expected SHA-256.
+out="$(HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_BUN_SHA256="$bun_zip_sha" \
+  HYA_OPENTUI_TARBALL_URL="file://$opentui_tgz" HYA_OPENTUI_SHA256="$opentui_tgz_sha" \
+  install_into "$scratch/xz-mirror" --bare --version 10.0.1 2>&1)" ||
+  fail ".tar.xz install from Bun + OpenTUI mirrors failed: $out"
+[[ "$("$scratch/xz-mirror/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'mirrored Bun version mismatch'
+grep -q 'marker: from-mirror' "$scratch/xz-mirror/lib/hya/bin/bun" || fail 'mirrored Bun binary not installed'
+grep -q 'opentui-marker: from-mirror' "$scratch/xz-mirror/$opentui_rel" || fail 'mirrored OpenTUI library not installed'
+[[ -f "$scratch/xz-mirror/lib/hya/tui/node_modules/@opentui/core-linux-x64/LICENSE" ]] || fail 'mirrored OpenTUI LICENSE missing'
+
+# Reject OpenTUI tgz whose package.json reports the wrong version.
+bad_opentui_tgz="$opentui_mirror/core-linux-x64-0.5.11.tgz"
+make_opentui_tgz "$bad_opentui_tgz" 0.5.11 wrong-ver
+bad_opentui_sha="$(sha256 "$bad_opentui_tgz" | awk '{print $1}')"
+if out="$(HYA_BUN_PATH="$good_bun" HYA_OPENTUI_TARBALL_URL="file://$bad_opentui_tgz" HYA_OPENTUI_SHA256="$bad_opentui_sha" \
+  install_into "$scratch/xz-opentui-badver" --bare --version 10.0.1 2>&1)"; then
+  fail 'wrong-version mirrored OpenTUI succeeded'
+fi
+grep -Fq 'expected 0.5.12' <<<"$out" || fail "unclear mirrored OpenTUI version error: $out"
+
+# Reject zip whose extracted Bun binary reports the wrong version.
+bad_ver_mirror="$scratch/bun-mirror-badver"
+mkdir -p "$bad_ver_mirror"
+make_bun_zip "$bad_ver_mirror/$bun_zip_name" 1.4.1 wrong-ver
+bad_ver_sha="$(sha256 "$bad_ver_mirror/$bun_zip_name" | awk '{print $1}')"
+if out="$(HYA_BUN_RELEASES_URL="file://$bad_ver_mirror" HYA_BUN_SHA256="$bad_ver_sha" HYA_OPENTUI_PATH="$good_opentui" \
+  install_into "$scratch/xz-badver" --bare --version 10.0.1 2>&1)"; then
+  fail 'wrong-version mirrored Bun succeeded'
+fi
+grep -Fq 'expected 1.4.2' <<<"$out" || fail "unclear mirrored Bun version error: $out"
+
+# Reject corrupted mirrored Bun zip even when HYA_BUN_SHA256 was set for the uncorrupted archive.
+corrupt_mirror="$scratch/bun-mirror-corrupt"
+mkdir -p "$corrupt_mirror"
+cp "$bun_mirror/$bun_zip_name" "$corrupt_mirror/$bun_zip_name"
+printf 'corrupt' >>"$corrupt_mirror/$bun_zip_name"
+if out="$(HYA_BUN_RELEASES_URL="file://$corrupt_mirror" HYA_BUN_SHA256="$bun_zip_sha" HYA_OPENTUI_PATH="$good_opentui" \
+  install_into "$scratch/xz-corrupt-zip" --bare --version 10.0.1 2>&1)"; then
+  fail 'corrupted Bun zip succeeded'
+fi
+grep -qi 'checksum mismatch' <<<"$out" || fail "unclear corrupted Bun zip error: $out"
+
+# Verify python3 -m zipfile fallback when unzip is absent from PATH.
+no_unzip_bin="$scratch/no-unzip-bin"
+mkdir -p "$no_unzip_bin"
+for tool in sh awk basename cat chmod cp curl dirname env grep mkdir mktemp mv printf rm sed sha256sum shasum tar uname xz; do
+  if tool_path="$(command -v "$tool" 2>/dev/null)"; then
+    ln -sf "$tool_path" "$no_unzip_bin/$tool"
+  fi
+done
+ln -sf "$(python3 -c 'import sys; print(sys.executable)')" "$no_unzip_bin/python3"
+out="$(PATH="$no_unzip_bin" HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_BUN_SHA256="$bun_zip_sha" \
+  HYA_OPENTUI_PATH="$good_opentui" \
+  install_into "$scratch/xz-python-zip" --bare --version 10.0.1 2>&1)" ||
+  fail "python3 zipfile fallback failed: $out"
+[[ "$("$scratch/xz-python-zip/lib/hya/bin/bun" --version)" == '1.4.2' ]] || fail 'python3 zipfile Bun version mismatch'
+
+# 4. Reuse existing $prefix Bun + OpenTUI offline across upgrades.
+make_xz_release 10.0.3
+reuse_prefix="$scratch/xz-reuse"
+out="$(HYA_BUN_PATH="$good_bun" HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
+  HYA_OPENTUI_PATH="$good_opentui" HYA_OPENTUI_TARBALL_URL="file://$scratch/missing-opentui.tgz" \
+  install_into "$reuse_prefix" --bare --version 10.0.1 2>&1)" || fail "initial reuse install failed: $out"
+out="$(HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
+  HYA_OPENTUI_TARBALL_URL="file://$scratch/missing-opentui.tgz" \
+  install_into "$reuse_prefix" --bare --version 10.0.3 2>&1)" ||
+  fail "upgrade did not reuse existing prefix Bun + OpenTUI: $out"
+[[ "$("$reuse_prefix/bin/hya" --version)" == 'hya 10.0.3' ]] || fail 'reused upgrade version mismatch'
+grep -q 'marker: from-path' "$reuse_prefix/lib/hya/bin/bun" || fail 'existing prefix Bun was not reused'
+grep -q 'opentui-marker: from-path' "$reuse_prefix/$opentui_rel" || fail 'existing prefix OpenTUI was not reused'
+
+# 5. Reuse via HYA_REUSE_BUN_PATH + HYA_REUSE_OPENTUI_PATH (hya update staging) & self-healing fallback on version mismatch.
+out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$good_bun" \
+  HYA_REUSE_OPENTUI_PATH="$good_opentui" \
+  HYA_BUN_RELEASES_URL="file://$scratch/missing-bun" \
+  HYA_OPENTUI_TARBALL_URL="file://$scratch/missing-opentui.tgz" \
+  install_into "$scratch/xz-stage-reuse" --bare --version 10.0.1 2>&1)" ||
+  fail "HYA_REUSE_* install failed: $out"
+grep -q 'marker: from-path' "$scratch/xz-stage-reuse/lib/hya/bin/bun" || fail 'HYA_REUSE_BUN_PATH binary not copied'
+grep -q 'opentui-marker: from-path' "$scratch/xz-stage-reuse/$opentui_rel" || fail 'HYA_REUSE_OPENTUI_PATH library not copied'
+
+out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$old_bun" \
+  HYA_REUSE_OPENTUI_PATH="$old_opentui" \
+  HYA_BUN_RELEASES_URL="file://$bun_mirror" HYA_BUN_SHA256="$bun_zip_sha" \
+  HYA_OPENTUI_TARBALL_URL="file://$opentui_tgz" HYA_OPENTUI_SHA256="$opentui_tgz_sha" \
+  install_into "$scratch/xz-stage-selfheal" --bare --version 10.0.1 2>&1)" ||
+  fail "HYA_REUSE_* self-heal fallback failed: $out"
+grep -q 'marker: from-mirror' "$scratch/xz-stage-selfheal/lib/hya/bin/bun" || fail 'HYA_REUSE_BUN_PATH did not fall back to mirror'
+grep -q 'opentui-marker: from-mirror' "$scratch/xz-stage-selfheal/$opentui_rel" || fail 'HYA_REUSE_OPENTUI_PATH did not fall back to mirror'
 
 printf 'hya installer contract: ok\n'

@@ -540,7 +540,9 @@ pub(crate) async fn listings(
         SCOPE_USER => 1,
         _ => 2,
     };
-    rows.sort_by(|l, r| (l.id.as_str(), rank(&l.scope)).cmp(&(r.id.as_str(), rank(&r.scope))));
+    rows.sort_unstable_by(|l, r| {
+        (l.id.as_str(), rank(&l.scope)).cmp(&(r.id.as_str(), rank(&r.scope)))
+    });
     Ok(rows)
 }
 

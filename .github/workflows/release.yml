@@ -96,6 +96,31 @@ jobs:
           test -s CHANGELOG.md
           first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
           test "$first_heading" = "# $VERSION"
+      - name: Configure release build flags
+        if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          release_cflags="${CFLAGS:+${CFLAGS} }-USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED"
+          release_rustflags="${RUSTFLAGS:+${RUSTFLAGS} }--remap-path-prefix=${PWD}=. --remap-path-prefix=${cargo_home}/registry/src/= -C llvm-args=--inlinehint-threshold=0"
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              release_rustflags="$release_rustflags -C link-arg=-Wl,--icf=all"
+              ;;
+            aarch64-unknown-linux-gnu)
+              if ! command -v ld.lld >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install -y lld
+              fi
+              release_rustflags="$release_rustflags -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
+              ;;
+            aarch64-apple-darwin)
+              # Apple ld does not support -Wl,--icf.
+              ;;
+          esac
+          echo "RELEASE_CFLAGS=$release_cflags" >> "$GITHUB_ENV"
+          echo "RELEASE_RUSTFLAGS=$release_rustflags" >> "$GITHUB_ENV"
       - name: Build release inputs
         if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
         shell: bash
@@ -105,17 +130,25 @@ jobs:
           # the single-threaded fat-LTO link of `hya`; cargo locks per profile.
           cargo build --locked -p xtask --target "$TARGET" &
           xtask_build=$!
-          cargo build --release --locked -p hya-backend --bin hya --target "$TARGET"
+          CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-backend --bin hya --target "$TARGET"
           wait "$xtask_build"
       - name: Build target ABI v3 conformance runner and Rust fixture
         if: github.ref_type == 'tag'
-        run: cargo build --release --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
+        shell: bash
+        run: CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
       - name: Package release assets
         if: github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
           export COPYFILE_DISABLE=1
+          if ! command -v xz >/dev/null 2>&1; then
+            if [[ "$TARGET" == *-apple-darwin ]]; then
+              brew install xz
+            else
+              sudo apt-get update && sudo apt-get install -y xz-utils
+            fi
+          fi
           rm -rf dist
           mkdir -p dist
           suffix=so
@@ -126,10 +159,15 @@ jobs:
           cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-sdk --out dist
           package_dir="hya-${VERSION}-${TARGET}"
           cargo run --locked -p xtask --target "$TARGET" -- stage-release \
+            --target "$TARGET" \
             --bin-dir "target/$TARGET/release" \
             --package-root "dist/$package_dir"
-          archive="$package_dir.tar.gz"
-          tar -czf "dist/$archive" -C dist "$package_dir"
+          archive="$package_dir.tar.xz"
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            tar -cf - -C dist "$package_dir" | xz --x86 --lzma2=preset=9e,lc=4,lp=0,pb=2,nice=273,mf=bt4 -T1 > "dist/$archive"
+          else
+            tar -cf - -C dist "$package_dir" | xz --lzma2=preset=9e,nice=273,mf=bt4 -T1 > "dist/$archive"
+          fi
           (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
           "dist/$package_dir/bin/hya" abi info --json | python3 -c 'import json,sys; data=json.load(sys.stdin); del data["hya_version"]; print(json.dumps(data, indent=2))' > "dist/abi-manifest-$TARGET.json"
           (cd dist && shasum -a 256 ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
@@ -139,18 +177,25 @@ jobs:
         run: |
           set -euo pipefail
           package_dir="hya-${VERSION}-${TARGET}"
-          archive="${package_dir}.tar.gz"
+          archive="${package_dir}.tar.xz"
           scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
-          tar -xzf "dist/$archive" -C "$scratch"
-          listing="$scratch/listing"; tar -tzf "dist/$archive" > "$listing"
+          tar -xJf "dist/$archive" -C "$scratch"
+          listing="$scratch/listing"; tar -tJf "dist/$archive" > "$listing"
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu) opentui_pkg="core-linux-x64"; opentui_lib="libopentui.so" ;;
+            aarch64-unknown-linux-gnu) opentui_pkg="core-linux-arm64"; opentui_lib="libopentui.so" ;;
+            aarch64-apple-darwin) opentui_pkg="core-darwin-arm64"; opentui_lib="libopentui.dylib" ;;
+          esac
+          opentui_rel="lib/hya/tui/node_modules/@opentui/$opentui_pkg/$opentui_lib"
           test ! -d "$scratch/$package_dir/bundles"
+          ! grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
+          ! grep -F "libopentui." "$listing"
           grep -Fx "$package_dir/bin/hya" "$listing"
-          grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
           grep -Fx "$package_dir/lib/hya/bun-adapter/package.json" "$listing"
           grep -Fx "$package_dir/lib/hya/claude-adapter/src/main.ts" "$listing"
           grep -Fx "$package_dir/lib/hya/tui/frontend-version.ts" "$listing"
           grep -Fx "$package_dir/lib/hya/tui/dist/app.js" "$listing"
-          grep -Fx "$package_dir/lib/hya/tui-web/web/index.html" "$listing"
+          grep -Fx "$package_dir/lib/hya/tui-web/dist/web/index.html" "$listing"
           grep -Fx "$package_dir/lib/hya/tui-sdk/src/main.ts" "$listing"
           test "$("$scratch/$package_dir/bin/hya" --version)" = "hya $VERSION"
           "$scratch/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
@@ -168,7 +213,6 @@ jobs:
           assert interfaces.keys() == revisions.keys()
           assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
           PY
-          test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
           releases="$scratch/releases"
           mkdir -p "$releases/download/v$VERSION" "$releases/latest/download"
@@ -177,13 +221,24 @@ jobs:
           cp "dist/SHA256SUMS-$TARGET" "$releases/latest/download/SHA256SUMS"
           installed="$scratch/installed"
           smoke_home="$scratch/smoke-home"
+          runner_bun="$HOME/.bun/bin/bun"
+          runner_opentui=""
+          if [[ -f "packages/hya-tui/node_modules/@opentui/$opentui_pkg/$opentui_lib" ]]; then
+            runner_opentui="$PWD/packages/hya-tui/node_modules/@opentui/$opentui_pkg/$opentui_lib"
+          elif [[ -d "$HOME/.bun/install/cache" ]]; then
+            runner_opentui="$(find "$HOME/.bun/install/cache" -path "*/@opentui/${opentui_pkg}@0.5.12*/${opentui_lib}" -print 2>/dev/null | head -n 1 || true)"
+          fi
           mkdir -p "$smoke_home"
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \
+            HYA_BUN_PATH="$runner_bun" \
+            HYA_OPENTUI_PATH="$runner_opentui" \
             sh scripts/hya-install.sh --bare --prefix "$installed"
           test ! -d "$installed/bundles"
           test "$("$installed/bin/hya" --version)" = "hya $VERSION"
+          test "$("$installed/lib/hya/bin/bun" --version)" = "1.4.2"
+          test -f "$installed/$opentui_rel"
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \
@@ -192,7 +247,11 @@ jobs:
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \
+            HYA_BUN_RELEASES_URL="file://$scratch/no-bun-mirror" \
+            HYA_OPENTUI_TARBALL_URL="file://$scratch/no-opentui-mirror" \
             "$installed/bin/hya" update --force
+          test "$("$installed/lib/hya/bin/bun" --version)" = "1.4.2"
+          test -f "$installed/$opentui_rel"
           mkdir "$scratch/conformance"
           tar -xzf dist/hya-abi-v3-kit-*.tar.gz -C "$scratch/conformance"
           (
@@ -205,6 +264,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
+            dist/*.tar.xz
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/*SHA256SUMS-*
@@ -213,6 +273,7 @@ jobs:
         with:
           name: release-assets-${{ matrix.target }}
           path: |
+            dist/*.tar.xz
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/*SHA256SUMS-*
@@ -276,7 +337,7 @@ jobs:
             (cd "$directory" && shasum -a 256 -c SHA256SUMS-* ABI-SDK-SHA256SUMS-*)
             cat "$directory"/SHA256SUMS-* >> dist/SHA256SUMS
             cat "$directory"/ABI-SDK-SHA256SUMS-* >> dist/ABI-SDK-SHA256SUMS
-            cp "$directory"/*.tar.gz "$directory"/abi-manifest-*.json dist/
+            cp "$directory"/*.tar.xz "$directory"/*.tar.gz "$directory"/abi-manifest-*.json dist/
           done
           test "$targets" -eq 3
           (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)

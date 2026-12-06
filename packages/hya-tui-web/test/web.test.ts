@@ -160,6 +160,41 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
 
     host = startHost({ command: ["sh", "-c", "true"], port: 0, shiftEnterLf: true })
     expect(await (await fetch(`${host.url}input-config`)).json()).toEqual({ shiftEnterLf: true })
+    await host.stop()
+    host = undefined
+
+    const distDir = mkdtempSync(join(tmpdir(), "tui-web-dist-"))
+    try {
+      const built = await Bun.build({
+        entrypoints: [join(pkgRoot, "web/index.html")],
+        outdir: distDir,
+        minify: true,
+        target: "browser",
+      })
+      expect(built.success).toBe(true)
+      host = startHost({ command: ["sh", "-c", "true"], port: 0, staticDir: distDir })
+      const htmlRes = await fetch(host.url)
+      expect(htmlRes.status).toBe(200)
+      expect(htmlRes.headers.get("content-type")).toContain("text/html")
+      const html = await htmlRes.text()
+      expect(html).toContain('<div id="terminal">')
+      const jsRef = /src="\.\/([^"]+\.js)"/.exec(html)?.[1]
+      const cssRef = /href="\.\/([^"]+\.css)"/.exec(html)?.[1]
+      expect(jsRef).toBeTruthy()
+      expect(cssRef).toBeTruthy()
+      const jsRes = await fetch(`${host.url}${jsRef}`)
+      expect(jsRes.status).toBe(200)
+      expect(jsRes.headers.get("content-type")).toContain("javascript")
+      expect((await jsRes.text()).length).toBeGreaterThan(1000)
+      const cssRes = await fetch(`${host.url}${cssRef}`)
+      expect(cssRes.status).toBe(200)
+      expect(cssRes.headers.get("content-type")).toContain("text/css")
+      expect((await fetch(`${host.url}missing`)).status).toBe(404)
+    } finally {
+      await host?.stop()
+      host = undefined
+      rmSync(distDir, { recursive: true, force: true })
+    }
   })
 
   test("host PTY lifecycle: sized real PTY, exit code, input, resize, and ping/pong", async () => {

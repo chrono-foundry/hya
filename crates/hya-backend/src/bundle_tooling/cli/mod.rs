@@ -322,7 +322,7 @@ fn verify_strict(b: &Bundle, dir: Option<&Path>, files: &[SourceFile]) -> anyhow
     for (k, list) in [("tool", b.tools()), ("hook", b.hooks())] {
         for r in list {
             check(
-                !serde_json::from_str::<serde_json::Value>(&r.content)
+                !serde_json::from_slice::<serde_json::Value>(r.content.as_bytes())
                     .ok()
                     .and_then(|v| v.as_object().map(|m| m.is_empty()))
                     .unwrap_or(false),
@@ -390,7 +390,7 @@ fn verify_strict(b: &Bundle, dir: Option<&Path>, files: &[SourceFile]) -> anyhow
     Ok(())
 }
 fn validate_mcp(path: &str, content: &str) -> anyhow::Result<()> {
-    let val: serde_json::Value = serde_json::from_str(content)?;
+    let val: serde_json::Value = serde_json::from_slice(content.as_bytes())?;
     let obj = val.as_object().context("MCP must be JSON object")?;
     for a in obj
         .get("command")

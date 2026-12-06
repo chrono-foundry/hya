@@ -686,7 +686,7 @@ mod oauth {
                 }.map_err(|_| STATUS_UNAVAILABLE)?;
                 let mut pkt = Packet::new(p::PostResponse { status: u32::from(res.status), ..Default::default() });
                 if self.revoking { return Ok(pkt); }
-                let mut body: Value = serde_json::from_str(&res.body).map_err(|_| STATUS_DATA_LOSS)?;
+                let mut body: Value = serde_json::from_slice(res.body.as_bytes()).map_err(|_| STATUS_DATA_LOSS)?;
                 if let Some(obj) = body.as_object_mut() {
                     let (mut acct, mut exp) = (None, None);
                     for f in ["id_token", "access_token"] {
@@ -707,7 +707,7 @@ mod oauth {
                         obj.insert("account_id".into(), Value::String(id));
                     }
                     if !obj.get("expires_in").and_then(Value::as_i64).is_some_and(|s| s > 0) && let Some(e) = exp {
-                        let rem = e.saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp());
+                        let rem = e.saturating_sub(chrono::Utc::now().timestamp());
                         if rem > 0 { obj.insert("expires_in".into(), Value::from(rem)); }
                     }
                 }
@@ -728,9 +728,9 @@ mod oauth {
                     .ok_or(STATUS_INVALID_ARGUMENT)?;
                 let account_id = req.account_id.filter(|id| !id.is_empty())
                     .or_else(|| tok_acct(id_tok.as_deref()).or_else(|| tok_acct(Some(&access))));
-                let expires_at = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(exp) * 1_000_000)
-                    .map_err(|_| STATUS_INVALID_ARGUMENT)?
-                    .format(&time::format_description::well_known::Rfc3339).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                let expires_at = chrono::DateTime::from_timestamp_millis(exp)
+                    .ok_or(STATUS_INVALID_ARGUMENT)?
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
                 let cred = OAuthCredential {
                     oauth_type: self.oauth_type.clone(), client_id: req.client_id.filter(|id| !id.is_empty()),
                     access_token: access, refresh_token: req.refresh_token.map(|t| data.token(t)).transpose()?.unwrap_or_default(),

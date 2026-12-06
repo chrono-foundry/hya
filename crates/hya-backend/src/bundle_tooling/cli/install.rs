@@ -618,7 +618,7 @@ async fn scoped_rows(
         .map(to_row)
         .filter(|r| (!pure || r.scope == BUILTIN_SCOPE) && scope.admits(r.scope))
         .collect();
-    rows.sort_by(|l, r| (l.name.as_bytes(), l.scope).cmp(&(r.name.as_bytes(), r.scope)));
+    rows.sort_unstable_by(|l, r| (l.name.as_bytes(), l.scope).cmp(&(r.name.as_bytes(), r.scope)));
     Ok(rows)
 }
 pub(super) async fn list(

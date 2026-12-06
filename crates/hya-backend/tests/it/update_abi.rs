@@ -37,7 +37,22 @@ fn succeeded(output: Output) {
     );
 }
 
-fn release(root: &Path, version: &str, restart_fails: bool) {
+fn opentui_target_pkg(target: &str) -> (&'static str, &'static str) {
+    match target {
+        "x86_64-unknown-linux-gnu" => ("core-linux-x64", "libopentui.so"),
+        "aarch64-unknown-linux-gnu" => ("core-linux-arm64", "libopentui.so"),
+        "aarch64-apple-darwin" => ("core-darwin-arm64", "libopentui.dylib"),
+        other => panic!("unsupported test target for opentui: {other}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReleaseFormat {
+    TarGzWithBun,
+    TarXzWithoutBun,
+}
+
+fn release(root: &Path, version: &str, restart_fails: bool, format: ReleaseFormat) {
     let target = hya_backend::version::TARGET;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
@@ -52,7 +67,19 @@ fn release(root: &Path, version: &str, restart_fails: bool) {
             "#!/bin/sh\ncase \"$1\" in\nupdate-preflight)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*) case \"$*\" in *' server restart') {restart} ;; *) exit 1;; esac;;\nesac\n"
         ),
     );
-    executable(&package.join("lib/hya/bin/bun"), "#!/bin/sh\nexit 0\n");
+    if matches!(format, ReleaseFormat::TarGzWithBun) {
+        executable(
+            &package.join("lib/hya/bin/bun"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+        );
+        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+        write(
+            &opentui_dir.join("package.json"),
+            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+        );
+    }
     write(&package.join("lib/hya/bun-adapter/build"), version);
     write(
         &package.join("lib/hya/tui/frontend-version.ts"),
@@ -63,11 +90,15 @@ fn release(root: &Path, version: &str, restart_fails: bool) {
 
     let dir = root.join(format!("download/v{version}"));
     fs::create_dir_all(&dir).unwrap();
-    let filename = format!("{name}.tar.gz");
+    let (ext, tar_flag) = match format {
+        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
+        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
+    };
+    let filename = format!("{name}.{ext}");
     let archive = dir.join(&filename);
     succeeded(
         Command::new("tar")
-            .args(["-czf"])
+            .args([tar_flag])
             .arg(&archive)
             .arg(&name)
             .current_dir(root)
@@ -234,6 +265,9 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     let releases = root.join("releases");
     let registry_url = reqwest::Url::from_directory_path(&mirror).unwrap();
     let release_url = reqwest::Url::from_directory_path(&releases).unwrap();
+    let no_bun_mirror = reqwest::Url::from_directory_path(root.join("no-bun-mirror")).unwrap();
+    let no_opentui_mirror =
+        reqwest::Url::from_file_path(root.join("no-opentui-mirror.tgz")).unwrap();
     let db = root.join("daemon.db");
     let restart_marker = root.join("restart.marker");
     let hya_bin = hya_bin();
@@ -247,6 +281,12 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("HYA_TARGET", hya_backend::version::TARGET)
             .env("HYA_RELEASES_URL", release_url.as_str())
+            .env("HYA_BUN_RELEASES_URL", no_bun_mirror.as_str())
+            .env("HYA_OPENTUI_TARBALL_URL", no_opentui_mirror.as_str())
+            .env_remove("HYA_BUN_PATH")
+            .env_remove("HYA_REUSE_BUN_PATH")
+            .env_remove("HYA_OPENTUI_PATH")
+            .env_remove("HYA_REUSE_OPENTUI_PATH")
             .env_remove("HYA_HOME")
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -268,7 +308,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .output()
             .unwrap()
     };
-    release(&releases, "9.9.1", false);
+    release(&releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
     succeeded(update("9.9.1"));
 
     let registry_path = root.join("data/hya/bundles/registry.sqlite3");
@@ -293,7 +333,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     succeeded(same_release);
     assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
 
-    release(&releases, "9.9.2", false);
+    release(&releases, "9.9.2", false, ReleaseFormat::TarXzWithoutBun);
     publish(&mirror, "first", &native_package("test/first"));
     let rejected = update("9.9.2");
     assert!(!rejected.status.success());
@@ -353,7 +393,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     };
     succeeded(daemon().arg("start").output().unwrap());
     let daemon = DaemonGuard(daemon());
-    release(&releases, "9.9.3", true);
+    release(&releases, "9.9.3", true, ReleaseFormat::TarXzWithoutBun);
     let rejected = update("9.9.3");
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
@@ -395,7 +435,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             3
         );
     }
-    release(&releases, "9.9.4", false);
+    release(&releases, "9.9.4", false, ReleaseFormat::TarXzWithoutBun);
     succeeded(update("9.9.4"));
     assert_eq!(
         registry.snapshot().await.unwrap().generation,
@@ -412,6 +452,20 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     assert_eq!(
         fs::read_to_string(prefix.join("bin/user-script")).unwrap(),
         "foreign file"
+    );
+    let bun_version = Command::new(prefix.join("lib/hya/bin/bun"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(bun_version.status.success());
+    assert_eq!(String::from_utf8_lossy(&bun_version.stdout).trim(), "1.4.2");
+    let (opentui_pkg, opentui_lib) = opentui_target_pkg(hya_backend::version::TARGET);
+    assert_eq!(
+        fs::read_to_string(prefix.join(format!(
+            "lib/hya/tui/node_modules/@opentui/{opentui_pkg}/{opentui_lib}"
+        )))
+        .unwrap(),
+        "seeded-opentui"
     );
     assert!(!fs::read_dir(&prefix).unwrap().any(|entry| {
         entry

@@ -79,7 +79,7 @@ fn resolve_asset(
         }
     };
     ensure!(
-        dir.join("node_modules").is_dir(),
+        dir.join("node_modules").is_dir() || dir.join("dist").is_dir(),
         "the {lbl} in {} has no dependencies: run `bun install --frozen-lockfile` in that directory",
         dir.display()
     );
@@ -619,7 +619,7 @@ async fn run_tui(
 }
 
 fn parse_reload(txt: &str) -> Option<(Vec<String>, Option<serde_json::Value>)> {
-    let v: serde_json::Value = serde_json::from_str(txt).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(txt.as_bytes()).ok()?;
     let argv = v
         .get("argv")?
         .as_array()?

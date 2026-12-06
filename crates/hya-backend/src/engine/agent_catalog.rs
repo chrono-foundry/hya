@@ -120,7 +120,7 @@ impl AgentCatalog {
                 .map(|a| a.id.as_str()),
         );
         let mut out: Vec<_> = ids.filter_map(|id| self.resolve(id)).collect();
-        out.sort_by(|a, b| a.stable_id.cmp(b.stable_id));
+        out.sort_unstable_by(|a, b| a.stable_id.cmp(b.stable_id));
         out
     }
     pub fn selectable(&self) -> Vec<AgentDefinition<'_>> {

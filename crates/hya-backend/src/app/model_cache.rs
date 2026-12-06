@@ -82,7 +82,7 @@ pub(crate) async fn read_all_or_empty() -> BTreeMap<String, Vec<CachedModel>> {
             continue;
         };
         if let Ok(raw) = std::fs::read_to_string(e.path())
-            && let Ok(ms) = serde_json::from_str(&raw)
+            && let Ok(ms) = serde_json::from_slice(raw.as_bytes())
         {
             out.insert(id.to_owned(), ms);
         }

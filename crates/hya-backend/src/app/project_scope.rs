@@ -946,7 +946,7 @@ fn project_bundle_dirs(
         });
         match paths {
             Ok(mut p) => {
-                p.sort();
+                p.sort_unstable();
                 dirs.extend(p);
             }
             Err(e) => {

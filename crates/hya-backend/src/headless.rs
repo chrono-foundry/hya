@@ -563,7 +563,7 @@ async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>
     let envs = r
         .raw_envelopes
         .iter()
-        .map(|l| serde_json::from_str(l).context("decode envelope"))
+        .map(|l| serde_json::from_slice(l.as_bytes()).context("decode envelope"))
         .collect::<Result<Vec<_>>>()?;
     Ok((envs, r.next_seq.max(since)))
 }

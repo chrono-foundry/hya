@@ -81,7 +81,7 @@ pub enum Frame {
 
 impl Frame {
     pub fn parse(line: &str) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_slice(line.as_bytes()).map_err(|e| e.to_string())?;
         let obj = value.as_object().ok_or("frame is not a JSON object")?;
         if obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
             return Err("invalid jsonrpc version".into());

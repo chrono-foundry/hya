@@ -252,7 +252,7 @@ fn build_read_only_scope_snapshot(
                     continue;
                 }
             }
-            dirs.sort();
+            dirs.sort_unstable();
             for d in dirs {
                 if bundle_manifests_are_local(&d)
                     && crate::bundle::prepare::read_bundle_identity(&d)

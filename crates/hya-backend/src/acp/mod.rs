@@ -1385,8 +1385,8 @@ impl Updates {
             TES::Error | TES::Denied => ToolCallStatus::Failed,
             _ => ToolCallStatus::Pending,
         };
-        let inp = serde_json::from_str::<Value>(&t.input_json).ok();
-        let out = serde_json::from_str::<Value>(&t.output_json).ok();
+        let inp = serde_json::from_slice::<Value>(t.input_json.as_bytes()).ok();
+        let out = serde_json::from_slice::<Value>(t.output_json.as_bytes()).ok();
         let raw_p = js(inp.as_ref(), "path");
         let path = raw_p
             .filter(|r| !r.contains("://"))

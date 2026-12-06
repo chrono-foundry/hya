@@ -48,7 +48,7 @@ pub fn list_project_bundle_dirs(dir: &Path) -> Result<Vec<PathBuf>, ProjectBundl
             dirs.push(p);
         }
     }
-    dirs.sort();
+    dirs.sort_unstable();
     Ok(dirs)
 }
 pub fn load_project_bundles(dir: &Path) -> Result<(Vec<PreparedCatalog>, u64), ProjectBundleError> {
@@ -200,7 +200,7 @@ fn collect_sorted_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ProjectBun
         Vec::new(),
     );
     collect_files(dir, &cr, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 fn collect_files(

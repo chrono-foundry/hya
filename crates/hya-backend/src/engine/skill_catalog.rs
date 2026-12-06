@@ -320,7 +320,7 @@ fn discover_skill_dirs(dirs: &[PathBuf], pdirs: &[&Path]) -> SkillDiscovery {
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .collect();
-        ents.sort();
+        ents.sort_unstable();
         for ep in ents {
             let path = ep.join("SKILL.md");
             let src = match &bound {

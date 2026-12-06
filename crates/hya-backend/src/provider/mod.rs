@@ -489,7 +489,7 @@ pub mod compact {
             Some((j, t)) if t.starts_with(TODO_LIST_HEADER) => (j, Some(t)),
             _ => (rest, None),
         };
-        match serde_json::from_str::<Value>(json_text).map_err(|e| {
+        match serde_json::from_slice::<Value>(json_text.as_bytes()).map_err(|e| {
             ProviderError::Decode(format!("invalid responses compact window payload: {e}"))
         })? {
             Value::Array(mut items) => {
@@ -1937,11 +1937,11 @@ pub mod registry {
         fn obj<'a, T: Deserialize<'a>>(r: &'a RawValue) -> Option<T> {
             r.get()
                 .starts_with('{')
-                .then(|| serde_json::from_str(r.get()).ok())
+                .then(|| serde_json::from_slice(r.get().as_bytes()).ok())
                 .flatten()
         }
         let mut reg = HashMap::new();
-        for (id, raw_fam) in serde_json::from_str::<HashMap<String, &RawValue>>(raw)? {
+        for (id, raw_fam) in serde_json::from_slice::<HashMap<String, &RawValue>>(raw.as_bytes())? {
             if families.is_some_and(|f| !f.contains(id.as_str())) {
                 continue;
             }
@@ -2211,7 +2211,7 @@ pub mod wire {
         }
 
         pub fn input(&self) -> Result<Value, ProviderError> {
-            match serde_json::from_str(&self.args) {
+            match serde_json::from_slice(self.args.as_bytes()) {
                 Ok(v) => Ok(v),
                 Err(e) if self.args.is_empty() => Err(ProviderError::Decode(format!(
                     "tool {} arguments: {e}",
@@ -2595,7 +2595,7 @@ pub mod openai {
             if data == "[DONE]" {
                 return self.close();
             }
-            let v: Value = serde_json::from_str(data)?;
+            let v: Value = serde_json::from_slice(data.as_bytes())?;
             if let Some(u) = v.get("usage") {
                 let u64_at =
                     |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_u64);

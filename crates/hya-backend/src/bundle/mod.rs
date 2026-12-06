@@ -844,7 +844,7 @@ impl BundleCatalog {
             recs.push(rec);
         }
         if recs.len() == entries.len() {
-            recs.sort();
+            recs.sort_unstable();
             let mut out = Vec::new();
             put_b(&mut out, SEMANTIC_IDENTITY_DOMAIN_V1)?;
             put_u64(&mut out, recs.len())?;
@@ -1083,7 +1083,7 @@ pub fn native_v3_metadata(b: &Bundle) -> Res<Option<NativeV3Metadata>> {
         return Err(BundleError::NonCanonicalPreparedCatalog);
     }
     let meta: NativeV3Metadata =
-        serde_json::from_str(&r.content).map_err(|e| BundleError::PreparedDecode {
+        serde_json::from_slice(r.content.as_bytes()).map_err(|e| BundleError::PreparedDecode {
             detail: e.to_string(),
         })?;
     meta.validate()
@@ -1410,7 +1410,7 @@ pub fn validate_schemas(
         );
     }
     let mut out = schemas.to_vec();
-    out.sort_by(|a, b| a.scheme.cmp(&b.scheme));
+    out.sort_unstable_by(|a, b| a.scheme.cmp(&b.scheme));
     Ok(out)
 }
 pub fn validate_apis(
@@ -1499,7 +1499,7 @@ pub fn validate_apis(
                     )
                 })?;
             if !matches!(
-                serde_json::from_str::<serde_json::Value>(&res.content),
+                serde_json::from_slice::<serde_json::Value>(res.content.as_bytes()),
                 Ok(serde_json::Value::Object(_) | serde_json::Value::Bool(_))
             ) {
                 bail_manifest!(
@@ -1513,7 +1513,7 @@ pub fn validate_apis(
         tpls.push((a, tpl));
         out.push(copy);
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
 }
 pub fn validate_permission_modes(
@@ -1576,7 +1576,7 @@ pub fn validate_permission_modes(
         );
     }
     let mut out = modes.to_vec();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
 }
 pub fn native_v3_hooks(rt: Option<&PreparedRuntime>) -> bool {
@@ -2295,7 +2295,7 @@ fn read_public_package_inner(
     {
         return Err(BundleError::InvalidPackageFormat);
     }
-    files.sort_by(|a, b| a.path().cmp(b.path()));
+    files.sort_unstable_by(|a, b| a.path().cmp(b.path()));
     apaths.remove(PREPARED_ARCHIVE_ENTRY);
     let manifest = if apaths.contains("bundle.yaml") {
         "bundle.yaml"

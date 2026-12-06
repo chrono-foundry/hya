@@ -168,7 +168,7 @@ pub(crate) fn write_tgz(
 ) -> Result<PathBuf> {
     fs::create_dir_all(out)?;
     let tmp = tempfile::NamedTempFile::new_in(out)?;
-    let mut tar = tar::Builder::new(GzBuilder::new().write(tmp.reopen()?, Compression::default()));
+    let mut tar = tar::Builder::new(GzBuilder::new().write(tmp.reopen()?, Compression::best()));
     f(&mut tar)?;
     tar.into_inner()?.finish()?;
     let path = out.join(name);

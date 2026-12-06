@@ -657,7 +657,7 @@ fn walk_dir(
             .flatten()
             .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
             .collect();
-        es.sort_by_key(|e| e.file_name());
+        es.sort_unstable_by_key(|e| e.file_name());
         for e in es {
             if req.cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);

@@ -465,7 +465,7 @@ fn commands_within(
     for r in roots {
         collect_md(r, r, boundary, &mut HashSet::new(), &mut files);
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     let mut out = Vec::new();
     for (name, path, source) in files {
         if name.starts_with(SKILL_COMMAND_PREFIX) {
@@ -596,7 +596,7 @@ fn command_hints(tpl: &str) -> Vec<String> {
         }
         i += 1;
     }
-    hints.sort();
+    hints.sort_unstable();
     if tpl.contains("$ARGUMENTS") {
         hints.push("$ARGUMENTS".into());
     }

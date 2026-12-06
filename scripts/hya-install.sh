@@ -5,6 +5,9 @@ set -eu
 
 repo=${HYA_REPO:-chrono-foundry/hya}
 releases=${HYA_RELEASES_URL:-https://github.com/$repo/releases}; releases=${releases%/}
+bun_version=1.4.2
+bun_releases=${HYA_BUN_RELEASES_URL:-https://github.com/oven-sh/bun/releases/download/bun-v$bun_version}; bun_releases=${bun_releases%/}
+opentui_version=0.5.12
 version=${HYA_VERSION:-}; prefix=${HYA_INSTALL_DIR:-}
 force=0; bare=0; profile_explicit=0
 profile=${HYA_PROFILE:-default}; registry_url=${HYA_REGISTRY_URL:-}
@@ -23,6 +26,8 @@ Install hya and its runtimes from a release, then install a bundle profile.
   --registry URL     registry or file:// mirror (HYA_REGISTRY_URL)
   -h, --help         show this help
 HYA_INSTALL_SKIP_PROFILE=1 skips registry installation for hya update.
+HYA_BUN_PATH and HYA_BUN_RELEASES_URL override pinned Bun 1.4.2 provisioning.
+HYA_OPENTUI_PATH and HYA_OPENTUI_TARBALL_URL override pinned @opentui/core 0.5.12 provisioning.
 USAGE
 }
 
@@ -96,6 +101,191 @@ sha256_of() {
 
 installed_version() { "$1" --version 2>/dev/null | awk 'NR == 1 { print $NF }'; }
 installed_frontend_version() { awk -F '"' '/frontendVersion =/ { print $2; exit }' "$1"; }
+bun_version_of() { "$1" --version 2>/dev/null | awk 'NR == 1 { gsub(/\r$/, ""); print $1 }'; }
+
+extract_archive() {
+  case $archive_ext in
+    tar.xz)
+      if ! tar -xJf "$1" -C "$2"; then
+        if ! command -v xz >/dev/null 2>&1; then
+          die "cannot extract $archive: xz is required for .tar.xz releases (install xz-utils / xz and retry)"
+        fi
+        die "failed to extract $archive"
+      fi ;;
+    tar.gz)
+      tar -xzf "$1" -C "$2" || die "failed to extract $archive" ;;
+    *)
+      die "unsupported archive format: $archive" ;;
+  esac
+}
+
+bun_asset_for_target() {
+  case $1 in
+    x86_64-unknown-linux-gnu)
+      if [ -r /proc/cpuinfo ] && grep -qiw avx2 /proc/cpuinfo; then
+        bun_zip=bun-linux-x64.zip
+        bun_sha256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+        bun_entry=bun-linux-x64/bun
+      else
+        bun_zip=bun-linux-x64-baseline.zip
+        bun_sha256=c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f
+        bun_entry=bun-linux-x64-baseline/bun
+      fi ;;
+    aarch64-unknown-linux-gnu)
+      bun_zip=bun-linux-aarch64.zip
+      bun_sha256=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+      bun_entry=bun-linux-aarch64/bun ;;
+    aarch64-apple-darwin)
+      bun_zip=bun-darwin-aarch64.zip
+      bun_sha256=90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f
+      bun_entry=bun-darwin-aarch64/bun ;;
+    *)
+      die "no pinned Bun $bun_version archive for $1" ;;
+  esac
+}
+
+extract_bun_from_zip() {
+  zip_file=$1; dest=$2; entry=$3
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$zip_file" "$entry" >"$dest" || die "failed to extract $entry from $bun_zip"
+  elif command -v python3 >/dev/null 2>&1; then
+    rm -rf "$tmp/bun-extract"
+    mkdir -p "$tmp/bun-extract"
+    python3 -m zipfile -e "$zip_file" "$tmp/bun-extract" || die "failed to extract $bun_zip with python3"
+    [ -f "$tmp/bun-extract/$entry" ] || die "$bun_zip has no $entry"
+    mv "$tmp/bun-extract/$entry" "$dest"
+  elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$zip_file" "$entry" >"$dest" || die "failed to extract $entry from $bun_zip"
+  elif tar --version 2>/dev/null | grep -qi bsdtar; then
+    tar -xOf "$zip_file" "$entry" >"$dest" || die "failed to extract $entry from $bun_zip"
+  else
+    die "unzip, python3, or bsdtar is required to extract $bun_zip"
+  fi
+}
+
+provision_bun() {
+  bun_dest=$package_dir/lib/hya/bin/bun
+  mkdir -p "$package_dir/lib/hya/bin"
+  if [ -x "$prefix/lib/hya/bin/bun" ] && [ "$(bun_version_of "$prefix/lib/hya/bin/bun" || true)" = "$bun_version" ]; then
+    cp "$prefix/lib/hya/bin/bun" "$bun_dest"
+    chmod 0755 "$bun_dest"
+    return
+  fi
+  if [ -n "${HYA_BUN_PATH:-}" ]; then
+    [ -x "$HYA_BUN_PATH" ] || die "HYA_BUN_PATH ($HYA_BUN_PATH) is not executable"
+    got_bun=$(bun_version_of "$HYA_BUN_PATH" || true)
+    [ "$got_bun" = "$bun_version" ] || die "HYA_BUN_PATH ($HYA_BUN_PATH) reports Bun version '${got_bun:-none}', expected $bun_version"
+    cp "$HYA_BUN_PATH" "$bun_dest"
+    chmod 0755 "$bun_dest"
+    return
+  fi
+  if [ -n "${HYA_REUSE_BUN_PATH:-}" ] && [ -x "$HYA_REUSE_BUN_PATH" ] && [ "$(bun_version_of "$HYA_REUSE_BUN_PATH" || true)" = "$bun_version" ]; then
+    cp "$HYA_REUSE_BUN_PATH" "$bun_dest"
+    chmod 0755 "$bun_dest"
+    return
+  fi
+  bun_asset_for_target "$target"
+  bun_expected=$bun_sha256
+  if [ -n "${HYA_BUN_RELEASES_URL:-}" ] && [ -n "${HYA_BUN_SHA256:-}" ]; then
+    bun_expected=$HYA_BUN_SHA256
+  fi
+  say "Downloading Bun $bun_version ($bun_zip)"
+  download "$bun_releases/$bun_zip" "$tmp/$bun_zip" || die "could not download $bun_releases/$bun_zip"
+  bun_actual=$(sha256_of "$tmp/$bun_zip")
+  [ "$bun_actual" = "$bun_expected" ] || die "checksum mismatch for $bun_zip: expected $bun_expected, got $bun_actual"
+  extract_bun_from_zip "$tmp/$bun_zip" "$bun_dest" "$bun_entry"
+  chmod 0755 "$bun_dest"
+  got_bun=$(bun_version_of "$bun_dest" || true)
+  [ "$got_bun" = "$bun_version" ] || die "extracted $bun_zip reports Bun version '${got_bun:-none}', expected $bun_version"
+}
+
+json_version_of() {
+  [ -f "$1" ] || return 1
+  awk -F '"' '/"version"[[:space:]]*:/ { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 2); exit } }' "$1"
+}
+
+opentui_asset_for_target() {
+  case $1 in
+    x86_64-unknown-linux-gnu)
+      opentui_pkg=core-linux-x64
+      opentui_lib=libopentui.so
+      opentui_url=https://registry.npmjs.org/@opentui/core-linux-x64/-/core-linux-x64-$opentui_version.tgz
+      opentui_sha256=38cd9b6be7923c076d778849b75a0ae6a82b571469c1187532022050d3f4dceb ;;
+    aarch64-unknown-linux-gnu)
+      opentui_pkg=core-linux-arm64
+      opentui_lib=libopentui.so
+      opentui_url=https://registry.npmjs.org/@opentui/core-linux-arm64/-/core-linux-arm64-$opentui_version.tgz
+      opentui_sha256=e5b57c58a1278bfc3e3d6d2b450c6ad4fef6dad599e3957ec1daee70d8914ac8 ;;
+    aarch64-apple-darwin)
+      opentui_pkg=core-darwin-arm64
+      opentui_lib=libopentui.dylib
+      opentui_url=https://registry.npmjs.org/@opentui/core-darwin-arm64/-/core-darwin-arm64-$opentui_version.tgz
+      opentui_sha256=7e84690918ea2c1c45225dcdefd5c0686422c15e9cbdf87bb6a4756b1dd3da70 ;;
+    *)
+      die "no pinned @opentui/core $opentui_version archive for $1" ;;
+  esac
+}
+
+copy_opentui_from() {
+  src_lib=$1; dst_dir=$2
+  src_dir=$(dirname "$src_lib")
+  mkdir -p "$dst_dir"
+  cp "$src_lib" "$dst_dir/$opentui_lib"
+  for meta in "$src_dir"/package.json "$src_dir"/LICENSE* "$src_dir"/AUTHORS* "$src_dir"/PATENTS*; do
+    [ -f "$meta" ] || continue
+    cp "$meta" "$dst_dir/"
+  done
+  if [ "$(json_version_of "$dst_dir/package.json" || true)" != "$opentui_version" ]; then
+    printf '{"name":"@opentui/%s","version":"%s"}\n' "$opentui_pkg" "$opentui_version" >"$dst_dir/package.json"
+  fi
+}
+
+provision_opentui() {
+  opentui_asset_for_target "$target"
+  opentui_rel=lib/hya/tui/node_modules/@opentui/$opentui_pkg
+  opentui_dest_dir=$package_dir/$opentui_rel
+  opentui_dest=$opentui_dest_dir/$opentui_lib
+  if [ -f "$opentui_dest" ]; then
+    return
+  fi
+  if [ -f "$prefix/$opentui_rel/$opentui_lib" ] &&
+    [ "$(json_version_of "$prefix/$opentui_rel/package.json" || true)" = "$opentui_version" ]; then
+    copy_opentui_from "$prefix/$opentui_rel/$opentui_lib" "$opentui_dest_dir"
+    return
+  fi
+  if [ -n "${HYA_OPENTUI_PATH:-}" ]; then
+    [ -f "$HYA_OPENTUI_PATH" ] && [ -r "$HYA_OPENTUI_PATH" ] || die "HYA_OPENTUI_PATH ($HYA_OPENTUI_PATH) is not a readable file"
+    copy_opentui_from "$HYA_OPENTUI_PATH" "$opentui_dest_dir"
+    return
+  fi
+  if [ -n "${HYA_REUSE_OPENTUI_PATH:-}" ] && [ -f "$HYA_REUSE_OPENTUI_PATH" ] && [ -r "$HYA_REUSE_OPENTUI_PATH" ] &&
+    [ "$(json_version_of "$(dirname "$HYA_REUSE_OPENTUI_PATH")/package.json" || true)" = "$opentui_version" ]; then
+    copy_opentui_from "$HYA_REUSE_OPENTUI_PATH" "$opentui_dest_dir"
+    return
+  fi
+  opentui_download_url=${HYA_OPENTUI_TARBALL_URL:-$opentui_url}
+  opentui_expected=$opentui_sha256
+  if [ -n "${HYA_OPENTUI_TARBALL_URL:-}" ] && [ -n "${HYA_OPENTUI_SHA256:-}" ]; then
+    opentui_expected=$HYA_OPENTUI_SHA256
+  fi
+  opentui_tgz=$opentui_pkg-$opentui_version.tgz
+  say "Downloading @opentui/$opentui_pkg $opentui_version"
+  download "$opentui_download_url" "$tmp/$opentui_tgz" || die "could not download $opentui_download_url"
+  opentui_actual=$(sha256_of "$tmp/$opentui_tgz")
+  [ "$opentui_actual" = "$opentui_expected" ] || die "checksum mismatch for $opentui_tgz: expected $opentui_expected, got $opentui_actual"
+  rm -rf "$tmp/opentui-extract"
+  mkdir -p "$tmp/opentui-extract"
+  tar -xzf "$tmp/$opentui_tgz" -C "$tmp/opentui-extract" || die "failed to extract $opentui_tgz"
+  [ -f "$tmp/opentui-extract/package/$opentui_lib" ] || die "$opentui_tgz has no package/$opentui_lib"
+  got_opentui=$(json_version_of "$tmp/opentui-extract/package/package.json" || true)
+  [ "$got_opentui" = "$opentui_version" ] || die "$opentui_tgz reports @opentui/$opentui_pkg version '${got_opentui:-none}', expected $opentui_version"
+  mkdir -p "$opentui_dest_dir"
+  cp "$tmp/opentui-extract/package/$opentui_lib" "$opentui_dest_dir/$opentui_lib"
+  for meta in "$tmp/opentui-extract/package"/package.json "$tmp/opentui-extract/package"/LICENSE* "$tmp/opentui-extract/package"/AUTHORS* "$tmp/opentui-extract/package"/PATENTS*; do
+    [ -f "$meta" ] || continue
+    cp "$meta" "$opentui_dest_dir/"
+  done
+}
 
 target=$(detect_target)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/hya-install.XXXXXX")
@@ -142,18 +332,29 @@ if [ -n "$version" ]; then sums_url=$releases/download/v$version/SHA256SUMS; lab
 else sums_url=$releases/latest/download/SHA256SUMS; label=latest; fi
 download "$sums_url" "$tmp/SHA256SUMS" || die "no hya release $label at $sums_url"
 
-archive=""; expected=""
+xz_archive=""; xz_expected=""
+gz_archive=""; gz_expected=""
 while read -r sum name; do
   name=${name#\*}; name=${name#./}
   case $name in
+    hya-[0-9]*-"$target".tar.xz)
+      if [ -z "$version" ] || [ "$name" = "hya-$version-$target.tar.xz" ]; then
+        xz_archive=$name; xz_expected=$sum
+      fi ;;
     hya-[0-9]*-"$target".tar.gz)
       if [ -z "$version" ] || [ "$name" = "hya-$version-$target.tar.gz" ]; then
-        archive=$name; expected=$sum
+        gz_archive=$name; gz_expected=$sum
       fi ;;
   esac
 done <"$tmp/SHA256SUMS"
-[ -n "$archive" ] || die "hya release $label has no archive for $target"
-release=${archive#hya-}; release=${release%-"$target".tar.gz}
+if [ -n "$xz_archive" ]; then
+  archive=$xz_archive; expected=$xz_expected; archive_ext=tar.xz
+elif [ -n "$gz_archive" ]; then
+  archive=$gz_archive; expected=$gz_expected; archive_ext=tar.gz
+else
+  die "hya release $label has no archive for $target"
+fi
+release=${archive#hya-}; release=${release%-"$target.$archive_ext"}
 
 installed_prefix=${HYA_INSTALL_CURRENT_PREFIX:-$prefix}
 installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
@@ -172,13 +373,18 @@ actual=$(sha256_of "$tmp/$archive")
 mkdir -p "$prefix/bin" "$prefix/lib/hya"
 stage=$prefix/.hya-install.$$
 mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
-tar -xzf "$tmp/$archive" -C "$stage/new"
+extract_archive "$tmp/$archive" "$stage/new"
 package_dir=$stage/new/hya-$release-$target
 [ -f "$package_dir/bin/hya" ] || die "$archive has no hya-$release-$target/bin/hya"
-[ -x "$package_dir/lib/hya/bin/bun" ] || die "$archive has no hya-$release-$target/lib/hya/bin/bun"
 for name in bun-adapter tui tui-web; do
   [ -e "$package_dir/lib/hya/$name" ] || die "$archive has no hya-$release-$target/lib/hya/$name"
 done
+if [ ! -x "$package_dir/lib/hya/bin/bun" ]; then
+  provision_bun
+fi
+[ -x "$package_dir/lib/hya/bin/bun" ] || die "$archive has no hya-$release-$target/lib/hya/bin/bun"
+provision_opentui
+[ -f "$opentui_dest" ] || die "$archive has no hya-$release-$target/$opentui_rel/$opentui_lib"
 (cd "$package_dir/bin" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/bin.list"
 (cd "$package_dir/lib/hya" && for name in *; do [ -e "$name" ] && printf '%s\n' "$name" || true; done) >"$stage/lib.list"
 if [ "$bare" -eq 0 ] && [ -d "$package_dir/bundles" ]; then
