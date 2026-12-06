@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::mem::{offset_of, size_of};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -88,7 +88,20 @@ pub(super) fn load_from_path(
         // Hash the bytes copied to a private snapshot before loading it.
         let stage_error =
             |e| V3Failure::Library(format!("stage native library {}: {e}", path.display()));
-        let mut snapshot = library::snapshot_in(parent, expected_sha256).map_err(stage_error)?;
+        // Prefer the library's filesystem, where executable mappings are expected to work.
+        let mut snapshot = library::snapshot_in(parent, expected_sha256)
+            .or_else(|err| {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) {
+                    let dir = library::private_cache_dir().ok_or(err)?;
+                    library::snapshot_in(&dir, expected_sha256)
+                } else {
+                    Err(err)
+                }
+            })
+            .map_err(stage_error)?;
         let mut reader = BufReader::new(source);
         let mut hash = Sha256::new();
         loop {
@@ -915,6 +928,29 @@ mod snapshot_tests {
             assert!(cached_handle(digest.into()).is_some());
             assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         });
+    }
+
+    #[test]
+    fn cold_path_load_succeeds_from_read_only_directory() {
+        with_cold_fixture(
+            "cold_path_load_succeeds_from_read_only_directory",
+            |_, path| {
+                let digest = hex::encode(Sha256::digest(fs::read(path).unwrap()));
+                let parent = path.parent().unwrap();
+                fs::set_permissions(parent, Permissions::from_mode(0o500)).unwrap();
+                let loaded = load_from_path(
+                    path,
+                    &digest,
+                    "acme/v3-demo",
+                    "1.0.0",
+                    false,
+                    HostRpc::default(),
+                    None,
+                );
+                fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(loaded.unwrap().encoding, wire::Encoding::Protobuf);
+            },
+        );
     }
 
     #[test]
