@@ -113,8 +113,9 @@ export const switchNotice = (n: ServerSwitch) => n.started ? `Started a new serv
 export const stoppedNotice = (r: string) => `Backend stopped (${r === "stop" ? "hya server stop" : r}) · /reconnect starts it again`
 export const restartWaitNotice = "Backend restarting (hya server restart) · waiting for the new one…", restartGoneNotice = "Backend did not come back after hya server restart · /reconnect starts it again"
 const bare = (u: string) => u.replace(/\/+$/, "")
+const envMs = (name: string, fallback: number) => { const n = Number(process.env[name]); return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback }
 
-export function createReconnector({ url, generation, probe, reconnect, find, switchTo, status, onStopped, onRestarted, sleep = (ms) => Bun.sleep(ms), now = () => Date.now(), probes = 2, gapMs = 500, restartWaitMs = 60_000, pollMs = 500 }: ReconnectorOptions) {
+export function createReconnector({ url, generation, probe, reconnect, find, switchTo, status, onStopped, onRestarted, sleep = (ms) => Bun.sleep(ms), now = () => Date.now(), probes = 2, gapMs = envMs("HYA_TUI_RECONNECT_GAP_MS", 500), restartWaitMs = 60_000, pollMs = envMs("HYA_TUI_RECONNECT_POLL_MS", 500) }: ReconnectorOptions) {
   let running: Promise<void> | undefined, switching = false, told: { url: string; reason: string; generation?: string } | undefined, restartingGen: string | undefined, stopped = false, rejected = false, interrupted = false
   const setStopped = (v: boolean) => { if (stopped !== v) { stopped = v; onStopped?.(v) } }
   const gone = async (target: string) => { for (let i = 0; i < probes; i++) { if (i) await sleep(gapMs); if (await probe(target)) return false }; return true }

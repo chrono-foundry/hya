@@ -18,11 +18,10 @@ use hya_native_v3_wire::{dispatch::*, ffi::*, wire};
 use prost::Message;
 use serde_json::{Value, json};
 
-use super::conduit::{ConduitItem, abi};
-use super::control::Scope;
-use super::generation::{Anchor, AnchorLease, executor};
-use super::payload::{self, Slab, bytes};
-use super::rpc::Inbound;
+use crate::conduit::{ConduitItem, Conduits, raw};
+use crate::executor;
+use crate::negotiate::negotiate;
+use crate::payload::{self, Slab, Slabs, bytes};
 
 const RAW_JSON: &[u8] =
     " { \"unsigned\": 18446744073709551615, \"signed\": -9223372036854775808, \"text\": \"λ\" } "
@@ -38,6 +37,14 @@ const TOKEN: u64 = 91;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum wall-clock duration of a conformance run.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn callback_timeout() -> Duration {
+    std::env::var("HYA_CONFORMANCE_CALLBACK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(TIMEOUT, Duration::from_millis)
+}
 
 /// Host capabilities exposed to a conformance peer.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -176,7 +183,7 @@ impl Probe {
         let guard = self.events.lock().unwrap();
         let (ev, _) = self
             .changed
-            .wait_timeout_while(guard, TIMEOUT, |e| !ready(e))
+            .wait_timeout_while(guard, callback_timeout(), |e| !ready(e))
             .unwrap();
         if !ready(&ev) {
             return Err(format!("call {} timed out waiting for a callback", self.id));
@@ -208,8 +215,9 @@ struct Host {
     stopped: AtomicBool,
     next: AtomicU64,
     probes: Mutex<Vec<Arc<Probe>>>,
-    anchor: AnchorLease,
-    _inbound: Arc<Inbound>,
+    slabs: Arc<Slabs>,
+    conduits: Arc<Conduits>,
+    runtime: tokio::runtime::Handle,
     released_slabs: Mutex<HashSet<Handle>>,
     pushed_ptr: AtomicU64,
     drain_ptr: AtomicU64,
@@ -222,14 +230,9 @@ unsafe impl Sync for Host {}
 
 impl Host {
     fn allocate(profile: HostProfile) -> *mut Self {
-        let (anchor, inbound, _) = Anchor::open("test/conformance-host", ignore_log).unwrap();
-        anchor.get().allocating.store(true, Ordering::Release);
-        inbound
-            .controls
-            .scopes
-            .lock()
-            .unwrap()
-            .insert(TOKEN, Scope::default());
+        let slabs = Arc::new(Slabs::new(1));
+        let conduits = Arc::new(Conduits::default());
+        let runtime = executor().unwrap().handle().clone();
         let host = Box::into_raw(Box::new(Self {
             table: HostTable {
                 abi_major: ABI_MAJOR,
@@ -260,8 +263,9 @@ impl Host {
             stopped: Default::default(),
             next: AtomicU64::new(1),
             probes: Mutex::default(),
-            anchor,
-            _inbound: inbound,
+            slabs,
+            conduits,
+            runtime,
             released_slabs: Mutex::default(),
             pushed_ptr: Default::default(),
             drain_ptr: Default::default(),
@@ -426,7 +430,7 @@ unsafe extern "C" fn complete(
             for item in unsafe { std::slice::from_raw_parts(a.ptr, a.len) } {
                 match item.kind {
                     ATTACHMENT_BORROWED => out.push((item.kind, unsafe { copy(item.bytes) })),
-                    ATTACHMENT_SLAB => match p.host.anchor.get().slabs.remove(item.slab_id) {
+                    ATTACHMENT_SLAB => match p.host.slabs.remove(item.slab_id) {
                         None => p
                             .host
                             .fault(format!("invalid slab transfer {}", item.slab_id)),
@@ -494,11 +498,10 @@ unsafe extern "C" fn alloc_slab(
     out: *mut *mut u8,
 ) -> StatusCode {
     let h = unsafe { &*ctx.cast::<Host>() };
-    if size > 1024 * 1024 || h.anchor.get().slabs.outstanding() >= 16 {
+    if size > 1024 * 1024 || h.slabs.outstanding() >= 16 {
         return STATUS_RESOURCE_EXHAUSTED;
     }
-    let t = &h.anchor.get().table;
-    unsafe { t.alloc_batch_buf.unwrap()(t.ctx, size, id, out) }
+    unsafe { payload::alloc_slab(&h.slabs, true, size, id, out) }
 }
 
 unsafe extern "C" fn release_slab(ctx: *mut c_void, id: Handle) {
@@ -512,7 +515,7 @@ unsafe extern "C" fn release_slabs(ctx: *mut c_void, ids: *const Handle, len: us
     let h = unsafe { &*ctx.cast::<Host>() };
     let mut rel = h.released_slabs.lock().unwrap();
     for &id in unsafe { std::slice::from_raw_parts(ids, len) } {
-        if h.anchor.get().slabs.remove(id).is_some() {
+        if h.slabs.remove(id).is_some() {
             rel.insert(id);
         } else if rel.contains(&id) {
             h.fault(format!("double release of host slab handle {id}"));
@@ -522,15 +525,24 @@ unsafe extern "C" fn release_slabs(ctx: *mut c_void, ids: *const Handle, len: us
     }
 }
 
-macro_rules! fwd_conduit {
-    ($fn:ident($($arg:ident: $ty:ty),*) => $target:path) => {
-        unsafe extern "C" fn $fn(ctx: *mut c_void, $($arg: $ty),*) -> StatusCode {
-            unsafe { $target((*ctx.cast::<Host>()).anchor.get().table.ctx, $($arg),*) }
-        }
-    };
+unsafe extern "C" fn open_conduit(
+    ctx: *mut c_void,
+    tok: Handle,
+    cfg: *const ConduitConfig,
+    id: *mut Handle,
+) -> StatusCode {
+    let h = unsafe { &*ctx.cast::<Host>() };
+    unsafe { raw::open_batch(&h.conduits, &h.runtime, tok == TOKEN, cfg, id) }
 }
-fwd_conduit!(open_conduit(tok: Handle, cfg: *const ConduitConfig, id: *mut Handle) => abi::open_batch);
-fwd_conduit!(close_conduit(id: Handle, out: *mut ConduitCloseResult) => abi::close);
+
+unsafe extern "C" fn close_conduit(
+    ctx: *mut c_void,
+    id: Handle,
+    out: *mut ConduitCloseResult,
+) -> StatusCode {
+    let h = unsafe { &*ctx.cast::<Host>() };
+    unsafe { raw::close(&h.conduits, id, out) }
+}
 
 unsafe extern "C" fn push_conduit(
     ctx: *mut c_void,
@@ -543,7 +555,7 @@ unsafe extern "C" fn push_conduit(
     let h = unsafe { &*ctx.cast::<Host>() };
     if len == 2 && stride == size_of::<ConduitRecordHeader>() && !recs.is_null() {
         let hdr = unsafe { recs.cast::<ConduitRecordHeader>().read_unaligned() };
-        h.anchor.get().slabs.with_entries(|s| {
+        h.slabs.with_entries(|s| {
             if let Some(b) = s.get(&hdr.slab_id) {
                 h.pushed_ptr.store(
                     b.ptr().wrapping_add(hdr.slab_offset) as u64,
@@ -552,7 +564,7 @@ unsafe extern "C" fn push_conduit(
             }
         });
     }
-    unsafe { abi::push_batch(h.anchor.get().table.ctx, id, recs, len, stride, out) }
+    unsafe { raw::push_batch(&h.conduits, &h.slabs, id, recs, len, stride, out) }
 }
 
 unsafe extern "C" fn drain_conduit(
@@ -564,7 +576,7 @@ unsafe extern "C" fn drain_conduit(
     len: *mut usize,
 ) -> StatusCode {
     let h = unsafe { &*ctx.cast::<Host>() };
-    let code = unsafe { abi::drain_batch(h.anchor.get().table.ctx, id, sess, out, cap, len) };
+    let code = unsafe { raw::drain_batch(&h.conduits, &h.slabs, id, sess, out, cap, len) };
     if code == STATUS_OK
         && unsafe { *len } != 0
         && unsafe { (*out).payload.ptr } as u64 != h.drain_ptr.load(Ordering::Relaxed)
@@ -715,10 +727,8 @@ fn cleanup(host: &'static Host, failed: bool) -> Option<u32> {
             let _ = stop.wait(|e| e.terminal.is_some());
         }
     }
-    host.anchor.get().conduits.close_all();
-    executor()
-        .unwrap()
-        .block_on(host.anchor.get().conduits.drained());
+    host.conduits.close_all();
+    executor().unwrap().block_on(host.conduits.drained());
     let join = || loop {
         let ws = std::mem::take(&mut *host.reverse_workers.lock().unwrap());
         if ws.is_empty() {
@@ -784,7 +794,8 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
     }).unwrap().handle;
     assert!(tool_h != 0 && service == HANDLE);
     host.service_handle.set(service).unwrap();
-    let neg = super::platform::negotiate(&desc, profile.interfaces()).map_err(|e| e.to_string())?;
+    let neg = negotiate(&desc, profile.interfaces(), env!("CARGO_PKG_VERSION"))
+        .map_err(|e| e.to_string())?;
     let cat_ok = neg.granted.iter().any(|g| g.interface == CATALOG_READER);
     let mut no_grants = neg.clone();
     no_grants.granted.clear();
@@ -899,7 +910,7 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
         }
     } else {
         let out_ref: wire::ConduitRef = host.rpc_ok(STREAM, 3, eref(stream))?;
-        let reader = host.anchor.get().conduits.take(out_ref.id).unwrap();
+        let reader = host.conduits.take(out_ref.id).unwrap();
         let items = reader.drain_batch(1, 2).unwrap();
         assert_eq!(
             (items.len(), items[0].header.seq, items[1].header.seq),
@@ -913,7 +924,7 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
         host.rpc(STREAM, 6, out_ref, STATUS_OK)?;
         assert_eq!(reader.drain_batch(1, 1).unwrap_err(), STATUS_CLOSED);
         let in_ref: wire::ConduitRef = host.rpc_ok(STREAM, 4, eref(stream))?;
-        let writer = host.anchor.get().conduits.take(in_ref.id).unwrap();
+        let writer = host.conduits.take(in_ref.id).unwrap();
         let mut backing = vec![0];
         backing.extend(CONDUIT_BYTES);
         let mut s = Slab::new(MEDIA_OPAQUE, backing.into_boxed_slice());
@@ -1069,10 +1080,7 @@ pub fn run_worker_with_profile(path: &Path, profile: HostProfile) -> Result<(), 
     let mut table = output_table(size_of::<BundleTable>());
     assert_eq!(unsafe { entry(&host.table, &mut table) }, STATUS_OK);
     host.bundle.set(table).unwrap();
-    host.anchor
-        .get()
-        .conduits
-        .activate(table, executor().unwrap().handle());
+    host.conduits.activate(table, executor().unwrap().handle());
     let res = std::panic::catch_unwind(|| {
         assert_eq!(table.abi_major, ABI_MAJOR);
         let req = offset_of!(BundleTable, cancel_call) + size_of::<Option<CancelCallFn>>();
@@ -1098,9 +1106,9 @@ pub fn run_worker_with_profile(path: &Path, profile: HostProfile) -> Result<(), 
         exercise(host, profile)
     });
     let finished = cleanup(host, !matches!(res, Ok(Ok(()))));
-    let (diag, empty) = (host.check(), host.anchor.get().slabs.outstanding() == 0);
+    let (diag, empty) = (host.check(), host.slabs.outstanding() == 0);
     if finished == Some(STATUS_OK) {
-        unsafe { Box::from_raw(host_ptr) }.anchor.reclaim();
+        drop(unsafe { Box::from_raw(host_ptr) });
     }
     diag?;
     let res = res.unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -1123,6 +1131,17 @@ pub fn supervise_with(
     path: &Path,
     timeout: Duration,
 ) -> std::io::Result<(Output, bool)> {
+    supervise_with_env(program, args, path, timeout, &[])
+}
+
+/// Launch a conformance worker with extra environment variables for the child process.
+pub fn supervise_with_env(
+    program: &Path,
+    args: &[&str],
+    path: &Path,
+    timeout: Duration,
+    envs: &[(&str, &str)],
+) -> std::io::Result<(Output, bool)> {
     let (stdout, stderr) = (
         tempfile::NamedTempFile::new()?,
         tempfile::NamedTempFile::new()?,
@@ -1130,6 +1149,7 @@ pub fn supervise_with(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .arg(path.canonicalize()?)
+        .envs(envs.iter().copied())
         .stdout(Stdio::from(stdout.reopen()?))
         .stderr(Stdio::from(stderr.reopen()?))
         .process_group(0);

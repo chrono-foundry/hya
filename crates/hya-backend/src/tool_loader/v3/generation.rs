@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use hya_native_v3_wire::domain::SessionId;
 #[cfg(test)]
@@ -14,12 +14,12 @@ use hya_native_v3_wire::{
     rpc::{CallError, Method, Packet, WireMessage},
     wire,
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
-use super::conduit::{Conduit, Conduits, abi};
-use super::payload::{Attachment, Payload, SlabAllocation, Slabs, discard, slice};
+use super::conduit::{Conduit, Conduits, raw as conduit_raw};
+use super::payload::{Attachment, Payload, Slabs, alloc_slab, discard, slice};
 use super::rpc::{
     Call, CallOptions, EventStager, Frame, FrameCallback, HostObject, Inbound, Outbound,
     ReversePeer, call_opts, lock, next_call_id,
@@ -27,22 +27,7 @@ use super::rpc::{
 use super::{LoadedV3, V3Failure, control, ffi};
 
 pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
-    static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(2)
-                .clamp(1, 2);
-            Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(workers)
-                .max_blocking_threads(8)
-                .thread_name("hya-native-v3")
-                .build()
-        })
-        .as_ref()
-        .map_err(|e| V3Failure::Library(format!("start ABI v3 host executor: {e}")))
+    hya_abi_v3_conformance::executor().map_err(V3Failure::Library)
 }
 
 pub(super) struct Anchor {
@@ -120,16 +105,16 @@ impl Anchor {
                 conduit_open: None,
                 conduit_push: None,
                 conduit_drain: None,
-                conduit_close: Some(abi::close),
+                conduit_close: Some(conduit_close),
                 log: Some(log),
                 grant: Some(host_grant),
                 release_handles: Some(release_handles),
                 release_batch_bufs: Some(release_slabs),
                 invoke: Some(host_invoke),
                 cancel_call: Some(host_cancel),
-                conduit_open_batch: Some(abi::open_batch),
-                conduit_push_batch: Some(abi::push_batch),
-                conduit_drain_batch: Some(abi::drain_batch),
+                conduit_open_batch: Some(conduit_open_batch),
+                conduit_push_batch: Some(conduit_push_batch),
+                conduit_drain_batch: Some(conduit_drain_batch),
             },
             bundle_id: bundle_id.to_owned(),
             inbound: Arc::downgrade(&inbound),
@@ -244,24 +229,37 @@ macro_rules! anchor_fn {
         }
     };
 }
-pub(super) use anchor_fn;
 
 anchor_fn!(host_cancel(a, id: u64) -> () = (); if let Some(inb) = a.inbound.upgrade() { inb.cancel(id); });
 anchor_fn!(host_grant(a, id: u64, credits: u64) -> ffi::StatusCode = ffi::STATUS_INTERNAL; a.inbound.upgrade().map_or(ffi::STATUS_NOT_FOUND, |inb| inb.grant(id, credits)));
 anchor_fn!(release_slab(a, id: ffi::Handle) -> () = (); { a.slabs.remove(id); });
 anchor_fn!(release_slabs(a, ids: *const ffi::Handle, len: usize) -> () = (); if let Some(ids) = unsafe { slice(ids, len) } { a.slabs.release(ids); });
 anchor_fn!(release_handles(a, ids: *const ffi::Handle, len: usize) -> () = (); if let Some(ids) = unsafe { slice(ids, len) } { a.dispose_handles(ids.iter().filter_map(|&id| a.handles.remove(id)).collect()); });
-anchor_fn!(alloc(a, size: usize, out_id: *mut ffi::Handle, out_ptr: *mut *mut u8) -> ffi::StatusCode = ffi::STATUS_INTERNAL; {
-    if out_id.is_null() || out_ptr.is_null() || size == 0 { return ffi::STATUS_INVALID_ARGUMENT; }
-    if !a.allocating.load(Ordering::Acquire) { return ffi::STATUS_UNAVAILABLE; }
-    let mut data = Vec::new();
-    if data.try_reserve_exact(size).is_err() { return ffi::STATUS_RESOURCE_EXHAUSTED; }
-    data.resize(size, 0);
-    let slab = SlabAllocation::new(data.into_boxed_slice());
-    let ptr = slab.ptr();
-    let Some(id) = a.slabs.insert(slab) else { return ffi::STATUS_RESOURCE_EXHAUSTED };
-    unsafe { out_id.write(id.handle_id); out_ptr.write(ptr); }
-    ffi::STATUS_OK
+anchor_fn!(alloc(a, size: usize, out_id: *mut ffi::Handle, out_ptr: *mut *mut u8) -> ffi::StatusCode = ffi::STATUS_INTERNAL; unsafe {
+    alloc_slab(&a.slabs, a.allocating.load(Ordering::Acquire), size, out_id, out_ptr)
+});
+anchor_fn!(conduit_open_batch(a, token: ffi::Handle, config: *const ffi::ConduitConfig, out: *mut ffi::ConduitHandle) -> ffi::StatusCode = ffi::STATUS_INTERNAL; {
+    let Some(inbound) = a.inbound.upgrade() else {
+        if out.is_null()
+            || config.is_null()
+            || (unsafe { config.cast::<u32>().read() } as usize) < size_of::<ffi::ConduitConfig>()
+        {
+            return ffi::STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { out.write(0) };
+        return ffi::STATUS_CLOSED;
+    };
+    let has_scope = lock(&inbound.controls.scopes).contains_key(&token);
+    unsafe { conduit_raw::open_batch(&a.conduits, &a.runtime, has_scope, config, out) }
+});
+anchor_fn!(conduit_push_batch(a, id: ffi::ConduitHandle, headers: *const c_void, len: usize, stride: usize, out: *mut ffi::ConduitPushBatchResult) -> ffi::StatusCode = ffi::STATUS_INTERNAL; unsafe {
+    conduit_raw::push_batch(&a.conduits, &a.slabs, id, headers, len, stride, out)
+});
+anchor_fn!(conduit_drain_batch(a, id: ffi::ConduitHandle, session_id: u64, out: *mut ffi::ConduitRead, cap: usize, out_len: *mut usize) -> ffi::StatusCode = ffi::STATUS_INTERNAL; unsafe {
+    conduit_raw::drain_batch(&a.conduits, &a.slabs, id, session_id, out, cap, out_len)
+});
+anchor_fn!(conduit_close(a, id: ffi::Handle, out: *mut ffi::ConduitCloseResult) -> ffi::StatusCode = ffi::STATUS_INTERNAL; unsafe {
+    conduit_raw::close(&a.conduits, id, out)
 });
 
 #[cfg(test)]
@@ -601,5 +599,48 @@ impl LoadedV3 {
 impl Drop for LoadedV3 {
     fn drop(&mut self) {
         self.lifecycle.start();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    unsafe extern "C" fn quiet_log(
+        _: *mut c_void,
+        _: u32,
+        _: ffi::Bytes,
+        _: ffi::Bytes,
+        _: ffi::Bytes,
+    ) {
+    }
+
+    #[tokio::test]
+    async fn anchor_guarded_panic_closes_conduits() {
+        let (lease, _inbound, _) = Anchor::open("test/anchor-guard", quiet_log).unwrap();
+        let anchor = lease.get();
+        let code = anchor.guarded(ffi::STATUS_INTERNAL, || {
+            std::panic::resume_unwind(Box::new("caught host panic"));
+        });
+        assert_eq!(code, ffi::STATUS_INTERNAL);
+        let cfg = ffi::ConduitConfig {
+            struct_size: size_of::<ffi::ConduitConfig>() as u32,
+            direction: ffi::BUNDLE_TO_HOST,
+            delivery_class: ffi::DELIVERY_LOSSLESS_ORDERED,
+            record_kind: ffi::CONDUIT_RECORD_DATA,
+            session_byte_cap: size_of::<ffi::ConduitRecordHeader>() as u64 * 4,
+            global_byte_cap: size_of::<ffi::ConduitRecordHeader>() as u64 * 8,
+            session_record_cap: 4,
+            global_record_cap: 8,
+        };
+        let mut id = 0;
+        assert_eq!(
+            unsafe { anchor.table.conduit_open_batch.unwrap()(anchor.table.ctx, 0, &cfg, &mut id) },
+            ffi::STATUS_CLOSED
+        );
+        anchor.conduits.drained().await;
+        lease.reclaim();
     }
 }

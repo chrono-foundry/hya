@@ -37,17 +37,22 @@ jobs:
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: docs/site/package-lock.json
-      - name: Check public/ landing page static assets, anchors, and JS syntax
-        working-directory: ${{ github.workspace }}
-        run: python3 .github/scripts/check_web.py
-      - run: npm ci
-      - run: npm test
-      - run: npm run check
-      - run: npm run build
-      - name: Check assembled Pages landing page, documentation links, and search index
-        run: node scripts/check-build.mjs
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.npm
+          key: docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('docs/site/package-lock.json') }}
+          restore-keys: |
+            docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-
+      - name: Install docs dependencies
+        run: npm ci --no-audit --no-fund --prefer-offline
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: docs/site/.astro
+          key: docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-${{ github.sha }}
+          restore-keys: |
+            docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-
+      - name: Verify landing page, run Astro tests/check/build, and check assembled Pages output
+        run: npm run ci-check
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: docs/site/dist-pages

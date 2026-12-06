@@ -325,20 +325,49 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(archived).toEqual(["used"])
   })
 
-  test("createReconnector switches when backend recovers on a new server", async () => {
+  test("createReconnector switches when backend recovers on a new server and honors reconnect timer env overrides", async () => {
     let switched = 0
-    const rec = createReconnector({
-      url: () => "http://127.0.0.1:4096",
-      probe: async () => false,
-      reconnect: async () => ({ url: "http://127.0.0.1:4097", pid: 99, started: true }),
-      switchTo: async () => { switched++ },
-      status: () => {},
-      sleep: async () => {},
-      probes: 1,
-      gapMs: 1,
-    })
-    await rec.lost()
-    expect(switched).toBe(1)
+    const sleeps: number[] = []
+    const prevGap = process.env.HYA_TUI_RECONNECT_GAP_MS, prevPoll = process.env.HYA_TUI_RECONNECT_POLL_MS
+    delete process.env.HYA_TUI_RECONNECT_GAP_MS; delete process.env.HYA_TUI_RECONNECT_POLL_MS
+    try {
+      const defRec = createReconnector({
+        url: () => "http://127.0.0.1:4096",
+        probe: async () => false,
+        reconnect: async () => ({ url: "http://127.0.0.1:4097", pid: 99, started: true }),
+        switchTo: async () => { switched++ },
+        status: () => {},
+        sleep: async (ms) => { sleeps.push(ms) },
+      })
+      await defRec.lost()
+      expect(switched).toBe(1)
+      expect(sleeps).toEqual([500])
+
+      sleeps.length = 0
+      process.env.HYA_TUI_RECONNECT_GAP_MS = "35"
+      process.env.HYA_TUI_RECONNECT_POLL_MS = "40"
+      let polls = 0
+      const envRec = createReconnector({
+        url: () => "http://127.0.0.1:4096",
+        generation: () => "1:1",
+        probe: async () => false,
+        reconnect: async () => ({ url: "http://127.0.0.1:4097", pid: 99, started: true }),
+        find: async () => ++polls < 2 ? undefined : { url: "http://127.0.0.1:4098", pid: 100, generation: "100:2", started: false },
+        switchTo: async () => { switched++ },
+        status: () => {},
+        sleep: async (ms) => { sleeps.push(ms) },
+      })
+      await envRec.lost()
+      expect(sleeps).toEqual([35])
+      sleeps.length = 0
+      envRec.stopping("http://127.0.0.1:4096", "restart")
+      await envRec.lost()
+      expect(sleeps).toEqual([40])
+      expect(switched).toBe(3)
+    } finally {
+      if (prevGap === undefined) delete process.env.HYA_TUI_RECONNECT_GAP_MS; else process.env.HYA_TUI_RECONNECT_GAP_MS = prevGap
+      if (prevPoll === undefined) delete process.env.HYA_TUI_RECONNECT_POLL_MS; else process.env.HYA_TUI_RECONNECT_POLL_MS = prevPoll
+    }
   })
 
   test("startup hydrates via single POST /v2/tui-hydrate and paginates older messages on demand", async () => {

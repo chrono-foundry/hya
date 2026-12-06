@@ -47,10 +47,11 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>, what
     const v = await read()
     if (v !== undefined && v !== false) return v
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
-    await Bun.sleep(20)
+    await Bun.sleep(5)
   }
 }
-const manager = (options: Partial<ManagerOptions> = {}) => new ExtensionManager({ cacheRoot: join(temp, "cache"), sdk: locateSdk()!, sandbox: "disabled", ...options })
+let cacheSeq = 0
+const manager = (options: Partial<ManagerOptions> = {}) => new ExtensionManager({ cacheRoot: join(temp, `cache-${++cacheSeq}`), sdk: locateSdk()!, sandbox: "disabled", contextIntervalMs: 10, ...options })
 const local = { enabled: () => undefined, remote: false, trusted: () => undefined }
 const context = { terminal: { columns: 120, rows: 40 }, git: { branch: "main", dirty: 1, ahead: 0, behind: 0 }, session: { id: "hysec_1", busy: false } }
 const osUsable = (await planSandbox({ argv: [process.execPath], policy: "best-effort", readable: [locateSdk()!.dir] })).isolated
@@ -173,7 +174,7 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
 })
 
 describe("extension processes & security boundaries (real SDK, real bun)", () => {
-  test("contributions reach every surface: panels, status, tool cards, composer, formatter, interceptor, actions, context", async () => {
+  test.concurrent("contributions reach every surface: panels, status, tool cards, composer, formatter, interceptor, actions, context", async () => {
     const notices: string[] = []
     const extensions = manager({ notice: (t) => notices.push(t) })
     extensions.setContext(context)
@@ -200,7 +201,7 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(extensions.list()).toEqual([])
   }, 20_000)
 
-  test("a tool renderer renders its cards again when a field it watches changes; others stay pure in their input", async () => {
+  test.concurrent("a tool renderer renders its cards again when a field it watches changes; others stay pure in their input", async () => {
     const src = `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerToolRenderer({ id: "live", tools: ["task"], watch: ["sessions"], render: (i, { context }) => ({ summary: "children " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "pure", tools: ["bash"], render: (i, { context }) => ({ summary: "seen " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "state", tools: ["grep"], watch: ["extension_state"], render: (i, { context }) => ({ summary: "state " + (context.sessions?.items.length ?? 0) }) }) } })`
     const extensions = manager(), sessions = (n: number) => ({ ...context, sessions: { ready: true, items: Array.from({ length: n }, (_, i) => ({ id: `hysec_${i}`, agent: "a", temporary: false, archived: false, busy: false, waiting: false })) } })
     extensions.setContext(sessions(2))
@@ -217,7 +218,7 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     await extensions.stopAll()
   }, 20_000)
 
-  test("permissions, remote/disabled policy, replacement precedence, and VM/JIT trust tiers", async () => {
+  test.concurrent("permissions, remote/disabled policy, replacement precedence, and VM/JIT trust tiers", async () => {
     const panel = (text: string, extra = "") => `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", ${extra} render: ({ context }) => ${text} }) } })`
     const extensions = manager()
     extensions.setContext(context)
@@ -230,52 +231,63 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(extensions.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/remote", "blocked", false], ["hya/first", "running", false]])
     await extensions.setEnabled("acme/remote", true)
     expect(extensions.list().find((e) => e.id === "acme/remote")?.state).toBe("running")
-    // Non-first-party replacement wins + local trust tiers + live setTrusted move
-    await extensions.load([
+    // Non-first-party replacement wins + local trust tiers + live setTrusted move (including concurrent catalog refresh)
+    const trustCatalog = [
       { ...catalogRow("hya/basic-tui-components", { "tui/main.ts": panel('"first"', 'replaces: "sessions",') }, ["tui.panel"]), firstParty: true },
       { ...catalogRow("hya/declined", { "tui/main.ts": panel('"declined"') }, ["tui.panel"]), firstParty: true },
       catalogRow("zzz/third", { "tui/main.ts": panel('"third"', 'replaces: "sessions",') }, ["tui.panel"]),
-    ], { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : undefined })
+    ]
+    await extensions.load(trustCatalog, { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : undefined })
     expect(extensions.replacement("sessions")?.extension).toBe("zzz/third")
     expect(extensions.list().map((e) => [e.id, e.jit])).toEqual([["hya/basic-tui-components", true], ["hya/declined", false], ["zzz/third", false]])
-    await extensions.setTrusted("zzz/third", true)
+    await Promise.all([
+      extensions.setTrusted("zzz/third", true),
+      extensions.load(trustCatalog, { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : id === "zzz/third" ? true : undefined }),
+    ])
     expect(extensions.list().find((e) => e.id === "zzz/third")).toMatchObject({ jit: true, state: "running" })
     expect(await until(() => extensions.panelView("zzz/third#p", 20, 1).node, "trusted")).toEqual({ kind: "text", text: "third" })
     await extensions.stopAll()
   }, 25_000)
 
-  test("crash restart budget, VM deadline isolation, unsettled promise, and disallowed node:fs import", async () => {
+  test.concurrent("crash restart budget, VM deadline isolation, unsettled promise, and disallowed node:fs import", async () => {
     const alive = `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "alive" }) } })`
-    const children: { kill(signal?: number | NodeJS.Signals): void }[] = []
-    const spawn: Spawn = (argv) => { const c = Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }); children.push(c); return c as unknown as ChildProcess }
-    const crashMgr = manager({ restartBudget: 2, restartDelayMs: 25, spawn })
-    await crashMgr.load([catalogRow("acme/c1", { "tui/main.ts": alive }, ["tui.panel"]), catalogRow("acme/c2", { "tui/main.ts": alive }, ["tui.panel"])], local)
-    expect(children).toHaveLength(1)
-    children.at(-1)!.kill("SIGKILL")
-    await until(() => crashMgr.list().every((i) => i.state === "running") && children.length === 2, "restarted", 6_000)
-    expect(await until(() => crashMgr.panelView("acme/c2#p", 10, 2).node, "after restart")).toEqual({ kind: "text", text: "alive" })
-    children.at(-1)!.kill("SIGKILL")
-    await until(() => crashMgr.list()[0]?.reason?.includes("restart budget exhausted"), "budget exhausted", 8_000)
-    await crashMgr.stopAll()
-
-    const faultMgr = manager({ restartBudget: 1, vmDeadlineMs: 100, restartDelayMs: 25 })
-    await faultMgr.load([
-      catalogRow("acme/hang", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "slow", title: "Slow", render: () => { for (;;) {} } }) } })` }, ["tui.panel"]),
-      catalogRow("acme/pending", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => new Promise(() => {}) }) } })` }, ["tui.panel"]),
-      catalogRow("acme/escape", { "tui/main.ts": `import { readFileSync } from "node:fs"; import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => String(readFileSync("/etc/passwd")) }) } })` }, ["tui.panel"]),
-      catalogRow("acme/fine", { "tui/main.ts": alive }, ["tui.panel"]),
-    ], local)
-    expect(faultMgr.list().find((e) => e.id === "acme/escape")).toMatchObject({ state: "failed" })
-    expect(faultMgr.list().find((e) => e.id === "acme/escape")?.reason).toContain('cannot import "node:fs"')
-    faultMgr.panelView("acme/hang#slow", 10, 2); faultMgr.panelView("acme/pending#p", 10, 2); faultMgr.panelView("acme/fine#p", 10, 2)
-    await until(() => faultMgr.list().find((e) => e.id === "acme/hang")?.reason?.includes("exceeded its 100 ms limit"), "deadline")
-    await until(() => faultMgr.list().find((e) => e.id === "acme/pending")?.warnings.some((w) => w.includes("never settles")), "unsettled")
-    expect(faultMgr.list().find((e) => e.id === "acme/pending")?.state).toBe("running")
-    expect(await until(() => faultMgr.panelView("acme/fine#p", 10, 2).node, "fine")).toEqual({ kind: "text", text: "alive" })
-    await faultMgr.stopAll()
+    await Promise.all([
+      (async () => {
+        const children: { kill(signal?: number | NodeJS.Signals): void }[] = []
+        const spawn: Spawn = (argv) => { const c = Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }); children.push(c); return c as unknown as ChildProcess }
+        const crashMgr = manager({ restartBudget: 2, restartDelayMs: 25, spawn })
+        try {
+          await crashMgr.load([catalogRow("acme/c1", { "tui/main.ts": alive }, ["tui.panel"]), catalogRow("acme/c2", { "tui/main.ts": alive }, ["tui.panel"])], local)
+          expect(children).toHaveLength(1)
+          children.at(-1)!.kill("SIGKILL")
+          await until(() => crashMgr.list().every((i) => i.state === "running") && children.length === 2, "restarted", 6_000)
+          expect(await until(() => crashMgr.panelView("acme/c2#p", 10, 2).node, "after restart")).toEqual({ kind: "text", text: "alive" })
+          children.at(-1)!.kill("SIGKILL")
+          await until(() => crashMgr.list()[0]?.reason?.includes("restart budget exhausted"), "budget exhausted", 8_000)
+        } finally { await crashMgr.stopAll() }
+      })(),
+      (async () => {
+        const faultMgr = manager({ restartBudget: 1, vmDeadlineMs: 100, restartDelayMs: 25 })
+        try {
+          await faultMgr.load([
+            catalogRow("acme/hang", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "slow", title: "Slow", render: () => { for (;;) {} } }) } })` }, ["tui.panel"]),
+            catalogRow("acme/pending", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => new Promise(() => {}) }) } })` }, ["tui.panel"]),
+            catalogRow("acme/escape", { "tui/main.ts": `import { readFileSync } from "node:fs"; import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => String(readFileSync("/etc/passwd")) }) } })` }, ["tui.panel"]),
+            catalogRow("acme/fine", { "tui/main.ts": alive }, ["tui.panel"]),
+          ], local)
+          expect(faultMgr.list().find((e) => e.id === "acme/escape")).toMatchObject({ state: "failed" })
+          expect(faultMgr.list().find((e) => e.id === "acme/escape")?.reason).toContain('cannot import "node:fs"')
+          faultMgr.panelView("acme/hang#slow", 10, 2); faultMgr.panelView("acme/pending#p", 10, 2); faultMgr.panelView("acme/fine#p", 10, 2)
+          await until(() => faultMgr.list().find((e) => e.id === "acme/hang")?.reason?.includes("exceeded its 100 ms limit"), "deadline")
+          await until(() => faultMgr.list().find((e) => e.id === "acme/pending")?.warnings.some((w) => w.includes("never settles")), "unsettled")
+          expect(faultMgr.list().find((e) => e.id === "acme/pending")?.state).toBe("running")
+          expect(await until(() => faultMgr.panelView("acme/fine#p", 10, 2).node, "fine")).toEqual({ kind: "text", text: "alive" })
+        } finally { await faultMgr.stopAll() }
+      })(),
+    ])
   }, 25_000)
 
-  test.skipIf(!osUsable)("OS confinement blocks secrets/writes/network/spawn and required sandbox runs confined on fresh cache", async () => {
+  ;(osUsable ? test.concurrent : test.skip)("OS confinement blocks secrets/writes/network/spawn and required sandbox runs confined on fresh cache", async () => {
     await using server = Bun.serve({ port: 0, fetch: () => new Response("reachable") })
     const dir = mkdtempSync(join(tmpdir(), "hya-confine-")), secret = join(temp, "secret.txt")
     await Bun.write(secret, "secret")
@@ -289,8 +301,12 @@ await go("spawn", () => { if (!Bun.spawnSync(["/bin/sh", "-c", "true"]).success)
 console.log(JSON.stringify(r))`)
     const run = async (argv: string[]) => JSON.parse(await new Response(Bun.spawn(argv, { stdout: "pipe", stderr: "inherit" }).stdout).text())
     const bun = realpathSync(process.execPath)
-    expect(await run([bun, join(dir, "probe.ts")])).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed" })
-    expect(await run([bun, confineScript, dir, "--", bun, join(dir, "probe.ts")])).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked" })
+    const [unconfined, confined] = await Promise.all([
+      run([bun, join(dir, "probe.ts")]),
+      run([bun, confineScript, dir, "--", bun, join(dir, "probe.ts")]),
+    ])
+    expect(unconfined).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed" })
+    expect(confined).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked" })
     rmSync(dir, { recursive: true, force: true })
 
     const extensions = manager({ sandbox: "required", cacheRoot: join(temp, "first-run", "cache") })
@@ -301,9 +317,7 @@ console.log(JSON.stringify(r))`)
     await extensions.stopAll()
   }, 25_000)
 
-  test("command permissions, ui.release, onResult round-trip (ok & HttpError), and serialized key ordering", async () => {
-    const executed: string[] = []
-    let failSwitch = false
+  test.concurrent("command permissions, ui.release, onResult round-trip (ok & HttpError), and serialized key ordering", async () => {
     const src = `import { defineTuiExtension } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {
   let seen = "", res = "none"
@@ -313,28 +327,37 @@ export default defineTuiExtension({ activate(api) {
     onResult: (r) => { res = r.ok ? "ok:" + JSON.stringify(r.value) : "err:" + r.error },
   })
 } })`
-    const unpriv = manager({ executeCommand: async (c) => { executed.push(c.command); return undefined }, release: () => executed.push("released") })
-    await unpriv.load([catalogRow("acme/unpriv", { "tui/main.ts": src }, ["tui.panel", "tui.action", "tui.keys"])], local)
-    await unpriv.action("acme/unpriv", { kind: "panel", id: "p" }, { name: "bad", data: null })
-    await unpriv.key("acme/unpriv#p", { name: "!", sequence: "!", ctrl: false, shift: false, meta: false })
-    expect(executed).toEqual(["released", "released"])
-    expect(unpriv.list()[0]?.warnings.join("\n")).toContain("unknown command nope")
-    expect(unpriv.list()[0]?.warnings.join("\n")).toContain("missing permission")
-    await unpriv.stopAll()
-
-    const priv = manager({ executeCommand: async () => { if (failSwitch) throw new HttpError(409, "POST", "/v2/x", "conflict: busy"); return { switched: true } } })
-    await priv.load([catalogRow("acme/priv", { "tui/main.ts": src }, ["tui.panel", "tui.action", "tui.keys", "tui.project.control"])], local)
-    const input = Array.from({ length: 15 }, (_, i) => String.fromCharCode(65 + i))
-    await Promise.all(input.map((sequence) => priv.key("acme/priv#p", { name: sequence, sequence, ctrl: false, shift: false, meta: false })))
-    await priv.action("acme/priv", { kind: "panel", id: "p" }, { name: "go", data: null })
-    expect(await until(() => { const n = priv.panelView("acme/priv#p", 80, 5).node; return n?.kind === "text" && n.text.includes("switched") ? n.text : undefined }, "ok result")).toBe(`${input.join("")}|ok:{"switched":true}`)
-    failSwitch = true
-    await priv.action("acme/priv", { kind: "panel", id: "p" }, { name: "go", data: null })
-    expect(await until(() => { const n = priv.panelView("acme/priv#p", 80, 5).node; return n?.kind === "text" && n.text.includes("conflict: busy") ? n.text : undefined }, "err result")).toBe(`${input.join("")}|err:conflict: busy`)
-    await priv.stopAll()
+    await Promise.all([
+      (async () => {
+        const executed: string[] = []
+        const unpriv = manager({ executeCommand: async (c) => { executed.push(c.command); return undefined }, release: () => executed.push("released") })
+        try {
+          await unpriv.load([catalogRow("acme/unpriv", { "tui/main.ts": src }, ["tui.panel", "tui.action", "tui.keys"])], local)
+          await unpriv.action("acme/unpriv", { kind: "panel", id: "p" }, { name: "bad", data: null })
+          await unpriv.key("acme/unpriv#p", { name: "!", sequence: "!", ctrl: false, shift: false, meta: false })
+          expect(executed).toEqual(["released", "released"])
+          expect(unpriv.list()[0]?.warnings.join("\n")).toContain("unknown command nope")
+          expect(unpriv.list()[0]?.warnings.join("\n")).toContain("missing permission")
+        } finally { await unpriv.stopAll() }
+      })(),
+      (async () => {
+        let failSwitch = false
+        const priv = manager({ executeCommand: async () => { if (failSwitch) throw new HttpError(409, "POST", "/v2/x", "conflict: busy"); return { switched: true } } })
+        try {
+          await priv.load([catalogRow("acme/priv", { "tui/main.ts": src }, ["tui.panel", "tui.action", "tui.keys", "tui.project.control"])], local)
+          const input = Array.from({ length: 15 }, (_, i) => String.fromCharCode(65 + i))
+          await Promise.all(input.map((sequence) => priv.key("acme/priv#p", { name: sequence, sequence, ctrl: false, shift: false, meta: false })))
+          await priv.action("acme/priv", { kind: "panel", id: "p" }, { name: "go", data: null })
+          expect(await until(() => { const n = priv.panelView("acme/priv#p", 80, 5).node; return n?.kind === "text" && n.text.includes("switched") ? n.text : undefined }, "ok result")).toBe(`${input.join("")}|ok:{"switched":true}`)
+          failSwitch = true
+          await priv.action("acme/priv", { kind: "panel", id: "p" }, { name: "go", data: null })
+          expect(await until(() => { const n = priv.panelView("acme/priv#p", 80, 5).node; return n?.kind === "text" && n.text.includes("conflict: busy") ? n.text : undefined }, "err result")).toBe(`${input.join("")}|err:conflict: busy`)
+        } finally { await priv.stopAll() }
+      })(),
+    ])
   }, 20_000)
 
-  test("first-party basic-tui-components renders sessions and switches projects from keyboard", async () => {
+  test.concurrent("first-party basic-tui-components renders sessions and switches projects from keyboard", async () => {
     const bundleDir = join(import.meta.dir, "fixtures/registry-bundles/basic-tui-components")
     const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
     const files = [...yaml.matchAll(/path: (tui\/[^ }]+)/g)].map((m) => m[1]!)
@@ -355,7 +378,7 @@ export default defineTuiExtension({ activate(api) {
     await extensions.stopAll()
   }, 20_000)
 
-  test("non-mocked host extensionContext populates sessions.items[].members from server projection extensions", async () => {
+  test.concurrent("non-mocked host extensionContext populates sessions.items[].members from server projection extensions", async () => {
     const store = createAppStore()
     store.set("activeProjectId", "prj_1")
     const rootSession = {
@@ -446,45 +469,57 @@ export default defineTuiExtension({ activate(api) {
     }
   }, 20_000)
 
-  test("api.fs enforces Project root confinement (.., abs, symlinks), permissions, and watch batching/limits/root-change", async () => {
+  test.concurrent("api.fs enforces Project root confinement (.., abs, symlinks), permissions, and watch batching/limits/root-change", async () => {
     const base = mkdtempSync(join(tmpdir(), "hya-fs-")), root = join(base, "root"), other = mkdtempSync(join(tmpdir(), "hya-fs-other-"))
-    mkdirSync(join(root, "sub"), { recursive: true })
-    writeFileSync(join(root, "notes.md"), "hello notes")
-    const secret = join(base, "secret.txt"); writeFileSync(secret, "secret")
-    symlinkSync(secret, join(root, "link.txt"))
-    const reader = `import { defineTuiExtension } from "@hya/tui-sdk"
+    try {
+      mkdirSync(join(root, "sub"), { recursive: true })
+      writeFileSync(join(root, "notes.md"), "hello notes")
+      const secret = join(base, "secret.txt"); writeFileSync(secret, "secret")
+      symlinkSync(secret, join(root, "link.txt"))
+      const reader = `import { defineTuiExtension } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {
   const go = async (f) => { try { return await f() } catch (e) { return "error:" + e.message } }
   api.registerPanel({ id: "p", title: "P", render: async () => JSON.stringify({ read: await go(() => api.fs.read("notes.md")), up: await go(() => api.fs.read("../secret.txt")), absolute: await go(() => api.fs.read(${JSON.stringify(secret)})), link: await go(() => api.fs.read("link.txt")), list: await go(async () => (await api.fs.list(".")).map((e) => e.name + ":" + e.kind).join(",")), missing: await go(() => api.fs.stat("nope.txt")) }) })
 } })`
-    const panelJson = async (m: ExtensionManager, key: string) => JSON.parse(String(await until(() => { const n = m.panelView(key, 200, 5).node; return n?.kind === "text" ? n.text : undefined }, key))) as Record<string, unknown>
-
-    const m = manager(); m.setRoots([root])
-    await m.load([catalogRow("acme/reader", { "tui/main.ts": reader }, ["tui.panel", "fs.read"]), catalogRow("acme/denied", { "tui/main.ts": reader }, ["tui.panel"])], local)
-    expect(await panelJson(m, "acme/reader#p")).toEqual({ read: "hello notes", up: "error:outside the Project roots", absolute: "error:outside the Project roots", link: "error:outside the Project roots", list: "link.txt:other,notes.md:file,sub:dir", missing: null })
-    expect((await panelJson(m, "acme/denied#p")).read).toBe("error:missing permission fs.read")
-    m.setRoots([])
-    await m.reload("acme/reader")
-    expect((await panelJson(m, "acme/reader#p")).read).toBe("error:no Project is open")
-    await m.stopAll()
-
-    const watcher = `import { defineTuiExtension } from "@hya/tui-sdk"
+      const watcher = `import { defineTuiExtension } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {
   let changes = 0, closed = 0
   for (let i = 0; i < 17; i++) api.fs.watch("sub", (evs) => { for (const e of evs) { if (e.kind === "closed") closed++; else changes++ } })
   api.registerPanel({ id: "p", title: "P", render: () => JSON.stringify({ changes, closed }) })
 } })`
-    const wm = manager(); wm.setRoots([root])
-    await wm.load([catalogRow("acme/watcher", { "tui/main.ts": watcher }, ["tui.panel", "fs.read"])], local)
-    await until(async () => (await panelJson(wm, "acme/watcher#p")).closed === 1 || undefined, "refused 17th watch")
-    for (let i = 0; i < 5; i++) writeFileSync(join(root, "sub", `f-${i}.txt`), "x")
-    await until(async () => Number((await panelJson(wm, "acme/watcher#p")).changes) >= 16 || undefined, "changes")
-    wm.setRoots([other])
-    await until(async () => (await panelJson(wm, "acme/watcher#p")).closed === 17 || undefined, "closed on root change")
-    await wm.stopAll()
+      const panelJson = async (m: ExtensionManager, key: string) => JSON.parse(String(await until(() => { const n = m.panelView(key, 200, 5).node; return n?.kind === "text" ? n.text : undefined }, key))) as Record<string, unknown>
+
+      await Promise.all([
+        (async () => {
+          const m = manager(); m.setRoots([root])
+          try {
+            await m.load([catalogRow("acme/reader", { "tui/main.ts": reader }, ["tui.panel", "fs.read"]), catalogRow("acme/denied", { "tui/main.ts": reader }, ["tui.panel"])], local)
+            expect(await panelJson(m, "acme/reader#p")).toEqual({ read: "hello notes", up: "error:outside the Project roots", absolute: "error:outside the Project roots", link: "error:outside the Project roots", list: "link.txt:other,notes.md:file,sub:dir", missing: null })
+            expect((await panelJson(m, "acme/denied#p")).read).toBe("error:missing permission fs.read")
+            m.setRoots([])
+            await m.reload("acme/reader")
+            expect((await panelJson(m, "acme/reader#p")).read).toBe("error:no Project is open")
+          } finally { await m.stopAll() }
+        })(),
+        (async () => {
+          const wm = manager(); wm.setRoots([root])
+          try {
+            await wm.load([catalogRow("acme/watcher", { "tui/main.ts": watcher }, ["tui.panel", "fs.read"])], local)
+            await until(async () => (await panelJson(wm, "acme/watcher#p")).closed === 1 || undefined, "refused 17th watch")
+            for (let i = 0; i < 5; i++) writeFileSync(join(root, "sub", `f-${i}.txt`), "x")
+            await until(async () => Number((await panelJson(wm, "acme/watcher#p")).changes) >= 16 || undefined, "changes")
+            wm.setRoots([other])
+            await until(async () => (await panelJson(wm, "acme/watcher#p")).closed === 17 || undefined, "closed on root change")
+          } finally { await wm.stopAll() }
+        })(),
+      ])
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+      rmSync(other, { recursive: true, force: true })
+    }
   }, 25_000)
 
-  test("v2 dynamic panes, slash commands, pane.* commands, and transcript node permission gating", async () => {
+  test.concurrent("v2 dynamic panes, slash commands, pane.* commands, and transcript node permission gating", async () => {
     const paneOps: unknown[] = [], notices: string[] = []
     const src = `import { defineTuiExtension, transcriptNode } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {
@@ -510,7 +545,7 @@ export default defineTuiExtension({ activate(api) {
     await extensions.stopAll()
   }, 20_000)
 
-  test("v2 bundle.api & extension_state enforce permissions, traversal blocking, and sibling bundle-ID confinement", async () => {
+  test.concurrent("v2 bundle.api & extension_state enforce permissions, traversal blocking, and sibling bundle-ID confinement", async () => {
     const apiCalls: { extension: string; bundleId: string; method: string; urlPath: string }[] = []
     const alphaSrc = `import { defineTuiExtension } from "@hya/tui-sdk"
 export default defineTuiExtension({ activate(api) {

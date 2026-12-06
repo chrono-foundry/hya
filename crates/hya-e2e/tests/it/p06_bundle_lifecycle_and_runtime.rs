@@ -1089,10 +1089,15 @@ fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
     }
     let staged_lib = src.join("native").join(MINI_AGENTS_LIB);
     std::fs::copy(library, &staged_lib).unwrap();
-    // Unstripped debug cdylibs carry >100 MiB of DWARF info, exceeding the
-    // 64 MiB per-entry / 128 MiB archive limit; strip debug sections from the
-    // temporary copy while preserving all exported symbols.
-    if std::fs::metadata(&staged_lib).map_or(0, |meta| meta.len()) > 32 * 1024 * 1024 {
+    // Strip non-exported/debug symbols from the temporary cdylib copy whenever
+    // `strip` is available so dev builds stay small to pack, base64-encode, and
+    // verify while preserving all exported ABI symbols.
+    let stripped = std::process::Command::new("strip")
+        .args(["--strip-unneeded"])
+        .arg(&staged_lib)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !stripped {
         let _ = std::process::Command::new("strip")
             .args(["--strip-debug"])
             .arg(&staged_lib)

@@ -18,6 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # --- internal crates (path deps) ---
+hya-abi-v3-conformance = { path = "crates/hya-abi-v3-conformance" }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
@@ -202,6 +203,18 @@ opt-level = 2
 debug = 0
 
 [profile.dev.package.curve25519-dalek]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.serde_json]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.memchr]
 opt-level = 2
 debug = 0
 
