@@ -155,7 +155,6 @@ reg_structs! {
     #[derive(Clone)] pub struct VerifiedInstallCandidate {
         pub(crate) candidate: BundleInstallCandidate,
         stripped_bundle: Bundle,
-        pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
     }
     #[derive(Clone)] pub(crate) struct BundleCliCacheEntry { pub(crate) bundle_id: String, pub(crate) overrides: Option<String>, pub(crate) requires: Vec<String>, pub(crate) cli: Vec<CliCommand> }
     #[derive(Clone, Eq, PartialEq)] pub(crate) struct InstalledBundleSummary {
@@ -195,18 +194,16 @@ pub(crate) struct NativeAbiRollback {
 
 struct ValidatedInstallItem {
     stripped: Bundle,
-    pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
     cand: BundleInstallCandidate,
     prov: Option<BundleInstallProvenance>,
 }
 
-#[derive(Clone, Debug)]
-struct ExtractedNativeMeta {
-    sha256: String,
-    size: i64,
-    mtime_secs: i64,
-    mtime_nanos: i64,
-    ino: i64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequiredUnchangedBundle {
+    pub bundle_id: String,
+    pub prepared_digest: String,
+    pub source_digest: [u8; 32],
+    pub require_official_archive_sha256: Option<[u8; 32]>,
 }
 
 enum PlanArchive {
@@ -415,29 +412,12 @@ impl VerifiedInstallCandidate {
     pub(crate) fn from_prepared(
         source_digest: [u8; 32],
         prepared: &PreparedCatalog,
-        files: &[crate::bundle::SourceFile],
         installed_at: i64,
-        native_cache_dir: Option<&Path>,
     ) -> Result<Self, BundleRegistryError> {
         let [bundle] = prepared.bundles() else {
             return Err(data_err(
                 "install candidate must contain exactly one mutable installed bundle",
             ));
-        };
-        let pre_extracted_native = match native_cache_dir {
-            Some(dir) => match extract_native_library_from_files(dir, bundle, files) {
-                Ok(Some(meta)) => Some((dir.to_path_buf(), meta)),
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::warn!(
-                        bundle_id = %bundle.identity().id,
-                        error = %err,
-                        "failed to pre-extract native library from package files; will retry at install"
-                    );
-                    None
-                }
-            },
-            None => None,
         };
         let stripped_bundle = crate::bundle::without_native_library_payload(bundle);
         let candidate = BundleInstallCandidate {
@@ -449,7 +429,6 @@ impl VerifiedInstallCandidate {
         Ok(Self {
             candidate,
             stripped_bundle,
-            pre_extracted_native,
         })
     }
 }
@@ -817,26 +796,36 @@ impl BundleRegistry {
     }
 
     /// The item flag denotes verified official provenance. Skipped bundles must
-    /// retain their requested prepared digests, and receive no plan entries.
+    /// retain their requested content and provenance and receive no plan entries.
     pub async fn plan_install_batch_checked(
         &self,
         reserved_agents: &[&str],
         policy: NamespaceInstallPolicy,
         items: &[(&VerifiedInstallCandidate, bool)],
-        required_unchanged: &[(String, String)],
+        required_unchanged: &[RequiredUnchangedBundle],
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
         if items.is_empty() && required_unchanged.is_empty() {
             return Ok(Vec::new());
         }
-        plan_verified_batch(
-            self.read_plan_state().await?,
+        let archive_lock = if required_unchanged.is_empty() {
+            None
+        } else {
+            self.lock_archives(false).await?.map(Arc::new)
+        };
+        let mut tx = self.pool.begin().await?;
+        let plans = plan_verified_batch(
+            Self::load_plan_state_in_tx(&mut tx).await?,
             reserved_agents,
             policy,
             items,
             required_unchanged,
             enforce_official_replacement,
-        )
+        )?;
+        self.verify_required_provenance(&mut tx, required_unchanged, &archive_lock)
+            .await?;
+        tx.commit().await?;
+        Ok(plans)
     }
 
     /// Applies the checked preview rules to a registry with no installed bundles.
@@ -844,7 +833,7 @@ impl BundleRegistry {
         reserved_agents: &[&str],
         policy: NamespaceInstallPolicy,
         items: &[(&VerifiedInstallCandidate, bool)],
-        required_unchanged: &[(String, String)],
+        required_unchanged: &[RequiredUnchangedBundle],
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
         plan_verified_batch(
@@ -862,6 +851,50 @@ impl BundleRegistry {
         let state = Self::load_plan_state_in_tx(&mut tx).await?;
         tx.commit().await?;
         Ok(state)
+    }
+
+    async fn verify_required_provenance(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        required_unchanged: &[RequiredUnchangedBundle],
+        archive_lock: &Option<Arc<File>>,
+    ) -> Result<(), BundleRegistryError> {
+        for req in required_unchanged {
+            let Some(expected_archive_sha) = req.require_official_archive_sha256 else {
+                continue;
+            };
+            // The plan state already checked both digests and the recorded tier in this transaction.
+            let row = sqlx::query("SELECT * FROM installed_bundle WHERE bundle_id = ?")
+                .bind(&req.bundle_id)
+                .fetch_one(&mut **tx)
+                .await?;
+            let record = record_from_row(&row)?;
+            let archive_dir = self.archive_cache_dir().map(Path::to_path_buf);
+            let archive_lock = archive_lock.clone();
+            #[cfg(test)]
+            let trusted_root_dir = self.trusted_root_dir.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                let _archive_lock = archive_lock;
+                record.archive_sha256 == Some(expected_archive_sha)
+                    && stored_bundle_verifier(
+                        #[cfg(test)]
+                        trusted_root_dir.as_deref(),
+                    )
+                    .is_some_and(|verifier| {
+                        record.verify_stored_trust_in(
+                            archive_dir.as_deref(),
+                            &verifier,
+                            &OfficialPolicy::hya_official_bundles(),
+                        ) == TrustTier::Official
+                    })
+            })
+            .await
+            .map_err(|e| data_err(format!("bundle verification worker failed: {e}")))?;
+            if !verified {
+                return Err(required_provenance_error(&req.bundle_id));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn install_batch_verified(
@@ -898,7 +931,7 @@ impl BundleRegistry {
         reserved_agents: &[&str],
         policy: NamespaceInstallPolicy,
         items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
-        required_unchanged: &[(String, String)],
+        required_unchanged: &[RequiredUnchangedBundle],
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
         if items.is_empty() && required_unchanged.is_empty() {
@@ -910,7 +943,6 @@ impl BundleRegistry {
             validate_provenance(&verified.candidate, prov.as_ref())?;
             validated.push(ValidatedInstallItem {
                 stripped: verified.stripped_bundle,
-                pre_extracted_native: verified.pre_extracted_native,
                 cand: verified.candidate,
                 prov,
             });
@@ -947,7 +979,6 @@ impl BundleRegistry {
                     Ok((
                         VerifiedInstallCandidate {
                             stripped_bundle: stripped,
-                            pre_extracted_native: None,
                             candidate: cand,
                         },
                         prov,
@@ -1013,7 +1044,7 @@ impl BundleRegistry {
         &self,
         pol: NamespaceInstallPolicy,
         validated: Vec<ValidatedInstallItem>,
-        required_unchanged: &[(String, String)],
+        required_unchanged: &[RequiredUnchangedBundle],
         enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
         let archive_lock = self.lock_archives(false).await?.map(Arc::new);
@@ -1030,7 +1061,6 @@ impl BundleRegistry {
 
         struct PlannedItem {
             stripped: Bundle,
-            pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
             cand: BundleInstallCandidate,
             prov: Option<BundleInstallProvenance>,
             plan: BundleInstallPlan,
@@ -1069,6 +1099,11 @@ impl BundleRegistry {
                     }
                     None => false,
                 };
+            if needs_write
+                && let Err(e) = check_required_member_replacement(required_unchanged, bid)
+            {
+                return refuse(tx, e).await;
+            }
             if enforce_official_replacement
                 && needs_write
                 && let Err(e) = check_official_replacement(
@@ -1113,7 +1148,6 @@ impl BundleRegistry {
             }
             planned.push(PlannedItem {
                 stripped: item.stripped,
-                pre_extracted_native: item.pre_extracted_native,
                 cand: item.cand,
                 prov: item.prov,
                 plan,
@@ -1122,6 +1156,13 @@ impl BundleRegistry {
         }
 
         if let Err(e) = validate_batch_state(&state, &requested) {
+            return refuse(tx, e).await;
+        }
+
+        if let Err(e) = self
+            .verify_required_provenance(&mut tx, required_unchanged, &archive_lock)
+            .await
+        {
             return refuse(tx, e).await;
         }
 
@@ -1135,51 +1176,30 @@ impl BundleRegistry {
             ]);
         }
 
-        let native_cache_dir = self.native_cache_dir.clone();
         let archive_cache_dir = self.archive_cache_dir().map(Path::to_path_buf);
         let disk_worker_lock = archive_lock.clone();
-        let prepared_writes: Result<Vec<_>, BundleRegistryError> = tokio::task::spawn_blocking(
-            move || {
+        let prepared_writes: Result<Vec<_>, BundleRegistryError> =
+            tokio::task::spawn_blocking(move || {
                 let _archive_lock = disk_worker_lock;
                 let prepare_one = |item: PlannedItem| -> Result<_, BundleRegistryError> {
                     if !item.needs_write {
                         return Ok((item.plan, None));
                     }
-                    if crate::bundle::native_library_identity(&item.stripped).is_some()
-                        && !item.pre_extracted_native.is_some_and(|(dir, meta)| {
-                            dir == native_cache_dir && verify_extracted_native_fast(&native_cache_dir, &meta)
-                        })
-                    {
-                        let extracted = PreparedCatalog::decode(
-                            &item.cand.prepared_bytes, &item.cand.prepared_digest,
-                        ).map_err(|e| e.to_string()).and_then(|prep| {
-                            extract_native_library(&native_cache_dir, &prep.bundles()[0])
-                        });
-                        if let Err(error) = extracted {
-                            tracing::warn!(
-                                bundle_id = %item.stripped.identity().id,
-                                %error,
-                                "failed to pre-extract native library at install; will retry on load"
-                            );
-                        }
-                    }
-                    let (
-                        archive_sha256,
-                        sigstore_bundle_json,
-                        signed_archive,
-                        trust_tier,
-                    ) = match item.prov {
-                        Some(p) => {
-                            let sha = p.archive_sha256;
-                            let sig = p.sigstore_bundle_json.clone();
-                            let tier = p.trust_tier;
-                            let inline = p
-                                .into_archive_for_storage(archive_cache_dir.as_deref())
-                                .map_err(data_err)?;
-                            (Some(sha), Some(sig), inline, tier)
-                        }
-                        None => (None, None, None, TrustTier::Local),
-                    };
+                    let is_native =
+                        crate::bundle::native_library_identity(&item.stripped).is_some();
+                    let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) =
+                        match item.prov {
+                            Some(p) => {
+                                let sha = p.archive_sha256;
+                                let sig = p.sigstore_bundle_json.clone();
+                                let tier = p.trust_tier;
+                                let inline = p
+                                    .into_archive_for_storage(archive_cache_dir.as_deref())
+                                    .map_err(data_err)?;
+                                (Some(sha), Some(sig), inline, tier)
+                            }
+                            None => (None, None, None, TrustTier::Local),
+                        };
                     let id = item.stripped.identity();
                     let record = BundleRegistryRecord {
                         bundle_id: id.id.clone(),
@@ -1194,7 +1214,7 @@ impl BundleRegistry {
                         sigstore_bundle_json,
                         signed_archive,
                     };
-                    Ok((item.plan, Some(record)))
+                    Ok((item.plan, Some((record, is_native))))
                 };
                 let workers = write_count.min(parallel_verify_workers());
                 if workers <= 1 {
@@ -1243,19 +1263,26 @@ impl BundleRegistry {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                     })
                     .collect()
-            },
-        )
-        .await
-        .map_err(|e| data_err(format!("bundle install disk worker failed: {e}")))?;
+            })
+            .await
+            .map_err(|e| data_err(format!("bundle install disk worker failed: {e}")))?;
         let prepared_writes = match prepared_writes {
             Ok(writes) => writes,
             Err(e) => return refuse(tx, e).await,
         };
 
         let mut actions = Vec::with_capacity(prepared_writes.len());
+        let mut native_writes = Vec::new();
         for (plan, record) in prepared_writes {
             let needs_write = record.is_some();
-            if let Some(record) = record {
+            if let Some((record, is_native)) = record {
+                if is_native {
+                    native_writes.push((
+                        record.bundle_id.clone(),
+                        record.prepared_digest.clone(),
+                        record.prepared_bytes.clone(),
+                    ));
+                }
                 for loser in &plan.displaced {
                     delete_bundle_rows(&mut tx, loser).await?;
                 }
@@ -1267,10 +1294,32 @@ impl BundleRegistry {
         let generation = advance_generation(&mut tx, initial_generation).await?;
         tx.commit().await?;
         drop(archive_lock);
+        let native_publication = if native_writes.is_empty() {
+            Ok(())
+        } else {
+            let native_cache_dir = self.native_cache_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                for (bundle_id, digest, bytes) in native_writes {
+                    PreparedCatalog::decode(&bytes, &digest)
+                        .map_err(|e| e.to_string())
+                        .and_then(|prep| {
+                            extract_native_library(&native_cache_dir, &prep.bundles()[0])
+                        })
+                        .map_err(|e| data_err(format!(
+                            "bundle install committed but native extraction for {bundle_id} failed: {e}"
+                        )))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| data_err(format!("bundle install committed but native extraction worker failed: {e}")))
+            .flatten()
+        };
         checkpoint_wal_truncate(&self.pool).await;
         if removed_or_replaced {
             self.reclaim_after_commit().await;
         }
+        native_publication?;
         Ok(actions
             .into_iter()
             .map(|(action, needs_write)| {
@@ -1808,7 +1857,7 @@ fn plan_verified_batch(
     reserved_agents: &[&str],
     policy: NamespaceInstallPolicy,
     items: &[(&VerifiedInstallCandidate, bool)],
-    required_unchanged: &[(String, String)],
+    required_unchanged: &[RequiredUnchangedBundle],
     enforce_official_replacement: bool,
 ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
     for (item, _) in items {
@@ -1829,7 +1878,7 @@ fn plan_registry_batch<'a>(
     mut state: LightweightPlanState,
     policy: NamespaceInstallPolicy,
     candidates: impl Iterator<Item = (&'a Bundle, &'a BundleInstallCandidate, bool)>,
-    required_unchanged: &[(String, String)],
+    required_unchanged: &[RequiredUnchangedBundle],
     enforce_official_replacement: bool,
 ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
     let mut plans = Vec::new();
@@ -1838,6 +1887,9 @@ fn plan_registry_batch<'a>(
         let id = &bundle.identity().id;
         let plan = plan_registry_step(&mut state, policy, bundle, &cand.source_digest)?;
         record_batch_member(&mut requested, id, &cand.prepared_digest, &plan)?;
+        if plan.action != BundleInstallAction::Unchanged {
+            check_required_member_replacement(required_unchanged, id)?;
+        }
         if enforce_official_replacement
             && (plan.action != BundleInstallAction::Unchanged || !plan.displaced.is_empty())
         {
@@ -1886,22 +1938,44 @@ fn check_official_replacement(
 
 fn required_batch_members(
     state: &LightweightPlanState,
-    required_unchanged: &[(String, String)],
+    required_unchanged: &[RequiredUnchangedBundle],
 ) -> Result<BTreeMap<String, String>, BundleRegistryError> {
     let mut requested = BTreeMap::new();
-    for (id, digest) in required_unchanged {
-        if state
-            .bundles
-            .get(id)
-            .is_none_or(|row| &row.prepared_digest != digest)
-        {
+    for req in required_unchanged {
+        let id = &req.bundle_id;
+        let Some(row) = state.bundles.get(id).filter(|row| {
+            row.prepared_digest == req.prepared_digest && row.source_digest == req.source_digest
+        }) else {
             return Err(data_err(format!(
-                "requested content for bundle {id} is missing or has changed"
+                "requested content for bundle {id} is missing or has changed; reselect bundles and retry"
             )));
+        };
+        if let Some(sha) = req.require_official_archive_sha256
+            && (row.trust_tier != TrustTier::Official || row.archive_sha256 != Some(sha))
+        {
+            return Err(required_provenance_error(id));
         }
-        requested.insert(id.clone(), digest.clone());
+        requested.insert(id.clone(), req.prepared_digest.clone());
     }
     Ok(requested)
+}
+
+fn check_required_member_replacement(
+    required_unchanged: &[RequiredUnchangedBundle],
+    id: &str,
+) -> Result<(), BundleRegistryError> {
+    if required_unchanged.iter().any(|req| req.bundle_id == id) {
+        return Err(data_err(format!(
+            "batch would replace requested unchanged bundle {id}; reselect bundles and retry"
+        )));
+    }
+    Ok(())
+}
+
+fn required_provenance_error(id: &str) -> BundleRegistryError {
+    data_err(format!(
+        "official provenance for requested bundle {id} is missing or has changed; reselect bundles and retry"
+    ))
 }
 
 fn record_batch_member(
@@ -1912,7 +1986,7 @@ fn record_batch_member(
 ) -> Result<(), BundleRegistryError> {
     if let Some(displaced) = plan.displaced.iter().find(|id| requested.contains_key(*id)) {
         return Err(data_err(format!(
-            "bundle {id} would displace requested bundle {displaced}"
+            "bundle {id} would displace requested bundle {displaced}; reselect bundles and retry"
         )));
     }
     if requested
@@ -1920,7 +1994,7 @@ fn record_batch_member(
         .is_some_and(|old| old != digest)
     {
         return Err(data_err(format!(
-            "batch requests conflicting content for bundle {id}"
+            "batch requests conflicting content for bundle {id}; reselect bundles and retry"
         )));
     }
     Ok(())
@@ -2064,6 +2138,18 @@ fn plan_state_row(
     }
 }
 
+fn stored_bundle_verifier(
+    #[cfg(test)] trusted_root_dir: Option<&Path>,
+) -> Option<Arc<BundleVerifier>> {
+    #[cfg(test)]
+    if let Some(dir) = trusted_root_dir {
+        return crate::bundle_trust::cached_bundle_verifier(Some(dir))
+            .ok()
+            .map(|(verifier, _)| verifier);
+    }
+    cached_bundle_verifier().ok().map(|(verifier, _)| verifier)
+}
+
 async fn verify_records_parallel(
     records: Vec<BundleRegistryRecord>,
     archive_cache_dir: Option<PathBuf>,
@@ -2077,24 +2163,22 @@ async fn verify_records_parallel(
     tokio::task::spawn_blocking(move || {
         let _archive_lock = archive_lock;
         let policy = OfficialPolicy::hya_official_bundles();
-        let load_verifier = || {
-            #[cfg(test)]
-            if let Some(dir) = trusted_root_dir.as_deref() {
-                return crate::bundle_trust::cached_bundle_verifier(Some(dir)).ok();
-            }
-            cached_bundle_verifier().ok()
-        };
         let verifier = records
             .iter()
             .any(|record| record.trust_tier == TrustTier::Official)
-            .then(load_verifier)
+            .then(|| {
+                stored_bundle_verifier(
+                    #[cfg(test)]
+                    trusted_root_dir.as_deref(),
+                )
+            })
             .flatten();
         let verify_one = |record: BundleRegistryRecord| {
             let mut prepared =
                 decode_record(&record).map_err(|error| unreadable_record_ref(&record, &error))?;
             let trust_tier =
                 record.verify_archive_in(archive_cache_dir.as_deref(), |digest, sig| {
-                    verifier.as_ref().is_some_and(|(verifier, _)| {
+                    verifier.as_ref().is_some_and(|verifier| {
                         verifier
                             .verify_artifact_bundle(digest, sig, &policy)
                             .is_ok()
@@ -2436,7 +2520,7 @@ fn load_archive(path: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn read_extracted_meta(path: &Path, sha256_lower: &str) -> Result<ExtractedNativeMeta, String> {
+fn check_extracted_native_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|error| format!("stat extracted native library {}: {error}", path.display()))?;
     if !meta.file_type().is_file() {
@@ -2445,10 +2529,8 @@ fn read_extracted_meta(path: &Path, sha256_lower: &str) -> Result<ExtractedNativ
             path.display()
         ));
     }
-    let size = i64::try_from(meta.len())
-        .map_err(|_| format!("native library size exceeds i64: {}", path.display()))?;
     #[cfg(unix)]
-    let (mtime_secs, mtime_nanos, ino) = {
+    {
         use std::os::unix::fs::MetadataExt as _;
         if meta.uid() != current_euid() {
             return Err(format!(
@@ -2463,44 +2545,8 @@ fn read_extracted_meta(path: &Path, sha256_lower: &str) -> Result<ExtractedNativ
                 meta.mode() & 0o777
             ));
         }
-        let ino = i64::try_from(meta.ino()).unwrap_or(0);
-        (meta.mtime(), meta.mtime_nsec(), ino)
-    };
-    #[cfg(not(unix))]
-    let (mtime_secs, mtime_nanos, ino) = {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        match modified {
-            Some(dur) => (
-                i64::try_from(dur.as_secs()).unwrap_or(0),
-                i64::from(dur.subsec_nanos()),
-                0,
-            ),
-            None => (0, 0, 0),
-        }
-    };
-    Ok(ExtractedNativeMeta {
-        sha256: sha256_lower.to_owned(),
-        size,
-        mtime_secs,
-        mtime_nanos,
-        ino,
-    })
-}
-
-fn verify_extracted_native_fast(cache_dir: &Path, expected: &ExtractedNativeMeta) -> bool {
-    let Some(path) = crate::bundle::native_library_path_in(cache_dir, &expected.sha256) else {
-        return false;
-    };
-    let Ok(actual) = read_extracted_meta(&path, &expected.sha256) else {
-        return false;
-    };
-    actual.size == expected.size
-        && actual.mtime_secs == expected.mtime_secs
-        && actual.mtime_nanos == expected.mtime_nanos
-        && actual.ino == expected.ino
+    }
+    Ok(())
 }
 
 fn sha256_file_bytes(path: &Path) -> Result<[u8; 32], String> {
@@ -2524,60 +2570,18 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     sha256_file_bytes(path).map(hex::encode)
 }
 
-fn extract_native_library_from_files(
-    cache_dir: &Path,
-    bundle: &Bundle,
-    files: &[crate::bundle::SourceFile],
-) -> Result<Option<ExtractedNativeMeta>, String> {
+fn extract_native_library(cache_dir: &Path, bundle: &Bundle) -> Result<(), String> {
     let Some((lp, sha)) = crate::bundle::native_library_identity(bundle) else {
-        return Ok(None);
+        return Ok(());
     };
     let sha_lower = sha.to_ascii_lowercase();
     let dest = crate::bundle::native_library_path_in(cache_dir, &sha_lower)
         .ok_or_else(|| format!("invalid native library sha256 `{sha}`"))?;
     ensure_private_dir(cache_dir)?;
-    if let Ok(meta) = read_extracted_meta(&dest, &sha_lower)
+    if check_extracted_native_file(&dest).is_ok()
         && sha256_file_hex(&dest).is_ok_and(|d| d == sha_lower)
     {
-        return Ok(Some(meta));
-    }
-    let Some(file) = files.iter().find(|f| f.path() == lp) else {
-        return extract_native_library(cache_dir, bundle);
-    };
-    let bytes = file.bytes();
-    if !crate::bundle::validation::digest_bytes(bytes).eq_ignore_ascii_case(&sha_lower) {
-        return Err(format!("native library `{lp}` digest mismatch"));
-    }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".native-")
-        .tempfile_in(cache_dir)
-        .map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
-    tmp.persist(&dest).map_err(|e| e.error.to_string())?;
-    read_extracted_meta(&dest, &sha_lower).map(Some)
-}
-
-fn extract_native_library(
-    cache_dir: &Path,
-    bundle: &Bundle,
-) -> Result<Option<ExtractedNativeMeta>, String> {
-    let Some((lp, sha)) = crate::bundle::native_library_identity(bundle) else {
-        return Ok(None);
-    };
-    let sha_lower = sha.to_ascii_lowercase();
-    let dest = crate::bundle::native_library_path_in(cache_dir, &sha_lower)
-        .ok_or_else(|| format!("invalid native library sha256 `{sha}`"))?;
-    ensure_private_dir(cache_dir)?;
-    if let Ok(meta) = read_extracted_meta(&dest, &sha_lower)
-        && sha256_file_hex(&dest).is_ok_and(|d| d == sha_lower)
-    {
-        return Ok(Some(meta));
+        return Ok(());
     }
     let res = bundle
         .extensions()
@@ -2600,7 +2604,7 @@ fn extract_native_library(
             .map_err(|e| e.to_string())?;
     }
     tmp.persist(&dest).map_err(|e| e.error.to_string())?;
-    read_extracted_meta(&dest, &sha_lower).map(Some)
+    check_extracted_native_file(&dest)
 }
 
 async fn begin_immediate(
@@ -3033,13 +3037,8 @@ mod tests {
             );
             let prepared =
                 PreparedCatalog::decode(&collision.prepared_bytes, &collision.prepared_digest)?;
-            let verified = VerifiedInstallCandidate::from_prepared(
-                collision.source_digest,
-                &prepared,
-                &[],
-                2,
-                None,
-            )?;
+            let verified =
+                VerifiedInstallCandidate::from_prepared(collision.source_digest, &prepared, 2)?;
             assert!(matches!(
                 reg.plan_install_batch_verified(
                     &[],
@@ -3112,8 +3111,7 @@ mod tests {
         let verify = |cand: BundleInstallCandidate| {
             let prepared =
                 PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, &[], 1, None)
-                .unwrap()
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, 1).unwrap()
         };
         for (id, version, ns) in [
             ("test/second", "1.0.0", "shared"),
@@ -3492,8 +3490,7 @@ mod tests {
         let (_, _, cand, prov) = archive_fixture("1.0.0");
         let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
         let (_, prep, next, next_prov) = archive_fixture("1.1.0");
-        let verified =
-            VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, &[], 2, None)?;
+        let verified = VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, 2)?;
         let policy = NamespaceInstallPolicy::DenyConflicts;
         assert_eq!(
             reg.plan_install_batch_refs(&[], policy, &[&verified])
@@ -3543,7 +3540,12 @@ mod tests {
         let reg = BundleRegistry::connect(":memory:").await?;
         let (_, prep, cand, prov) = archive_fixture("1.0.0");
         let policy = NamespaceInstallPolicy::OverwriteConflicts;
-        let required = [(String::from("test/arch"), cand.prepared_digest.clone())];
+        let required = [RequiredUnchangedBundle {
+            bundle_id: "test/arch".into(),
+            prepared_digest: cand.prepared_digest.clone(),
+            source_digest: cand.source_digest,
+            require_official_archive_sha256: None,
+        }];
         reg.install_with_provenance(&[], policy, cand, Some(prov))
             .await?;
 
@@ -3551,8 +3553,7 @@ mod tests {
             let cand = agent_candidate("test/other", "1.0.0", namespace, "other", None, [2; 32]);
             let prep =
                 PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, &[], 2, None)
-                .unwrap()
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2).unwrap()
         };
         let collision = other(prep.bundles()[0].namespace());
         assert!(matches!(
@@ -3604,6 +3605,142 @@ mod tests {
                 .is_err()
         );
         assert_eq!(reg.generation().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checked_batch_reverifies_skipped_official_bundle_at_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let mut installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let other = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let (archive, _, candidate, mut provenance) = archive_fixture("1.0.0");
+        let (root, signature) = sign_archive_fixture(&archive);
+        std::fs::write(dir.path().join("trusted_root.json"), root)?;
+        installer.trusted_root_dir = Some(dir.path().to_path_buf());
+        provenance.sigstore_bundle_json = signature;
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        installer
+            .install_with_provenance(&[], policy, candidate.clone(), Some(provenance))
+            .await?;
+        assert_archive_tier(&installer, TrustTier::Official).await?;
+
+        let required = [RequiredUnchangedBundle {
+            bundle_id: "test/arch".into(),
+            source_digest: candidate.source_digest,
+            prepared_digest: candidate.prepared_digest.clone(),
+            require_official_archive_sha256: Some(candidate.source_digest),
+        }];
+        let incoming = agent_candidate("test/other", "1.0.0", "other", "other", None, [2; 32]);
+        let prepared =
+            PreparedCatalog::decode(&incoming.prepared_bytes, &incoming.prepared_digest)?;
+        let incoming =
+            VerifiedInstallCandidate::from_prepared(incoming.source_digest, &prepared, 2)?;
+        let items = [(&incoming, false)];
+        let plan = || installer.plan_install_batch_checked(&[], policy, &items, &required, true);
+        let install = || {
+            installer.install_batch_with_provenance_and_unchanged(
+                &[],
+                policy,
+                vec![(incoming.clone(), None)],
+                &required,
+                true,
+            )
+        };
+        let assert_provenance_error = |error| {
+            assert!(
+                matches!(error, BundleRegistryError::BundleRegistryData(ref msg)
+                    if msg.contains("official provenance for requested bundle test/arch")
+                    && msg.contains("reselect bundles")),
+                "{error}"
+            );
+        };
+
+        // Preview and commit must verify the archive even when the row still claims official.
+        let archive_path = archive_path_in(
+            installer.archive_cache_dir().unwrap(),
+            &candidate.source_digest,
+        );
+        let backup = archive_path.with_extension("backup");
+        std::fs::rename(&archive_path, &backup)?;
+        assert_provenance_error(plan().await.unwrap_err());
+        assert_provenance_error(install().await.unwrap_err());
+        std::fs::rename(&backup, &archive_path)?;
+        assert_eq!(plan().await?[0].action, BundleInstallAction::Install);
+
+        other.uninstall("test/arch").await?;
+        other.install(&[], policy, candidate.clone()).await?;
+        let generation = other.generation().await?;
+        assert_provenance_error(install().await.unwrap_err());
+
+        let snapshot = installer.snapshot().await?;
+        assert_eq!(snapshot.generation, generation);
+        let [record] = snapshot.bundles.as_slice() else {
+            panic!("the refused batch changed the installed bundle set");
+        };
+        assert_eq!(record.bundle_id, "test/arch");
+        assert_eq!(record.prepared_bytes, candidate.prepared_bytes);
+        assert_eq!(record.prepared_digest, candidate.prepared_digest);
+        assert_eq!(record.source_digest, candidate.source_digest);
+        assert_eq!(record.trust_tier, TrustTier::Local);
+        assert_eq!(record.archive_sha256, None);
+        assert!(record.sigstore_bundle_json.is_none());
+
+        // The prepared bytes alone also cannot authorize a skip when no signature is required.
+        let mut required = required;
+        required[0].require_official_archive_sha256 = None;
+        required[0].source_digest = [0xff; 32];
+        assert!(matches!(
+            installer.plan_install_batch_checked(&[], policy, &[], &required, false).await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+        ));
+        assert!(matches!(
+            installer.install_batch_with_provenance_and_unchanged(&[], policy, vec![], &required, false).await,
+            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_publication_waits_for_batch_commit() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let lib = b"batch-native";
+        let (prepared, native) =
+            native_cli_candidate("test/native", "1.0.0", "native", lib, [1; 32]);
+        let (_, sha) = crate::bundle::native_library_identity(&prepared.bundles()[0]).unwrap();
+        let path = reg.native_library_path(sha).unwrap();
+        let other = agent_candidate("test/other", "1.0.0", "other", "other", None, [2; 32]);
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        sqlx::query(
+            "CREATE TRIGGER refuse_other BEFORE INSERT ON installed_bundle
+             WHEN NEW.bundle_id = 'test/other'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
+        )
+        .execute(&reg.pool)
+        .await?;
+
+        let error = reg
+            .install_batch_with_provenance(
+                &[],
+                policy,
+                vec![(native.clone(), None), (other.clone(), None)],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("test write failure"), "{error}");
+        let cache = reg.native_cache_dir();
+        assert!(!cache.exists() || std::fs::read_dir(&cache)?.next().is_none());
+        assert!(reg.snapshot().await?.bundles.is_empty());
+
+        sqlx::query("DROP TRIGGER refuse_other")
+            .execute(&reg.pool)
+            .await?;
+        reg.install_batch_with_provenance(&[], policy, vec![(native, None), (other, None)])
+            .await?;
+        assert_eq!(std::fs::read(path)?, lib);
         Ok(())
     }
 
@@ -3754,8 +3891,7 @@ mod tests {
         let arch_dir = installer.archive_cache_dir().unwrap();
         let arch_path = archive_path_in(arch_dir, &cand.source_digest);
         assert!(prov.externalize_into(arch_dir));
-        let verified =
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, &[], 2, None)?;
+        let verified = VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2)?;
 
         // Hold the shared lock across uninstall's SQL commit to interleave a second install.
         let lock = installer.lock_archives(false).await?.unwrap();
@@ -3878,13 +4014,7 @@ mod tests {
         let arch_dir = dir.path().join("archives");
         assert!(pre_ext_prov.externalize_into(&arch_dir));
         assert!(pre_ext_prov.archive_bytes().is_none());
-        let verified_cand = VerifiedInstallCandidate::from_prepared(
-            sha,
-            &prep,
-            &[],
-            43,
-            Some(&reg.native_cache_dir()),
-        )?;
+        let verified_cand = VerifiedInstallCandidate::from_prepared(sha, &prep, 43)?;
         let outcomes = reg
             .install_batch_verified(
                 &[],

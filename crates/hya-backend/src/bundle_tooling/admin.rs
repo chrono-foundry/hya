@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleInstallProvenance,
     BundleRegistry, BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
-    VerifiedInstallCandidate,
+    RequiredUnchangedBundle, VerifiedInstallCandidate,
 };
 use crate::app::project_bundles::ProjectBundleError;
 use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
@@ -193,14 +193,11 @@ pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCan
 }
 pub(crate) fn verified_install_candidate(
     p: &PublicPackageInspection,
-    native_cache_dir: Option<&Path>,
 ) -> Result<VerifiedInstallCandidate, BundleControlError> {
     VerifiedInstallCandidate::from_prepared(
         p.source_digest,
         &p.prepared,
-        &p.files,
         hya_native_v3_wire::domain::now_millis(),
-        native_cache_dir,
     )
     .map_err(store_error)
 }
@@ -401,7 +398,7 @@ pub(crate) async fn install_user_batch(
     reg: &BundleRegistry,
     policy: NamespaceInstallPolicy,
     items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
-    required_unchanged: &[(String, String)],
+    required_unchanged: &[RequiredUnchangedBundle],
 ) -> Result<Vec<Installed>, BundleControlError> {
     let reserved = reserved_agent_ids();
     let may_publish_archives =
@@ -439,8 +436,7 @@ pub(crate) async fn install_with_provenance(
             if let (Some(p), Some(arch_dir)) = (prov.as_mut(), reg.archive_cache_dir()) {
                 p.externalize_into(arch_dir);
             }
-            let verified =
-                verified_install_candidate(&public, Some(reg.native_cache_dir().as_path()))?;
+            let verified = verified_install_candidate(&public)?;
             drop(public);
             let mut outcomes = reg
                 .install_batch_verified(&reserved_agent_ids(), policy, vec![(verified, prov)])

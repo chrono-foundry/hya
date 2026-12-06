@@ -869,7 +869,7 @@ async fn remote_registry_cli_lifecycle() {
     let bytes =
         fs::read(root.join(next["artifacts"][0]["download_url"].as_str().unwrap())).unwrap();
     let inspection = admin::stage_and_inspect(&bytes).unwrap();
-    let candidate = admin::verified_install_candidate(&inspection, None).unwrap();
+    let candidate = admin::verified_install_candidate(&inspection).unwrap();
     let Err(error) = admin::install_user_batch(
         &reg,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,

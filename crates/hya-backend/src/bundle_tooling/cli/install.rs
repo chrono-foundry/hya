@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleInstallProvenance, BundleRegistry,
-    BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, VerifiedInstallCandidate,
-    trust_tier_label,
+    BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, RequiredUnchangedBundle,
+    VerifiedInstallCandidate, trust_tier_label,
 };
 use crate::bundle::{PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
@@ -449,7 +449,7 @@ pub(super) async fn preview_install(
     match scope {
         WriteScope::User => {
             let plan = if let Some(r) = reg {
-                let candidate = bundle_admin::verified_install_candidate(public, None)?;
+                let candidate = bundle_admin::verified_install_candidate(public)?;
                 r.plan_install_batch_verified(&resv, policy, &[candidate])
                     .await
                     .map_err(bundle_admin::store_error)?
@@ -926,10 +926,9 @@ struct ReadyProjectBundle {
 }
 enum AcquiredBundle {
     Unchanged {
-        id: String,
+        required: RequiredUnchangedBundle,
         version: String,
         bundle_digest: String,
-        prepared_digest: String,
     },
     User(Box<ReadyUserBundle>),
     Project(Box<ReadyProjectBundle>),
@@ -963,7 +962,7 @@ fn prepare_inspected_bundle(
     };
     match scope {
         WriteScope::User => {
-            let candidate = bundle_admin::verified_install_candidate(&public, None)?;
+            let candidate = bundle_admin::verified_install_candidate(&public)?;
             let self_check_pkg = if meta.check_cmd.is_some() {
                 // The candidate holds the serialized catalog. The check uses the bundle and files.
                 public.prepared.discard_bytes();
@@ -1132,7 +1131,7 @@ async fn install_project_ready_list(
 async fn install_user_ready_list(
     mut ready: Vec<ReadyUserBundle>,
     reg: Option<BundleRegistry>,
-    required_unchanged: &[(String, String)],
+    required_unchanged: &[RequiredUnchangedBundle],
     o: &RegOpts<'_>,
 ) -> anyhow::Result<Option<BundleRegistry>> {
     if ready.is_empty() && required_unchanged.is_empty() {
@@ -1282,10 +1281,14 @@ async fn install_selected_list(
                 slots.push((
                     idx,
                     AcquiredBundle::Unchanged {
-                        id: id.clone(),
+                        required: RequiredUnchangedBundle {
+                            bundle_id: id.clone(),
+                            prepared_digest: ex.prepared_digest.clone(),
+                            source_digest: art_sha,
+                            require_official_archive_sha256: needs_official.then_some(art_sha),
+                        },
                         version: ver.clone(),
                         bundle_digest: ex.bundle.digest().to_owned(),
-                        prepared_digest: ex.prepared_digest.clone(),
                     },
                 ));
                 continue;
@@ -1411,14 +1414,14 @@ async fn install_selected_list(
     for (_, item) in slots {
         match item {
             AcquiredBundle::Unchanged {
-                id,
+                required,
                 version,
                 bundle_digest,
-                prepared_digest,
             } => {
+                let id = &required.bundle_id;
                 println!("unchanged {id} {version}");
-                required_unchanged.push((id.clone(), prepared_digest));
-                activation_items.push((id, bundle_digest));
+                activation_items.push((id.clone(), bundle_digest));
+                required_unchanged.push(required);
             }
             AcquiredBundle::User(u) => {
                 activation_items.push((u.meta.id.clone(), u.meta.digest.clone()));
