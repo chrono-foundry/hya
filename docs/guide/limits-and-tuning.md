@@ -31,9 +31,11 @@ WAL growth when readers delay reclamation.
   ordinary batches and charges up to 8 MiB for queued event JSON and blobs.
   An oversized batch occupies the entire bulk byte budget. Successful
   healthy acknowledgements follow commit. The checkpointer signals passive
-  checkpoints in 4 MiB increments and attempts a truncate under pressure or
-  at three quarters of the 256 MiB ceiling. The writer's SQLite VFS caps WAL
-  writes, including writes before commit. Long readers can delay truncation.
+  checkpoints in 32 MiB increments and lets writes proceed at three quarters
+  of the 256 MiB ceiling while room remains. The writer's SQLite VFS caps WAL
+  writes, including writes before commit, and releases SQLite locks between
+  checkpoint retries at the physical cap. Long readers can still delay
+  truncation.
   On a storage fault, ordinary appends can be acknowledged in RAM within the
   queue's limits and replayed to SQLite when the writer recovers. Guarded
   durable operations still require storage. An abrupt exit can lose
@@ -58,11 +60,7 @@ WAL growth when readers delay reclamation.
 Apply these settings to the backend's `config.toml` and restart the
 affected daemon. A standalone profile can override
 `projection_cache_budget_bytes` and `catalog_scopes`. Use the base config
-for `[admission]`, or pass a TOML overlay to the benchmark driver's
-`--config-overlay`.
-
-These are the resolved host defaults. You can omit the table and keys to
-inherit them.
+for `[admission]`. Omitted keys inherit the host defaults below.
 
 ```toml
 schema_version = 3
@@ -74,38 +72,29 @@ project_max = 32
 idle_ttl_secs = 1800
 
 [admission]
-streams = [28, 50, 50]
-steps = [56, 100, 100]
-tools = [28, 50, 50]
-session_tools = 8
-queue_capacity = 1024
+session_tools = 32
+queue_capacity = 4096
 wait_timeout_ms = 30000
 ```
 
-For the measured 1,000-stream target, use the following settings from
-`scripts/ht19-overlays/target.toml`. Add `schema_version = 3` before any
-table if saving this as a standalone base config. The tier split reserves
-900 root, 50 child, and 50 grandchild streams. The tool caps allow the
-benchmark's 2,560 independent root reads in one step. The upstream must
-support the resulting request rate and concurrent HTTP/2 streams.
+Each admission array is ordered by session depth, from root through
+grandchild. The host sizes the two descendant tiers using the number of
+logical CPUs available to the daemon, including its CPU affinity or quota.
+Here `clamp(x, lo, hi)` bounds `x` to the inclusive range.
 
-```toml
-projection_cache_budget_bytes = 1610612736
+| Resource | Depth 0 | Depth 1 | Depth 2 |
+| --- | ---: | --- | --- |
+| Streams | 64 | `clamp(16 × CPUs, 200, 256)` | `clamp(8 × CPUs, 64, 128)` |
+| Steps | 128 | `clamp(24 × CPUs, 400, 512)` | `clamp(12 × CPUs, 128, 256)` |
+| Tools | 128 | `clamp(24 × CPUs, 400, 512)` | `clamp(16 × CPUs, 128, 256)` |
 
-[admission]
-streams = [900, 50, 50]
-steps = [900, 50, 50]
-tools = [2560, 50, 50]
-session_tools = 2560
-queue_capacity = 128
-wait_timeout_ms = 10000
-```
-
-For the 512 MiB soak overlay, use the same admission values and set
-`projection_cache_budget_bytes = 536870912` at the top level. The soak
-drives 450 root, 25 child, and 25 grandchild streams against those caps
-while rotating sessions. The overload overlay retains the target caps
-and sets `queue_capacity = 0`.
+The host allows at least 200 depth-1 provider streams and 400 depth-1 steps
+by default (reaching 256 streams and 512 steps at 16 or more available
+CPUs). At the default `wait_timeout_ms = 30000`, queued depth-1 and depth-2
+descendant waits retain their queue slots past 30 seconds until admitted or
+cancelled; setting a non-default `wait_timeout_ms` enforces that deadline on
+all depths. Check the matching step cap and provider capacity before
+comparing runs.
 
 ### Configuration interface
 
@@ -119,24 +108,32 @@ deserialization type for each value.
 | `catalog_scopes.project_max` | `Option<usize>` | `max` if set, otherwise `32` | Retained Project overlays. |
 | `catalog_scopes.max` | `Option<usize>` | Omitted | Legacy capacity for either tier without a specific override. |
 | `catalog_scopes.idle_ttl_secs` | `Option<u64>` | `1800` | Seconds since final lease release. Zero expires idle overlays at the next eviction pass. |
-| `admission.streams` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Provider streams at depths 0, 1, and 2. Explicit values take precedence over the bundle startup stream policy. |
-| `admission.steps` | `Option<[NonZeroU32; 3]>` | `[56, 100, 100]` | Steps, including request preparation and tool execution, at the same three depths. |
-| `admission.tools` | `Option<[NonZeroU32; 3]>` | `[28, 50, 50]` | Concurrent leaf tool permits at those depths. |
-| `admission.session_tools` | `Option<NonZeroU32>` | `8` | Per-session leaf tool cap, also bounded by its depth's tool capacity. |
-| `admission.queue_capacity` | `Option<u32>` | `1024` | Waiting slots per depth in each of the step and stream queues. |
-| `admission.wait_timeout_ms` | `Option<NonZeroU32>` | `30000` | Maximum wait in milliseconds for a step or stream permit. |
+| `admission.streams` | `Option<[NonZeroU32; 3]>` | CPU-scaled table above | Provider streams at depths 0, 1, and 2. Explicit values take precedence over the bundle startup stream policy. |
+| `admission.steps` | `Option<[NonZeroU32; 3]>` | CPU-scaled table above | Steps, including request preparation and tool execution, at the same three depths. |
+| `admission.tools` | `Option<[NonZeroU32; 3]>` | CPU-scaled table above | Concurrent leaf tool permits at those depths. |
+| `admission.session_tools` | `Option<NonZeroU32>` | `32` | Per-session leaf tool cap, also bounded by its depth's tool capacity. |
+| `admission.queue_capacity` | `Option<u32>` | `4096` | Waiting slots per depth in each of the step and stream queues. |
+| `admission.wait_timeout_ms` | `Option<NonZeroU32>` | `30000` | Maximum wait in milliseconds for root permits (and for all depths when set to a non-default value; at the default `30000`, descendant waits keep their queue slot until admitted or cancelled). |
 | `mcp.<server>.timeout_ms` | `Option<u64>` | `30000` | Per-call deadline for a configured MCP server. |
 | `plugins.<id>.timeout_ms` | `Option<u64>` | `30000` | Per-call deadline for a configured sidecar plugin. |
 
-The startup [ABI v3 StreamGovernor control call](../extend/native-v3-hooks.md#stream-governor)
-from `hya/multi-agent` requests capacities and reservations of 28, 50,
-and 50, with `total_capacity = 128`. The control message's last tier is
-open-ended. Supported turn depths in this host are 0–2. The host acquires
-and releases model permits locally with zero per-stream FFI crossings.
-The parallel scheduler uses the tool caps in the same table and the
+A bundle granted [ABI v3 StreamGovernor](../extend/native-v3-hooks.md#stream-governor)
+can request a stream policy at startup. Setting `admission.streams`
+explicitly makes the host's configured tiers take precedence. The host
+acquires and releases model permits locally.
+
+The parallel tool scheduler uses the tool caps above and the
 [effects contract](../extend/native-v3-tools.md) to order conflicting
-operations. Independent reads and disjoint writes can overlap, while
-barriers and exclusive calls constrain scheduling.
+operations. Independent reads and disjoint writes can overlap. With
+read-only shell classification, recognized read-only `bash` commands
+such as `echo ok` can overlap in a shared workspace, while potentially
+mutating commands reserve affected workspace paths. Scoped reservations
+for external tools with undeclared effects keep conflicting calls
+serialized within their scope and let independent sessions progress.
+Builds with the conservative scheduler reserve the workspace even for
+read-only shell commands and can serialize undeclared external calls
+across sessions. Use the `bash` and `mcp` profiles below to verify the
+behavior of the build under test.
 
 Several limits are set in Rust. The writer's `WriteQueueConfig` exposes
 `max_queue_ops: NonZeroU16` and `max_queue_bytes: NonZeroU32` to store
@@ -170,8 +167,8 @@ layering and the rest of the host configuration.
 
 `GET /v2/health` and gRPC `hya.v2.Process/GetHealth` return
 `GetHealthResponse` with `ok: bool` and `version: string`. Shutdown
-returns `unavailable`. Hya 0.56.0 has no Prometheus scrape route, and
-health has no queue or pool telemetry fields. Rust callers can read
+returns `unavailable`. Health reports process liveness. Queue and pool telemetry is available
+through the Rust diagnostics below. Rust callers can read
 `SessionStore::health()` for `StoreHealth::Healthy` or
 `StoreHealth::Degraded { reason }`. That is separate from process liveness.
 The names below belong to in-process Rust diagnostics and load reports.
@@ -183,44 +180,71 @@ reasoning fragments. The complete tool request carries its input.
 | Area | Source and exact names | Meaning |
 | --- | --- | --- |
 | WriteQueue | `SessionStore::write_queue_metrics()` → `depth`, `queued_bytes`, `charged_bytes`, `last_wait`, `writer_groups`, `degraded` | Batches across both lanes including active writes, actual and charged bytes, most recent queue wait, completed writer groups, and current degraded state. The snapshot is available for a file-backed read-write store. |
-| WAL | Load driver sample `wal_bytes` and summary `max_wal_bytes` | Size of the SQLite WAL file at sampling time and the maximum observed size. No exported truncate count. |
+| WAL and commit progress | E2E `resources.peak_wal_bytes`, `resources.max_commit_progress_gap_ms` | Peak sampled WAL size and longest observed interval without new committed events, including startup and drain to turn completion. |
 | Projection cache | `SessionStore::projection_cache_bytes()`, `SessionStore::projection_cache_under_pressure()` | Estimated resident cache bytes and the pinned high-water condition. Spill failures can appear as debug messages `projection spill snapshot not encoded` or `projection spill snapshot not persisted`. No exported spill or eviction count. |
 | Stream governor | `SessionEngine::stream_governor_metrics()` → `streams`, `steps`, `tools` per depth, each with `active`, `queue_depth`, `admitted`, `queued`, `rejected`, `timed_out`, `wait_micros`, `max_wait_micros` | Permits and queue slots in use, cumulative admission counts, and cumulative and maximum completed wait in microseconds. Rejected includes timeouts. |
-| Live deltas and resync | Structural gate `live_text_deltas` and `live_part_appended_frames`. Load report `live_part_appended_frames_max_1s` per session, `subscription_resyncs` and `grpc_resyncs` in the summary. Rust `AppState::gap_fill_requests()` | Counts of emitted engine deltas and wire appends after coalescing, peak appends in a rolling second, and resync frames emitted after lag. A resync tells subscribers to catch up from the durable log. |
-| Upstream HTTP | Load report `provider_in_flight` and `peak_active_provider_streams_by_depth` measured by the fixture | Current fixture response bodies and their peak per depth. The host exposes no per-shard occupancy, dial, or TLS counters. |
+| Live deltas and resync | E2E `sse.foreground_resyncs`, `sse.global_resyncs`, and `sse.*_latency` | Resync frames observed by each subscriber and p99 latency from provider emission to subscriber receipt. A resync tells the subscriber to catch up from the durable log. |
+| Active descendants | E2E `throughput.peak_simultaneously_active_descendant_sessions` | Peak overlap of descendant provider streams. Queued turns and pre-created sessions contribute zero. |
 
 ## Running the benchmarks
 
-From the Hya repository root, build the local release artifacts before
-running the release gate or the acceptance harness.
+Run from the repository root on Linux with Rust, Python 3, and Bun.
+The orchestrator builds optimized examples and a matching `hya` binary,
+raises the soft file descriptor limit toward 4096, and records its
+effective value in the report.
 
 ```sh
-cargo test -p hya-backend --test counters structural
-cargo build --release -p hya-backend -p xtask --features xtask/perf
-cargo run -p xtask -- perf-gate --release --hya-bin target/release/hya
+python3 scripts/bench-stress.py --out /tmp/hya-bench.json
+python3 scripts/bench-stress.py --compare /tmp/hya-before.json /tmp/hya-bench.json
 ```
 
-The structural gate scores deterministic work counters. The release gate
-compares optimized whole-process latency, RSS, and delivery budgets.
-The signed acceptance harness installs its fixture profile in an isolated
-home, then uses it for repeating waves and the rotating soak.
+To run an individual case, build `hya` and use the example commands below.
+The orchestrator sets `CARGO_PROFILE_RELEASE_OPT_LEVEL=2`,
+`CARGO_PROFILE_RELEASE_LTO=thin`, and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4` for all release artifacts.
+Use the same profile and CPU allocation when comparing runs.
 
 ```sh
-python3 scripts/ht19-acceptance.py install \
-  --registry "$HOME/Projects/hya-registry" \
-  --artifacts "$HOME/Projects/hya-bundles/target/ht173-dist" \
-  --home .dev/ht19/isolated-home --out .dev/ht19/registry.json
-
-python3 scripts/ht19-acceptance.py repeat --home .dev/ht19/isolated-home \
-  --out .dev/ht19/target.json -- --preset target --depth-streams 900 50 50 \
-  --config-overlay scripts/ht19-overlays/target.toml --tool-streams 1 \
-  --tokens-per-frame 50 --tokens-per-step 125000 --tool-tokens-per-step 50000 \
-  --subscribers global --grpc-subscriber --replay-readers 8 --timeout-secs 150
-
-python3 scripts/ht19-acceptance.py soak --home .dev/ht19/isolated-home \
-  --duration 300 --out .dev/ht19/soak.json
+ulimit -n 4096
+cargo build --release -p hya-backend --bin hya
+cargo run --release -p hya-backend --example bench_pipeline -- --tokens-per-frame 1 --json
+cargo run --release -p hya-e2e --example bench_e2e_server -- \
+  --hya-bin target/release/hya --profile frames --tokens-per-frame 1 --tps 5000 --duration-secs 5 --json
+cargo run --release -p hya-e2e --example bench_e2e_server -- \
+  --hya-bin target/release/hya --profile bash --json
+cargo run --release -p hya-e2e --example bench_e2e_server -- \
+  --hya-bin target/release/hya --profile storm --subagents 200 --child-stream-secs 30 --duration-secs 30 --timeout-secs 80 --json
 ```
 
-The [HT-19 acceptance report](../contributing/perf-baselines/ht19-acceptance.md)
-includes the exact overload, default-governor, interactive, crash recovery,
-and durable tool replay commands and their measured verdicts.
+- **Frames.** The orchestrator runs `frames` at 50 and 1 token per upstream
+  SSE frame on one root stream, with tools and descendants disabled.
+  `frame_stream` reports offered, emitted, and delivered logical tokens
+  alongside the upstream frame count. It divides by the longer of the
+  scheduled stream interval and the observed producer emission interval.
+  The report also gives the whole-run rate in `throughput`, which includes
+  submission and turn completion. The SSE p99 samples use a timestamp in
+  each upstream text frame, including when the host coalesces frames on
+  delivery.
+- **Tools.** Run `--profile read`, `--profile bash`, and `--profile mcp`
+  separately. Each drives 16 independent root sessions. The read and shell
+  sessions share a workspace. The MCP sessions use independent workspaces
+  with a local stdio echo tool that advertises no effects. The tool rate
+  uses successful results observed in SQLite divided by elapsed load
+  time including in-flight turn drain. The minimum one-second count
+  includes each full second of the configured load window. The report
+  records p99 from the request event timestamp to observation of the
+  committed result, sampled every 50 ms. It counts durable errors and
+  overload failures separately from HTTP 429s. The orchestrator requires at least 100
+  durable completions per second in each profile.
+- **Descendants.** The storm runs one turn per descendant under a busy
+  root. The orchestrator sets each descendant's nominal stream duration
+  to the load duration so overlap can be measured. The report includes
+  completed descendant turns, peak active descendants, overload
+  failures, resyncs, peak RSS and sampled open FDs, and the longest
+  commit-progress gap observed at 50 ms sampling intervals. Periodic
+  title edits are excluded from the commit-progress counter.
+
+Use `--allow-sla-failure` to save a baseline and return success when a
+threshold fails. The JSON preserves the failed checks. The
+[HT-19 acceptance report](../contributing/perf-baselines/ht19-acceptance.md)
+records historical runs of the retired driver and fixture.

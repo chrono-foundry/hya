@@ -62,15 +62,26 @@ To prevent a noisy free-for-all where ten helpers talk over each other, Hya keep
 
 ## Tuning subagent limits (`bundles/hya/multi-agent.toml`)
 
-Multi-agent orchestration (`task`, `list_agents`, `search_agent`, `archive`, `wait`, the `hya-task`/`hya-scout`/`hya-reviewer` agents, and the `/members`, `/archive`, `/steer` Bundle APIs) is provided by the built-in `hya/multi-agent` native bundle. You can disable it in `~/.config/hya/config.toml` with `bundles.builtin.disable = ["hya/multi-agent"]` (or `--bare`), or adjust its concurrency and budget caps in `~/.config/hya/bundles/hya/multi-agent.toml`:
+Multi-agent orchestration (`task`, `list_agents`, `search_agent`, `archive`, `wait`, the `hya-task`/`hya-scout`/`hya-reviewer` agents, and the `/members`, `/archive`, `/steer` Bundle APIs) is provided by the built-in `hya/multi-agent` native bundle. You can disable it in `~/.config/hya/config.toml` with `bundles.builtin.disable = ["hya/multi-agent"]` (or `--bare`), or adjust its team budgets in `~/.config/hya/bundles/hya/multi-agent.toml`:
 
 ```toml
 [subagents]
-max_concurrency = 100        # Max helpers streaming at the same time (1..=100)
-per_run_budget = 1024        # Max live helpers under one team root at once
-per_team_turn_budget = 1024  # Runaway safety cap on total helper turns
-per_team_message_budget = 1024
+per_run_budget = 1024        # Max live members under one team root, including parked actors
+per_team_turn_budget = 1024  # Max resident turns per team root
+per_team_message_budget = 1024 # Max mail events per team root
 ```
+
+The host's `[admission]` policy controls simultaneous turns and provider
+streams through separate pools for roots, children, and grandchildren.
+With the default host policy, the depth-1 pool allows at least 200
+simultaneous streams (reaching 256 at 16 or more available logical CPUs)
+and retains queued descendant slots past the default 30 s root wait
+timeout until admitted or cancelled. If a
+bundle supplies a startup stream policy, explicitly setting
+`admission.streams` takes precedence. The team budgets above govern
+how many members, resident turns, and messages a team can accumulate.
+See [Limits and Tuning](limits-and-tuning.md#configuration-interface)
+for the admission tiers and benchmark commands.
 
 ### Programmatic control (`BundleApi`)
 
