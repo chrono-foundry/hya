@@ -12,7 +12,7 @@ use crate::core_kernel::CoreError;
 use crate::tool::{ResolvedTool, ToolError, ToolPermission};
 
 const DEPTH_COUNT: usize = 3;
-const HASHLINE_READERS: u32 = 8;
+const HASHLINE_READERS: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DepthCapacity {
@@ -31,21 +31,32 @@ pub struct StreamGovernorPolicy {
 
 impl Default for StreamGovernorPolicy {
     fn default() -> Self {
-        let c = DepthCapacity {
-            streams: 50,
-            steps: 100,
-            tools: 50,
-        };
+        let cpus = u32::try_from(
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(2),
+        )
+        .unwrap_or(2);
         let d0 = DepthCapacity {
-            streams: 28,
-            steps: 56,
-            tools: 28,
+            streams: 64,
+            steps: 128,
+            tools: 128,
+        };
+        let d1 = DepthCapacity {
+            streams: cpus.saturating_mul(8).clamp(16, 256),
+            steps: cpus.saturating_mul(12).clamp(24, 512),
+            tools: cpus.saturating_mul(16).clamp(32, 512),
+        };
+        let d2 = DepthCapacity {
+            streams: cpus.saturating_mul(6).clamp(12, 128),
+            steps: cpus.saturating_mul(8).clamp(16, 256),
+            tools: cpus.saturating_mul(12).clamp(24, 256),
         };
         Self {
-            depths: [d0, c, c],
-            queue_capacity: 1024,
+            depths: [d0, d1, d2],
+            queue_capacity: 4096,
             wait_timeout: Duration::from_secs(30),
-            session_tools: 8,
+            session_tools: 32,
         }
     }
 }
@@ -69,7 +80,7 @@ pub struct DepthAdmissionMetrics {
     pub tools: AdmissionMetrics,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Resource {
     Step,
     Stream,
@@ -80,6 +91,7 @@ pub(super) enum Resource {
 struct Pool {
     metrics: AdmissionMetrics,
     waiting: VecDeque<Arc<Notify>>,
+    leaf_waiters: usize,
 }
 
 #[derive(Default)]
@@ -104,7 +116,7 @@ impl State {
 }
 
 #[derive(Default)]
-pub(super) struct StreamGovernor(Mutex<State>);
+pub(super) struct StreamGovernor(Mutex<State>, Notify);
 
 impl StreamGovernor {
     pub(super) async fn admit_turn_resource(
@@ -259,6 +271,80 @@ impl StreamGovernor {
         Ok(Some(p))
     }
 
+    pub(super) async fn acquire_leaf(
+        self: &Arc<Self>,
+        tool: &ResolvedTool,
+        s: SessionId,
+        d: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Permit>, ToolError> {
+        if Self::orchestrates(tool) {
+            return Ok(None);
+        }
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let (key, hr) = (pool_key(Resource::Tool, d)?, tool.is_hashline_reader());
+        let mut waiting: Option<LeafWaiter> = None;
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let notified = self.1.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = lock(&self.0);
+                let (cap, qcap, timeout, session_tools) = (
+                    st.cap(key),
+                    st.policy.queue_capacity as usize,
+                    st.policy.wait_timeout,
+                    st.policy.session_tools,
+                );
+                let (sc, hc) = st.session_counts.get(&s).copied().unwrap_or((0, 0));
+                let pool = st.pool(key);
+                if pool.metrics.active < cap && sc < session_tools && (!hr || hc < HASHLINE_READERS)
+                {
+                    let mut p = self.grant(pool, key, Some(s));
+                    let c = st.session_counts.entry(s).or_default();
+                    c.0 += 1;
+                    if hr {
+                        c.1 += 1;
+                        p.hr = true;
+                    }
+                    return Ok(Some(p));
+                }
+                if waiting.is_none() {
+                    if pool.waiting.len() + pool.leaf_waiters >= qcap {
+                        return Err(reject(pool, key, "queue full"));
+                    }
+                    pool.leaf_waiters += 1;
+                    pool.metrics.queued += 1;
+                    waiting = Some(LeafWaiter {
+                        gov: self.clone(),
+                        key,
+                        started: Instant::now(),
+                    });
+                    deadline = Some(tokio::time::Instant::now() + timeout);
+                }
+            }
+            let dl = deadline.unwrap_or_else(tokio::time::Instant::now);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ToolError::Cancelled),
+                r = tokio::time::timeout_at(dl, notified) => {
+                    if r.is_err() {
+                        let mut st = lock(&self.0);
+                        let p = st.pool(key);
+                        p.metrics.timed_out += 1;
+                        return Err(reject(p, key, "leaf admission timed out"));
+                    }
+                }
+            }
+        }
+    }
+
     fn grant(
         self: &Arc<Self>,
         pool: &mut Pool,
@@ -273,6 +359,23 @@ impl StreamGovernor {
             session,
             hr: false,
         }
+    }
+}
+
+struct LeafWaiter {
+    gov: Arc<StreamGovernor>,
+    key: (usize, Resource),
+    started: Instant,
+}
+
+impl Drop for LeafWaiter {
+    fn drop(&mut self) {
+        let mut st = lock(&self.gov.0);
+        let pool = st.pool(self.key);
+        pool.leaf_waiters = pool.leaf_waiters.saturating_sub(1);
+        let us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        pool.metrics.wait_micros = pool.metrics.wait_micros.saturating_add(us);
+        pool.metrics.max_wait_micros = pool.metrics.max_wait_micros.max(us);
     }
 }
 
@@ -303,22 +406,29 @@ pub(super) struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut st = lock(&self.gov.0);
-        let pool = st.pool(self.key);
-        pool.metrics.active -= 1;
-        if let Some(w) = pool.waiting.front() {
-            w.notify_one();
-        }
-        if let Some(s) = self.session
-            && let Some(c) = st.session_counts.get_mut(&s)
-        {
-            c.0 -= 1;
-            if self.hr {
-                c.1 -= 1;
+        let notify_leaf = {
+            let mut st = lock(&self.gov.0);
+            let pool = st.pool(self.key);
+            pool.metrics.active -= 1;
+            if let Some(w) = pool.waiting.front() {
+                w.notify_one();
             }
-            if c.0 == 0 && c.1 == 0 {
-                st.session_counts.remove(&s);
+            let notify_leaf = self.key.1 == Resource::Tool && pool.leaf_waiters > 0;
+            if let Some(s) = self.session
+                && let Some(c) = st.session_counts.get_mut(&s)
+            {
+                c.0 -= 1;
+                if self.hr {
+                    c.1 -= 1;
+                }
+                if c.0 == 0 && c.1 == 0 {
+                    st.session_counts.remove(&s);
+                }
             }
+            notify_leaf
+        };
+        if notify_leaf {
+            self.gov.1.notify_waiters();
         }
     }
 }
@@ -410,20 +520,23 @@ impl SessionEngine {
                     .into(),
             ));
         }
-        let mut st = lock(&self.stream_governor.0);
-        st.policy = policy;
-        for p in st.pools.iter().flatten() {
-            if let Some(w) = p.waiting.front() {
-                w.notify_one();
+        {
+            let mut st = lock(&self.stream_governor.0);
+            st.policy = policy;
+            for p in st.pools.iter().flatten() {
+                if let Some(w) = p.waiting.front() {
+                    w.notify_one();
+                }
             }
         }
+        self.stream_governor.1.notify_waiters();
         Ok(())
     }
 
     pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
         lock(&self.stream_governor.0).pools.each_ref().map(|p| {
             let r = |x: Resource| AdmissionMetrics {
-                queue_depth: p[x as usize].waiting.len(),
+                queue_depth: p[x as usize].waiting.len() + p[x as usize].leaf_waiters,
                 ..p[x as usize].metrics
             };
             DepthAdmissionMetrics {

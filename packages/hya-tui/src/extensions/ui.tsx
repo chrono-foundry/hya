@@ -1,6 +1,6 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, Index, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
 import { AppContext, useApp } from "../app/context"
 import type { SessionView } from "../app/sessionViews"
 import { Transcript } from "../components/Transcript"
@@ -12,16 +12,75 @@ export interface TreeHost { readonly slot?: () => JSX.Element; readonly onAction
 export const containsTranscript = (n: RenderNode | undefined): boolean => Boolean(n && (isTranscriptNode(n) || ("children" in n && Array.isArray(n.children) && n.children.some(containsTranscript))))
 const themed = (c: string | undefined) => c === undefined || c.startsWith("#") ? c : colors[c as "fg" | "focus" | "heading" | "link" | "activity" | "muted" | "error" | "warning" | "success" | "border"]
 export function RenderTree(props: { node: RenderNode; host?: TreeHost; inRow?: boolean }): JSX.Element {
-  const n = props.node
-  if (isTranscriptNode(n)) return props.host?.transcript ? props.host.transcript(n) : <box flexDirection="column" width="100%"><text wrapMode="none" fg={colors.muted}>{`[transcript: ${n.sessionId} · ${n.follow === false ? `scroll:${n.scrollOffset ?? 0}` : "follow"}${n.compact ? " · compact" : ""}]`}</text></box>
-  const child = (item: RenderNode) => <RenderTree node={item} {...(props.host ? { host: props.host } : {})} inRow={n.kind === "row"} />
-  if (n.kind === "slot") return props.host?.slot?.() ?? null
-  if (n.kind === "text") { const a = n.action, onA = props.host?.onAction, link = (a !== undefined && n.style === undefined) || n.style?.color === "link"; return <text {...(props.inRow ? { wrapMode: "none" as const, flexShrink: 0 } : { wrapMode: "word" as const })} fg={themed(n.style?.color) ?? (link ? colors.link : colors.fg)} {...(n.style?.background ? { bg: themed(n.style.background) } : {})} attributes={(n.style?.bold ? TextAttributes.BOLD : 0) | (n.style?.italic ? TextAttributes.ITALIC : 0) | (n.style?.underline || link ? TextAttributes.UNDERLINE : 0)} {...(a && onA ? { onMouseDown: (e: { button: number; x: number; y: number; stopPropagation(): void }) => { if (e.button === 0 || e.button === 2) { e.stopPropagation(); onA({ ...a, data: a.data ?? null, button: e.button === 2 ? "right" : "left" }, { x: e.x, y: e.y }) } } } : {})}>{n.text}</text> }
-  if (n.kind === "row" || n.kind === "column") return <box flexDirection={n.kind} gap={n.gap ?? 0} width="100%" {...(n.kind === "row" ? { flexShrink: 0 } : containsTranscript(n) ? { flexGrow: 1, height: "100%" } : {})}><For each={n.children}>{child}</For></box>
-  if (n.kind === "box") return <box flexDirection="column" width="100%" padding={n.padding ?? 0}>{n.title ? <text height={1} flexShrink={0} wrapMode="none" fg={colors.heading}>{n.title}</text> : null}<For each={n.children}>{child}</For></box>
-  if (n.kind === "table") { const w = n.columns.map((c, i) => Math.max(c.length, ...n.rows.map((r) => r[i]!.length))), line = (cells: readonly string[]) => cells.map((c, i) => c.padEnd(w[i]!)).join("  ").trimEnd(); return <box flexDirection="column" width="100%"><text wrapMode="none" fg={colors.muted} attributes={TextAttributes.BOLD}>{line(n.columns)}</text><For each={n.rows}>{(r) => <text wrapMode="none" fg={colors.fg}>{line(r)}</text>}</For></box> }
-  if (n.kind === "progress") { const share = n.total > 0 ? Math.max(0, Math.min(1, n.value / n.total)) : 0, filled = Math.round(share * 20); return <text wrapMode="none" fg={colors.fg}>{`${n.label ? `${n.label} ` : ""}${"█".repeat(filled)}${"░".repeat(20 - filled)} ${Math.round(share * 100)}%`}</text> }
-  return null
+  const kind = () => isTranscriptNode(props.node) ? "transcript" : props.node.kind
+  const renderChild = (item: () => RenderNode, inRow: boolean) => <RenderTree node={item()} {...(props.host ? { host: props.host } : {})} inRow={inRow} />
+  return (
+    <Switch>
+      <Match when={kind() === "transcript"}>
+        {(() => {
+          const tn = () => props.node as TranscriptRenderNode
+          return <Show when={props.host?.transcript} fallback={<box flexDirection="column" width="100%"><text wrapMode="none" fg={colors.muted}>{`[transcript: ${tn().sessionId} · ${tn().follow === false ? `scroll:${tn().scrollOffset ?? 0}` : "follow"}${tn().compact ? " · compact" : ""}]`}</text></box>}>{props.host!.transcript!(tn())}</Show>
+        })()}
+      </Match>
+      <Match when={kind() === "slot"}>{props.host?.slot?.() ?? null}</Match>
+      <Match when={kind() === "text"}>
+        {(() => {
+          const tn = () => props.node as Extract<RenderNode, { kind: "text" }>
+          const link = () => (tn().action !== undefined && tn().style === undefined) || tn().style?.color === "link"
+          const onMouseDown = (e: { button: number; x: number; y: number; stopPropagation(): void }) => {
+            const a = tn().action, onA = props.host?.onAction
+            if (a && onA && (e.button === 0 || e.button === 2)) { e.stopPropagation(); onA({ ...a, data: a.data ?? null, button: e.button === 2 ? "right" : "left" }, { x: e.x, y: e.y }) }
+          }
+          return (
+            <text
+              wrapMode={props.inRow ? "none" : "word"}
+              flexShrink={props.inRow ? 0 : undefined}
+              fg={themed(tn().style?.color) ?? (link() ? colors.link : colors.fg)}
+              bg={tn().style?.background ? themed(tn().style?.background) : undefined}
+              attributes={(tn().style?.bold ? TextAttributes.BOLD : 0) | (tn().style?.italic ? TextAttributes.ITALIC : 0) | (tn().style?.underline || link() ? TextAttributes.UNDERLINE : 0)}
+              onMouseDown={onMouseDown}
+            >
+              {tn().text}
+            </text>
+          )
+        })()}
+      </Match>
+      <Match when={kind() === "row"}>
+        {(() => {
+          const rn = () => props.node as Extract<RenderNode, { kind: "row" | "column" }>
+          return <box flexDirection="row" gap={rn().gap ?? 0} width="100%" flexShrink={0}><Index each={rn().children}>{(item) => renderChild(item, true)}</Index></box>
+        })()}
+      </Match>
+      <Match when={kind() === "column"}>
+        {(() => {
+          const cn = () => props.node as Extract<RenderNode, { kind: "row" | "column" }>
+          const hasTr = createMemo(() => containsTranscript(cn()))
+          return <box flexDirection="column" gap={cn().gap ?? 0} width="100%" flexGrow={hasTr() ? 1 : undefined} height={hasTr() ? "100%" : undefined}><Index each={cn().children}>{(item) => renderChild(item, false)}</Index></box>
+        })()}
+      </Match>
+      <Match when={kind() === "box"}>
+        {(() => {
+          const bn = () => props.node as Extract<RenderNode, { kind: "box" }>
+          return <box flexDirection="column" width="100%" padding={bn().padding ?? 0}><Show when={bn().title}>{(t) => <text height={1} flexShrink={0} wrapMode="none" fg={colors.heading}>{t()}</text>}</Show><Index each={bn().children}>{(item) => renderChild(item, false)}</Index></box>
+        })()}
+      </Match>
+      <Match when={kind() === "table"}>
+        {(() => {
+          const tb = () => props.node as Extract<RenderNode, { kind: "table" }>
+          const widths = createMemo(() => { const n = tb(); return n.columns.map((c, i) => Math.max(c.length, ...n.rows.map((r) => r[i]!.length))) })
+          const line = (cells: readonly string[]) => { const w = widths(); return cells.map((c, i) => c.padEnd(w[i]!)).join("  ").trimEnd() }
+          return <box flexDirection="column" width="100%"><text wrapMode="none" fg={colors.muted} attributes={TextAttributes.BOLD}>{line(tb().columns)}</text><Index each={tb().rows}>{(r) => <text wrapMode="none" fg={colors.fg}>{line(r())}</text>}</Index></box>
+        })()}
+      </Match>
+      <Match when={kind() === "progress"}>
+        {(() => {
+          const pn = () => props.node as Extract<RenderNode, { kind: "progress" }>
+          const label = () => { const n = pn(), share = n.total > 0 ? Math.max(0, Math.min(1, n.value / n.total)) : 0, filled = Math.round(share * 20); return `${n.label ? `${n.label} ` : ""}${"█".repeat(filled)}${"░".repeat(20 - filled)} ${Math.round(share * 100)}%` }
+          return <text wrapMode="none" fg={colors.fg}>{label()}</text>
+        })()}
+      </Match>
+    </Switch>
+  )
 }
 export function hooked(trees: HookTrees, base: () => JSX.Element): JSX.Element {
   const tree = (h: HookTree, slot?: () => JSX.Element) => <RenderTree node={h.node} host={{ ...(slot ? { slot } : {}), onAction: (a, p) => void extensionManager.action(h.extension, { kind: "renderer", id: h.renderer }, a, p) }} />
@@ -34,7 +93,8 @@ export function EmbeddedTranscript(props: { node: TranscriptRenderNode }) {
 }
 function ExtensionSurface(props: { kind: "panel" | "pane"; keyId: string; instance?: string; view: () => SurfaceView; paddingX?: number; scrollRef?: (el: ScrollBoxRenderable) => void; transcript?: (n: TranscriptRenderNode) => JSX.Element }) {
   const at = props.keyId.lastIndexOf("#"), [ext, id] = [props.keyId.slice(0, at), props.keyId.slice(at + 1)], host: TreeHost = { onAction: (a, pt) => void extensionManager.action(ext, { kind: props.kind, id, ...(props.instance ? { instance: props.instance } : {}) }, a, pt), transcript: props.transcript ?? ((n) => <EmbeddedTranscript node={n} />) }
-  return <Show when={!containsTranscript(props.view().node)} fallback={<box width="100%" height="100%" flexGrow={1} flexDirection="column" paddingX={props.paddingX ?? 1}><Show when={props.view().node} keyed>{(n) => <RenderTree node={n} host={host} />}</Show></box>}><scrollbox {...(props.scrollRef ? { ref: props.scrollRef } : {})} width="100%" flexGrow={1} paddingX={props.paddingX ?? 1}><Show when={props.view().node} keyed fallback={<text wrapMode="word" fg={props.view().error ? colors.error : colors.muted}>{props.view().error ?? "Loading…"}</text>}>{(n) => <RenderTree node={n} host={host} />}</Show></scrollbox></Show>
+  const hasTr = createMemo(() => containsTranscript(props.view().node))
+  return <Show when={!hasTr()} fallback={<box width="100%" height="100%" flexGrow={1} flexDirection="column" paddingX={props.paddingX ?? 1}><Show when={props.view().node}>{(n) => <RenderTree node={n()} host={host} />}</Show></box>}><scrollbox {...(props.scrollRef ? { ref: props.scrollRef } : {})} width="100%" flexGrow={1} paddingX={props.paddingX ?? 1}><Show when={props.view().node} fallback={<text wrapMode="word" fg={props.view().error ? colors.error : colors.muted}>{props.view().error ?? "Loading…"}</text>}>{(n) => <RenderTree node={n()} host={host} />}</Show></scrollbox></Show>
 }
 export const ExtensionPanel = (p: { panelKey: string; width: number; height: number; paddingX?: number; scrollRef?: (el: ScrollBoxRenderable) => void; transcript?: (n: TranscriptRenderNode) => JSX.Element }) => <ExtensionSurface kind="panel" keyId={p.panelKey} view={() => extensionManager.panelView(p.panelKey, Math.max(1, Math.floor(p.width)), Math.max(1, Math.floor(p.height)))} {...p} />
 export const ExtensionPane = (p: { paneKey: string; width: number; height: number; instance?: string; params?: JsonValue; paddingX?: number; scrollRef?: (el: ScrollBoxRenderable) => void; transcript?: (n: TranscriptRenderNode) => JSX.Element }) => <ExtensionSurface kind="pane" keyId={p.paneKey} view={() => extensionManager.paneView(p.paneKey, Math.max(1, Math.floor(p.width)), Math.max(1, Math.floor(p.height)), { ...(p.instance ? { instance: p.instance } : {}), ...(p.params !== undefined ? { input: p.params } : {}) })} {...p} />

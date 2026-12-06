@@ -1,16 +1,18 @@
 //! Conversions between `hya_domain` and `hya.v2` wire types, plus event replay and SSE/gRPC streaming.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt};
+use axum::response::Response;
+use futures::Stream;
 use hya_api::protobuf::{
     ListValue, Struct as PbStruct, Timestamp, Value as PbValue, value::Kind as PbKind,
 };
@@ -21,9 +23,13 @@ use hya_native_v3_wire::domain::{
     SessionId, SessionKind, TokenUsage, ToolPartState,
 };
 use serde_json::Value as J;
-use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::sync::broadcast::{
+    Receiver,
+    error::{RecvError, TryRecvError},
+};
 
 use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
+use crate::engine::bus::BusEvent;
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::pending::PendingEvent;
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
@@ -579,7 +585,13 @@ pub(crate) struct FrameHub {
 }
 impl FrameHub {
     pub(crate) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
+        if rlock(&self.parents).get(&s) == Some(&p) {
+            return;
+        }
         wlock(&self.parents).insert(s, p);
+    }
+    pub(crate) fn forget_session(&self, s: SessionId) {
+        wlock(&self.parents).remove(&s);
     }
     pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
         let mut p = wlock(&self.parents);
@@ -587,7 +599,7 @@ impl FrameHub {
             p.remove(s);
         }
     }
-    async fn resolve_parent(
+    pub(crate) fn fast_parent(
         &self,
         st: &ServerState,
         session: SessionId,
@@ -595,14 +607,29 @@ impl FrameHub {
         if let Some(&p) = rlock(&self.parents).get(&session) {
             return Some(p);
         }
-        let p = match st.store().cached_parent(session) {
-            Some(p) => p,
-            None => {
-                let proj = st.engine.read_projection_shared(session).await.ok()?;
-                proj.session.id?;
-                proj.session.parent
+        st.store().cached_parent_fast(session)
+    }
+    pub(crate) fn fast_root(&self, st: &ServerState, session: SessionId) -> Option<SessionId> {
+        let mut cur = session;
+        for _ in 0..32 {
+            match self.fast_parent(st, cur)? {
+                Some(parent) => cur = parent,
+                None => return Some(cur),
             }
-        };
+        }
+        None
+    }
+    async fn resolve_parent(
+        &self,
+        st: &ServerState,
+        session: SessionId,
+    ) -> Option<Option<SessionId>> {
+        if let Some(p) = self.fast_parent(st, session) {
+            return Some(p);
+        }
+        let proj = st.store().read_projection_core(session).await.ok()?;
+        proj.session.id?;
+        let p = proj.session.parent;
         wlock(&self.parents).entry(session).or_insert(p);
         Some(p)
     }
@@ -619,17 +646,38 @@ pub(crate) enum StreamScope {
     },
 }
 
-ep!(path_q list_events(st, id, "session" => req: pb::ListEventsRequest) -> pb::ListEventsResponse {
+pub(crate) async fn list_events_resp(
+    st: &ServerState,
+    req: pb::ListEventsRequest,
+) -> Result<pb::ListEventsResponse, V2Error> {
     let session = parse_session(&req.session)?;
     st.require_session(session).await?;
-    let envs = st.store().replay_page(session, req.since_seq, req.limit).await?;
+    let envs = st
+        .store()
+        .replay_page(session, req.since_seq, req.limit)
+        .await?;
     let (mut events, mut raw_envelopes, mut next_seq) = (Vec::new(), Vec::new(), req.since_seq);
     for env in envs {
         next_seq = next_seq.max(env.seq.0);
-        if let Some(ev) = stream_event(&env) { events.push(ev); }
-        if req.include_raw && let Ok(line) = serde_json::to_string(&env) { raw_envelopes.push(line); }
+        if let Some(ev) = stream_event(&env) {
+            events.push(ev);
+        }
+        if req.include_raw
+            && let Ok(line) = serde_json::to_string(&env)
+        {
+            raw_envelopes.push(line);
+        }
     }
-    pb::ListEventsResponse { session: session.to_string(), events, next_seq, raw_envelopes }
+    Ok(pb::ListEventsResponse {
+        session: session.to_string(),
+        events,
+        next_seq,
+        raw_envelopes,
+    })
+}
+
+ep!(path_q list_events(st, id, "session" => req: pb::ListEventsRequest) -> pb::ListEventsResponse {
+    list_events_resp(&st, req).await?
 });
 
 pub(super) async fn stream_session(
@@ -652,8 +700,7 @@ pub(super) async fn stream_session(
         },
         req.since_seq,
         Some(w),
-    )
-    .into_response())
+    ))
 }
 
 pub(super) async fn stream_global(
@@ -668,8 +715,167 @@ pub(super) async fn stream_global(
         },
         req.since_seq,
         None,
-    )
-    .into_response())
+    ))
+}
+
+const SSE_MAX_BATCH_FRAMES: usize = 128;
+const SSE_MAX_BATCH_BYTES: usize = 128 * 1024;
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+thread_local! {
+    static RFC3339_SEC_CACHE: Cell<(i64, [u8; 19], bool)> =
+        const { Cell::new((0, *b"1970-01-01T00:00:00", true)) };
+}
+
+fn write_rfc3339_ms(buf: &mut Vec<u8>, ms: i64) -> bool {
+    let seconds = ms.div_euclid(1000);
+    let rem_ms = ms.rem_euclid(1000) as u32;
+    let prefix = RFC3339_SEC_CACHE.with(|cache| {
+        let (cached_sec, bytes, valid) = cache.get();
+        if valid && cached_sec == seconds {
+            return Some(bytes);
+        }
+        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0)?;
+        let mut tmp = [0u8; 19];
+        let mut cur = std::io::Cursor::new(&mut tmp[..]);
+        write!(cur, "{}", dt.format("%Y-%m-%dT%H:%M:%S")).ok()?;
+        if cur.position() != 19 {
+            return None;
+        }
+        cache.set((seconds, tmp, true));
+        Some(tmp)
+    });
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    buf.extend_from_slice(&prefix);
+    if rem_ms == 0 {
+        buf.extend_from_slice(b"+00:00");
+    } else {
+        buf.extend_from_slice(&[
+            b'.',
+            b'0' + (rem_ms / 100) as u8,
+            b'0' + ((rem_ms / 10) % 10) as u8,
+            b'0' + (rem_ms % 10) as u8,
+            b'+',
+            b'0',
+            b'0',
+            b':',
+            b'0',
+            b'0',
+        ]);
+    }
+    true
+}
+
+fn write_sse_frame(buf: &mut Vec<u8>, frame: &pb::StreamFrame) {
+    let start = buf.len();
+    buf.extend_from_slice(b"data: ");
+    if let Err(err) = serde_json::to_writer(&mut *buf, frame) {
+        buf.truncate(start);
+        buf.extend_from_slice(b"event: error\ndata: ");
+        buf.extend_from_slice(err.to_string().as_bytes());
+    }
+    buf.extend_from_slice(b"\n\n");
+}
+
+fn encode_envelope_sse_fallback(env: &Envelope) -> Option<Bytes> {
+    let ev = stream_event(env)?;
+    let frame = pb::StreamFrame {
+        frame: Some(SF::Event(ev)),
+    };
+    let mut buf = Vec::with_capacity(256);
+    write_sse_frame(&mut buf, &frame);
+    Some(Bytes::from(buf))
+}
+
+fn encode_envelope_sse(env: &Envelope) -> Option<Bytes> {
+    match &env.event {
+        Event::TextDelta {
+            session,
+            message,
+            part,
+            delta,
+        }
+        | Event::ReasoningDelta {
+            session,
+            message,
+            part,
+            delta,
+        }
+        | Event::ToolInputDelta {
+            session,
+            message,
+            part,
+            delta,
+            ..
+        } => {
+            let mut buf = Vec::with_capacity(192 + delta.len());
+            buf.extend_from_slice(b"data: {\"event\":{");
+            if env.seq.0 != 0 {
+                let _ = write!(&mut buf, "\"seq\":\"{}\",", env.seq.0);
+            }
+            let _ = write!(&mut buf, "\"session\":\"{session}\",\"timeRecorded\":\"");
+            if !write_rfc3339_ms(&mut buf, env.ts_millis) {
+                return encode_envelope_sse_fallback(env);
+            }
+            let _ = write!(
+                &mut buf,
+                "\",\"partAppended\":{{\"message\":\"{message}\",\"part\":\"{part}\""
+            );
+            if !delta.is_empty() {
+                buf.extend_from_slice(b",\"textDelta\":");
+                if serde_json::to_writer(&mut buf, delta).is_err() {
+                    return encode_envelope_sse_fallback(env);
+                }
+            }
+            buf.extend_from_slice(b"}}}\n\n");
+            Some(Bytes::from(buf))
+        }
+        _ => encode_envelope_sse_fallback(env),
+    }
+}
+
+fn bus_event_allowed_sync(
+    st: &ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    env: &Envelope,
+) -> Option<bool> {
+    if env.seq.0 > 0 && env.seq.0 <= since_seq {
+        return Some(false);
+    }
+    match scope {
+        StreamScope::Session { session, .. } => Some(env.event.session() == Some(session)),
+        StreamScope::Global {
+            interactions_only: false,
+        } => Some(true),
+        StreamScope::Global {
+            interactions_only: true,
+        } => {
+            if env.seq.0 == 0 {
+                return Some(false);
+            }
+            match &env.event {
+                Event::SessionCreated { parent, .. } => Some(parent.is_none()),
+                Event::Extension { session, .. }
+                | Event::SessionTitled { session, .. }
+                | Event::AgentSwitched { session, .. }
+                | Event::ModelSwitched { session, .. }
+                | Event::SessionPermissionModeSet { session, .. }
+                | Event::SessionArchived { session, .. }
+                | Event::SessionUnarchived { session, .. } => {
+                    st.frames.fast_parent(st, *session).map(|p| p.is_none())
+                }
+                _ => Some(false),
+            }
+        }
+    }
+}
+
+struct SseSubState {
+    sub: SubState,
+    keepalive: tokio::time::Interval,
 }
 
 fn sse(
@@ -677,13 +883,189 @@ fn sse(
     scope: StreamScope,
     since_seq: u64,
     watching: Option<WatchGuard>,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = frame_stream(st, scope, since_seq, watching).map(|f| {
-        Ok(SseEvent::default()
-            .json_data(&f)
-            .unwrap_or_else(|e| SseEvent::default().event("error").data(e.to_string())))
+) -> Response {
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
+        SSE_KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let init = SseSubState {
+        sub: SubState::new(st, scope, since_seq, watching),
+        keepalive,
+    };
+    enum SseAction {
+        Stop,
+        KeepAlive,
+        End,
+        Bus,
+        Other,
+    }
+    let stream = futures::stream::unfold(init, |mut state| async move {
+        if state.sub.done {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut count = 0usize;
+        loop {
+            let action = {
+                let s = &mut state.sub;
+                let keepalive = &mut state.keepalive;
+                tokio::select! {
+                    biased;
+                    () = &mut s.closed => SseAction::Stop,
+                    res = s.catalogs.recv(), if s.open[4] => {
+                        match res {
+                            Ok(v) => { write_sse_frame(&mut buf, &catalog_frame(&v)); count += 1; }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &catalog_frame(&J::Null)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[4] = false; }
+                        }
+                        SseAction::Other
+                    }
+                    res = s.projects.recv(), if s.open[5] => {
+                        match res {
+                            Ok(()) | Err(RecvError::Lagged(_)) => {
+                                write_sse_frame(&mut buf, &notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {})));
+                                count += 1;
+                            }
+                            Err(RecvError::Closed) => { s.open[5] = false; }
+                        }
+                        SseAction::Other
+                    }
+                    res = s.sessions.recv(), if s.open[6] => {
+                        match res {
+                            Ok(n) => { write_sse_frame(&mut buf, &session_list_frame(n)); count += 1; }
+                            Err(RecvError::Lagged(_)) => { write_sse_frame(&mut buf, &resync_frame(s.since_seq)); count += 1; }
+                            Err(RecvError::Closed) => { s.open[6] = false; }
+                        }
+                        SseAction::Other
+                    }
+                    res = s.perms.recv(), if s.open[1] => {
+                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await {
+                            write_sse_frame(&mut buf, &f);
+                            count += 1;
+                        }
+                        SseAction::Other
+                    }
+                    res = s.quests.recv(), if s.open[2] => {
+                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await {
+                            write_sse_frame(&mut buf, &f);
+                            count += 1;
+                        }
+                        SseAction::Other
+                    }
+                    res = s.grants.recv(), if s.open[3] => {
+                        if let Some(f) = handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await {
+                            write_sse_frame(&mut buf, &f);
+                            count += 1;
+                        }
+                        SseAction::Other
+                    }
+                    res = s.bus.recv(), if s.open[0] => {
+                        match res {
+                            Ok(ev) => {
+                                let env = &ev.envelope;
+                                if let Event::SessionCreated { session, parent, .. } = &env.event {
+                                    s.st.frames.record_parent(*session, *parent);
+                                }
+                                let allowed = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
+                                    Some(ok) => ok,
+                                    None => is_root_list_event(&s.st, &env.event).await,
+                                };
+                                if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
+                                    buf.extend_from_slice(bytes);
+                                    count += 1;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                write_sse_frame(&mut buf, &resync_frame(s.since_seq));
+                                count += 1;
+                            }
+                            Err(RecvError::Closed) => { s.open[0] = false; }
+                        }
+                        SseAction::Bus
+                    }
+                    _ = keepalive.tick() => SseAction::KeepAlive,
+                    else => SseAction::End,
+                }
+            };
+            match action {
+                SseAction::Stop => {
+                    state.sub.done = true;
+                    let reason = state.sub.st.streams.reason();
+                    return reason.map(|r| {
+                        let frame = notice_frame(
+                            "",
+                            P::ServerStopping(pb::ServerStopping {
+                                reason: r.as_str().into(),
+                            }),
+                        );
+                        let mut b = Vec::with_capacity(128);
+                        write_sse_frame(&mut b, &frame);
+                        (Ok::<Bytes, Infallible>(Bytes::from(b)), state)
+                    });
+                }
+                SseAction::KeepAlive => {
+                    return Some((Ok::<Bytes, Infallible>(Bytes::from_static(b":\n\n")), state));
+                }
+                SseAction::End => return None,
+                SseAction::Bus | SseAction::Other => {}
+            }
+            if count == 0 {
+                continue;
+            }
+            // Non-blockingly drain any immediately queued bus events into the same HTTP chunk.
+            if matches!(action, SseAction::Bus) {
+                let s = &mut state.sub;
+                while count < SSE_MAX_BATCH_FRAMES
+                    && buf.len() < SSE_MAX_BATCH_BYTES
+                    && s.open[0]
+                    && !s.st.streams.is_closing()
+                {
+                    match s.bus.try_recv() {
+                        Ok(ev) => {
+                            let env = &ev.envelope;
+                            if let Event::SessionCreated {
+                                session, parent, ..
+                            } = &env.event
+                            {
+                                s.st.frames.record_parent(*session, *parent);
+                            }
+                            let allowed =
+                                match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
+                                    Some(ok) => ok,
+                                    None => is_root_list_event(&s.st, &env.event).await,
+                                };
+                            if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
+                                buf.extend_from_slice(bytes);
+                                count += 1;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Lagged(_)) => {
+                            write_sse_frame(&mut buf, &resync_frame(s.since_seq));
+                            break;
+                        }
+                        Err(TryRecvError::Closed) => {
+                            s.open[0] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            return Some((Ok::<Bytes, Infallible>(Bytes::from(buf)), state));
+        }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let mut resp = Response::new(Body::from_stream(stream));
+    let h = resp.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
 }
 
 struct SubState {
@@ -692,7 +1074,7 @@ struct SubState {
     since_seq: u64,
     _watching: Option<WatchGuard>,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
-    bus: Receiver<Envelope>,
+    bus: Receiver<Arc<BusEvent>>,
     perms: Receiver<PendingEvent>,
     quests: Receiver<PendingEvent>,
     grants: Receiver<SessionGrantChange>,
@@ -701,6 +1083,42 @@ struct SubState {
     sessions: Receiver<SessionListNotice>,
     open: [bool; 7],
     done: bool,
+}
+
+impl SubState {
+    fn new(
+        st: ServerState,
+        scope: StreamScope,
+        since_seq: u64,
+        watching: Option<WatchGuard>,
+    ) -> Self {
+        let g = matches!(scope, StreamScope::Global { .. });
+        let bus = match scope {
+            StreamScope::Session { session, .. } => st.engine.bus().subscribe_session_arc(session),
+            StreamScope::Global {
+                interactions_only: true,
+            } => st.engine.bus().subscribe_root_list_arc(),
+            StreamScope::Global {
+                interactions_only: false,
+            } => st.engine.bus().subscribe_stream_arc(),
+        };
+        Self {
+            closed: Box::pin(st.streams.closed()),
+            bus,
+            perms: st.permission_requests.subscribe(),
+            quests: st.question_requests.subscribe(),
+            grants: st.engine.subscribe_session_grants(),
+            catalogs: st.catalog_updates.subscribe(),
+            projects: st.projects_updates.subscribe(),
+            sessions: st.session_list.subscribe(),
+            open: [true, true, true, true, true, g, g],
+            done: false,
+            st,
+            scope,
+            since_seq,
+            _watching: watching,
+        }
+    }
 }
 
 async fn handle_pending(
@@ -728,23 +1146,7 @@ pub(crate) fn frame_stream(
     since_seq: u64,
     watching: Option<WatchGuard>,
 ) -> impl Stream<Item = pb::StreamFrame> {
-    let g = matches!(scope, StreamScope::Global { .. });
-    let sub = SubState {
-        closed: Box::pin(st.streams.closed()),
-        bus: st.engine.bus().subscribe_stream(),
-        perms: st.permission_requests.subscribe(),
-        quests: st.question_requests.subscribe(),
-        grants: st.engine.subscribe_session_grants(),
-        catalogs: st.catalog_updates.subscribe(),
-        projects: st.projects_updates.subscribe(),
-        sessions: st.session_list.subscribe(),
-        open: [true, true, true, true, true, g, g],
-        done: false,
-        st,
-        scope,
-        since_seq,
-        _watching: watching,
-    };
+    let sub = SubState::new(st, scope, since_seq, watching);
     futures::stream::unfold(sub, |mut s| async move {
         if s.done {
             return None;
@@ -774,16 +1176,16 @@ pub(crate) fn frame_stream(
                 res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
                 res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
                 res = s.bus.recv(), if s.open[0] => match res {
-                    Ok(env) => {
+                    Ok(ev) => {
+                        let env = &ev.envelope;
                         if let Event::SessionCreated { session, parent, .. } = &env.event {
                             s.st.frames.record_parent(*session, *parent);
                         }
-                        let ok = !(env.seq.0 > 0 && env.seq.0 <= s.since_seq) && match s.scope {
-                            StreamScope::Session { session, .. } => env.event.session() == Some(session),
-                            StreamScope::Global { interactions_only: false } => true,
-                            StreamScope::Global { interactions_only: true } => env.seq.0 > 0 && is_root_list_event(&s.st, &env.event).await,
+                        let ok = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
+                            Some(v) => v,
+                            None => is_root_list_event(&s.st, &env.event).await,
                         };
-                        if ok { stream_event(&env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
+                        if ok { stream_event(env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
                     }
                     Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
                     Err(RecvError::Closed) => { s.open[0] = false; None }
@@ -924,4 +1326,39 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
         ),
     };
     notice_frame(&session, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hya_native_v3_wire::domain::EventSeq;
+
+    #[test]
+    fn fast_part_appended_sse_matches_protojson_fallback() {
+        let (session, message, part) = (SessionId::new(), MessageId::new(), PartId::new());
+        for (seq, ts_millis, delta) in [
+            (0, 0, "hello"),
+            (0, 1_700_000_000_001, "tok \"quoted\"\nline2"),
+            (0, 1_700_000_000_010, ""),
+            (42, 1_700_000_000_100, "abc"),
+            (99, 1_700_000_000_123, "xyz\\slash"),
+            (100, 1_700_000_000_999, "end"),
+        ] {
+            let env = Envelope {
+                seq: EventSeq(seq),
+                ts_millis,
+                event: Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: delta.into(),
+                },
+            };
+            assert_eq!(
+                encode_envelope_sse(&env),
+                encode_envelope_sse_fallback(&env),
+                "seq={seq} ts={ts_millis} delta={delta:?}"
+            );
+        }
+    }
 }

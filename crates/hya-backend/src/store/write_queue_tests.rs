@@ -1719,7 +1719,7 @@ async fn delete_epoch_rejects_an_in_flight_cold_fold() {
         .unwrap();
 
     // Pause the miss between fetching the SQLite rows and publishing them.
-    let snapshot = queue.begin_fold();
+    let snapshot = queue.begin_fold(session);
     let (prepared, p, u) = store
         .run_read_bounded("test_fold", async |conn| {
             store.load_prepared_projection(conn, session, None).await
@@ -1731,6 +1731,7 @@ async fn delete_epoch_rejects_an_in_flight_cold_fold() {
     assert!(matches!(
         queue
             .finish_fold(session, snapshot, prepared, p, u)
+            .await
             .unwrap(),
         FoldOutcome::Uncached { .. }
     ));
@@ -2023,13 +2024,14 @@ mod projection_contention {
             payload: serde_json::Value::Null,
         };
         let tail_seq = store.append_event(session, &tail).await.unwrap().0;
-        let snapshot = queue.begin_fold();
+        let snapshot = queue.begin_fold(session);
         let mut conn = store.read_pool.acquire().await.unwrap();
         let prepared = crate::store::projection_cache::fold_with_states(
             &mut conn,
             session,
             Some(base),
             None,
+            true,
             Some((
                 store.projections.stateful(),
                 store.projections.reducers_epoch(),
@@ -2038,8 +2040,9 @@ mod projection_contention {
         .await
         .unwrap();
         drop(conn);
+        let handle = tokio::runtime::Handle::current();
         let fold = tokio::task::spawn_blocking(move || {
-            queue.finish_fold(session, snapshot, prepared, 0, 0)
+            handle.block_on(queue.finish_fold(session, snapshot, prepared, 0, 0))
         });
         running.await.unwrap();
         let append = tokio::spawn({

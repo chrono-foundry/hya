@@ -604,6 +604,7 @@ async fn writer_and_read_pools_are_strictly_separated() {
         deadline,
         store.with_interactive_reads(async {
             assert!(store.session_exists(session).await.unwrap());
+            assert_eq!(store.replay_page(session, 0, 1).await.unwrap().len(), 1);
             assert_eq!(store.read_projection(session).await.unwrap().last_seq, 1);
         }),
     )

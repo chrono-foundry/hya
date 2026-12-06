@@ -703,6 +703,7 @@ struct OutboundState {
 
 pub(super) struct Outbound {
     pub(super) tool_metrics: super::exports::Metrics,
+    pub(super) tool_completions: super::exports::CompletionHub,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -790,6 +791,7 @@ impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
             tool_metrics: Default::default(),
+            tool_completions: Default::default(),
             conduits: Arc::clone(&inbound.conduits),
             table,
             call,

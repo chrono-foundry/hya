@@ -81,8 +81,16 @@ export const projectScope = (project: ProjectInfo, dir: string, remote: boolean)
 export const sessionPlacement = (i: { project: ProjectInfo | undefined; directory: string; remote: boolean; temporary?: boolean }): SessionPlacement | undefined => i.temporary ? { temporary: true } : i.project ? (!i.remote && projectContains(i.project, i.directory) ? { projectId: i.project.id, workdir: i.directory } : { projectId: i.project.id }) : i.remote ? undefined : { workdir: i.directory }
 export function sessionsInScope(sessions: readonly SessionInfo[], activeProjectId: string | undefined, allProjects: boolean): SessionInfo[] {
   if (allProjects || !activeProjectId) return [...sessions]
-  const kept = new Set(sessions.filter((s) => !s.parent && (s.kind === "SESSION_KIND_TEMPORARY" || s.projectId === activeProjectId)).map((s) => s.id))
-  for (let ch = true; ch;) { ch = false; for (const s of sessions) if (s.parent && kept.has(s.parent) && !kept.has(s.id)) { kept.add(s.id); ch = true } }
+  const kept = new Set<string>(), queue: string[] = []
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]!
+    if (!s.parent && (s.kind === "SESSION_KIND_TEMPORARY" || s.projectId === activeProjectId)) { kept.add(s.id); queue.push(s.id) }
+  }
+  const byParent = childrenByParent(sessions)
+  for (let i = 0; i < queue.length; i++) {
+    const kids = byParent.get(queue[i]!); if (!kids) continue
+    for (let j = 0; j < kids.length; j++) { const id = kids[j]!.id; if (!kept.has(id)) { kept.add(id); queue.push(id) } }
+  }
   return sessions.filter((s) => kept.has(s.id))
 }
 export const newestTopLevelSession = (sessions: readonly SessionInfo[], projectId: string, opts: { includeArchived?: boolean } = {}) => sessions.filter((s) => !s.parent && (opts.includeArchived || !s.archived) && s.projectId === projectId).reduce<SessionInfo | undefined>((b, s) => !b || (Date.parse(s.timeUpdated ?? "") || 0) > (Date.parse(b.timeUpdated ?? "") || 0) ? s : b, undefined)
@@ -113,22 +121,77 @@ export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
 export const isQuestion = (i: Interaction) => i.type?.includes("QUESTION") ?? false
 const clipBody = (lines: ToolLine[], max = promptBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail, hidden = lines.slice(head, lines.length - tail).reduce((n, l) => { const m = l.tone === "muted" ? /^… (\d+) lines hidden$/.exec(l.text) : null; return n + (m ? Number(m[1]) : 1) }, 0); return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
-export function observedChildIds(messages: readonly MessageInfo[], selected?: SessionInfo): string[] {
-  const ids = new Set<string>(), add = (v: unknown) => { const id = str(v)?.trim(); if (id && id !== selected?.id) ids.add(id) }
+const partChildIdsCache = new WeakMap<MessagePart, { raw: string; ids: readonly string[] }>()
+const emptyIds: readonly string[] = []
+function extractPartChildIds(part: MessagePart): readonly string[] {
+  const raw = part.toolCall?.outputJson
+  if (!raw) return emptyIds
+  const cached = partChildIdsCache.get(part)
+  if (cached && cached.raw === raw) return cached.ids
+  if (!raw.includes("child_session_id") && !raw.includes("members") && !raw.includes("children")) {
+    partChildIdsCache.set(part, { raw, ids: emptyIds })
+    return emptyIds
+  }
+  const ids: string[] = []
+  const add = (v: unknown) => { const id = str(v)?.trim(); if (id) ids.push(id) }
   const addList = (v: unknown) => { if (Array.isArray(v)) for (const e of v) { if (typeof e === "string") add(e); else { const r = rec(e); add(r.child); add(r.sessionId); add(r.session) } } }
-  for (const m of messages) for (const p of m.parts ?? []) if (p.toolCall?.outputJson) try { const j = rec(JSON.parse(p.toolCall.outputJson)), meta = rec(j.metadata); add(j.child_session_id); add(meta.child_session_id); addList(meta.members); addList(meta.children) } catch {}
+  try { const j = rec(JSON.parse(raw)), meta = rec(j.metadata); add(j.child_session_id); add(meta.child_session_id); addList(meta.members); addList(meta.children) } catch {}
+  const result = ids.length ? ids : emptyIds
+  partChildIdsCache.set(part, { raw, ids: result })
+  return result
+}
+export function observedChildIds(messages: readonly MessageInfo[], selected?: SessionInfo): string[] {
+  const ids = new Set<string>(), selId = selected?.id, add = (v: unknown) => { const id = str(v)?.trim(); if (id && id !== selId) ids.add(id) }
+  const addList = (v: unknown) => { if (Array.isArray(v)) for (const e of v) { if (typeof e === "string") add(e); else { const r = rec(e); add(r.child); add(r.sessionId); add(r.session) } } }
+  for (let i = 0; i < messages.length; i++) {
+    const parts = messages[i]!.parts; if (!parts) continue
+    for (let j = 0; j < parts.length; j++) {
+      const partIds = extractPartChildIds(parts[j]!)
+      for (let k = 0; k < partIds.length; k++) { const id = partIds[k]!; if (id !== selId) ids.add(id) }
+    }
+  }
   for (const slice of Object.values(rec(selected?.extensions))) { const st = rec(slice); addList(st.members); addList(st.children); for (const e of Object.values(rec(st.roster))) { const r = rec(e); add(r.session); add(r.sessionId) } }
   return [...ids]
 }
+const sessionChildrenCache = new WeakMap<readonly SessionInfo[], Map<string, SessionInfo[]>>()
+function childrenByParent(sessions: readonly SessionInfo[]): Map<string, SessionInfo[]> {
+  let map = sessionChildrenCache.get(sessions)
+  if (!map) {
+    map = new Map()
+    for (let i = 0; i < sessions.length; i++) {
+      const s = sessions[i]!; if (!s.parent || s.parent === s.id) continue
+      let list = map.get(s.parent); if (!list) { list = []; map.set(s.parent, list) }; list.push(s)
+    }
+    sessionChildrenCache.set(sessions, map)
+  }
+  return map
+}
 export function treeSessionIds(root: string, sessions: readonly SessionInfo[], direct: Iterable<string> = []): Set<string> {
-  const tree = new Set([root, ...[...direct].filter(Boolean)])
-  for (let grew = true; grew;) { grew = false; for (const s of sessions) if (s.parent && tree.has(s.parent) && !tree.has(s.id)) { tree.add(s.id); grew = true } }
+  const tree = new Set<string>([root]), queue: string[] = [root]
+  for (const d of direct) if (d && !tree.has(d)) { tree.add(d); queue.push(d) }
+  const byParent = childrenByParent(sessions)
+  for (let i = 0; i < queue.length; i++) {
+    const kids = byParent.get(queue[i]!); if (!kids) continue
+    for (let j = 0; j < kids.length; j++) { const id = kids[j]!.id; if (!tree.has(id)) { tree.add(id); queue.push(id) } }
+  }
   return tree
 }
-export const hasBusyDescendant = (s: { selected: SessionInfo | undefined; sessions: readonly SessionInfo[] }) => { const root = s.selected?.id; if (!root) return false; const tree = treeSessionIds(root, s.sessions); return s.sessions.some((x) => x.id !== root && tree.has(x.id) && !x.archived && x.busy === true) }
+export const hasBusyDescendant = (s: { selected: SessionInfo | undefined; sessions: readonly SessionInfo[] }) => {
+  const root = s.selected?.id; if (!root) return false
+  const byParent = childrenByParent(s.sessions), visited = new Set<string>([root]), queue: string[] = [root]
+  for (let i = 0; i < queue.length; i++) {
+    const kids = byParent.get(queue[i]!); if (!kids) continue
+    for (let j = 0; j < kids.length; j++) {
+      const kid = kids[j]!; if (visited.has(kid.id)) continue
+      if (!kid.archived && kid.busy === true) return true
+      visited.add(kid.id); queue.push(kid.id)
+    }
+  }
+  return false
+}
 const ctxTreeIds = (ctx: PromptContext) => ctx.selected ? treeSessionIds(ctx.selected.id, ctx.sessions, [...observedChildIds(ctx.messages, ctx.selected), ...(ctx.descendantIds ?? [])]) : new Set<string>()
-export const promptQueue = (interactions: readonly Interaction[], ctx: PromptContext) => !ctx.selected ? [] : (() => { const tree = ctxTreeIds(ctx); return interactions.filter((i) => i.session !== undefined && tree.has(i.session)) })()
-export const waitingKind = (interactions: readonly Interaction[], session: string): "approval" | "answer" | undefined => { const asks = interactions.filter((i) => i.session === session); return !asks.length ? undefined : asks.some((i) => !isQuestion(i)) ? "approval" : "answer" }
+export const promptQueue = (interactions: readonly Interaction[], ctx: PromptContext) => !ctx.selected || !interactions.length ? [] : (() => { const tree = ctxTreeIds(ctx); return interactions.filter((i) => i.session !== undefined && tree.has(i.session)) })()
+export const waitingKind = (interactions: readonly Interaction[], session: string): "approval" | "answer" | undefined => { if (!interactions.length) return undefined; const asks = interactions.filter((i) => i.session === session); return !asks.length ? undefined : asks.some((i) => !isQuestion(i)) ? "approval" : "answer" }
 export const mergeInteractions = (listed: readonly Interaction[], known: ReadonlyMap<string, Interaction>, resolved: ReadonlySet<string>) => listed.filter((r) => !resolved.has(r.id)).map((r) => { const live = known.get(r.id); return !live ? r : { ...r, ...(!r.options?.length && live.options?.length ? { options: live.options } : {}), ...(!r.detail && live.detail ? { detail: live.detail } : {}), ...(!r.payload && live.payload ? { payload: live.payload } : {}) } })
 const groupSubjects = (ms: readonly PermissionGroupMember[]): ToolLine[] => [...new Set(ms.map((m) => (m.action === "external_directory" ? str(m.input?.path) : undefined) || m.resource).filter((x): x is string => Boolean(x)))].map((text) => ({ text, tone: "fg" }))
 const groupDeny: PromptChoice = { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } }
@@ -189,11 +252,17 @@ export const truncate = (text: string, width?: number) => width === undefined ||
 export const truncateStart = (text: string, width: number) => text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 export const shownServer = (s: AppState, fb: string) => s.serverLabel || s.serverUrl || fb
 export function sessionTree(sessions: readonly SessionInfo[]) {
-  const ids = new Set(sessions.map((s) => s.id)), children = new Map<string, SessionInfo[]>(), stable = (a: SessionInfo, b: SessionInfo) => (Date.parse(a.timeCreated ?? "") || 0) - (Date.parse(b.timeCreated ?? "") || 0) || a.id.localeCompare(b.id)
-  for (const s of sessions) if (s.parent && ids.has(s.parent) && s.parent !== s.id) children.set(s.parent, [...(children.get(s.parent) ?? []), s])
+  const ids = new Set<string>(), children = new Map<string, SessionInfo[]>(), createdTs = new Map<string, number>()
+  for (let i = 0; i < sessions.length; i++) { const s = sessions[i]!; ids.add(s.id); createdTs.set(s.id, s.timeCreated ? Date.parse(s.timeCreated) || 0 : 0) }
+  const stable = (a: SessionInfo, b: SessionInfo) => (createdTs.get(a.id) ?? 0) - (createdTs.get(b.id) ?? 0) || a.id.localeCompare(b.id)
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]!
+    if (s.parent && ids.has(s.parent) && s.parent !== s.id) { let g = children.get(s.parent); if (!g) { g = []; children.set(s.parent, g) }; g.push(s) }
+  }
   for (const g of children.values()) g.sort(stable)
-  const rows: { session: SessionInfo; depth: number; number: string }[] = [], seen = new Set<string>(), nextRoot = () => String(rows.filter((r) => r.depth === 0).length + 1)
-  const visit = (s: SessionInfo, depth: number, num: string) => { if (seen.has(s.id)) return; seen.add(s.id); rows.push({ session: s, depth, number: num }); (children.get(s.id) ?? []).forEach((c, i) => visit(c, depth + 1, `${num}.${i + 1}`)) }
+  const rows: { session: SessionInfo; depth: number; number: string }[] = [], seen = new Set<string>()
+  let rootCount = 0; const nextRoot = () => String(++rootCount)
+  const visit = (s: SessionInfo, depth: number, num: string) => { if (seen.has(s.id)) return; seen.add(s.id); rows.push({ session: s, depth, number: num }); const kids = children.get(s.id); if (kids) for (let i = 0; i < kids.length; i++) visit(kids[i]!, depth + 1, `${num}.${i + 1}`) }
   for (const s of sessions.filter((x) => !(x.parent && ids.has(x.parent))).sort(stable)) visit(s, 0, nextRoot())
   for (const s of sessions) if (!seen.has(s.id)) visit(s, 0, nextRoot())
   return rows
@@ -201,7 +270,7 @@ export function sessionTree(sessions: readonly SessionInfo[]) {
 export const webTabBackgroundNotice = "Close the tab to leave this session running"
 export const sessionNumbers = (sessions: readonly SessionInfo[], activeProjectId: string | undefined) => new Map(sessionTree(sessionsInScope(sessions, activeProjectId, false)).map((r) => [r.session.id, r.number]))
 export const askSessionLabel = (sid: string, sessions: readonly SessionInfo[], pid: string | undefined) => { const s = sessions.find((r) => r.id === sid); if (!s) return sid; const n = sessionNumbers(sessions, pid).get(sid); return n === undefined ? s.title || s.id : `${n}. ${s.title || s.id}` }
-export const pendingLines = (s: AppState, width?: number) => { const pr = new Set(promptQueue(s.interactions, s).map((i) => i.id)); return s.interactions.filter((i) => !pr.has(i.id)).map((i) => { const l = i.session ? askSessionLabel(i.session, s.sessions, s.activeProjectId) : undefined; return truncate(`${i.type?.includes("QUESTION") ? "?" : "!"} ${i.title}${l ? ` · ${l === i.session ? "saved session" : l}` : ""}`, width) }) }
+export const pendingLines = (s: AppState, width?: number) => { if (!s.interactions.length) return []; const pr = new Set(promptQueue(s.interactions, s).map((i) => i.id)); return s.interactions.filter((i) => !pr.has(i.id)).map((i) => { const l = i.session ? askSessionLabel(i.session, s.sessions, s.activeProjectId) : undefined; return truncate(`${i.type?.includes("QUESTION") ? "?" : "!"} ${i.title}${l ? ` · ${l === i.session ? "saved session" : l}` : ""}`, width) }) }
 export const otherAskNotice = (i: Interaction, ss: readonly SessionInfo[], pid: string | undefined) => { const sid = i.session ?? "", l = askSessionLabel(sid, ss, pid); return `${i.type?.includes("QUESTION") ? "Question" : "Permission needed"} in ${l === sid ? "a saved session" : l} · /pending to review` }
 export const webLabel = (w: WebInfo | undefined) => !w ? undefined : w.url ? `WebUI ${w.url.replace(/\/$/, "")}` : "WebUI unavailable"
 export const webNotice = (w: WebInfo | undefined) => !w || w.url || w.error === undefined ? undefined : `WebUI unavailable: ${w.error} · hya --port <N>`
@@ -215,8 +284,12 @@ const cnt = (v: string | number | undefined) => Number(v ?? 0) || 0
 export const formatTokens = (v: string | number) => { const n = cnt(v); return n < 1000 ? String(n) : n < 100_000 ? `${(Math.floor(n / 100) / 10).toFixed(1).replace(/\.0$/, "")}k` : n < 1_000_000 ? `${Math.floor(n / 1000)}k` : `${(Math.floor(n / 100_000) / 10).toFixed(1).replace(/\.0$/, "")}M` }
 export const promptTokens = (u: TokenUsage | undefined) => cnt(u?.input) + cnt(u?.cacheRead) + cnt(u?.cacheWrite)
 export const sessionTokens = (u: TokenUsage | undefined) => { const t = promptTokens(u) + cnt(u?.output); return t > 0 ? t : undefined }
-export function contextUsage(s: Pick<AppState, "liveRound" | "mergedTranscript" | "models">) {
-  let round = s.liveRound; if (!round) { const m = [...s.mergedTranscript].reverse().find((c) => c.role === "ROLE_ASSISTANT" && c.roundUsage); if (m) round = { message: m.id, model: m.model ?? "", usage: m.roundUsage! } }
+export function contextUsage(s: Pick<AppState, "liveRound" | "mergedTranscript" | "models"> & Partial<Pick<AppState, "messages">>) {
+  let round = s.liveRound
+  if (!round) {
+    const tr = s.messages !== undefined ? s.messages : s.mergedTranscript
+    for (let i = tr.length - 1; i >= 0; i--) { const c = tr[i]!; if (c.role === "ROLE_ASSISTANT" && c.roundUsage) { round = { message: c.id, model: c.model ?? "", usage: c.roundUsage }; break } }
+  }
   if (!round) return undefined; const limit = cnt(s.models.find((m) => m.id === round.model)?.contextLimit), tokens = promptTokens(round.usage)
   return limit && tokens ? { percent: Math.round((tokens * 100) / limit), tokens, limit } : undefined
 }
@@ -282,7 +355,21 @@ export function todoDockRows(s: AppState, cols: number): DockRow[] {
 }
 export function childDockRows(s: AppState): DockRow[] {
   const root = s.selected?.id; if (!root || !s.structure["subagents"].enabled) return []
-  const tree = treeSessionIds(root, s.sessions), live = s.sessions.filter((x) => x.id !== root && tree.has(x.id) && !x.archived).flatMap((x) => { const w = waitingKind(s.interactions, x.id); return !w && !x.busy ? [] : [{ label: x.title || x.agent || x.id, waiting: Boolean(w) }] })
+  const byParent = childrenByParent(s.sessions)
+  if (!byParent.has(root)) return []
+  const waitingSessions = s.interactions.length ? new Set(s.interactions.map((i) => i.session).filter((id): id is string => Boolean(id))) : undefined
+  const visited = new Set<string>([root]), queue: string[] = [root], live: { label: string; waiting: boolean }[] = []
+  for (let i = 0; i < queue.length; i++) {
+    const kids = byParent.get(queue[i]!); if (!kids) continue
+    for (let j = 0; j < kids.length; j++) {
+      const x = kids[j]!; if (visited.has(x.id)) continue
+      visited.add(x.id); queue.push(x.id)
+      if (x.archived) continue
+      const waiting = waitingSessions ? waitingSessions.has(x.id) : false
+      if (waiting || x.busy) live.push({ label: x.title || x.agent || x.id, waiting })
+    }
+  }
+  if (!live.length) return []
   const rows = live.slice(0, live.length > maxChildRows ? maxChildRows - 1 : maxChildRows).map((r): DockRow => ({ glyph: "↳", text: `${r.label}${r.waiting ? " · waiting for an answer" : ""}`, tone: r.waiting ? "warning" : "activity" }))
   if (live.length > rows.length) rows.push({ glyph: "…", text: `+${live.length - rows.length} more`, tone: "muted" }); return rows
 }
@@ -370,7 +457,21 @@ export class TranscriptOverlay {
     if (e.messageFinished) { const { message: id, finish, cause } = e.messageFinished, m = this.byId.get(id); if (m) { m.finish = finish; m.cause = cause; m.view = undefined }; return { ...base, changed: Boolean(m), finished: { message: id, role: m?.role, finish, ...(cause ? { cause } : {}) } } }
     if (e.partStarted) { const { message: id, part: pid, kind, tool, callId } = e.partStarted; if (kind !== "text" && kind !== "reasoning" && kind !== "tool_call") return base; const m = this.msg(id, durable ? undefined : assistantRole); if (m.parts.has(pid)) return { ...base, foldedPartMessage: id }; m.parts.set(pid, { id: pid, kind, text: "", durable: false, liveLost: false, ...(kind === "tool_call" ? { tool: { tool: tool ?? "", ...(callId ? { callId } : {}), state: "TOOL_EXECUTION_STATE_PENDING" } } : {}) }); m.dirtyParts.add(pid); m.view = undefined; return { ...base, changed: true, foldedPartMessage: id } }
     if (e.partAppended) { const { message: id, part: pid, textDelta } = e.partAppended, f = this.part(id, pid); if (!f || !textDelta || (!durable && (f.part.durable || f.part.liveLost))) return base; f.part.text += textDelta; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true } }
-    if (e.toolStateChanged) { const { message: id, part: pid, ...fields } = e.toolStateChanged; let f = this.part(id, pid); if (!f) { const m = this.msg(id, assistantRole), part: OverlayPart = { id: pid, kind: "tool_call", text: "", durable: true, liveLost: false, tool: { tool: "" } }; m.parts.set(pid, part); f = { m, part } }; f.part.tool = { ...(f.part.tool ?? { tool: "" }), ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined && v !== "")) }; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true, foldedPartMessage: id } }
+    if (e.toolStateChanged) {
+      const tc = e.toolStateChanged, id = tc.message, pid = tc.part
+      let f = this.part(id, pid)
+      if (!f) { const m = this.msg(id, assistantRole), part: OverlayPart = { id: pid, kind: "tool_call", text: "", durable: true, liveLost: false, tool: { tool: "" } }; m.parts.set(pid, part); f = { m, part } }
+      const next: ToolCallPart = { ...(f.part.tool ?? { tool: "" }) }
+      if (tc.tool) next.tool = tc.tool
+      if (tc.state) next.state = tc.state
+      if (tc.callId) next.callId = tc.callId
+      if (tc.inputJson) next.inputJson = tc.inputJson
+      if (tc.outputJson) next.outputJson = tc.outputJson
+      if (tc.durationMs) next.durationMs = tc.durationMs
+      if (tc.errorCode) next.errorCode = tc.errorCode
+      if (tc.errorMessage) next.errorMessage = tc.errorMessage
+      f.part.tool = next; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true, foldedPartMessage: id }
+    }
     if (e.partDeleted) { const m = this.msg(e.partDeleted.message, undefined); (m.deletedParts ??= new Set()).add(e.partDeleted.part); m.parts.delete(e.partDeleted.part); m.published = undefined; m.view = undefined; return { ...base, changed: true } }
     if (e.partReplaced) { const f = this.part(e.partReplaced.message, e.partReplaced.part); if (!f) return base; f.part.text = e.partReplaced.text ?? ""; f.part.view = undefined; f.m.dirtyParts.add(e.partReplaced.part); if (durable) { f.part.durable = true; f.part.liveLost = false }; f.m.view = undefined; return { ...base, changed: true } }
     if (e.partsAdded) { const m = this.msg(e.partsAdded.message, durable ? undefined : assistantRole); let ch = false; for (const p of e.partsAdded.parts ?? []) if (p.attachment && !m.parts.has(p.id)) { m.parts.set(p.id, { id: p.id, kind: "attachment", text: "", attachment: p.attachment, durable: true, liveLost: false }); m.dirtyParts.add(p.id); ch = true }; if (ch) m.view = undefined; return { ...base, changed: ch } }
@@ -392,15 +493,44 @@ export type Tone = "fg" | "muted" | "add" | "remove" | "hunk" | "error"
 export interface ToolLine { text: string; tone: Tone }
 export interface ToolCardView { tool: string; status: ToolStatus; summary: string; displayArgs?: string; args?: string; duration?: string; error?: string; body: ToolLine[]; output?: ToolLine[]; resultJson?: string; command?: string }
 export const toolBodyLines = 12
+const toolCardParsedArgs = new WeakMap<ToolCardView, { has: boolean; value: unknown }>()
+export const parsedToolCardArgs = (card: ToolCardView): { has: boolean; value: unknown } | undefined => toolCardParsedArgs.get(card)
 const parseJson = (t?: string) => { if (!t) return undefined; try { return JSON.parse(t) as unknown } catch { return undefined } }
 const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined
 const pluralCh = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : w.endsWith("ch") ? "es" : "s"}`, splitLines = (t: string) => t.replace(/\n$/, "").split("\n")
 const textLines = (t: string, tone: Tone = "muted"): ToolLine[] => { const s = t.replace(/\s+$/, ""); return s ? s.split("\n").map((text) => ({ text, tone })) : [] }
+function clippedTextLines(t: string, max = toolBodyLines, tone: Tone = "muted"): ToolLine[] {
+  const s = t.replace(/\s+$/, ""); if (!s) return []
+  if (s.length <= 2048) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
+  const tailCount = Math.ceil((max - 1) / 2), headCount = max - 1 - tailCount
+  const head: ToolLine[] = []; let pos = 0, nl = -1
+  for (let i = 0; i < headCount; i++) {
+    nl = s.indexOf("\n", pos)
+    if (nl < 0) return s.split("\n").map((text) => ({ text, tone }))
+    head.push({ text: s.slice(pos, nl), tone }); pos = nl + 1
+  }
+  const tail: ToolLine[] = []; let end = s.length
+  for (let i = 0; i < tailCount; i++) {
+    const prev = s.lastIndexOf("\n", end - 1)
+    if (prev < pos - 1) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
+    tail.push({ text: s.slice(prev + 1, end), tone }); end = prev
+  }
+  tail.reverse()
+  let hidden = 1; for (let i = pos; i < end; i++) if (s.charCodeAt(i) === 10) hidden++
+  return [...head, { text: `… ${hidden} lines hidden`, tone: "muted" }, ...tail]
+}
 export const toolStatus = (s?: string): ToolStatus => s === "TOOL_EXECUTION_STATE_RUNNING" ? "running" : s === "TOOL_EXECUTION_STATE_OK" ? "done" : s === "TOOL_EXECUTION_STATE_ERROR" ? "failed" : "pending"
 export const formatDuration = (ms: number) => ms < 1000 ? `${Math.round(ms)}ms` : ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(Math.round(ms / 1000) / 60)}m ${Math.round(ms / 1000) % 60}s`
 export const clipLines = (lines: ToolLine[], max = toolBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail; return [...lines.slice(0, head), { text: `… ${lines.length - head - tail} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
-export const partialField = (text: string, key: string) => { const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(text); if (!m) return undefined; const raw = m[1]!.replace(/\\$/, ""); try { return JSON.parse(`"${raw}"`) as string } catch { return raw } }
-const outputText = (v: unknown) => v == null ? "" : extensionManager.format(v, typeof v === "string" ? v : (["output", "stdout", "text", "content"].map((k) => rec(v)[k]).find((x): x is string => typeof x === "string") ?? JSON.stringify(v, null, 2)))
+const partialFieldCache = new Map<string, RegExp>()
+export const partialField = (text: string, key: string) => { let re = partialFieldCache.get(key); if (!re) { re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`); partialFieldCache.set(key, re) }; const m = re.exec(text); if (!m) return undefined; const raw = m[1]!.replace(/\\$/, ""); try { return JSON.parse(`"${raw}"`) as string } catch { return raw } }
+const outputText = (v: unknown) => {
+  if (v == null) return ""
+  if (typeof v === "string") return extensionManager.format(v, v)
+  const o = rec(v)
+  const raw = typeof o.output === "string" ? o.output : typeof o.stdout === "string" ? o.stdout : typeof o.text === "string" ? o.text : typeof o.content === "string" ? o.content : JSON.stringify(v, null, 2)
+  return extensionManager.format(v, raw)
+}
 const diffLine = (l: string): ToolLine => l.startsWith("@@") ? { text: l, tone: "hunk" } : l.startsWith("+") ? { text: `+ ${l.slice(1)}`, tone: "add" } : l.startsWith("-") ? { text: `- ${l.slice(1)}`, tone: "remove" } : l.startsWith("\\") ? { text: l, tone: "muted" } : { text: `  ${l.startsWith(" ") ? l.slice(1) : l}`, tone: "muted" }
 export const diffLines = (diff: string): ToolLine[] => diff.replace(/\n$/, "").split("\n").filter((l) => !/^(?:\+\+\+|---|diff |index )/.test(l)).map(diffLine)
 const counted = (lines: ToolLine[]) => `+${lines.filter((l) => l.tone === "add").length} -${lines.filter((l) => l.tone === "remove").length}`
@@ -411,30 +541,37 @@ const failureLine = (lines: ToolLine[]) => { const ts = lines.map((l) => l.text.
 const cardTodoGlyphs: Record<string, string> = { pending: "☐", in_progress: "▸", blocked: "!", completed: "✓", cancelled: "✗" }, scopeText = (pat?: string, p?: string, q = false) => [pat === undefined ? "" : q ? `"${pat}"` : pat, p && p !== "." ? `in ${p}` : ""].filter(Boolean).join(" "), streamingFields = ["command", "path", "filePath", "pattern", "url", "query", "name", "description"]
 
 function describeTool(tool: string, input: Record<string, unknown>, output: unknown, raw: string, shellCommand?: string): { summary: string; body: ToolLine[]; command?: string; failure?: string } {
-  const out = rec(output), meta = rec(out.metadata), text = outputText(output), path = str(input.path) ?? str(input.filePath) ?? str(input.file_path) ?? ""
-  if (tool === "bash") { const cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), lines = textLines(text), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...clipLines(lines, toolBodyLines - body.length)); return { summary: `${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}`, body, ...(cmd ? { command: cmd } : {}), ...(flags.length ? { failure: [...flags, failureLine(lines)].filter(Boolean).join(" · ") } : {}) } }
-  if (tool === "read") { const d = rec(meta.display), s = num(d.lineStart), e = num(d.lineEnd), t = num(d.totalLines), o = num(input.offset), lim = num(input.limit), range = s !== undefined && e !== undefined ? `lines ${s}-${e}${t !== undefined ? ` of ${t}` : ""}` : o !== undefined && lim !== undefined ? `lines ${o}-${o + lim - 1}` : o !== undefined ? `from line ${o}` : "", c = str(d.text) ?? str(out.content); return { summary: [path, range].filter(Boolean).join(" · "), body: clipLines(c !== undefined && d.type !== "directory" ? (() => { const rows = splitLines(c), f = s ?? 1, w = String(f + rows.length - 1).length; return rows.map((r, i): ToolLine => ({ text: `${String(f + i).padStart(w)}  ${r}`, tone: "muted" })) })() : textLines(c ?? text)) } }
+  const out = rec(output), meta = rec(out.metadata), path = str(input.path) ?? str(input.filePath) ?? str(input.file_path) ?? ""
+  let cachedText: string | undefined
+  const getText = () => cachedText ??= outputText(output)
+  if (tool === "bash") { const text = getText(), cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), lines = flags.length ? textLines(text) : clippedTextLines(text, toolBodyLines - (cmd ? 1 : 0)), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...(flags.length ? clipLines(lines, toolBodyLines - body.length) : lines)); return { summary: `${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}`, body, ...(cmd ? { command: cmd } : {}), ...(flags.length ? { failure: [...flags, failureLine(lines)].filter(Boolean).join(" · ") } : {}) } }
+  if (tool === "read") { const d = rec(meta.display), s = num(d.lineStart), e = num(d.lineEnd), t = num(d.totalLines), o = num(input.offset), lim = num(input.limit), range = s !== undefined && e !== undefined ? `lines ${s}-${e}${t !== undefined ? ` of ${t}` : ""}` : o !== undefined && lim !== undefined ? `lines ${o}-${o + lim - 1}` : o !== undefined ? `from line ${o}` : "", c = str(d.text) ?? str(out.content); return { summary: [path, range].filter(Boolean).join(" · "), body: c !== undefined && d.type !== "directory" ? clipLines((() => { const rows = splitLines(c), f = s ?? 1, w = String(f + rows.length - 1).length; return rows.map((r, i): ToolLine => ({ text: `${String(f + i).padStart(w)}  ${r}`, tone: "muted" })) })()) : clippedTextLines(c ?? getText()) } }
   if (tool === "edit") { const diff = str(meta.diff), ls = diff ? diffLines(diff) : (Array.isArray(input.edits) ? input.edits.map(rec) : [input]).flatMap((e) => Array.isArray(e.lines) ? e.lines.map((l): ToolLine => ({ text: `+ ${String(l)}`, tone: "add" })) : []); return { summary: [path, ls.length ? counted(ls) : ""].filter(Boolean).join(" · "), body: clipLines(ls) } }
   if (tool === "write") { const c = str(input.content), ls = c === undefined ? [] : splitLines(c).map((l): ToolLine => ({ text: `+ ${l}`, tone: "add" })); return { summary: [path, c === undefined ? "" : pluralCh(ls.length, "line")].filter(Boolean).join(" · "), body: clipLines(ls) } }
   if (tool === "apply_patch") { const { files, lines } = patchLines(str(input.patchText) ?? str(input.patch) ?? ""); return { summary: [files.join(", "), lines.length ? counted(lines) : ""].filter(Boolean).join(" · "), body: clipLines(lines) } }
-  if (tool === "grep") { const ms = Array.isArray(out.matches) ? out.matches.map(rec) : [], count = num(meta.matches) ?? num(out.total) ?? (output === undefined ? undefined : ms.length); return { summary: [scopeText(str(input.pattern), str(input.path), true) + (str(input.glob) ? ` (${str(input.glob)})` : ""), count === undefined ? "" : pluralCh(count, "match")].filter(Boolean).join(" · "), body: clipLines(ms.length ? ms.map((m): ToolLine => ({ text: `${str(m.file) ?? ""}:${num(m.line) ?? ""}: ${str(m.text) ?? ""}`, tone: "muted" })) : textLines(text)) } }
-  if (tool === "glob") { const ps = Array.isArray(out.paths) ? out.paths.map((x) => typeof x === "string" ? x : str(rec(x).path) ?? "") : [], count = num(meta.count) ?? num(out.total) ?? (output === undefined ? undefined : ps.length); return { summary: [scopeText(str(input.pattern), str(input.path)), count === undefined ? "" : pluralCh(count, "file")].filter(Boolean).join(" · "), body: clipLines(ps.length ? ps.map((p): ToolLine => ({ text: p, tone: "muted" })) : textLines(text)) } }
-  if (tool === "ls") { const body = textLines(text); return { summary: [str(input.path) ?? ".", output === undefined ? "" : pluralCh(body.length, "entry").replace("entrys", "entries")].filter(Boolean).join(" · "), body: clipLines(body) } }
-  if (tool === "lsp") return { summary: [str(input.operation), [str(input.filePath) ?? str(input.path), num(input.line), num(input.character)].filter((p) => p !== undefined).join(":"), str(input.query) ? `"${str(input.query)}"` : ""].filter(Boolean).join(" "), body: clipLines(textLines(text)) }
-  if (tool === "webfetch" || tool === "websearch" || tool === "skill") return { summary: tool === "webfetch" ? str(input.url) ?? "" : tool === "skill" ? str(input.name) ?? "" : str(input.query) !== undefined ? `"${str(input.query)}"` : "", body: tool === "skill" ? [] : clipLines(textLines(text)) }
-  if (tool === "ask_user") { const q = rec(Array.isArray(input.questions) ? input.questions[0] : undefined); return { summary: [str(q.header), str(q.question)].filter(Boolean).join(": "), body: clipLines(textLines(text)) } }
-  if (tool === "todo" && typeof output === "string") return { summary: text.split("\n", 1)[0] ?? "", body: clipLines(textLines(text, "fg")) }
+  if (tool === "grep") { const ms = Array.isArray(out.matches) ? out.matches.map(rec) : [], count = num(meta.matches) ?? num(out.total) ?? (output === undefined ? undefined : ms.length); return { summary: [scopeText(str(input.pattern), str(input.path), true) + (str(input.glob) ? ` (${str(input.glob)})` : ""), count === undefined ? "" : pluralCh(count, "match")].filter(Boolean).join(" · "), body: ms.length ? clipLines(ms.map((m): ToolLine => ({ text: `${str(m.file) ?? ""}:${num(m.line) ?? ""}: ${str(m.text) ?? ""}`, tone: "muted" }))) : clippedTextLines(getText()) } }
+  if (tool === "glob") { const ps = Array.isArray(out.paths) ? out.paths.map((x) => typeof x === "string" ? x : str(rec(x).path) ?? "") : [], count = num(meta.count) ?? num(out.total) ?? (output === undefined ? undefined : ps.length); return { summary: [scopeText(str(input.pattern), str(input.path)), count === undefined ? "" : pluralCh(count, "file")].filter(Boolean).join(" · "), body: ps.length ? clipLines(ps.map((p): ToolLine => ({ text: p, tone: "muted" }))) : clippedTextLines(getText()) } }
+  if (tool === "ls") { const body = textLines(getText()); return { summary: [str(input.path) ?? ".", output === undefined ? "" : pluralCh(body.length, "entry").replace("entrys", "entries")].filter(Boolean).join(" · "), body: clipLines(body) } }
+  if (tool === "lsp") return { summary: [str(input.operation), [str(input.filePath) ?? str(input.path), num(input.line), num(input.character)].filter((p) => p !== undefined).join(":"), str(input.query) ? `"${str(input.query)}"` : ""].filter(Boolean).join(" "), body: clippedTextLines(getText()) }
+  if (tool === "webfetch" || tool === "websearch" || tool === "skill") return { summary: tool === "webfetch" ? str(input.url) ?? "" : tool === "skill" ? str(input.name) ?? "" : str(input.query) !== undefined ? `"${str(input.query)}"` : "", body: tool === "skill" ? [] : clippedTextLines(getText()) }
+  if (tool === "ask_user") { const q = rec(Array.isArray(input.questions) ? input.questions[0] : undefined); return { summary: [str(q.header), str(q.question)].filter(Boolean).join(": "), body: clippedTextLines(getText()) } }
+  if (tool === "todo" && typeof output === "string") { const text = getText(); return { summary: text.split("\n", 1)[0] ?? "", body: clippedTextLines(text, toolBodyLines, "fg") } }
   if (tool.startsWith("todo")) { const items = [meta.todos, out.todos, input.todos].find(Array.isArray) as unknown[] | undefined, done = items?.map(rec).filter((x) => /completed/i.test(str(x.status) ?? "")).length ?? 0; return { summary: items ? `${pluralCh(items.length, "todo")} · ${done} done` : "", body: clipLines((items ?? []).map(rec).map((x): ToolLine => { const st = (str(x.status) ?? "pending").replace(/^[A-Z_]*STATUS_/, "").toLowerCase(); return { text: `${cardTodoGlyphs[st] ?? "·"} ${str(x.content) ?? ""}`, tone: st === "completed" ? "muted" : "fg" } })) } }
-  const args = Object.keys(input).length ? argPairs(input).join(" · ") : raw; return { summary: args.length > 160 ? `${args.slice(0, 159)}…` : args, body: clipLines(textLines(text)) }
+  const args = Object.keys(input).length ? argPairs(input).join(" · ") : raw; return { summary: args.length > 160 ? `${args.slice(0, 159)}…` : args, body: clippedTextLines(getText()) }
 }
 export function toolCard(call: ToolCallPart, options: { command?: string } = {}): ToolCardView {
   const ms = call.durationMs === undefined ? undefined : Number(call.durationMs), tool = call.tool || "tool", status = toolStatus(call.state), raw = call.inputJson ?? "", parsedArgs = parseJson(raw)
-  const input = raw && !Object.keys(rec(parsedArgs)).length && parsedArgs === undefined ? Object.fromEntries(streamingFields.map((k) => [k, partialField(raw, k)]).filter(([, v]) => v !== undefined)) : rec(parsedArgs)
+  const input = parsedArgs === undefined && raw ? Object.fromEntries(streamingFields.map((k) => [k, partialField(raw, k)]).filter(([, v]) => v !== undefined)) : rec(parsedArgs)
   const d = describeTool(tool, input, call.outputJson ? parseJson(call.outputJson) ?? call.outputJson : undefined, raw, options.command), args = raw || (d.command ? JSON.stringify({ command: d.command }) : Object.keys(input).length ? JSON.stringify(input) : "")
   const displayArgs = builtinTools.has(tool) ? (d.summary && !d.summary.startsWith("{") ? d.summary : argPairs(input).join("\n") || raw) : parsedArgs !== undefined ? JSON.stringify(parsedArgs, null, 2) : raw
   // A call that ran but reports failure (a command's non-zero exit) shows failed, with the reason.
   const failed = status === "failed" || d.failure !== undefined
-  return { tool, status: failed ? "failed" : status, summary: d.summary, ...(displayArgs ? { displayArgs } : {}), args, body: d.body, output: d.command && d.body[0]?.text === `$ ${d.command}` ? d.body.slice(1) : d.body, ...(call.outputJson !== undefined ? { resultJson: call.outputJson } : {}), ...((status === "done" || status === "failed") && ms !== undefined && Number.isFinite(ms) ? { duration: formatDuration(ms) } : {}), ...(failed ? { error: d.failure ?? (call.errorMessage || "failed") } : {}), ...(d.command !== undefined ? { command: d.command } : {}) }
+  const view: ToolCardView = { tool, status: failed ? "failed" : status, summary: d.summary, ...(displayArgs ? { displayArgs } : {}), args, body: d.body, output: d.command && d.body[0]?.text === `$ ${d.command}` ? d.body.slice(1) : d.body, ...(call.outputJson !== undefined ? { resultJson: call.outputJson } : {}), ...((status === "done" || status === "failed") && ms !== undefined && Number.isFinite(ms) ? { duration: formatDuration(ms) } : {}), ...(failed ? { error: d.failure ?? (call.errorMessage || "failed") } : {}), ...(d.command !== undefined ? { command: d.command } : {}) }
+  if (parsedArgs !== undefined) toolCardParsedArgs.set(view, { has: true, value: parsedArgs })
+  else if (!raw && d.command) toolCardParsedArgs.set(view, { has: true, value: { command: d.command } })
+  else if (!raw && Object.keys(input).length) toolCardParsedArgs.set(view, { has: true, value: input })
+  else toolCardParsedArgs.set(view, { has: Boolean(args), value: args || undefined })
+  return view
 }
 
 export interface SkillBlock { name: string; location: string; content: string; request?: string }
@@ -456,18 +593,38 @@ const roleMap: Record<string, Role> = { ROLE_USER: "user", ROLE_ASSISTANT: "assi
 const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>()
 
 export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : undefined
+function countWords(text: string): number {
+  let words = 0, inWord = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i), ws = c <= 32 || c === 160
+    if (ws) inWord = false
+    else if (!inWord) { inWord = true; words++ }
+  }
+  return words
+}
 function toBlock(p: MessagePart, active: boolean, shell: string | undefined, shellTurn: boolean, role?: Role): Block | undefined {
   if (p.text) return !p.text.text ? undefined : role === "tool" ? (() => { const body = [{ text: p.text.text, tone: "fg" as const }]; return { kind: "tool", id: p.id, card: { tool: "msg received", status: "done", summary: "", body, output: body } } })() : { kind: "text", id: p.id, text: p.text.text }
-  if (p.reasoning) { const text = p.reasoning.text ?? ""; return { kind: "reasoning", id: p.id, text, words: text.split(/\s+/).filter(Boolean).length, active } }
+  if (p.reasoning) { const text = p.reasoning.text ?? ""; return { kind: "reasoning", id: p.id, text, words: countWords(text), active } }
   if (p.toolCall) { const ok = !shellTurn && shell === undefined; if (ok && toolBlocks.has(p)) return toolBlocks.get(p)!; const v: Block = { kind: "tool", id: p.id, ...(p.toolCall.callId ? { callId: p.toolCall.callId } : {}), card: toolCard(p.toolCall, shell !== undefined ? { command: shell } : {}), ...(shellTurn ? { shell: true } : {}) }; if (ok) toolBlocks.set(p, v); return v }
   return p.attachment ? { kind: "attachment", id: p.id, name: p.attachment.name, ...(p.attachment.mime ? { mime: p.attachment.mime } : {}), ...(p.attachment.size ? { size: p.attachment.size } : {}) } : undefined
 }
 export function messageView(m: MessageInfo, fallback: { agent: string; model: string }, shell?: string, shellTurn = shell !== undefined): MessageView {
   const key = `${fallback.agent}\0${fallback.model}\0${shell ?? "\x01"}\0${shellTurn}`, cached = viewsCache.get(m); if (cached?.key === key) return cached.view
-  const role = roleMap[m.role] ?? "unknown", streaming = role === "assistant" && !m.finish, parts = m.parts ?? []
-  const blocks = parts.map((p, i) => toBlock(p, streaming && i === parts.length - 1, shell, shellTurn, role)).filter((x): x is Block => x !== undefined).map((b) => role === "system" && b.kind === "text" && b.text.startsWith(compactedMarker) ? { ...b, text: b.text.slice(compactedMarker.length).replace(/^\s*\n/, "") } : b)
-  const notice = finishNotice(m), handoffGeneration = role === "system" ? parts.map((p) => p.text?.text?.match(/^HYA_COMPACTED_CONTEXT\nPRIOR HANDOFF \(generation (\d+)\)(?:\n|$)/)?.[1]).find((g) => g !== undefined) : undefined
-  const compaction = handoffGeneration === undefined && role === "system" && parts.some((p) => p.text?.text?.startsWith(compactedMarker))
+  const role = roleMap[m.role] ?? "unknown", streaming = role === "assistant" && !m.finish, parts = m.parts ?? [], lastIdx = parts.length - 1
+  const blocks: Block[] = []
+  let handoffGeneration: string | undefined, compaction = false
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]!
+    if (role === "system" && p.text?.text) {
+      if (handoffGeneration === undefined) { const hm = p.text.text.match(/^HYA_COMPACTED_CONTEXT\nPRIOR HANDOFF \(generation (\d+)\)(?:\n|$)/); if (hm) handoffGeneration = hm[1] }
+      if (!compaction && p.text.text.startsWith(compactedMarker)) compaction = true
+    }
+    const b = toBlock(p, streaming && i === lastIdx, shell, shellTurn, role)
+    if (!b) continue
+    blocks.push(role === "system" && b.kind === "text" && b.text.startsWith(compactedMarker) ? { ...b, text: b.text.slice(compactedMarker.length).replace(/^\s*\n/, "") } : b)
+  }
+  const notice = finishNotice(m)
+  if (handoffGeneration !== undefined) compaction = false
   const view: MessageView = { id: m.id, role, agent: m.agent || fallback.agent, model: m.model || fallback.model, blocks, ...(notice ? { notice } : {}), streaming, queued: false, ...(compaction ? { compaction: true as const } : {}), ...(handoffGeneration !== undefined ? { handoffGeneration } : {}) }
   viewsCache.set(m, { key, view }); return view
 }
@@ -478,21 +635,32 @@ export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role 
 /** Whether `next` continues `view`'s run: both model output with the same `agent · model` label. */
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
 export function transcriptViews(state: AppState): MessageView[] {
-  const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }, messages = state.mergedTranscript.slice(-transcriptLimit), commands = new Map(state.shellCommands)
+  const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
+  const merged = state.mergedTranscript, messages = merged.length > transcriptLimit ? merged.slice(-transcriptLimit) : merged
+  const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
+  const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
-  if (state.pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) commands.set(reply.id, state.pendingShell) } }
+  if (state.pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, state.pendingShell) } }
   const markerAt = (i: number) => { const m = messages[i]; return m !== undefined && roleMap[m.role] === "user" && m.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker }
-  const views = messages.map((m, i) => messageView(m, fallback, commands.get(m.id), commands.has(m.id) || markerAt(i - 1)))
-  const shown = views.map((v, i) => {
+  const views = new Array<MessageView>(messages.length)
+  let hasHistoryMarker = false, hasUser = false
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!, v = messageView(m, fallback, hasShell ? commands.get(m.id) : undefined, hasShell ? (commands.has(m.id) || markerAt(i - 1)) : markerAt(i - 1))
+    views[i] = v
+    if (v.role === "user") hasUser = true
+    else if (v.compaction || v.handoffGeneration !== undefined) hasHistoryMarker = true
+  }
+  const shown = hasUser && (hasShell || hasCmdDisplay || messages.some((m) => roleMap[m.role] === "user" && m.parts?.[0]?.text?.text === shellMarker)) ? views.map((v, i) => {
     if (v.role !== "user") return v
     const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? state.pendingShell : next ? commands.get(next.id) : undefined
     const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[i + 1]?.role === "assistant" ? views[i + 1]!.blocks.find((b) => b.kind === "tool") : undefined
     const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
     if (replace === undefined) return v; const c = userWrapCache.get(v); if (c?.key === replace) return c.view
     const r = { ...v, blocks: [{ kind: "text" as const, id: v.blocks[0]?.id ?? v.id, text: replace }] }; userWrapCache.set(v, { key: replace, view: r }); return r
-  })
-  const anchored = new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : []))
-  const history = shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id }))
+  }) : views
+  if (!hasHistoryMarker && !state.dividers.length && !session?.revert && !state.queued.length) return shown
+  const anchored = state.dividers.length ? new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : [])) : emptySet
+  const history = hasHistoryMarker ? shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id })) : []
   const divs: readonly { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
   const result = divs.length ? [...shown] : shown; let leading = 0
   for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { const at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at >= 0) result.splice(at + 1, 0, dv); else result.push(dv) } }
@@ -502,14 +670,40 @@ export const toolExpanded = (s: Pick<AppState, "tools" | "toolToggles">, b: Extr
 export const reasoningExpanded = (s: Pick<AppState, "thinking" | "reasoningToggles">, id: string) => s.reasoningToggles.get(id) ?? s.thinking
 export const reasoningLabel = (b: Extract<Block, { kind: "reasoning" }>, expanded: boolean) => `${expanded ? "▾" : "▸"} Thinking${b.active ? "…" : ""} · ${b.words} word${b.words === 1 ? "" : "s"}`
 /** The opening line of reasoning, its Markdown markers dropped, for a collapsed Thinking line. */
-export const reasoningPreview = (text: string) => (text.split("\n").find((l) => l.trim()) ?? "").replace(/^\s*(?:#+|[-*+]|\d+[.)]|>)\s+/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim()
+export const reasoningPreview = (text: string) => {
+  let pos = 0, line = ""
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos), end = nl < 0 ? text.length : nl
+    const slice = text.slice(pos, end)
+    if (slice.trim()) { line = slice; break }
+    if (nl < 0) break
+    pos = nl + 1
+  }
+  return line.replace(/^\s*(?:#+|[-*+]|\d+[.)]|>)\s+/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim()
+}
 export const formatElapsed = (ms: number) => { const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), p = (n: number) => String(n).padStart(2, "0"); return h > 0 ? `${h}:${p(m)}:${p(t % 60)}` : `${m}:${p(t % 60)}` }
 export function activityText(state: AppState): string | undefined {
   const prompt = currentPrompt(state); if (prompt) return prompt.view.kind === "question" ? "Waiting for an answer" : "Waiting for approval"
   if (!state.selected) return undefined
-  const last = [...transcriptViews(state)].reverse().find((v) => v.role === "assistant" && v.streaming)?.blocks.at(-1)
-  if (last?.kind === "tool") return last.card.status === "running" || last.card.status === "pending" ? `Running ${last.card.tool}${last.card.summary ? ` ${last.card.summary}` : ""}` : "Thinking…"
-  return last?.kind === "reasoning" ? (last.active ? "Thinking…" : "Writing…") : last?.kind === "text" ? "Writing…" : "Thinking…"
+  const tr = state.mergedTranscript
+  let lastPart: MessagePart | undefined
+  for (let i = tr.length - 1; i >= 0; i--) {
+    const m = tr[i]!
+    if (m.role !== assistantRole || m.finish) continue
+    const parts = m.parts
+    if (parts?.length) {
+      for (let j = parts.length - 1; j >= 0; j--) {
+        const p = parts[j]!
+        if (p.toolCall || p.reasoning || (p.text && p.text.text) || p.attachment) { lastPart = p; break }
+      }
+    }
+    break
+  }
+  if (lastPart?.toolCall) {
+    const b = toBlock(lastPart, true, state.shellCommands.get(tr[tr.length - 1]?.id ?? ""), false, "assistant")
+    if (b?.kind === "tool") return b.card.status === "running" || b.card.status === "pending" ? `Running ${b.card.tool}${b.card.summary ? ` ${b.card.summary}` : ""}` : "Thinking…"
+  }
+  return lastPart?.reasoning ? "Thinking…" : lastPart?.text ? "Writing…" : "Thinking…"
 }
 export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
@@ -549,15 +743,68 @@ type Signals = { [K in keyof StateFields]: [Accessor<StateFields[K]>, Setter<Sta
 
 const parseModelRef = (ref: string): SessionInfo["model"] | undefined => { const [providerId, rest] = ref.split(/\/(.+)/, 2); if (!providerId || !rest) return undefined; const [modelId, variant] = rest.split("#", 2); return { providerId, modelId, ...(variant ? { variant } : {}) } }
 
+const sameToolCall = (a: ToolCallPart | undefined, b: ToolCallPart | undefined) => a === b || (Boolean(a && b) && a!.tool === b!.tool && a!.state === b!.state && a!.callId === b!.callId && a!.inputJson === b!.inputJson && a!.outputJson === b!.outputJson && a!.durationMs === b!.durationMs && a!.errorCode === b!.errorCode && a!.errorMessage === b!.errorMessage)
+const sameAttachment = (a: AttachmentPart | undefined, b: AttachmentPart | undefined) => a === b || (Boolean(a && b) && a!.name === b!.name && a!.mime === b!.mime && a!.path === b!.path && a!.size === b!.size)
+const samePart = (a: MessagePart, b: MessagePart) => a === b || (a.id === b.id && a.text?.text === b.text?.text && a.reasoning?.text === b.reasoning?.text && sameToolCall(a.toolCall, b.toolCall) && sameAttachment(a.attachment, b.attachment))
+const sameUsage = (a: TokenUsage | undefined, b: TokenUsage | undefined) => a === b || (Boolean(a && b) && a!.input === b!.input && a!.output === b!.output && a!.reasoning === b!.reasoning && a!.cacheRead === b!.cacheRead && a!.cacheWrite === b!.cacheWrite && a!.reasoningUnknown === b!.reasoningUnknown)
+function reconcileMessage(prev: MessageInfo | undefined, next: MessageInfo): MessageInfo {
+  if (!prev) return next
+  if (prev === next) return prev
+  const pp = prev.parts ?? [], np = next.parts ?? []
+  let partsSame = pp.length === np.length, anyReused = false
+  let sharedParts: MessagePart[] | undefined
+  if (pp.length && np.length) {
+    let prevPartsById: Map<string, MessagePart> | undefined
+    sharedParts = new Array<MessagePart>(np.length)
+    for (let i = 0; i < np.length; i++) {
+      const n = np[i]!, p = i < pp.length && pp[i]!.id === n.id ? pp[i]! : (prevPartsById ??= new Map(pp.map((x) => [x.id, x]))).get(n.id)
+      if (p && samePart(p, n)) { sharedParts[i] = p; anyReused = true }
+      else { sharedParts[i] = n; partsSame = false }
+    }
+  }
+  const scalarSame = prev.role === next.role && prev.agent === next.agent && prev.model === next.model && prev.finish === next.finish && prev.finishCause === next.finishCause && prev.error?.code === next.error?.code && prev.error?.message === next.error?.message && sameUsage(prev.usage, next.usage) && sameUsage(prev.roundUsage, next.roundUsage)
+  if (scalarSame && partsSame) return prev
+  return anyReused && sharedParts ? { ...next, parts: sharedParts } : next
+}
+function reconcileMessages(prev: readonly MessageInfo[], next: MessageInfo[]): { rows: MessageInfo[]; changed: boolean } {
+  if (!prev.length) return { rows: next, changed: next.length > 0 }
+  const prevById = new Map<string, MessageInfo>()
+  for (let i = 0; i < prev.length; i++) prevById.set(prev[i]!.id, prev[i]!)
+  let changed = prev.length !== next.length
+  const out = new Array<MessageInfo>(next.length)
+  for (let i = 0; i < next.length; i++) {
+    const n = next[i]!, r = reconcileMessage(prevById.get(n.id), n)
+    out[i] = r
+    if (!changed && prev[i] !== r) changed = true
+  }
+  return changed ? { rows: out, changed: true } : { rows: prev as MessageInfo[], changed: false }
+}
+const emptySet: ReadonlySet<string> = new Set()
+export type SessionMetaPatch = { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }
+
 export function createAppStore() {
-  const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: false })])) as unknown as Signals
-  const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0), flushOverlay = () => setOverlayRev((r) => r + 1)
+  const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: (a, b) => (a === null || typeof a !== "object") && Object.is(a, b) })])) as unknown as Signals
+  const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0)
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
   const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
+  const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
+    const list = signals.interactions[0]()
+    if (!list.length) return emptySet
+    const ids = new Set<string>()
+    for (let i = 0; i < list.length; i++) { const cid = list[i]!.payload?.callId; if (typeof cid === "string" && cid) ids.add(cid) }
+    return ids.size ? ids : emptySet
+  })
+  const selectedId = createMemo(() => signals.selected[0]()?.id)
+  const selectedTreeIds = createMemo<ReadonlySet<string>>(() => {
+    const id = selectedId()
+    if (!id) return emptySet
+    return treeSessionIds(id, signals.sessions[0]())
+  })
   const state = Object.defineProperties({} as AppState, {
     ...Object.fromEntries(Object.keys(initial).map((k) => [k, { enumerable: true, get: () => k === "projectsFocus" ? paneLeaves(signals.paneLayout[0]().root).some((p) => p.id === signals.paneLayout[0]().active && p.kind === "projects") : signals[k as keyof StateFields][0]() }])),
     mergedTranscript: { enumerable: true, get: mergedTranscript },
   })
-  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { (signals[k][1] as (val: StateFields[K]) => void)(v) }
   let queueIds = 0, noticedMode = defaultMode, noticeIds = 0
   const liveAsks = new Map<string, Interaction>(), answered = new Set<string>()
   const mapRow = (sid: string, fn: (r: SessionInfo) => SessionInfo) => { if (!state.sessions.some((r) => r.id === sid)) return false; set("sessions", state.sessions.map((r) => r.id === sid ? fn(r) : r)); return true }
@@ -565,9 +812,25 @@ export function createAppStore() {
   const dropAsk = (id: string) => { liveAsks.delete(id); if (state.interactions.some((r) => r.id === id)) set("interactions", state.interactions.filter((r) => r.id !== id)) }
   const addNotice = (text: string, id: string, beforeMessageId?: string) => { if (!state.dividers.some((d) => d.id === id)) set("dividers", [...state.dividers, { id, text, afterMessageId: fold.lastMessageId(state.messages), ...(beforeMessageId ? { beforeMessageId } : {}) }]) }
   const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
-  const metaChanges = (p: { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
+  const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
   const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
-  const patchSessionRow = (sid: string, patch: { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
+  const patchSessionRow = (sid: string, patch: SessionMetaPatch) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
+  const patchSessionRows = (patches: ReadonlyMap<string, SessionMetaPatch>) => {
+    if (!patches.size) return { unknown: false }
+    const rows = state.sessions
+    let changed = false, matched = 0, out: SessionInfo[] | undefined
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!, p = patches.get(r.id)
+      if (!p) { if (out) out.push(r); continue }
+      matched++
+      const ch = metaChanges(p)
+      if (!Object.keys(ch).length) { if (out) out.push(r); continue }
+      if (!out) out = rows.slice(0, i)
+      out.push({ ...r, ...ch }); changed = true
+    }
+    if (changed && out) set("sessions", out)
+    return { unknown: matched < patches.size }
+  }
   const dropSessionRow = (sid: string) => { if (state.sessions.some((r) => r.id === sid)) set("sessions", state.sessions.filter((r) => r.id !== sid)) }
   const applyAsk = (e: StreamEvent, opts?: { readonly descendantOf?: string }) => {
     const asked = e.permissionRequested?.interaction ?? e.questionRequested?.interaction, asking = asked?.session || e.session
@@ -584,7 +847,8 @@ export function createAppStore() {
     })
   }
   return {
-    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, dropSessionRow,
+    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, patchSessionRows, dropSessionRow, waitingCallIds,
+    inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
     applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
     applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
@@ -593,10 +857,20 @@ export function createAppStore() {
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
-    setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; fold.prune(rows); batch(() => { set("messages", rows); if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }; flushOverlay() }); return true },
+    setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
+      if (state.selected?.id !== sid) return false
+      const { rows: reconciled, changed } = reconcileMessages(state.messages, rows)
+      fold.prune(reconciled)
+      batch(() => {
+        if (changed) set("messages", reconciled)
+        if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
+        flushOverlay()
+      })
+      return true
+    },
     prependMessages: (sid: string, older: MessageInfo[], p: { readonly hasOlder: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; const seen = new Set(state.messages.map((r) => r.id)), fresh = older.filter((r) => !seen.has(r.id)), merged = fresh.length ? [...fresh, ...state.messages] : state.messages; fold.prune(merged); batch(() => { if (fresh.length) set("messages", merged); set("hasOlderMessages", p.hasOlder); set("olderMessagesCursor", p.olderCursor || undefined); if (fresh.length) flushOverlay() }); return true },
-    applyEvent: (e: StreamEvent): OverlayEffect => {
-      const eff = fold.apply(e); if (eff.durable) set("cursor", fold.lastSeq); applyAsk(e)
+    applyEvent: (e: StreamEvent, opts?: { readonly deferCursor?: boolean }): OverlayEffect => {
+      const eff = fold.apply(e); if (eff.durable && !opts?.deferCursor) set("cursor", fold.lastSeq); applyAsk(e)
       if (e.sessionReverted && eff.durable) { fold.reset(fold.lastSeq); flushOverlay() }
       const sel = state.selected
       if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }

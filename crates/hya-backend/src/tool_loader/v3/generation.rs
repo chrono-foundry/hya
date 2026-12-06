@@ -30,10 +30,14 @@ pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(2)
+                .clamp(1, 2);
             Builder::new_multi_thread()
                 .enable_all()
-                .worker_threads(2)
-                .max_blocking_threads(16)
+                .worker_threads(workers)
+                .max_blocking_threads(8)
                 .thread_name("hya-native-v3")
                 .build()
         })

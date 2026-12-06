@@ -583,7 +583,10 @@ pub unsafe fn enter_managed(
     let res = contain(bundle_id, || {
         let (cfg, callbacks) = configure();
         let managed = callbacks.is_some();
-        let w = if cfg.concurrency == Concurrency::Concurrent {
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let w = if cfg.concurrency == Concurrency::Concurrent && cpus > 2 {
             2
         } else {
             1
@@ -591,7 +594,7 @@ pub unsafe fn enter_managed(
         let rt = Builder::new_multi_thread()
             .enable_all()
             .worker_threads(w)
-            .max_blocking_threads(w)
+            .max_blocking_threads(2)
             .thread_name(format!("hya-v3:{bundle_id}"))
             .build()
             .map_err(|e| format!("start executor for {bundle_id}: {e}"))?;

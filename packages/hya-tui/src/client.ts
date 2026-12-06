@@ -64,12 +64,15 @@ const enc = encodeURIComponent
 export class SseDecoder {
   private pending = ""; private data: string[] = []
   push(chunk: string): StreamFrame[] {
-    this.pending += chunk; const frames: StreamFrame[] = []
-    for (let end = this.pending.indexOf("\n"); end >= 0; end = this.pending.indexOf("\n")) {
-      const line = this.pending.slice(0, end).replace(/\r$/, ""); this.pending = this.pending.slice(end + 1)
-      if (line === "") { if (this.data.length) { frames.push(JSON.parse(this.data.join("\n")) as StreamFrame); this.data = [] } }
-      else if (line.startsWith("data:")) this.data.push(line.slice(5).replace(/^ /, ""))
+    const buf = this.pending ? this.pending + chunk : chunk, frames: StreamFrame[] = []
+    let pos = 0
+    for (let end = buf.indexOf("\n", pos); end >= 0; end = buf.indexOf("\n", pos)) {
+      const rawEnd = end > pos && buf.charCodeAt(end - 1) === 13 ? end - 1 : end
+      const line = buf.slice(pos, rawEnd); pos = end + 1
+      if (line === "") { if (this.data.length) { frames.push(JSON.parse(this.data.length === 1 ? this.data[0]! : this.data.join("\n")) as StreamFrame); this.data.length = 0 } }
+      else if (line.startsWith("data:")) this.data.push(line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5))
     }
+    this.pending = pos === 0 ? buf : pos >= buf.length ? "" : buf.slice(pos)
     return frames
   }
 }
@@ -81,12 +84,14 @@ export function parseApiCommand(input: string): { method: string; path: string; 
   return { method, path, ...(m[3] ? { body: JSON.parse(m[3]) as unknown } : {}) }
 }
 
+const maxEtagEntries = 64
 export class HyaClient {
   private base: string; private scope: string; private bridgeToken: string | undefined; private workspaceFilesMissing = false
+  private readonly etags = new Map<string, { etag: string; value: unknown }>()
   constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
   get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
   get baseUrl() { return this.base }; get token() { return this.bridgeToken }
-  setBaseUrl(baseUrl: string, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.workspaceFilesMissing = false }
+  setBaseUrl(baseUrl: string, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.workspaceFilesMissing = false; this.etags.clear() }
   private scoped = (p: string, s = this.scope) => s ? `${p}${p.includes("?") ? "&" : "?"}directory=${enc(s)}` : p
   private dirBody = () => this.scope ? { directory: this.scope } : {}
   private get = <T>(p: string, s?: AbortSignal) => this.request<T>("GET", p, undefined, s)
@@ -97,11 +102,21 @@ export class HyaClient {
 
   async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
-    const res = await this.fetcher(`${this.base}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    const isGet = method === "GET", cached = isGet ? this.etags.get(path) : undefined
+    const res = await this.fetcher(`${this.base}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(cached ? { "if-none-match": cached.etag } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    if (isGet && res.status === 304 && cached) { this.etags.delete(path); this.etags.set(path, cached); return cached.value as T }
     if (res.headers.get("content-type")?.includes("text/event-stream")) { await res.body?.cancel(); throw new Error("This endpoint streams events; open a session to view its live updates") }
     const text = await res.text(); let payload: unknown = null
     if (text) { try { payload = JSON.parse(text) } catch { if (res.ok) throw new Error(`${method} ${path}: invalid JSON response`) } }
     if (!res.ok) { const err = payload && typeof payload === "object" ? (payload as { error?: { code?: string; message?: string } }).error : undefined; throw new HttpError(res.status, method, path, err?.code ? `${err.code}: ${err.message ?? res.statusText}` : `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`) }
+    if (isGet) {
+      const etag = res.headers.get("etag")
+      if (etag) {
+        if (this.etags.has(path)) this.etags.delete(path)
+        else if (this.etags.size >= maxEtagEntries) { const oldest = this.etags.keys().next().value; if (oldest !== undefined) this.etags.delete(oldest) }
+        this.etags.set(path, { etag, value: payload })
+      }
+    }
     return payload as T
   }
   private async paginate<T>(path: string, field: string, extra = "", scoped = false): Promise<{ rows: T[]; diagnostics: CatalogDiagnostic[] }> {
@@ -179,7 +194,16 @@ export class HyaClient {
     if (!res.ok || !res.body) throw new Error(`Event stream: HTTP ${res.status}`)
     if (onOpen) { try { await onOpen() } catch (e) { await res.body.cancel().catch(() => undefined); throw e } }
     const reader = res.body.getReader(), dec = new TextDecoder(), sse = new SseDecoder()
-    try { while (!sig.aborted) { const { value, done } = await reader.read(); if (done) break; for (const f of sse.push(dec.decode(value, { stream: true }))) await onFrame(f) } }
+    try {
+      while (!sig.aborted) {
+        const { value, done } = await reader.read(); if (done) break
+        const frames = sse.push(dec.decode(value, { stream: true }))
+        for (let i = 0; i < frames.length; i++) {
+          const r = onFrame(frames[i]!)
+          if (r && typeof (r as PromiseLike<void>).then === "function") await r
+        }
+      }
+    }
     finally { await reader.cancel().catch(() => undefined) }
   }
 }

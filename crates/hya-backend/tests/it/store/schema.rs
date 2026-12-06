@@ -222,7 +222,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)
@@ -519,7 +519,7 @@ async fn bundle_state_enforces_injective_scope_key_and_concurrent_version_cas() 
 /// the `_sqlx_migrations` rows the former `sqlx::migrate!("./migrations")` wrote.
 #[tokio::test]
 async fn migration_rows_match_the_sqlx_macro_checksums() {
-    const MACRO_ROWS: [(i64, &str, &str); 7] = [
+    const MACRO_ROWS: [(i64, &str, &str); 8] = [
         (
             1,
             "init",
@@ -554,6 +554,11 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
             7,
             "session archive lookup",
             "4ce5bcef088f23a607a0cdc0ffddb242b25920b7fed62cab24bf955e015774a26c8c5c2af0addca930e08f6e48a83e98",
+        ),
+        (
+            8,
+            "perf event log indexes",
+            "98c8e5ca4f29b2b9b2a2e1328989dfc4a1fb90bb3b6af01bf0fdbace5c1c1be1ded5d292fe5557c166c6c75b24a6397e",
         ),
     ];
     let db = TempDb::new();

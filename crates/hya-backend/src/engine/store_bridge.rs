@@ -238,15 +238,22 @@ pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + '
     s: SessionId,
     results: Vec<ToolResultBatch>,
     cancel: &CancellationToken,
-    on_commit: impl FnOnce(Vec<Envelope>) -> F,
+    on_commit: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
 ) -> Result<(), CoreError> {
     let (blobs, events) = tool_result_events(claim, s, results)?;
-    let (tx, envs) = tokio::select! { biased; () = cancel.cancelled() => return Err(CoreError::Cancelled), prepared = prepare_durable(store, claim, s, blobs, events) => prepared? };
-    let publish = on_commit(envs);
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
-    Ok(tx.commit_then(publish).await?)
+    let (store, claim) = (store.clone(), claim.copied());
+    tokio::spawn(async move {
+        let envs = append_durably(&store, claim.as_ref(), s, blobs, events).await?;
+        on_commit(envs).await;
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        crate::tool::ToolError::Other(format!("staged tool result publication task failed: {e}"))
+    })?
 }
 
 fn validate_fenced_events(

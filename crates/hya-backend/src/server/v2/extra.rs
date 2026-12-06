@@ -2,15 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::hash::{Hash as _, Hasher as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
 };
@@ -19,10 +20,12 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, he
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, Stream, StreamExt, stream};
+use hashlink::LinkedHashMap;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
 use hya_native_v3_wire::domain::{
-    MessageId, MessageProjection, PartId, SessionId, TodoItem, TodoStatus,
+    FinishReason, MessageId, MessageProjection, PartId, PartProjection, Projection, Role,
+    SessionId, TodoItem, TodoStatus, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -238,6 +241,166 @@ ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRe
 
 // --- Messages & Todos ---
 
+const MAX_CACHED_MESSAGE_RESPONSES: usize = 64;
+const MAX_CACHED_MESSAGE_JSONS: usize = 1024;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct MessagesQueryKey {
+    session: SessionId,
+    tail: u32,
+    before: String,
+    cursor: String,
+    limit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MessageSig {
+    time_updated: Option<i64>,
+    parts_len: usize,
+    files_len: usize,
+    finish: Option<FinishReason>,
+    has_error: bool,
+    parts_hash: u64,
+}
+
+fn message_sig(m: &MessageProjection) -> MessageSig {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in &m.parts {
+        p.id().hash(&mut h);
+        match p {
+            PartProjection::Text { text, .. } => {
+                1u8.hash(&mut h);
+                text.len().hash(&mut h);
+            }
+            PartProjection::Reasoning { text, reason, .. } => {
+                2u8.hash(&mut h);
+                text.len().hash(&mut h);
+                reason.as_deref().map(str::len).hash(&mut h);
+            }
+            PartProjection::Tool { state, .. } => {
+                3u8.hash(&mut h);
+                match state {
+                    ToolPartState::Pending { .. } => 1u8.hash(&mut h),
+                    ToolPartState::Running { .. } => 2u8.hash(&mut h),
+                    ToolPartState::Completed { time_ms, .. } => {
+                        3u8.hash(&mut h);
+                        time_ms.hash(&mut h);
+                    }
+                    ToolPartState::Error { message, .. } => {
+                        4u8.hash(&mut h);
+                        message.len().hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
+    MessageSig {
+        time_updated: m.time_updated,
+        parts_len: m.parts.len(),
+        files_len: m.files.len(),
+        finish: m.finish,
+        has_error: m.error.is_some(),
+        parts_hash: h.finish(),
+    }
+}
+
+struct CachedResponse {
+    proj: Weak<Projection>,
+    last_seq: u64,
+    etag: String,
+    body: Bytes,
+}
+
+struct CachedMessage {
+    sig: MessageSig,
+    json: Bytes,
+}
+
+#[derive(Default)]
+struct MessageCacheInner {
+    responses: LinkedHashMap<MessagesQueryKey, CachedResponse>,
+    messages: LinkedHashMap<(SessionId, MessageId), CachedMessage>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MessageResponseCache {
+    inner: Arc<std::sync::Mutex<MessageCacheInner>>,
+}
+
+impl MessageResponseCache {
+    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut g = lock(&self.inner);
+        g.responses.retain(|k, _| !sessions.contains(&k.session));
+        g.messages.retain(|(s, _), _| !sessions.contains(s));
+    }
+
+    fn get_response(
+        &self,
+        key: &MessagesQueryKey,
+        proj: &Arc<Projection>,
+    ) -> Option<(Bytes, String)> {
+        let mut g = lock(&self.inner);
+        let entry = g.responses.to_back(key)?;
+        if entry.last_seq == proj.last_seq && Weak::ptr_eq(&entry.proj, &Arc::downgrade(proj)) {
+            Some((entry.body.clone(), entry.etag.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn get_messages_batch(
+        &self,
+        session: SessionId,
+        slice: &[MessageProjection],
+        sigs: &[Option<MessageSig>],
+    ) -> Vec<Option<Bytes>> {
+        let mut g = lock(&self.inner);
+        slice
+            .iter()
+            .zip(sigs)
+            .map(|(m, sig)| {
+                let sig = (*sig)?;
+                let entry = g.messages.to_back(&(session, m.id))?;
+                (entry.sig == sig).then(|| entry.json.clone())
+            })
+            .collect()
+    }
+
+    fn put_response_and_messages(
+        &self,
+        session: SessionId,
+        new_messages: Vec<(MessageId, MessageSig, Bytes)>,
+        key: MessagesQueryKey,
+        proj: &Arc<Projection>,
+        etag: String,
+        body: Bytes,
+    ) {
+        let mut g = lock(&self.inner);
+        for (id, sig, json) in new_messages {
+            g.messages
+                .insert((session, id), CachedMessage { sig, json });
+        }
+        while g.messages.len() > MAX_CACHED_MESSAGE_JSONS {
+            g.messages.pop_front();
+        }
+        g.responses.insert(
+            key,
+            CachedResponse {
+                proj: Arc::downgrade(proj),
+                last_seq: proj.last_seq,
+                etag,
+                body,
+            },
+        );
+        while g.responses.len() > MAX_CACHED_MESSAGE_RESPONSES {
+            g.responses.pop_front();
+        }
+    }
+}
+
 fn with_sid(sid: &str, m: &MessageProjection) -> pb::MessageInfo {
     let mut i = msg_info(m);
     i.session = sid.to_owned();
@@ -262,17 +425,13 @@ pub(crate) fn tail_messages(
     };
     (msgs, start > 0, cur)
 }
-pub(super) async fn list_messages(
-    State(st): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    Query(q): Query<QMap>,
-) -> V2Res<pb::ListMessagesResponse> {
-    let req: pb::ListMessagesRequest = super::query_request(&[("session", &id)], &q)?;
-    let s = parse_session(&req.session)?;
-    let p = st.require_proj(s).await?;
-    let sid = s.to_string();
-    let (messages, page) = if !req.before.is_empty() || req.tail > 0 {
-        let total = p.session.messages.len();
+
+fn message_slice<'a>(
+    all: &'a [MessageProjection],
+    req: &pb::ListMessagesRequest,
+) -> Result<(&'a [MessageProjection], pb::PageInfo), V2Error> {
+    if !req.before.is_empty() || req.tail > 0 {
+        let total = all.len();
         let end = if req.before.is_empty() {
             total
         } else {
@@ -285,29 +444,171 @@ pub(super) async fn list_messages(
         } else {
             req.page.as_ref().map_or(0, |pg| pg.limit)
         };
-        let (msgs, has_more, next_cursor) = tail_messages(s, &p.session.messages[..end], rl);
-        (
-            msgs,
+        let lim = if rl == 0 { 50 } else { rl.min(500) as usize };
+        let start = end.saturating_sub(lim);
+        let next_cursor = if start > 0 {
+            hya_api::cursor::encode_offset(start as u64)
+        } else {
+            String::new()
+        };
+        Ok((
+            &all[start..end],
+            pb::PageInfo {
+                next_cursor,
+                has_more: start > 0,
+            },
+        ))
+    } else {
+        let off =
+            hya_api::cursor::decode_offset(req.page.as_ref().map_or("", |p| p.cursor.as_str()))
+                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
+        let lim = req.page.as_ref().map_or(50, |p| {
+            if p.limit == 0 {
+                50
+            } else {
+                p.limit.min(500) as usize
+            }
+        });
+        let total = all.len();
+        let start = usize::try_from(off).unwrap_or(usize::MAX).min(total);
+        let end = start.saturating_add(lim).min(total);
+        let has_more = end < total;
+        let next_cursor = if has_more {
+            hya_api::cursor::encode_offset(end as u64)
+        } else {
+            String::new()
+        };
+        Ok((
+            &all[start..end],
             pb::PageInfo {
                 next_cursor,
                 has_more,
             },
-        )
-    } else {
-        let (rows, page) = paginate(p.session.messages.iter().collect(), &req.page)?;
-        (rows.into_iter().map(|m| with_sid(&sid, m)).collect(), page)
-    };
-    Ok(Json(pb::ListMessagesResponse {
+        ))
+    }
+}
+
+pub(crate) async fn list_messages_resp(
+    st: &ServerState,
+    req: pb::ListMessagesRequest,
+) -> Result<pb::ListMessagesResponse, V2Error> {
+    let s = parse_session(&req.session)?;
+    let p = st
+        .store()
+        .with_interactive_reads(st.require_proj_core(s))
+        .await?;
+    let sid = s.to_string();
+    let (slice, page) = message_slice(&p.session.messages, &req)?;
+    let messages = slice.iter().map(|m| with_sid(&sid, m)).collect();
+    Ok(pb::ListMessagesResponse {
         messages,
         page: Some(page),
-    }))
+    })
+}
+
+pub(super) async fn list_messages(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<QMap>,
+    headers: HeaderMap,
+) -> Result<Response, V2Error> {
+    let req: pb::ListMessagesRequest = super::query_request(&[("session", &id)], &q)?;
+    let s = parse_session(&req.session)?;
+    let p = st
+        .store()
+        .with_interactive_reads(st.require_proj_core(s))
+        .await?;
+    let key = MessagesQueryKey {
+        session: s,
+        tail: req.tail,
+        before: req.before.clone(),
+        cursor: req
+            .page
+            .as_ref()
+            .map_or_else(String::new, |pg| pg.cursor.clone()),
+        limit: req.page.as_ref().map_or(0, |pg| pg.limit),
+    };
+    if let Some((body, etag)) = st.msg_cache.get_response(&key, &p) {
+        return Ok(super::json_etag_response(&headers, &etag, body));
+    }
+    let (slice, page) = message_slice(&p.session.messages, &req)?;
+    let mut etag_hasher = std::collections::hash_map::DefaultHasher::new();
+    p.last_seq.hash(&mut etag_hasher);
+    slice.len().hash(&mut etag_hasher);
+    page.has_more.hash(&mut etag_hasher);
+    page.next_cursor.hash(&mut etag_hasher);
+
+    let mut new_messages = Vec::new();
+    let out = if slice.is_empty() {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"{\"page\":");
+        serde_json::to_writer(&mut buf, &page)
+            .map_err(|e| V2Error::internal(format!("encode page: {e}")))?;
+        buf.push(b'}');
+        buf
+    } else {
+        let sigs: Vec<Option<MessageSig>> = slice
+            .iter()
+            .map(|m| {
+                let sig = message_sig(m);
+                m.id.hash(&mut etag_hasher);
+                sig.time_updated.hash(&mut etag_hasher);
+                sig.parts_len.hash(&mut etag_hasher);
+                sig.files_len.hash(&mut etag_hasher);
+                sig.has_error.hash(&mut etag_hasher);
+                sig.parts_hash.hash(&mut etag_hasher);
+                (m.finish.is_some() || m.role != Role::Assistant).then_some(sig)
+            })
+            .collect();
+        let cached = st.msg_cache.get_messages_batch(s, slice, &sigs);
+        let mut cap = 64usize;
+        for hit in &cached {
+            cap = cap.saturating_add(match hit {
+                Some(b) => b.len() + 1,
+                None => 1024,
+            });
+        }
+        let sid = s.to_string();
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(b"{\"messages\":[");
+        for (idx, ((m, sig), hit)) in slice.iter().zip(&sigs).zip(cached).enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            if let Some(bytes) = hit {
+                buf.extend_from_slice(&bytes);
+            } else if let Some(sig) = *sig {
+                let info = with_sid(&sid, m);
+                let encoded = Bytes::from(
+                    serde_json::to_vec(&info)
+                        .map_err(|e| V2Error::internal(format!("encode message: {e}")))?,
+                );
+                buf.extend_from_slice(&encoded);
+                new_messages.push((m.id, sig, encoded));
+            } else {
+                let info = with_sid(&sid, m);
+                serde_json::to_writer(&mut buf, &info)
+                    .map_err(|e| V2Error::internal(format!("encode message: {e}")))?;
+            }
+        }
+        buf.extend_from_slice(b"],\"page\":");
+        serde_json::to_writer(&mut buf, &page)
+            .map_err(|e| V2Error::internal(format!("encode page: {e}")))?;
+        buf.push(b'}');
+        buf
+    };
+    let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
+    let body = Bytes::from(out);
+    st.msg_cache
+        .put_response_and_messages(s, new_messages, key, &p, etag.clone(), body.clone());
+    Ok(super::json_etag_response(&headers, &etag, body))
 }
 pub(super) async fn get_message(
     State(st): State<ServerState>,
     AxumPath((id, msg)): AxumPath<(String, String)>,
 ) -> V2Res<pb::MessageInfo> {
     let s = parse_session(&id)?;
-    let p = st.proj(s).await?;
+    let p = st.proj_core(s).await?;
     let row = p
         .session
         .messages
@@ -331,7 +632,7 @@ pub(super) async fn delete_message_part(
     Ok(Json(pb::DeleteMessagePartResponse {}))
 }
 ep!(path get_session_todo(st, id) -> pb::TodoList {
-    let p = st.require_proj(parse_session(&id)?).await?;
+    let p = st.require_proj_core(parse_session(&id)?).await?;
     todo_list(p.session.todos.as_deref().unwrap_or_default())
 });
 pub(crate) fn todo_list(items: &[TodoItem]) -> pb::TodoList {

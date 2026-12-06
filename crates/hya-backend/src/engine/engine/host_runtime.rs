@@ -212,7 +212,11 @@ impl StoreHostAdapter {
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        let proj = self.read_projection(session).await?;
+        let proj = self
+            .store
+            .read_projection_core(session)
+            .await
+            .map_err(map_store_err)?;
         if proj.last_seq == 0 {
             return Ok(None);
         }
@@ -309,7 +313,7 @@ impl StoreHostAdapter {
             .await
             .map_err(|e| HostError::Storage(e.to_string()))?;
         for info in sessions {
-            if let Ok(p) = self.store.read_projection_shared(info.session).await
+            if let Ok(p) = self.store.read_projection_core(info.session).await
                 && !p.session.is_archived()
                 && let Some(wd) = p.session.workdir.as_deref()
             {

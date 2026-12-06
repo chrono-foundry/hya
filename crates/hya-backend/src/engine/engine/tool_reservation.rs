@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::Value;
@@ -18,6 +18,7 @@ pub(super) struct Footprint {
     effects: ToolCallEffects,
     bash: bool,
     search_root: Option<RK>,
+    workdir: Option<PathBuf>,
 }
 
 impl From<ToolCallEffects> for Footprint {
@@ -26,6 +27,7 @@ impl From<ToolCallEffects> for Footprint {
             effects,
             bash: false,
             search_root: None,
+            workdir: None,
         }
     }
 }
@@ -39,6 +41,7 @@ impl Footprint {
         roots: &[PathBuf],
     ) -> Self {
         let mut fp = Self::from(effects);
+        fp.workdir = Some(wd.to_path_buf());
         if tool == "bash" {
             let cwd = input["cwd"]
                 .as_str()
@@ -65,6 +68,19 @@ impl Footprint {
         fp
     }
 
+    fn is_writer(&self) -> bool {
+        let ef = &self.effects;
+        ef.barrier || ef.exclusivity == Ex::Exclusive || !ef.write_set.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        let ef = &self.effects;
+        ef.read_set.is_empty()
+            && ef.write_set.is_empty()
+            && !ef.barrier
+            && ef.exclusivity == Ex::Concurrent
+    }
+
     fn conflicts_with(&self, other: &Self) -> bool {
         let vs = |b: &Self, s: &Self, r: &RK| {
             let mut sc = s.effects.clone();
@@ -83,27 +99,54 @@ impl Footprint {
 #[derive(Default)]
 pub(super) struct ToolReservationRegistry {
     state: Mutex<State>,
-    released: Notify,
-    epoch: AtomicU64,
+    global_epoch: AtomicU64,
+    has_scoped_writes: AtomicBool,
+    active_writers: AtomicUsize,
+    active_waiters: AtomicUsize,
+}
+
+struct BlockedWaiter {
+    holder: Option<HolderId>,
+    blockers: HashSet<HolderId>,
+    notify: Arc<Notify>,
+    epoch_wd: Option<PathBuf>,
 }
 
 #[derive(Default)]
 struct State {
     next_id: HolderId,
-    active: HashMap<HolderId, Arc<Active>>,
-    waits: HashMap<u64, (HolderId, HashSet<HolderId>)>,
+    readers: HashMap<HolderId, Arc<Active>>,
+    writers: HashMap<HolderId, Arc<Active>>,
+    blocked: HashMap<u64, BlockedWaiter>,
+    next_write_epoch: u64,
+    workdir_epochs: HashMap<PathBuf, u64>,
 }
 
 struct Active {
     id: HolderId,
     parent: Option<HolderId>,
+    writer: bool,
     footprint: Footprint,
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 impl State {
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    fn scoped_epoch_for(&self, wd: &Path) -> u64 {
+        let mut best = 0;
+        for (k, &v) in &self.workdir_epochs {
+            if paths_overlap(wd, k) {
+                best = best.max(v);
+            }
+        }
+        best
     }
 
     fn reaches(&self, blockers: &HashSet<HolderId>, waiter: HolderId) -> bool {
@@ -115,14 +158,15 @@ impl State {
             }
             if seen.insert(h) {
                 pending.extend(
-                    self.waits
+                    self.blocked
                         .values()
-                        .filter(|(w, _)| *w == h)
-                        .flat_map(|(_, b)| b.iter().copied()),
+                        .filter(|w| w.holder == Some(h))
+                        .flat_map(|w| w.blockers.iter().copied()),
                 );
                 pending.extend(
-                    self.active
+                    self.writers
                         .values()
+                        .chain(self.readers.values())
                         .filter(|c| c.parent == Some(h))
                         .map(|c| c.id),
                 );
@@ -154,18 +198,55 @@ impl ToolReservation {
 
 impl Drop for ToolReservation {
     fn drop(&mut self) {
-        {
+        let to_wake = {
             let mut st = lock(&WORKSPACE.state);
-            let ef = &self.active.footprint.effects;
-            if ef.barrier || ef.exclusivity == Ex::Exclusive || !ef.write_set.is_empty() {
-                WORKSPACE.epoch.fetch_add(1, Ordering::AcqRel);
+            let mut global_bumped = false;
+            let mut scoped_wd: Option<&Path> = None;
+            if self.active.writer {
+                WORKSPACE.active_writers.fetch_sub(1, Ordering::AcqRel);
+                st.writers.remove(&self.active.id);
+                let ef = &self.active.footprint.effects;
+                let global = ef.barrier
+                    || ef.exclusivity == Ex::Exclusive
+                    || self.active.footprint.workdir.is_none();
+                if global {
+                    WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
+                    global_bumped = true;
+                } else if let Some(wd) = self.active.footprint.workdir.as_deref() {
+                    if st.workdir_epochs.len() >= 256 && !st.workdir_epochs.contains_key(wd) {
+                        st.workdir_epochs.clear();
+                        WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
+                        global_bumped = true;
+                    } else {
+                        st.next_write_epoch = st.next_write_epoch.wrapping_add(1);
+                        let ep = st.next_write_epoch;
+                        st.workdir_epochs.insert(wd.to_path_buf(), ep);
+                        WORKSPACE.has_scoped_writes.store(true, Ordering::Release);
+                        scoped_wd = Some(wd);
+                    }
+                }
+            } else {
+                st.readers.remove(&self.active.id);
             }
-            st.active.remove(&self.active.id);
-            for (_, b) in st.waits.values_mut() {
-                b.remove(&self.active.id);
+            if WORKSPACE.active_waiters.load(Ordering::Acquire) == 0 {
+                Vec::new()
+            } else {
+                let mut wake = Vec::new();
+                for w in st.blocked.values_mut() {
+                    let removed = w.blockers.remove(&self.active.id);
+                    let epoch_stale = w.epoch_wd.as_deref().is_some_and(|wd| {
+                        global_bumped || scoped_wd.is_some_and(|sw| paths_overlap(wd, sw))
+                    });
+                    if (removed && w.blockers.is_empty()) || epoch_stale {
+                        wake.push(Arc::clone(&w.notify));
+                    }
+                }
+                wake
             }
+        };
+        for notify in to_wake {
+            notify.notify_one();
         }
-        WORKSPACE.released.notify_waiters();
     }
 }
 
@@ -173,8 +254,10 @@ impl Drop for ToolReservation {
 struct Waiting(Option<u64>);
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(id) = self.0 {
-            lock(&WORKSPACE.state).waits.remove(&id);
+        if let Some(id) = self.0
+            && lock(&WORKSPACE.state).blocked.remove(&id).is_some()
+        {
+            WORKSPACE.active_waiters.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -185,8 +268,13 @@ pub(super) enum Reservation {
 }
 
 impl ToolReservationRegistry {
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+    pub(super) fn epoch_for(&self, wd: &Path) -> u64 {
+        let g = self.global_epoch.load(Ordering::Acquire);
+        if !self.has_scoped_writes.load(Ordering::Acquire) {
+            return g;
+        }
+        let st = lock(&self.state);
+        g.wrapping_add(st.scoped_epoch_for(wd))
     }
 
     pub(super) async fn reserve(
@@ -194,64 +282,116 @@ impl ToolReservationRegistry {
         cancel: &CancellationToken,
         classify: impl Fn() -> Footprint,
         parent: Option<Arc<ToolReservation>>,
-        epoch: Option<u64>,
+        epoch: Option<(&Path, u64)>,
     ) -> Result<Reservation, ToolError> {
         let (mut waiting, pid) = (Waiting::default(), parent.as_ref().map(|p| p.active.id));
+        // Lock-free fast path for tools with no workspace effects when no epoch check fails.
+        let mut precomputed = Some(classify());
+        if let Some(fp) = &precomputed
+            && fp.is_empty()
+        {
+            if let Some((wd, expected)) = epoch
+                && self.epoch_for(wd) != expected
+            {
+                return Ok(Reservation::Stale);
+            }
+            return Ok(Reservation::Held(None));
+        }
+        let notify = Arc::new(Notify::new());
         loop {
             if cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let released = self.released.notified();
+            let woken = notify.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
             {
                 let mut st = lock(&self.state);
-                if let Some(id) = waiting.0.take() {
-                    st.waits.remove(&id);
-                }
-                if epoch.is_some_and(|e| e != self.epoch()) {
-                    return Ok(Reservation::Stale);
-                }
-                let fp = classify();
-                let ef = &fp.effects;
-                if ef.read_set.is_empty()
-                    && ef.write_set.is_empty()
-                    && !ef.barrier
-                    && ef.exclusivity == Ex::Concurrent
+                if let Some(id) = waiting.0.take()
+                    && st.blocked.remove(&id).is_some()
                 {
+                    self.active_waiters.fetch_sub(1, Ordering::AcqRel);
+                }
+                if let Some((wd, expected)) = epoch {
+                    let g = self.global_epoch.load(Ordering::Acquire);
+                    let cur = if self.has_scoped_writes.load(Ordering::Acquire) {
+                        g.wrapping_add(st.scoped_epoch_for(wd))
+                    } else {
+                        g
+                    };
+                    if cur != expected {
+                        return Ok(Reservation::Stale);
+                    }
+                }
+                let fp = precomputed.take().unwrap_or_else(&classify);
+                if fp.is_empty() {
                     return Ok(Reservation::Held(None));
                 }
+                let is_writer = fp.is_writer();
                 let anc = std::iter::successors(parent.as_deref(), |h| h.parent.as_deref());
-                let blockers: HashSet<_> = st
-                    .active
-                    .values()
-                    .filter(|h| {
-                        !anc.clone().any(|p| p.active.id == h.id) && h.footprint.conflicts_with(&fp)
-                    })
-                    .map(|h| h.id)
-                    .collect();
+                // O(1) read-only fast path: readers only ever conflict with active writers.
+                let blockers: HashSet<HolderId> =
+                    if !is_writer && self.active_writers.load(Ordering::Acquire) == 0 {
+                        HashSet::new()
+                    } else if !is_writer {
+                        st.writers
+                            .values()
+                            .filter(|h| {
+                                !anc.clone().any(|p| p.active.id == h.id)
+                                    && h.footprint.conflicts_with(&fp)
+                            })
+                            .map(|h| h.id)
+                            .collect()
+                    } else {
+                        st.writers
+                            .values()
+                            .chain(st.readers.values())
+                            .filter(|h| {
+                                !anc.clone().any(|p| p.active.id == h.id)
+                                    && h.footprint.conflicts_with(&fp)
+                            })
+                            .map(|h| h.id)
+                            .collect()
+                    };
                 if blockers.is_empty() {
                     let active = Arc::new(Active {
                         id: st.next_id(),
                         parent: pid,
+                        writer: is_writer,
                         footprint: fp,
                     });
-                    st.active.insert(active.id, active.clone());
+                    if is_writer {
+                        self.active_writers.fetch_add(1, Ordering::AcqRel);
+                        st.writers.insert(active.id, active.clone());
+                    } else {
+                        st.readers.insert(active.id, active.clone());
+                    }
                     return Ok(Reservation::Held(Some(Arc::new(ToolReservation {
                         active,
                         parent,
                     }))));
                 }
-                if let Some(holder) = pid {
-                    if st.reaches(&blockers, holder) {
-                        return Err(ToolError::Other(
-                            "nested tool would deadlock on workspace reservations".into(),
-                        ));
-                    }
-                    let id = st.next_id();
-                    st.waits.insert(id, (holder, blockers));
-                    waiting.0 = Some(id);
+                if let Some(holder) = pid
+                    && st.reaches(&blockers, holder)
+                {
+                    return Err(ToolError::Other(
+                        "nested tool would deadlock on workspace reservations".into(),
+                    ));
                 }
+                let id = st.next_id();
+                st.blocked.insert(
+                    id,
+                    BlockedWaiter {
+                        holder: pid,
+                        blockers,
+                        notify: Arc::clone(&notify),
+                        epoch_wd: epoch.map(|(wd, _)| wd.to_path_buf()),
+                    },
+                );
+                self.active_waiters.fetch_add(1, Ordering::AcqRel);
+                waiting.0 = Some(id);
             }
-            tokio::select! { biased; () = cancel.cancelled() => return Err(ToolError::Cancelled), () = released => {} }
+            tokio::select! { biased; () = cancel.cancelled() => return Err(ToolError::Cancelled), () = woken => {} }
         }
     }
 }

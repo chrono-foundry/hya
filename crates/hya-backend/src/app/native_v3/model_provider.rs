@@ -510,6 +510,7 @@ impl HostDecoder for Decoder {
             let (running, _, _) = self.peer.start_async(protocol::DECODE_READ, pkt, Some(self.session), 0).await.map_err(wire_err)?;
             let running = self.pending.insert(running);
             let (enc, sess, msg_id) = (self.encoding, self.session, self.message);
+            let sess_str = sess.to_string();
             let (mut consumed, prev_len) = (0usize, events.len() as u64);
             let drain = |events: &mut Vec<Event>, consumed: &mut usize| -> Result<(), ProviderError> {
                 loop {
@@ -520,7 +521,7 @@ impl HostDecoder for Decoder {
                         *consumed += slab.bytes().len();
                         if *consumed > 4 * 1024 * 1024 { return Err(wire_err("decoded events exceed the per-read byte limit")); }
                         let mut rec: p::DecodeRecord = hya_native_v3_wire::rpc::decode_message(slab.bytes(), enc).map_err(wire_err)?;
-                        let env = rec.event.take().and_then(|e| e.envelope).filter(|e| e.session.parse::<SessionId>().is_ok_and(|s| s == sess))
+                        let env = rec.event.take().and_then(|e| e.envelope).filter(|e| e.session == sess_str)
                             .ok_or_else(|| wire_err("decoder event was outside the bound session"))?;
                         let ev = env.event.ok_or_else(|| wire_err("missing decoded event"))?;
                         let p = Packet { message: (), attachments: rec.attachments.into_iter().map(|b| Attachment::Bytes { media: b.media, data: b.data }).collect() };
