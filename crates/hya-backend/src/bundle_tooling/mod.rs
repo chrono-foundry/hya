@@ -6,8 +6,8 @@ pub mod project_install;
 pub(crate) mod registry;
 
 pub use package::{
-    PublicPackageInspection, StagedPackage, cleanup_orphaned_staging, stage_package,
-    write_public_package,
+    PublicPackageInspection, StagedPackage, cleanup_orphaned_staging, inspect_public_package_bytes,
+    stage_package, write_public_package,
 };
 
 pub(crate) mod package {
@@ -50,6 +50,34 @@ pub(crate) mod package {
         }
     }
 
+    pub fn inspect_public_package_bytes(
+        bytes: &[u8],
+    ) -> Result<PublicPackageInspection, BundleError> {
+        inspect_public_package_bytes_with_digest(bytes, None)
+    }
+
+    pub(super) fn inspect_public_package_bytes_with_digest(
+        bytes: &[u8],
+        known_sha256: Option<[u8; 32]>,
+    ) -> Result<PublicPackageInspection, BundleError> {
+        if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
+            return Err(BundleError::PackageLimitExceeded {
+                limit: "archive bytes",
+            });
+        }
+        let source_digest = known_sha256.unwrap_or_else(|| Sha256::digest(bytes).into());
+        let (prepared, files) = read_public_package(bytes)?;
+        let [bundle] = prepared.bundles() else {
+            return Err(BundleError::NonCanonicalPreparedCatalog);
+        };
+        validate_packaged_native(bundle, &files)?;
+        Ok(PublicPackageInspection {
+            prepared,
+            files,
+            source_digest,
+        })
+    }
+
     impl StagedPackage {
         pub fn inspect(mut self) -> Result<PublicPackageInspection, BundleError> {
             let fp = self.file_path.clone();
@@ -61,22 +89,7 @@ pub(crate) mod package {
                 f.take(PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
                     .read_to_end(&mut bytes),
             )?;
-            if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
-                return Err(BundleError::PackageLimitExceeded {
-                    limit: "archive bytes",
-                });
-            }
-            let source_digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let (prepared, files) = read_public_package(&bytes)?;
-            let [bundle] = prepared.bundles() else {
-                return Err(BundleError::NonCanonicalPreparedCatalog);
-            };
-            validate_packaged_native(bundle, &files)?;
-            Ok(PublicPackageInspection {
-                prepared,
-                files,
-                source_digest,
-            })
+            inspect_public_package_bytes(&bytes)
         }
         fn file_mut(&mut self) -> Result<&mut File, BundleError> {
             let fp = self.file_path.clone();
@@ -384,6 +397,110 @@ pub(crate) mod package {
                 0x3e
             };
             b
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn inspect_public_package_bytes_matches_staged_and_validates_native_and_limits() {
+            // 1. Static bundle round-trip
+            let static_src = BundleSource::new(
+                "static-fast",
+                vec![
+                    SourceFile::new(
+                        "bundle.yaml",
+                        b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/static-fast, version: 1.0.0, publisher: acme }\nagents: [{ id: lead, role: main, prompt: prompts/lead.md }]\n".as_slice(),
+                    ),
+                    SourceFile::new("prompts/lead.md", b"Lead prompt.\n".as_slice()),
+                ],
+            );
+            let pkg = write_public_package(&static_src).unwrap();
+            let ins = inspect_public_package_bytes(&pkg).unwrap();
+            assert_eq!(ins.source_digest, <[u8; 32]>::from(Sha256::digest(&pkg)));
+            assert_eq!(ins.prepared.bundles().len(), 1);
+            assert_eq!(ins.prepared.bundles()[0].identity().id, "acme/static-fast");
+            assert_eq!(ins.files.len(), 2);
+
+            // Parity with StagedPackage::inspect
+            let tmp = tempfile::tempdir().unwrap();
+            let pkg_path = tmp.path().join("static.hyabundle");
+            fs::write(&pkg_path, &pkg).unwrap();
+            let staged_ins = stage_package(&pkg_path, &tmp.path().join("staging"))
+                .unwrap()
+                .inspect()
+                .unwrap();
+            assert_eq!(ins.source_digest, staged_ins.source_digest);
+            assert_eq!(ins.prepared.digest(), staged_ins.prepared.digest());
+            assert_eq!(ins.prepared.bytes(), staged_ins.prepared.bytes());
+            assert_eq!(
+                ins.files
+                    .iter()
+                    .map(|f| (f.path(), f.bytes()))
+                    .collect::<Vec<_>>(),
+                staged_ins
+                    .files
+                    .iter()
+                    .map(|f| (f.path(), f.bytes()))
+                    .collect::<Vec<_>>(),
+            );
+
+            // 2. Native v3 bundle round-trip and native validation
+            let lib_bytes = native_library_fixture(TARGET);
+            let native_src = BundleSource::new(
+                "native-fast",
+                vec![
+                    SourceFile::new(
+                        "bundle.yaml",
+                        b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native-fast, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/libdemo.so\n  capabilities: [tools]\n".as_slice(),
+                    ),
+                    SourceFile::new("native/libdemo.so", lib_bytes.clone()),
+                ],
+            );
+            let native_pkg = write_public_package(&native_src).unwrap();
+            let native_ins = inspect_public_package_bytes(&native_pkg).unwrap();
+            assert_eq!(
+                native_ins.source_digest,
+                <[u8; 32]>::from(Sha256::digest(&native_pkg))
+            );
+            assert_eq!(
+                native_ins.prepared.bundles()[0].identity().id,
+                "acme/native-fast"
+            );
+
+            // 3. Rejects invalid magic
+            assert!(matches!(
+                inspect_public_package_bytes(b"not-a-7z-archive"),
+                Err(BundleError::InvalidPackageFormat)
+            ));
+
+            // 4. Rejects tampered native bytes inside archive
+            let mut tampered_files = native_ins.files.clone();
+            let lib_entry = tampered_files
+                .iter_mut()
+                .find(|f| f.path() == "native/libdemo.so")
+                .unwrap();
+            let mut bad_lib = lib_bytes;
+            bad_lib[0] ^= 0xff;
+            *lib_entry = SourceFile::new("native/libdemo.so", bad_lib);
+            let tampered_pkg =
+                encode_public_package(&native_ins.prepared, &tampered_files).unwrap();
+            assert!(matches!(
+                inspect_public_package_bytes(&tampered_pkg),
+                Err(BundleError::PreparedContentDigestMismatch { .. })
+            ));
+
+            // 5. Rejects archive exceeding PUBLIC_PACKAGE_MAX_BYTES
+            let oversize = vec![0u8; PUBLIC_PACKAGE_MAX_BYTES + 1];
+            assert!(matches!(
+                inspect_public_package_bytes(&oversize),
+                Err(BundleError::PackageLimitExceeded {
+                    limit: "archive bytes"
+                })
+            ));
         }
     }
 }

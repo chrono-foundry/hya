@@ -230,14 +230,14 @@ fn project_bundles_dir() -> Option<PathBuf> {
 fn project_dir() -> anyhow::Result<PathBuf> {
     project_bundles_dir().context("resolve cwd for `--scope project`")
 }
-fn report_refresh_errors(
-    id: Option<&str>,
+fn report_refresh_errors_for(
+    ids: Option<&BTreeSet<&str>>,
     errors: &[hya_api::v2::BundleRefreshError],
 ) -> anyhow::Result<()> {
     let mut fail = Vec::new();
     for e in errors {
         let msg = format!("{}: {}", e.bundle_id, e.message);
-        if id.is_none_or(|i| e.bundle_id == i) {
+        if ids.is_none_or(|set| set.contains(e.bundle_id.as_str())) {
             fail.push(msg);
         } else {
             eprintln!("warning: {msg}");
@@ -247,6 +247,13 @@ fn report_refresh_errors(
         fail.is_empty(),
         format!("backend bundle refresh failed:\n  {}", fail.join("\n  ")),
     )
+}
+fn report_refresh_errors(
+    id: Option<&str>,
+    errors: &[hya_api::v2::BundleRefreshError],
+) -> anyhow::Result<()> {
+    let single = id.map(|i| BTreeSet::from([i]));
+    report_refresh_errors_for(single.as_ref(), errors)
 }
 pub(crate) fn verify_conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
     #[cfg(unix)]

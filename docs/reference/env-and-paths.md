@@ -25,6 +25,8 @@ for an isolated installation.
 | Config | `skills/`, `commands/`, `workflows/` | User skills, slash commands, and Workflows. |
 | Data | `auth.json` | API keys and OAuth credentials. On Unix Hya writes the file with mode `0600` and creates its directory with mode `0700` when missing. |
 | Data | `bundles/registry.sqlite3` | Installed user bundle registry under `bundles/`. |
+| Data | `bundles/archives/<sha256>.hyabundle` | Signed archives used to verify installed user bundles. |
+| Data | `bundles/native/` | Extracted native libraries for installed user bundles. |
 | State | `sessions.db` | SQLite event log and Projects. |
 | State | `tui-state.json` | Interactive preferences and pane layout. |
 | State | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery, single-writer lock, and log. These follow a custom `--db` path. |
@@ -32,7 +34,22 @@ for an isolated installation.
 | State | `hya.log` | Terminal launcher and WebUI log (rotates at 4 MiB). |
 | Cache | `models-registry.json` | Cached models.dev registry document. |
 | Cache | `models-discovered/<provider>.json` | Per-provider model discovery cache. |
+| Cache | `registry/artifacts/` | [Verified bundle artifact downloads](../extend/registry-protocol.md#artifact-download-cache). |
 | Cache | `scratch/<session_id>/` | Working directory for temporary sessions. |
+
+### User bundle backups and migration
+
+Hya stores externalized signed archives in `bundles/archives/`, alongside
+`bundles/registry.sqlite3` and `bundles/native/` under the data root. SQLite
+retains the archive SHA-256 and Sigstore proof. When backing up, syncing, or
+moving user-scope bundle state, keep `archives/` alongside `registry.sqlite3`
+to preserve official provenance. Hya can still read older inline
+`signed_archive` blobs.
+
+Older Hya versions that require inline `signed_archive` blobs treat
+externalized `official` records as `local`. To recover `official` trust,
+upgrade to a version that can read `archives/` or reinstall the signed
+bundle with the older version so it stores the archive inline.
 
 ### Project-local folder (`<project-root>/.hya/`)
 
@@ -67,6 +84,7 @@ Project-local resources include the following.
 | `HYA_MODELS_CONFIG` | Models file path, overriding `models_file` and the sibling default. |
 | `HYA_DISABLE_MODELS_FETCH` | Set to `1` to skip remote models.dev registry sync. |
 | `HYA_DISABLE_LOCAL_DISCOVERY` | Set to `1` to disable automatic local provider discovery. |
+| `HYA_REGISTRY_NO_CACHE` | Set to `1` to bypass the [artifact download cache](../extend/registry-protocol.md#artifact-download-cache). After trimming whitespace and lowercasing ASCII letters, an empty value, `0`, `false`, or `no` leaves caching enabled, as does leaving the variable unset. All other text values disable caching. |
 | `HYA_TUI_TOML` | Explicit declarative TUI path. Defaults to a sibling `tui.toml` of `HYA_TUI_CONFIG` if set, then the config root. |
 | `HYA_TUI_STATE` | Explicit saved TUI state path. Falls back to `HYA_TUI_CONFIG`, then state-root `tui-state.json`. |
 | `HYA_TUI_CONFIG` | Legacy TUI saved-state override. Also supplies the sibling TOML location when `HYA_TUI_TOML` is unset. |

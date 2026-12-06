@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use crate::app::bundle_registry::{
     BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleInstallProvenance,
     BundleRegistry, BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
+    RequiredUnchangedBundle, VerifiedInstallCandidate,
 };
 use crate::app::project_bundles::ProjectBundleError;
 use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
+use crate::bundle_tooling::package::inspect_public_package_bytes_with_digest;
 use crate::bundle_tooling::project_install::{
     ProjectBundle, find_project_bundle, install_project_bundle, project_bundles,
     remove_project_bundle,
@@ -126,10 +128,14 @@ pub(crate) fn inspect_installable(p: &Path) -> Result<PublicPackageInspection, B
         .map_err(|e| invalid(format!("inspect {}: {e}", p.display())))
 }
 pub(crate) fn stage_and_inspect(bytes: &[u8]) -> anyhow::Result<PublicPackageInspection> {
-    let dir = tempfile::tempdir()?;
-    let p = dir.path().join("package.hyabundle");
-    fs::write(&p, bytes)?;
-    Ok(inspect_installable(&p)?)
+    stage_and_inspect_with_digest(bytes, None)
+}
+pub(crate) fn stage_and_inspect_with_digest(
+    bytes: &[u8],
+    known_sha256: Option<[u8; 32]>,
+) -> anyhow::Result<PublicPackageInspection> {
+    inspect_public_package_bytes_with_digest(bytes, known_sha256)
+        .map_err(|e| invalid(format!("inspect package: {e}")).into())
 }
 fn write_private_file(p: &Path, bytes: &[u8]) -> Result<(), BundleControlError> {
     if let Some(par) = p.parent() {
@@ -175,7 +181,7 @@ pub(crate) fn verify_install_provenance(
         proof.archive_sha256() == public.source_digest,
         "signed archive changed after inspection"
     );
-    Ok(proof)
+    Ok(proof.with_verified_prepared_digest(public.prepared.digest().into()))
 }
 pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCandidate {
     BundleInstallCandidate {
@@ -184,6 +190,16 @@ pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCan
         prepared_bytes: p.prepared.bytes().to_vec(),
         installed_at: hya_native_v3_wire::domain::now_millis(),
     }
+}
+pub(crate) fn verified_install_candidate(
+    p: &PublicPackageInspection,
+) -> Result<VerifiedInstallCandidate, BundleControlError> {
+    VerifiedInstallCandidate::from_prepared(
+        p.source_digest,
+        &p.prepared,
+        hya_native_v3_wire::domain::now_millis(),
+    )
+    .map_err(store_error)
 }
 pub(crate) fn project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, BundleControlError> {
     find_project_bundle(dir, id).map_err(project_error)
@@ -357,42 +373,79 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
     }
     Ok(SelfCheck::Passed(shown))
 }
+fn outcome_to_installed(out: BundleInstallOutcome) -> Installed {
+    let (action, g) = match out {
+        BundleInstallOutcome::Installed { generation } => {
+            (BundleInstallAction::Install, generation)
+        }
+        BundleInstallOutcome::Replaced { generation } => (
+            BundleInstallAction::Replace {
+                installed_version: String::new(),
+            },
+            generation,
+        ),
+        BundleInstallOutcome::Unchanged { generation } => {
+            (BundleInstallAction::Unchanged, generation)
+        }
+    };
+    Installed {
+        action,
+        generation: Some(g),
+        path: None,
+    }
+}
+pub(crate) async fn install_user_batch(
+    reg: &BundleRegistry,
+    policy: NamespaceInstallPolicy,
+    items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
+    required_unchanged: &[RequiredUnchangedBundle],
+) -> Result<Vec<Installed>, BundleControlError> {
+    let reserved = reserved_agent_ids();
+    let may_publish_archives =
+        reg.archive_cache_dir().is_some() && items.iter().any(|(_, prov)| prov.is_some());
+    let outcomes = reg
+        .install_batch_with_provenance_and_unchanged(
+            &reserved,
+            policy,
+            items,
+            required_unchanged,
+            true,
+        )
+        .await;
+    // A failed transaction can leave archives published by its disk worker.
+    if outcomes.is_err()
+        && may_publish_archives
+        && let Err(error) = reg.reclaim_unreferenced_archives().await
+    {
+        tracing::warn!(%error, "archive reclamation failed after bundle install error");
+    }
+    Ok(outcomes
+        .map_err(store_error)?
+        .into_iter()
+        .map(outcome_to_installed)
+        .collect())
+}
 pub(crate) async fn install_with_provenance(
     public: PublicPackageInspection,
     policy: NamespaceInstallPolicy,
     target: InstallTarget<'_>,
-    prov: Option<BundleInstallProvenance>,
+    mut prov: Option<BundleInstallProvenance>,
 ) -> Result<Installed, BundleControlError> {
     match target {
         InstallTarget::User(reg) => {
-            let out = reg
-                .install_with_provenance(
-                    &reserved_agent_ids(),
-                    policy,
-                    install_candidate(&public),
-                    prov,
-                )
+            if let (Some(p), Some(arch_dir)) = (prov.as_mut(), reg.archive_cache_dir()) {
+                p.externalize_into(arch_dir);
+            }
+            let verified = verified_install_candidate(&public)?;
+            drop(public);
+            let mut outcomes = reg
+                .install_batch_verified(&reserved_agent_ids(), policy, vec![(verified, prov)])
                 .await
                 .map_err(store_error)?;
-            let (action, g) = match out {
-                BundleInstallOutcome::Installed { generation } => {
-                    (BundleInstallAction::Install, generation)
-                }
-                BundleInstallOutcome::Replaced { generation } => (
-                    BundleInstallAction::Replace {
-                        installed_version: String::new(),
-                    },
-                    generation,
-                ),
-                BundleInstallOutcome::Unchanged { generation } => {
-                    (BundleInstallAction::Unchanged, generation)
-                }
-            };
-            Ok(Installed {
-                action,
-                generation: Some(g),
-                path: None,
-            })
+            let out = outcomes
+                .pop()
+                .ok_or_else(|| failure("install batch returned no outcome"))?;
+            Ok(outcome_to_installed(out))
         }
         InstallTarget::Project(dir) => {
             if prov.is_some() {
@@ -606,6 +659,7 @@ impl BundleManager {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
+    use sha2::{Digest as _, Sha256};
     #[tokio::test]
     async fn self_check_bounded_tail_and_private_permissions() {
         let mut payload = vec![b'A'; CHECK_MAX_CAPTURE * 3];
@@ -631,6 +685,65 @@ mod tests {
             assert_eq!(
                 fs::metadata(&fp).unwrap().permissions().mode() & 0o777,
                 0o600
+            );
+        }
+    }
+    #[test]
+    fn stage_and_inspect_in_memory_matches_digest_and_validates() {
+        let src = crate::bundle::BundleSource::new(
+            "mem-inspect",
+            vec![crate::bundle::SourceFile::new(
+                "bundle.yaml",
+                b"schema_version: 2\nkind: Bundle\nidentity: { id: acme/mem, version: 1.0.0, publisher: acme }\n"
+                    .to_vec(),
+            )],
+        );
+        let bytes = crate::bundle_tooling::write_public_package(&src).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        let ins = stage_and_inspect(&bytes).unwrap();
+        assert_eq!(ins.source_digest, expected);
+        assert_eq!(ins.prepared.bundles()[0].identity().id, "acme/mem");
+        let ins2 = stage_and_inspect_with_digest(&bytes, Some(expected)).unwrap();
+        assert_eq!(ins2.source_digest, expected);
+        assert_eq!(ins2.prepared.digest(), ins.prepared.digest());
+        assert!(stage_and_inspect(b"not a 7z archive").is_err());
+    }
+
+    #[test]
+    fn install_inspection_rejects_prepared_check_missing_from_source() {
+        use crate::bundle::{BundleError, BundleSource, SourceFile, prepare, read_public_package};
+        use crate::bundle_tooling::{inspect_public_package_bytes, package::encode_public_package};
+
+        let manifest = "schema_version: 2\nkind: Bundle\nidentity: { id: acme/check, version: 1.0.0, publisher: acme }\n";
+        let with_check = SourceFile::new(
+            "bundle.yaml",
+            format!("{manifest}check: {{ command: [echo, ok] }}\n").into_bytes(),
+        );
+        let prepared =
+            prepare::prepare_package(BundleSource::new("with-check", vec![with_check])).unwrap();
+        let source = SourceFile::new("bundle.yaml", manifest.as_bytes());
+        let bytes = encode_public_package(&prepared, &[source]).unwrap();
+
+        let err = read_public_package(&bytes).unwrap_err();
+        assert!(matches!(err, BundleError::PreparedDigestMismatch { .. }));
+        assert_eq!(
+            inspect_public_package_bytes(&bytes)
+                .unwrap_err()
+                .to_string(),
+            err.to_string()
+        );
+        let digest = Sha256::digest(&bytes).into();
+        let expected = invalid(format!("inspect package: {err}"));
+        for result in [
+            stage_and_inspect(&bytes),
+            stage_and_inspect_with_digest(&bytes, Some(digest)),
+        ] {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast::<BundleControlError>()
+                    .unwrap(),
+                expected
             );
         }
     }

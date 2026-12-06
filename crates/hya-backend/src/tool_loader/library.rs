@@ -1,66 +1,38 @@
-//! Stage native v3 libraries and resolve their C entry points.
+//! Open native v3 libraries, create private snapshots, and resolve C entry points.
 
 #[cfg(unix)]
-use std::io::{self, Write as _};
+use std::fs::{File, Metadata};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::{Mutex, OnceLock, atomic::AtomicU64, atomic::Ordering};
-
-const STAGED_TEMP_PREFIX: &str = "hya-native-tool-";
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
-pub(crate) fn stage_library_with_digest(
-    payload: &[u8],
-    digest_hex: &str,
-    filename: &str,
-) -> Result<PathBuf, String> {
-    if let Some(root) = crate::version::paths::cache_dir().map(|r| r.join("native-tools"))
-        && let Ok(p) = cache_library_with_digest(&root, payload, digest_hex, filename)
-    {
-        return Ok(p);
-    }
-    let pfx = &digest_hex[..digest_hex.len().min(16)];
-    let dir =
-        std::env::temp_dir().join(format!("{STAGED_TEMP_PREFIX}{}-{pfx}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| format!("create private native tool directory: {e}"))?;
-    let path = dir.join(filename);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            f.write_all(payload)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if std::fs::read(&path).map_err(|e| e.to_string())? != payload {
-                return Err(format!(
-                    "native tool library cache collision at {}",
-                    path.display()
-                ));
-            }
-        }
-        Err(e) => return Err(e.to_string()),
-    }
-    Ok(path)
+pub(crate) fn snapshot_in(dir: &Path, digest_hex: &str) -> io::Result<tempfile::NamedTempFile> {
+    // Include the digest because the loader can remember paths of pinned libraries.
+    tempfile::Builder::new()
+        .prefix(digest_hex)
+        .suffix(std::env::consts::DLL_SUFFIX)
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(dir)
 }
 
-pub(crate) fn remove_staged_temp(staged: &Path) {
-    if let Some(dir) = staged.parent().filter(|d| {
-        d.file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|n| n.starts_with(STAGED_TEMP_PREFIX))
-    }) {
-        let _ = std::fs::remove_file(staged);
-        let _ = std::fs::remove_dir(dir);
-    }
+#[cfg(unix)]
+pub(crate) fn private_cache_dir() -> Option<PathBuf> {
+    let dir = crate::version::paths::cache_dir()?.join("native-tools");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    check_private_dir(&dir).ok()?;
+    Some(dir)
 }
 
 #[cfg(unix)]
@@ -75,31 +47,42 @@ fn check_private_dir(dir: &Path) -> io::Result<u32> {
 }
 
 #[cfg(unix)]
-fn check_private_file(path: &Path, euid: u32, expected_len: Option<u64>) -> io::Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
+fn check_private_file(m: &Metadata, euid: u32) -> io::Result<()> {
     if !m.is_file() || m.uid() != euid || m.mode() & 0o022 != 0 {
         return Err(io::Error::other(
             "native library file is not a private regular file",
         ));
     }
-    match expected_len {
-        Some(len) if m.len() != len => Err(io::Error::other(
-            "native library file length does not match expected payload",
-        )),
-        None if m.len() == 0 => Err(io::Error::other("native library file is empty")),
-        _ => Ok(()),
+    if m.len() == 0 {
+        return Err(io::Error::other("native library file is empty"));
     }
+    Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn verify_private_library_path(
-    path: &Path,
-    expected_len: Option<u64>,
-) -> io::Result<()> {
+fn check_private_parent(path: &Path) -> io::Result<(&Path, u32)> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("native library path has no parent directory"))?;
-    check_private_file(path, check_private_dir(parent)?, expected_len)
+    Ok((parent, check_private_dir(parent)?))
+}
+
+#[cfg(unix)]
+fn verify_private_library_path(path: &Path) -> io::Result<()> {
+    let (_, euid) = check_private_parent(path)?;
+    check_private_file(&std::fs::symlink_metadata(path)?, euid)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_library(path: &Path) -> io::Result<(File, &Path)> {
+    let (parent, euid) = check_private_parent(path)?;
+    // O_NONBLOCK lets us inspect the descriptor even if the path names a FIFO.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    check_private_file(&file.metadata()?, euid)?;
+    Ok((file, parent))
 }
 
 #[cfg(unix)]
@@ -145,45 +128,7 @@ pub(crate) fn find_cached_library_path(digest_hex: &str) -> Option<PathBuf> {
         .into_iter()
         .chain(extra.into_iter().rev().map(|d| d.join(&file)))
         .chain(cache)
-        .find(|p| verify_private_library_path(p, None).is_ok())
-}
-
-#[cfg(unix)]
-pub(crate) fn cache_library_with_digest(
-    root: &Path,
-    payload: &[u8],
-    digest_hex: &str,
-    filename: &str,
-) -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = root.join(digest_hex.to_ascii_lowercase());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let euid = check_private_dir(&dir)?;
-    let path = dir.join(filename);
-    if check_private_file(&path, euid, Some(payload.len() as u64)).is_ok() {
-        return Ok(path);
-    }
-    let pending = dir.join(format!(
-        ".{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let res = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)?;
-        f.write_all(payload)?;
-        drop(f);
-        std::fs::rename(&pending, &path)?;
-        Ok(path)
-    })();
-    let _ = std::fs::remove_file(pending);
-    res
+        .find(|p| verify_private_library_path(p).is_ok())
 }
 
 #[cfg(unix)]
@@ -201,41 +146,26 @@ pub(crate) fn symbol(handle: usize, name: &[u8]) -> Result<usize, String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use sha2::{Digest as _, Sha256};
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
-    fn native_cache_reuses_inode_repairs_corruption_and_rejects_shared_dir() -> std::io::Result<()>
-    {
-        let root =
-            std::env::temp_dir().join(format!("hya-native-cache-test-{}", std::process::id()));
-        let payload = b"verified package library";
-        let digest = format!("{:x}", Sha256::digest(payload));
-        let path = super::cache_library_with_digest(&root, payload, &digest, "library.so")?;
-        let inode = std::fs::metadata(&path)?.ino();
-        assert_eq!(
-            super::cache_library_with_digest(&root, payload, &digest, "library.so")?,
-            path
-        );
-        assert_eq!(std::fs::metadata(&path)?.ino(), inode);
-        std::fs::write(&path, b"corrupt")?;
-        assert_eq!(
-            super::cache_library_with_digest(&root, payload, &digest, "library.so")?,
-            path
-        );
-        assert_eq!(std::fs::read(&path)?, payload);
-        let outside = root.join("outside");
-        std::fs::write(&outside, b"do not overwrite")?;
-        std::fs::remove_file(&path)?;
-        std::os::unix::fs::symlink(&outside, &path)?;
-        super::cache_library_with_digest(&root, payload, &digest, "library.so")?;
-        assert_eq!(std::fs::read(&path)?, payload);
-        assert_eq!(std::fs::read(&outside)?, b"do not overwrite");
-        let dir = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("no parent"))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))?;
-        assert!(super::cache_library_with_digest(&root, payload, &digest, "library.so").is_err());
-        std::fs::remove_dir_all(root)
+    fn open_private_library_rejects_unsafe_files() -> std::io::Result<()> {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let file = dir.path().join("library");
+        let link = dir.path().join("symlink");
+        let subdir = dir.path().join("directory");
+        std::fs::write(&file, b"library bytes")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&file, &link)?;
+        std::fs::create_dir(&subdir)?;
+
+        assert!(super::open_private_library(&file).is_ok());
+        assert!(super::open_private_library(&link).is_err());
+        assert!(super::open_private_library(&subdir).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o620))?;
+        assert!(super::open_private_library(&file).is_err());
+        Ok(())
     }
 }
