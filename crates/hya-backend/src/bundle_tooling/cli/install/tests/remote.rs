@@ -313,6 +313,121 @@ async fn check_empty_registry_plan(cwd: &Path) {
     }
 }
 
+#[cfg(unix)]
+async fn check_skipped_namespace_owner(cwd: &Path, standalone: &Value) {
+    let root = cwd.join("takeover-registry");
+    // Advertise the installed bundle without serving its archive, so it must fast-skip.
+    bundle(
+        &root,
+        "standalone",
+        std::slice::from_ref(standalone),
+        "local",
+    );
+    let target = ArtifactTarget::current().unwrap();
+    let mut artifact = write_artifact(
+        &root,
+        "takeover",
+        "1.0.0",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "kind: Bundle\nschema_version: 2\nidentity: { id: acme/takeover, publisher: acme, version: 1.0.0 }\nnamespace: standalone\nruntime: { kind: native, abi_version: 3, library: libfixture.so }\n",
+            ),
+            SourceFile::new(
+                "libfixture.so",
+                crate::bundle_tooling::package::native_library_fixture(&target.target),
+            ),
+        ],
+    );
+    artifact["target"] = json!(target.target);
+    artifact["abi_major"] = json!(3);
+    bundle(
+        &root,
+        "takeover",
+        &[json!({
+            "version": "1.0.0", "published_at": "", "requires": [],
+            "runtime_kind": "native", "artifacts": [artifact]
+        })],
+        "local",
+    );
+    write_json(
+        &root.join("v2/profiles/takeover.json"),
+        &json!({
+            "schema_version": 2, "name": "takeover", "version": "1.0.0",
+            "description": "test skipped namespace owner", "bundles": ["acme/standalone", "acme/takeover"]
+        }),
+    );
+
+    let reg = admin::existing_registry().await.unwrap().unwrap();
+    let before = reg.snapshot().await.unwrap();
+    let url = reqwest::Url::from_directory_path(&root).unwrap();
+    let error = cli(&[
+        "install",
+        "--profile",
+        "takeover",
+        "--registry",
+        url.as_str(),
+        "--overwrite",
+        "-y",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("bundle acme/takeover would displace requested bundle acme/standalone"),
+        "{error:#}"
+    );
+    assert!(reg.snapshot().await.unwrap() == before);
+    assert!(
+        !reg.native_cache_dir().exists()
+            || fs::read_dir(reg.native_cache_dir())
+                .unwrap()
+                .next()
+                .is_none(),
+        "a refused batch published a native library"
+    );
+}
+
+async fn check_project_prefix_refresh(root: &Path, project: &Path, url: &str) {
+    use crate::bundle_tooling::project_install::find_project_bundle;
+
+    let first = release(root, "project-prefix", "1.0.0", &[], false);
+    bundle(root, "project-prefix", &[first], "local");
+    let artifact = write_artifact(
+        root,
+        "project-fail",
+        "1.0.0",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/project-fail, publisher: acme, version: 1.0.0 }\nrequires: [acme/project-prefix]\ncheck:\n  command: [sh, -c, 'exit 7']\n",
+        )],
+    );
+    bundle(
+        root,
+        "project-fail",
+        &[json!({
+            "version": "1.0.0", "published_at": "", "requires": ["acme/project-prefix"],
+            "runtime_kind": "static", "artifacts": [artifact]
+        })],
+        "local",
+    );
+    let backend_url = url.to_owned();
+    let backend: &FindBackend = &move |_| {
+        let url = backend_url.clone();
+        Box::pin(async move { Some(RunningBackend { url, pid: 1 }) })
+    };
+    let error = cli_with_backend(
+        &["install", "acme/project-fail", "--scope", "project", "-y"],
+        backend,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("exit status: 7"), "{error:#}");
+    assert!(find_project_bundle(project, "acme/project-prefix").is_ok());
+    assert!(find_project_bundle(project, "acme/project-fail").is_err());
+}
+
 #[tokio::test]
 async fn remote_registry_cli_lifecycle() {
     const CHILD: &str = "HYA_TEST_REMOTE_REGISTRY_CHILD";
@@ -392,12 +507,31 @@ async fn remote_registry_cli_lifecycle() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let refreshes = Arc::new(AtomicUsize::new(0));
+    let project_refreshes = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
             "/v2/bundles:refresh",
             axum::routing::post({
                 let refreshes = refreshes.clone();
-                move || async move {
+                let project_refreshes = project_refreshes.clone();
+                let cwd = cwd.clone();
+                move |axum::Json(request): axum::Json<Value>| async move {
+                    if request["directory"] == json!(cwd) {
+                        let installed = admin::project_bundle(
+                            &cwd.join(".hya/bundles"),
+                            "acme/project-prefix",
+                        )
+                        .unwrap();
+                        project_refreshes.fetch_add(1, Ordering::Relaxed);
+                        return axum::Json(json!({
+                            "scope": "project",
+                            "bundles": [{
+                                "id": installed.bundle_id(),
+                                "preparedDigest": installed.bundle().digest(),
+                            }],
+                        }))
+                        .into_response();
+                    }
                     let attempt = refreshes.fetch_add(1, Ordering::Relaxed);
                     if attempt == 0 {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -469,6 +603,8 @@ async fn remote_registry_cli_lifecycle() {
     cli(&["install", "acme/standalone@1.0.0", "-y"])
         .await
         .unwrap();
+    #[cfg(unix)]
+    Box::pin(check_skipped_namespace_owner(&cwd, &standalone)).await;
     cli(&["upgrade", "--all", "-y"]).await.unwrap();
     assert!(
         records()
@@ -496,6 +632,8 @@ async fn remote_registry_cli_lifecycle() {
         crate::bundle_tooling::project_install::find_project_bundle(&project, "acme/leaf").is_ok()
     );
     cli(&["registry", "remove", "secondary"]).await.unwrap();
+    Box::pin(check_project_prefix_refresh(&root, &project, &url)).await;
+    assert_eq!(project_refreshes.load(Ordering::Relaxed), 1);
 
     let target = ArtifactTarget::current().unwrap();
     #[cfg(unix)]
@@ -633,6 +771,42 @@ async fn remote_registry_cli_lifecycle() {
     assert_eq!(refreshes.load(Ordering::Relaxed), 2);
     assert_eq!(reg.snapshot().await.unwrap().generation, generation);
 
+    let marker = cwd.join("unsigned-takeover.marker");
+    let artifact = write_artifact(
+        &root,
+        "unsigned-takeover",
+        "1.0.0",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/unsigned-takeover, publisher: acme, version: 1.0.0 }}\nnamespace: signed\ncheck:\n  command: [sh, -c, \"touch '{}'\"]\n",
+                marker.display()
+            ),
+        )],
+    );
+    bundle(
+        &root,
+        "unsigned-takeover",
+        &[json!({
+            "version": "1.0.0", "published_at": "", "requires": [],
+            "runtime_kind": "static", "artifacts": [artifact]
+        })],
+        "local",
+    );
+    let error = cli(&["install", "acme/unsigned-takeover", "--overwrite", "-y"])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("replacing official bundle acme/signed requires official provenance"),
+        "{error:#}"
+    );
+    assert!(
+        !marker.exists(),
+        "a refused takeover executed its self-check"
+    );
+
     let mixed = release(&root, "mixed", "1.0.0", &["acme/signed"], false);
     bundle(&root, "mixed", &[mixed], "local");
     let error = cli_with_backend(&["install", "acme/mixed", "-y"], backend)
@@ -700,6 +874,7 @@ async fn remote_registry_cli_lifecycle() {
         &reg,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
         vec![(candidate, None)],
+        &[],
     )
     .await
     else {

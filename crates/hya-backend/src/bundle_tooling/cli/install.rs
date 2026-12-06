@@ -928,7 +928,8 @@ enum AcquiredBundle {
     Unchanged {
         id: String,
         version: String,
-        digest: String,
+        bundle_digest: String,
+        prepared_digest: String,
     },
     User(Box<ReadyUserBundle>),
     Project(Box<ReadyProjectBundle>),
@@ -939,7 +940,6 @@ fn prepare_inspected_bundle(
     selected: &SelectedBundle,
     scope: WriteScope,
     provenance: Option<BundleInstallProvenance>,
-    native_cache_dir: Option<&Path>,
 ) -> anyhow::Result<AcquiredBundle> {
     let [b] = public.prepared.bundles() else {
         bail!("package must contain one bundle");
@@ -963,7 +963,7 @@ fn prepare_inspected_bundle(
     };
     match scope {
         WriteScope::User => {
-            let candidate = bundle_admin::verified_install_candidate(&public, native_cache_dir)?;
+            let candidate = bundle_admin::verified_install_candidate(&public, None)?;
             let self_check_pkg = if meta.check_cmd.is_some() {
                 // The candidate holds the serialized catalog. The check uses the bundle and files.
                 public.prepared.discard_bytes();
@@ -1054,87 +1054,115 @@ async fn install_project_ready_list(
         return Ok(());
     }
     let mut activation_items = Vec::with_capacity(ready.len());
-    for item in ready {
-        let (meta, public) = (item.meta, item.public);
-        let prev = preview_install(&public, o.policy, WriteScope::Project, None).await?;
-        if prev.action == BundleInstallAction::Unchanged {
-            println!(
-                "unchanged {} {} scope=project trust_tier=local",
-                meta.id, meta.version
+    let install_result = async {
+        for item in ready {
+            let (meta, public) = (item.meta, item.public);
+            let prev = preview_install(&public, o.policy, WriteScope::Project, None).await?;
+            if prev.action == BundleInstallAction::Unchanged {
+                println!(
+                    "unchanged {} {} scope=project trust_tier=local",
+                    meta.id, meta.version
+                );
+                activation_items.push((meta.id, meta.digest));
+                continue;
+            }
+            let act = action_label(&prev.action);
+            let mut sum = format!(
+                "Install {} {} ({}) into project scope\n  target: {}\n  action: {act}\n  trust_tier: local\n",
+                meta.id, meta.version, meta.kind, prev.target
             );
-            activation_items.push((meta.id, meta.digest));
-            continue;
-        }
-        let act = action_label(&prev.action);
-        let mut sum = format!(
-            "Install {} {} ({}) into project scope\n  target: {}\n  action: {act}\n  trust_tier: local\n",
-            meta.id, meta.version, meta.kind, prev.target
-        );
-        if !meta.agents.is_empty() {
-            let _ = writeln!(sum, "  agents: {}", meta.agents.join(","));
-        }
-        if let Some(c) = &meta.check_cmd {
-            let _ = writeln!(sum, "  check: {}", c.join(" "));
-        }
-        for d in &prev.displaced {
-            let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
-        }
-        report_self_check(
-            confirm_and_run_self_check(
-                &public,
-                &sum,
-                o.yes,
-                std::io::stdin().lock(),
-                std::io::stderr().lock(),
+            if !meta.agents.is_empty() {
+                let _ = writeln!(sum, "  agents: {}", meta.agents.join(","));
+            }
+            if let Some(c) = &meta.check_cmd {
+                let _ = writeln!(sum, "  check: {}", c.join(" "));
+            }
+            for d in &prev.displaced {
+                let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
+            }
+            report_self_check(
+                confirm_and_run_self_check(
+                    &public,
+                    &sum,
+                    o.yes,
+                    std::io::stdin().lock(),
+                    std::io::stderr().lock(),
+                )
+                .await?,
+            );
+            let proj = project_dir()?;
+            let inst = bundle_admin::install_with_provenance(
+                public,
+                o.policy,
+                InstallTarget::Project(&proj),
+                None,
             )
-            .await?,
-        );
-        let proj = project_dir()?;
-        let inst = bundle_admin::install_with_provenance(
-            public,
-            o.policy,
-            InstallTarget::Project(&proj),
-            None,
-        )
-        .await?;
-        let verb = match inst.action {
-            BundleInstallAction::Install => "installed",
-            BundleInstallAction::Replace { .. } => "replaced",
-            BundleInstallAction::Unchanged => "unchanged",
-        };
-        if let Some(p) = inst.path {
-            println!(
-                "{verb} {} {} scope=project path={} trust_tier=local",
-                meta.id,
-                meta.version,
-                p.display()
-            );
-        } else {
-            println!("{verb} {} {}", meta.id, meta.version);
+            .await?;
+            let verb = match inst.action {
+                BundleInstallAction::Install => "installed",
+                BundleInstallAction::Replace { .. } => "replaced",
+                BundleInstallAction::Unchanged => "unchanged",
+            };
+            if let Some(p) = inst.path {
+                println!(
+                    "{verb} {} {} scope=project path={} trust_tier=local",
+                    meta.id,
+                    meta.version,
+                    p.display()
+                );
+            } else {
+                println!("{verb} {} {}", meta.id, meta.version);
+            }
+            activation_items.push((meta.id, meta.digest));
         }
-        activation_items.push((meta.id, meta.digest));
+        Ok(())
     }
-    prove_activation_many(o.db, WriteScope::Project, &activation_items, None, o.fb).await
+    .await;
+    let activation_result =
+        prove_activation_many(o.db, WriteScope::Project, &activation_items, None, o.fb).await;
+    if install_result.is_err() {
+        if let Err(error) = activation_result {
+            eprintln!("activation of the installed project bundles failed: {error:#}");
+        }
+        return install_result;
+    }
+    activation_result
 }
 
 async fn install_user_ready_list(
     mut ready: Vec<ReadyUserBundle>,
     reg: Option<BundleRegistry>,
+    required_unchanged: &[(String, String)],
     o: &RegOpts<'_>,
 ) -> anyhow::Result<Option<BundleRegistry>> {
-    if ready.is_empty() {
+    if ready.is_empty() && required_unchanged.is_empty() {
         return Ok(reg);
     }
     let resv = bundle_admin::reserved_agent_ids();
-    let cand_refs: Vec<&VerifiedInstallCandidate> =
-        ready.iter().map(|item| &item.candidate).collect();
+    let checked_items: Vec<_> = ready
+        .iter()
+        .map(|item| {
+            let official = item
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.trust_tier() == TrustTier::Official);
+            (&item.candidate, official)
+        })
+        .collect();
     let plans = if let Some(r) = reg.as_ref() {
-        r.plan_install_batch_refs(&resv, o.policy, &cand_refs).await
+        r.plan_install_batch_checked(&resv, o.policy, &checked_items, required_unchanged, true)
+            .await
     } else {
-        BundleRegistry::plan_install_batch_empty(&resv, o.policy, &cand_refs)
+        BundleRegistry::plan_install_batch_empty_checked(
+            &resv,
+            o.policy,
+            &checked_items,
+            required_unchanged,
+            true,
+        )
     }
     .map_err(bundle_admin::store_error)?;
-    if !o.yes {
+    if !o.yes && !ready.is_empty() {
         let sum = format_user_install_summary(&ready, &plans);
         confirm_from(
             &sum,
@@ -1166,7 +1194,8 @@ async fn install_user_ready_list(
         metas_and_tiers.push((item.meta, tier));
         batch_items.push((item.candidate, item.provenance));
     }
-    let installed_outcomes = bundle_admin::install_user_batch(&reg, o.policy, batch_items).await?;
+    let installed_outcomes =
+        bundle_admin::install_user_batch(&reg, o.policy, batch_items, required_unchanged).await?;
     for ((meta, tier), inst) in metas_and_tiers.into_iter().zip(installed_outcomes) {
         let verb = match inst.action {
             BundleInstallAction::Install => "installed",
@@ -1255,7 +1284,8 @@ async fn install_selected_list(
                     AcquiredBundle::Unchanged {
                         id: id.clone(),
                         version: ver.clone(),
-                        digest: ex.bundle.digest().to_owned(),
+                        bundle_digest: ex.bundle.digest().to_owned(),
+                        prepared_digest: ex.prepared_digest.clone(),
                     },
                 ));
                 continue;
@@ -1268,22 +1298,18 @@ async fn install_selected_list(
         }
     }
 
-    // When user-scope installation is already confirmed (`-y`), pipeline
-    // archive staging and `native/<sha256>.so` writes in each download worker to bound
-    // memory and overlap disk I/O with downloads. Staged archives are removed on drop,
-    // including when a batch fails before commit.
-    let (pre_native_dir, pre_archive_dir) = if o.scope == WriteScope::User && o.yes {
+    // Stage archives during confirmed user installs to bound memory. Staged
+    // archives are removed on drop, including when a batch fails before commit.
+    let pre_archive_dir = if o.scope == WriteScope::User && o.yes {
         if let Some(r) = reg.as_ref() {
-            (
-                Some(Arc::new(r.native_cache_dir())),
-                r.archive_cache_dir().map(|p| Arc::new(p.to_path_buf())),
-            )
+            r.archive_cache_dir().map(|p| Arc::new(p.to_path_buf()))
         } else {
-            let (native_dir, arch_dir) = crate::app::bundle_registry::user_registry_cache_dirs();
-            (Some(Arc::new(native_dir)), arch_dir.map(Arc::new))
+            crate::app::bundle_registry::user_registry_cache_dirs()
+                .1
+                .map(Arc::new)
         }
     } else {
-        (None, None)
+        None
     };
 
     if !prebuilt_queue.is_empty() {
@@ -1304,7 +1330,6 @@ async fn install_selected_list(
         let acquired_prebuilt: Vec<(usize, AcquiredBundle)> = stream::iter(prebuilt_queue)
             .map(|(idx, b, strict)| {
                 let sem = Arc::clone(&verify_sem);
-                let native_dir = pre_native_dir.clone();
                 let archive_dir = pre_archive_dir.clone();
                 async move {
                     let art = b.prebuilt()?.clone();
@@ -1341,13 +1366,7 @@ async fn install_selected_list(
                                 {
                                     p.externalize_into(dir);
                                 }
-                                prepare_inspected_bundle(
-                                    pub_,
-                                    &b,
-                                    scope,
-                                    provenance,
-                                    native_dir.as_deref().map(PathBuf::as_path),
-                                )
+                                prepare_inspected_bundle(pub_, &b, scope, provenance)
                             },
                         )
                         .await?;
@@ -1378,13 +1397,7 @@ async fn install_selected_list(
             if let (Some(p), Some(dir)) = (prov.as_mut(), pre_archive_dir.as_deref()) {
                 p.externalize_into(dir);
             }
-            let item = prepare_inspected_bundle(
-                pub_,
-                &b,
-                o.scope,
-                prov,
-                pre_native_dir.as_deref().map(PathBuf::as_path),
-            )?;
+            let item = prepare_inspected_bundle(pub_, &b, o.scope, prov)?;
             slots.push((idx, item));
         }
     }
@@ -1393,16 +1406,19 @@ async fn install_selected_list(
 
     let mut ready_user = Vec::new();
     let mut ready_project = Vec::new();
+    let mut required_unchanged = Vec::new();
     let mut activation_items = Vec::new();
     for (_, item) in slots {
         match item {
             AcquiredBundle::Unchanged {
                 id,
                 version,
-                digest,
+                bundle_digest,
+                prepared_digest,
             } => {
                 println!("unchanged {id} {version}");
-                activation_items.push((id, digest));
+                required_unchanged.push((id.clone(), prepared_digest));
+                activation_items.push((id, bundle_digest));
             }
             AcquiredBundle::User(u) => {
                 activation_items.push((u.meta.id.clone(), u.meta.digest.clone()));
@@ -1414,7 +1430,7 @@ async fn install_selected_list(
 
     match o.scope {
         WriteScope::User => {
-            let reg = install_user_ready_list(ready_user, reg, o).await?;
+            let reg = install_user_ready_list(ready_user, reg, &required_unchanged, o).await?;
             prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
         }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,

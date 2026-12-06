@@ -401,12 +401,19 @@ pub(crate) async fn install_user_batch(
     reg: &BundleRegistry,
     policy: NamespaceInstallPolicy,
     items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
+    required_unchanged: &[(String, String)],
 ) -> Result<Vec<Installed>, BundleControlError> {
     let reserved = reserved_agent_ids();
     let may_publish_archives =
         reg.archive_cache_dir().is_some() && items.iter().any(|(_, prov)| prov.is_some());
     let outcomes = reg
-        .install_batch_with_provenance_checked(&reserved, policy, items, true)
+        .install_batch_with_provenance_and_unchanged(
+            &reserved,
+            policy,
+            items,
+            required_unchanged,
+            true,
+        )
         .await;
     // A failed transaction can leave archives published by its disk worker.
     if outcomes.is_err()
