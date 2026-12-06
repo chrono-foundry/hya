@@ -513,7 +513,7 @@ pub(crate) async fn listings(
     };
     let (disabled, installed, unreadable) = match existing_registry().await? {
         Some(r) => {
-            let (_, cats, unread) = r.verified_catalogs().await.map_err(store_error)?;
+            let (cats, unread) = r.listing_catalogs().await.map_err(store_error)?;
             (
                 r.disabled_bundle_ids().await.map_err(store_error)?,
                 cats,

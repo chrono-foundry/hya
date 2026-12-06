@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const NATIVE_ABI_MAJOR: i64 = 3;
 const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
     (
@@ -42,9 +42,21 @@ const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
         "fastpath cache",
         include_str!("../../bundle_migrations/0004_fastpath_cache.sql"),
     ),
+    (
+        5,
+        "listing cache",
+        include_str!("../../bundle_migrations/0005_listing_cache.sql"),
+    ),
 ];
 
 const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
+// Reads only the columns stored before `prepared_bytes`, plus its length, so
+// cache hits never traverse the multi-megabyte overflow pages of the row.
+const LISTING_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.prepared_digest, c.bundle_json FROM installed_bundle ib LEFT JOIN bundle_listing_cache c ON c.bundle_id = ib.bundle_id AND c.version = ib.version AND c.publisher = ib.publisher AND c.source_digest = ib.source_digest AND c.prepared_digest = ib.prepared_digest AND c.prepared_len = length(ib.prepared_bytes) AND c.host_version = ? ORDER BY ib.bundle_id COLLATE BINARY";
+const LISTING_MISS_ROW: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json FROM installed_bundle WHERE bundle_id = ?";
+// Writes only while the `installed_bundle` row still matches the snapshot the
+// metadata was decoded from, so a stale reader cannot cache over a newer row.
+const STORE_LISTING: &str = "INSERT INTO bundle_listing_cache (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len, host_version, bundle_json) SELECT bundle_id, version, publisher, source_digest, prepared_digest, length(prepared_bytes), ?, ? FROM installed_bundle WHERE bundle_id = ? AND version = ? AND publisher = ? AND source_digest = ? AND prepared_digest = ? AND length(prepared_bytes) = ? ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_len = excluded.prepared_len, host_version = excluded.host_version, bundle_json = excluded.bundle_json";
 const PLAN_STATE_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive IS NOT NULL AS has_inline_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,7 +200,7 @@ pub(crate) struct StagedNativeAbi {
 #[must_use]
 pub(crate) struct NativeAbiRollback {
     generation: u64,
-    previous: Vec<BundleRegistryRecord>,
+    previous: Vec<(BundleRegistryRecord, Bundle)>,
     _archive_lock: Option<File>,
 }
 
@@ -453,8 +465,8 @@ impl NativeAbiRollback {
             )
             .await;
         }
-        for r in self.previous {
-            write_registry_record(&mut tx, r).await?;
+        for (r, bundle) in self.previous {
+            write_registry_record(&mut tx, r, &bundle).await?;
         }
         advance_generation(&mut tx, self.generation).await?;
         tx.commit().await?;
@@ -1214,7 +1226,7 @@ impl BundleRegistry {
                         sigstore_bundle_json,
                         signed_archive,
                     };
-                    Ok((item.plan, Some((record, is_native))))
+                    Ok((item.plan, Some((record, is_native, item.stripped))))
                 };
                 let workers = write_count.min(parallel_verify_workers());
                 if workers <= 1 {
@@ -1275,7 +1287,7 @@ impl BundleRegistry {
         let mut native_writes = Vec::new();
         for (plan, record) in prepared_writes {
             let needs_write = record.is_some();
-            if let Some((record, is_native)) = record {
+            if let Some((record, is_native, stripped)) = record {
                 if is_native {
                     native_writes.push((
                         record.bundle_id.clone(),
@@ -1286,7 +1298,7 @@ impl BundleRegistry {
                 for loser in &plan.displaced {
                     delete_bundle_rows(&mut tx, loser).await?;
                 }
-                write_registry_record(&mut tx, record).await?;
+                write_registry_record(&mut tx, record, &stripped).await?;
             }
             actions.push((plan.action, needs_write));
         }
@@ -1365,26 +1377,29 @@ impl BundleRegistry {
             validate_provenance(&cand, prov.as_ref())?;
             let inc = decode_candidate(resv, &cand)?;
             let id = inc.identity();
-            let valid = is_native(&inc)
-                && cat.get(&id.id).is_some_and(|old| {
-                    is_native(old)
+            let old = cat
+                .get(&id.id)
+                .filter(|old| {
+                    is_native(&inc)
+                        && is_native(old)
                         && old.identity().publisher == id.publisher
                         && !is_downgrade(&id.version, &old.identity().version)
-                });
-            let Some(rec) = recs.remove(&id.id).filter(|r| {
-                valid
-                    && (r.trust_tier != TrustTier::Official
-                        || prov
-                            .as_ref()
-                            .is_some_and(|p| p.trust_tier() == TrustTier::Official))
-            }) else {
+                })
+                .cloned();
+            let rec = recs.remove(&id.id).filter(|r| {
+                r.trust_tier != TrustTier::Official
+                    || prov
+                        .as_ref()
+                        .is_some_and(|p| p.trust_tier() == TrustTier::Official)
+            });
+            let (Some(old), Some(rec)) = (old, rec) else {
                 return refuse(
                     tx,
                     data_err(format!("invalid native ABI replacement for {}", id.id)),
                 )
                 .await;
             };
-            previous.push(rec);
+            previous.push((rec, old));
             cat.insert(id.id.clone(), inc.clone());
             staged.push((inc, cand, prov));
         }
@@ -1418,7 +1433,7 @@ impl BundleRegistry {
                 sigstore_bundle_json,
                 signed_archive,
             };
-            write_registry_record(&mut tx, record).await?;
+            write_registry_record(&mut tx, record, &inc).await?;
         }
         let generation = advance_generation(&mut tx, snap.generation).await?;
         Ok(StagedNativeAbi {
@@ -1581,6 +1596,98 @@ impl BundleRegistry {
             .map(|loaded| loaded.prepared)
             .collect();
         Ok((snap.generation, catalogs, snap.unreadable))
+    }
+
+    /// Display-only catalogs for `hya bundle list`, `search`, and
+    /// `GET /v2/bundles`. Serves rows from the listing cache and decodes
+    /// `prepared_bytes` only for misses, then backfills them best-effort.
+    /// Catalogs come in no particular order.
+    /// It never reads archives, verifies trust, or touches native libraries:
+    /// every catalog reports `TrustTier::Local` and must not be used to load
+    /// or authorize a bundle.
+    pub(crate) async fn listing_catalogs(
+        &self,
+    ) -> Result<(Vec<PreparedCatalog>, Vec<UnreadableBundleRegistryRecord>), BundleRegistryError>
+    {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(LISTING_ROWS)
+            .bind(crate::version::VERSION)
+            .fetch_all(&mut *tx)
+            .await?;
+        let (mut catalogs, mut missed) = (Vec::with_capacity(rows.len()), Vec::new());
+        for row in rows {
+            let bundle_id: String = row.try_get("bundle_id")?;
+            let hit = match row.try_get::<Option<Vec<u8>>, _>("bundle_json")? {
+                Some(json) => cached_listing(
+                    &json,
+                    &bundle_id,
+                    row.try_get("version")?,
+                    row.try_get("publisher")?,
+                    row.try_get("prepared_digest")?,
+                ),
+                None => None,
+            };
+            match hit {
+                Some(catalog) => catalogs.push(catalog),
+                None => missed.push(bundle_id),
+            }
+        }
+        let mut records = Vec::with_capacity(missed.len());
+        for id in &missed {
+            let row = sqlx::query(LISTING_MISS_ROW)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            records.push(record_from_row_without_archive(&row)?);
+        }
+        tx.commit().await?;
+        if records.is_empty() {
+            return Ok((catalogs, Vec::new()));
+        }
+
+        let decoded = tokio::task::spawn_blocking(move || {
+            parallel_map(records, |record| {
+                let prepared = decode_record(&record)
+                    .map_err(|error| unreadable_record_ref(&record, &error))?
+                    .without_native_library_payload();
+                let json = listing_json(&prepared.bundles()[0]);
+                Ok((ListingKey::of(&record), prepared, json))
+            })
+        })
+        .await
+        .map_err(|e| data_err(format!("bundle listing worker failed: {e}")))?;
+        let (mut fills, mut unreadable) = (Vec::new(), Vec::new());
+        for item in decoded {
+            match item {
+                Ok((key, prepared, json)) => {
+                    fills.push((key, json?));
+                    catalogs.push(prepared);
+                }
+                Err(row) => unreadable.push(row),
+            }
+        }
+        // Listing must work on a read-only or busy registry; a missed
+        // backfill only costs the next listing another decode.
+        if let Err(error) = self.backfill_listings(&fills).await {
+            tracing::debug!(%error, "bundle listing cache backfill skipped");
+        }
+        Ok((catalogs, unreadable))
+    }
+
+    async fn backfill_listings(
+        &self,
+        fills: &[(ListingKey, Vec<u8>)],
+    ) -> Result<(), BundleRegistryError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let mut wrote = false;
+        for (key, json) in fills {
+            wrote |= store_listing(&mut tx, key, json).await?;
+        }
+        tx.commit().await?;
+        if wrote {
+            checkpoint_wal_truncate(&self.pool).await;
+        }
+        Ok(())
     }
 
     pub(crate) async fn verified_cli_entries(
@@ -2201,43 +2308,47 @@ async fn verify_records_parallel(
                 prepared,
             })
         };
-        let workers = records.len().min(parallel_verify_workers());
-        if workers <= 1 {
-            return records.into_iter().map(verify_one).collect();
-        }
-
-        let records = std::sync::Mutex::new(records.into_iter().enumerate());
-        let mut results = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut results = Vec::new();
-                        loop {
-                            let next = records
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .next();
-                            let Some((idx, record)) = next else { break };
-                            results.push((idx, verify_one(record)));
-                        }
-                        results
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Vec<_>>()
-        });
-        results.sort_unstable_by_key(|(idx, _)| *idx);
-        results.into_iter().map(|(_, result)| result).collect()
+        parallel_map(records, verify_one)
     })
     .await
     .map_err(|error| data_err(format!("bundle verification worker failed: {error}")))
+}
+
+/// Maps `items` on up to `parallel_verify_workers()` threads, preserving order.
+fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let workers = items.len().min(parallel_verify_workers());
+    if workers <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let items = std::sync::Mutex::new(items.into_iter().enumerate());
+    let mut results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let next = items
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next();
+                        let Some((idx, item)) = next else { break };
+                        results.push((idx, f(item)));
+                    }
+                    results
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn unreadable_record_ref(
@@ -2635,10 +2746,14 @@ async fn delete_bundle_rows(
     Ok(n)
 }
 
+/// Writes `r` and, in the same transaction, the listing metadata of `bundle`
+/// (the bundle `r.prepared_bytes` decodes to) so the next listing is a cache hit.
 async fn write_registry_record(
     tx: &mut Transaction<'_, Sqlite>,
     r: BundleRegistryRecord,
+    bundle: &Bundle,
 ) -> Result<(), BundleRegistryError> {
+    let key = ListingKey::of(&r);
     sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
         .bind(r.bundle_id)
         .bind(r.version)
@@ -2653,7 +2768,75 @@ async fn write_registry_record(
         .bind(r.signed_archive)
         .execute(&mut **tx)
         .await?;
+    store_listing(tx, &key, &listing_json(bundle)?).await?;
     Ok(())
+}
+
+struct ListingKey {
+    bundle_id: String,
+    version: String,
+    publisher: String,
+    source_digest: [u8; 32],
+    prepared_digest: String,
+    prepared_len: i64,
+}
+
+impl ListingKey {
+    fn of(r: &BundleRegistryRecord) -> Self {
+        Self {
+            bundle_id: r.bundle_id.clone(),
+            version: r.version.clone(),
+            publisher: r.publisher.clone(),
+            source_digest: r.source_digest,
+            prepared_digest: r.prepared_digest.clone(),
+            // A Vec never exceeds isize::MAX bytes.
+            prepared_len: r.prepared_bytes.len() as i64,
+        }
+    }
+}
+
+fn listing_json(bundle: &Bundle) -> Result<Vec<u8>, BundleRegistryError> {
+    serde_json::to_vec(&crate::bundle::without_native_library_payload(bundle))
+        .map_err(|e| data_err(format!("encode listing metadata: {e}")))
+}
+
+/// Returns whether a row was written: false when `installed_bundle` no longer
+/// matches `key`.
+async fn store_listing(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &ListingKey,
+    bundle_json: &[u8],
+) -> Result<bool, BundleRegistryError> {
+    Ok(sqlx::query(STORE_LISTING)
+        .bind(crate::version::VERSION)
+        .bind(bundle_json)
+        .bind(&key.bundle_id)
+        .bind(&key.version)
+        .bind(&key.publisher)
+        .bind(key.source_digest.as_slice())
+        .bind(&key.prepared_digest)
+        .bind(key.prepared_len)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+        != 0)
+}
+
+/// Rebuilds a display-only catalog from cached listing metadata, or `None`
+/// when the metadata does not describe the row it is keyed to.
+fn cached_listing(
+    bundle_json: &[u8],
+    bundle_id: &str,
+    version: &str,
+    publisher: &str,
+    prepared_digest: String,
+) -> Option<PreparedCatalog> {
+    let bundle: Bundle = serde_json::from_slice(bundle_json).ok()?;
+    let id = bundle.identity();
+    if id.id != bundle_id || id.version != version || id.publisher != publisher {
+        return None;
+    }
+    PreparedCatalog::from_verified_manifest_bundle(bundle, prepared_digest, TrustTier::Local).ok()
 }
 
 async fn advance_generation(
@@ -3100,6 +3283,232 @@ mod tests {
             .fetch_one(&reader.pool)
             .await?;
         assert_eq!(count, 0);
+        Ok(())
+    }
+
+    fn listing_view(catalogs: &[PreparedCatalog]) -> BTreeMap<String, serde_json::Value> {
+        catalogs
+            .iter()
+            .map(|c| {
+                let b = &c.bundles()[0];
+                let view = serde_json::json!({
+                    "bundle": crate::bundle::without_native_library_payload(b),
+                    "apis": c.bundle_apis(&b.identity().id),
+                    "permission_modes": c.bundle_permission_modes(&b.identity().id),
+                });
+                (b.identity().id.clone(), view)
+            })
+            .collect()
+    }
+
+    async fn listing_cache_rows(reg: &BundleRegistry) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM bundle_listing_cache")
+            .fetch_one(&reg.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn listing_registry() -> (tempfile::TempDir, BundleRegistry) {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
+            .await
+            .unwrap();
+        let (_, native) = native_cli_candidate("test/native", "1.0.0", "cli", b"lib", [1; 32]);
+        let agent = agent_candidate("test/agent", "1.0.0", "agentns", "helper", None, [2; 32]);
+        for cand in [native, agent] {
+            reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+                .await
+                .unwrap();
+        }
+        (dir, reg)
+    }
+
+    #[tokio::test]
+    async fn listing_matches_verified_catalogs_without_touching_archives_or_natives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        // Install writes the listing metadata in its own transaction.
+        assert_eq!(listing_cache_rows(&reg).await, 2);
+        let (_, verified, _) = reg.verified_catalogs().await?;
+        std::fs::remove_dir_all(reg.native_cache_dir())?;
+        let (listed, unreadable) = reg.listing_catalogs().await?;
+        assert!(unreadable.is_empty());
+        assert_eq!(listing_view(&listed), listing_view(&verified));
+        assert!(listed.iter().all(|c| {
+            c.bundles()[0]
+                .extensions()
+                .iter()
+                .all(|r| r.binary_base64.is_none())
+        }));
+        assert!(!reg.native_cache_dir().exists());
+
+        // A cold registry (e.g. one written by v0.59) decodes and backfills.
+        sqlx::query("DELETE FROM bundle_listing_cache")
+            .execute(&reg.pool)
+            .await?;
+        let (cold, _) = reg.listing_catalogs().await?;
+        assert_eq!(listing_view(&cold), listing_view(&verified));
+        assert_eq!(listing_cache_rows(&reg).await, 2);
+        assert!(!reg.native_cache_dir().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_reports_unreadable_rows_without_caching_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        sqlx::query("UPDATE installed_bundle SET prepared_bytes = X'00' WHERE bundle_id = ?")
+            .bind("test/agent")
+            .execute(&reg.pool)
+            .await?;
+        for _ in 0..2 {
+            let (listed, unreadable) = reg.listing_catalogs().await?;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].bundles()[0].identity().id, "test/native");
+            assert_eq!(unreadable.len(), 1);
+            assert_eq!(unreadable[0].bundle_id, "test/agent");
+            assert_eq!(listing_cache_rows(&reg).await, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_ignores_stale_forged_or_invalidated_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        let (_, verified, _) = reg.verified_catalogs().await?;
+        let expected = listing_view(&verified);
+        let agent_json: Vec<u8> = sqlx::query_scalar(
+            "SELECT bundle_json FROM bundle_listing_cache WHERE bundle_id = 'test/agent'",
+        )
+        .fetch_one(&reg.pool)
+        .await?;
+        for forge in [
+            "UPDATE bundle_listing_cache SET host_version = '0.0.0'",
+            "UPDATE bundle_listing_cache SET prepared_len = prepared_len + 1",
+            "UPDATE bundle_listing_cache SET source_digest = zeroblob(32)",
+            "UPDATE bundle_listing_cache SET bundle_json = ?1",
+            "UPDATE bundle_listing_cache SET bundle_json = X'7B7D'",
+        ] {
+            let mut query = sqlx::query(forge);
+            if forge.contains("?1") {
+                query = query.bind(&agent_json);
+            }
+            query.execute(&reg.pool).await?;
+            let (listed, unreadable) = reg.listing_catalogs().await?;
+            assert!(unreadable.is_empty(), "{forge}");
+            assert_eq!(listing_view(&listed), expected, "{forge}");
+            let fresh: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM bundle_listing_cache WHERE host_version = ?",
+            )
+            .bind(crate::version::VERSION)
+            .fetch_one(&reg.pool)
+            .await?;
+            assert_eq!(fresh, 2, "{forge} was not repaired");
+        }
+        // Any write to the installed row drops its metadata atomically.
+        sqlx::query("UPDATE installed_bundle SET installed_at = installed_at + 1")
+            .execute(&reg.pool)
+            .await?;
+        assert_eq!(listing_cache_rows(&reg).await, 0);
+        reg.uninstall("test/agent").await?;
+        let (listed, _) = reg.listing_catalogs().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listing_cache_rows(&reg).await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_listing_backfill_cannot_overwrite_a_newer_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
+        let old = record_from_row(&row)?;
+        assert_eq!(old.bundle_id, "test/agent");
+        let old_bundle = decode_record(&old)?.bundles()[0].clone();
+        let stale = [(ListingKey::of(&old), listing_json(&old_bundle)?)];
+
+        let newer = agent_candidate("test/agent", "1.1.0", "agentns", "helper2", None, [9; 32]);
+        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, newer)
+            .await?;
+        reg.backfill_listings(&stale).await?;
+        let cached: String = sqlx::query_scalar(
+            "SELECT version FROM bundle_listing_cache WHERE bundle_id = 'test/agent'",
+        )
+        .fetch_one(&reg.pool)
+        .await?;
+        assert_eq!(cached, "1.1.0");
+        sqlx::query("DELETE FROM bundle_listing_cache")
+            .execute(&reg.pool)
+            .await?;
+        reg.backfill_listings(&stale).await?;
+        assert_eq!(listing_cache_rows(&reg).await, 0);
+        let (listed, _) = reg.listing_catalogs().await?;
+        let agent = listed
+            .iter()
+            .find(|c| c.bundles()[0].identity().id == "test/agent")
+            .unwrap();
+        assert_eq!(agent.bundles()[0].identity().version, "1.1.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_works_on_busy_or_read_only_registry() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, reg) = listing_registry().await;
+        let (_, verified, _) = reg.verified_catalogs().await?;
+        let expected = listing_view(&verified);
+        sqlx::query("DELETE FROM bundle_listing_cache")
+            .execute(&reg.pool)
+            .await?;
+
+        let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (listed, _) = reg.listing_catalogs().await?;
+        assert_eq!(listing_view(&listed), expected);
+        writer.rollback().await?;
+        assert_eq!(listing_cache_rows(&reg).await, 0);
+
+        let opts = SqliteConnectOptions::from_str(&format!(
+            "sqlite://{}",
+            dir.path().join("registry.sqlite3").display()
+        ))?
+        .read_only(true);
+        let read_only = BundleRegistry {
+            pool: SqlitePoolOptions::new().connect_with(opts).await?,
+            ..reg.clone()
+        };
+        let (listed, _) = read_only.listing_catalogs().await?;
+        assert_eq!(listing_view(&listed), expected);
+        assert_eq!(listing_cache_rows(&reg).await, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_abi_stage_and_restore_keep_listing_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        let generation = reg.generation().await?;
+        let (_, newer) = native_cli_candidate("test/native", "1.1.0", "cli", b"lib2", [7; 32]);
+        let rollback = reg
+            .stage_native_for_abi(generation, &[], vec![(newer, None)])
+            .await?
+            .commit()
+            .await?;
+        let version = |listed: &[PreparedCatalog]| {
+            listed
+                .iter()
+                .find(|c| c.bundles()[0].identity().id == "test/native")
+                .map(|c| c.bundles()[0].identity().version.clone())
+                .unwrap()
+        };
+        assert_eq!(listing_cache_rows(&reg).await, 2);
+        assert_eq!(version(&reg.listing_catalogs().await?.0), "1.1.0");
+        rollback.restore(&reg).await?;
+        assert_eq!(listing_cache_rows(&reg).await, 2);
+        let (listed, _) = reg.listing_catalogs().await?;
+        assert_eq!(version(&listed), "1.0.0");
+        let (_, verified, _) = reg.verified_catalogs().await?;
+        assert_eq!(listing_view(&listed), listing_view(&verified));
         Ok(())
     }
 
