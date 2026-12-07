@@ -94,6 +94,9 @@ describe("Tool cards, diffs, skill blocks, and transcript views", () => {
     const store = createAppStore()
     store.set("messages", msgs)
     expect(transcriptViews(store.state).length).toBeGreaterThanOrEqual(2)
+    store.addTranscriptNotice("first")
+    store.addTranscriptNotice("second")
+    expect(transcriptViews(store.state).filter((v) => v.role === "divider").map((v) => v.blocks[0]?.kind === "text" ? v.blocks[0].text : "")).toEqual(["first", "second"])
   })
 })
 
