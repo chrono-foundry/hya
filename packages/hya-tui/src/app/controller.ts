@@ -692,6 +692,15 @@ export function createController({ client, store, directory, remote: startedRemo
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
   let unsubscribeFocus: (() => void) | undefined, secretFlags: BridgeFlags = {}, composer: ComposerAccess | undefined, editing = false
   const status = (text: string) => { const label = store.state.serverLabel, url = (client.baseUrl ?? "").replace(/\/+$/, ""); store.set("status", redactRelayLinks(label && url ? text.split(url).join(label) : text)) }
+  // No pane renders the status state, so a slash command's or picker choice's last status (or its error) becomes a transcript notice.
+  let reporting = false
+  async function reported(run: () => unknown) {
+    if (reporting) return run()
+    const view = store.state.view; let failed = false; reporting = true; store.set("status", "")
+    try { await run() } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`) } finally { reporting = false }
+    const text = store.state.status; if (!text) return
+    store.addTranscriptNotice(text); if (failed || store.state.view === view) store.followTranscript()
+  }
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
   const notifyAsk = (id: string, kind: "permission" | "question", detail: string) => { if (id && !notifiedAsks.has(id)) { notifiedAsks.add(id); sendNotification(kind, detail) } }
   const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
@@ -743,13 +752,13 @@ export function createController({ client, store, directory, remote: startedRemo
 
   function openPicker(spec: PickerSpec) { if (!store.state.picker?.description) store.set("picker", { ...createPicker(spec), onSelect: spec.onSelect, ...(spec.onAction ? { onAction: spec.onAction } : {}), ...(spec.onHighlight ? { onHighlight: spec.onHighlight } : {}), ...(spec.onCancel ? { onCancel: spec.onCancel } : {}) }) }
   const closePicker = () => { const o = store.state.picker; store.set("picker", undefined); o?.onCancel?.() }
-  const choosePickerRow = (row: PickerRow) => { const o = store.state.picker; if (!o) return; store.set("picker", undefined); void Promise.resolve().then(() => o.onSelect(row)).catch((e: unknown) => status(`Error: ${String(e)}`)) }
+  const choosePickerRow = (row: PickerRow) => { const o = store.state.picker; if (!o) return; store.set("picker", undefined); void reported(() => o.onSelect(row)) }
   function pickerKey(key: KeyLike) {
     const o = store.state.picker; if (!o) return; const out = pickerKeyOutcome(o, key)
     if (out.type === "update") { const before = pickerHighlighted(o); store.updatePicker(out.state); const after = pickerHighlighted(out.state); if (after && after.id !== before?.id) o.onHighlight?.(after) }
     else if (out.type === "close") closePicker()
     else if (out.type === "select") choosePickerRow(out.row)
-    else if (out.type === "commit" && o.onAction) { store.set("picker", undefined); void Promise.resolve().then(() => o.onAction!(out.id, out.row, out.value)).catch((e: unknown) => status(`Error: ${String(e)}`)) }
+    else if (out.type === "commit" && o.onAction) { store.set("picker", undefined); void reported(() => o.onAction!(out.id, out.row, out.value)) }
   }
   function openEntityMenu(kind: "session" | "project", id: string, point?: { x: number; y: number }) {
     const s = kind === "session" ? store.state.sessions.find((r) => r.id === id) : undefined, p = kind === "project" ? store.state.projects.find((r) => r.id === id) : undefined, label = s ? (s.title || id) : p?.name; if (!label) return
@@ -843,7 +852,7 @@ export function createController({ client, store, directory, remote: startedRemo
     const text = value.trim(); if (!text || trust.exiting || store.state.picker?.description) return
     try {
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { status(relayLinkRefusedStatus); return }
-      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await registry.dispatch(text, { store, client, actions }); return }
+      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await reported(() => registry.dispatch(text, { store, client, actions })); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) { status(readOnlyStatus); return }

@@ -50,6 +50,8 @@ Active when a grouped permission prompt is visible and the composer is empty (se
 
 ## Slash commands
 
+A command's result or error (for example `Error: Unknown command /x`) appears as a line at the end of the chat transcript, and so does the outcome of a choice in a command's picker. A command that opens its own view keeps that view unless it fails.
+
 ### Sessions & Projects
 
 | Command | Description |

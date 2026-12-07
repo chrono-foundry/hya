@@ -194,3 +194,16 @@ describe("UI ListDetail views (all 7 views)", () => {
     await app.waitForGone("afterOne")
   })
 })
+
+describe("slash command feedback", () => {
+  test("a command's status and a failed command's error land in the transcript", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/thinking on")
+    await app.waitForText("Reasoning expanded")
+    await runCmd(app, "/api GET /v2/agents")
+    await app.waitForText("API commands")
+    await runCmd(app, "/api GET /v2/no-such-route")
+    await app.waitForText(/Error: .*no-such-route|Error: .*404|Error: .*not found/i)
+    expect(app.frame()).not.toContain("API commands")
+  })
+})
