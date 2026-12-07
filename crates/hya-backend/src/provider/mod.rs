@@ -1721,14 +1721,14 @@ pub mod oauth {
             })
         }
 
+        // `form`/`json` set Content-Type; adding it again would append a
+        // duplicate header, which OAuth servers reject as `invalid_request`.
         async fn send(
             &self,
             req: reqwest::RequestBuilder,
-            ct: &str,
         ) -> Result<OAuthHttpResponse, OAuthError> {
             let resp = req
                 .header("Accept", "application/json")
-                .header("Content-Type", ct)
                 .send()
                 .await
                 .map_err(|e| OAuthError::Network(e.to_string()))?;
@@ -1758,19 +1758,14 @@ pub mod oauth {
             u: &str,
             f: &[(String, String)],
         ) -> Result<OAuthHttpResponse, OAuthError> {
-            self.send(
-                self.client.post(u).form(f),
-                "application/x-www-form-urlencoded",
-            )
-            .await
+            self.send(self.client.post(u).form(f)).await
         }
         async fn post_json(
             &self,
             u: &str,
             b: &serde_json::Value,
         ) -> Result<OAuthHttpResponse, OAuthError> {
-            self.send(self.client.post(u).json(b), "application/json")
-                .await
+            self.send(self.client.post(u).json(b)).await
         }
     }
 
