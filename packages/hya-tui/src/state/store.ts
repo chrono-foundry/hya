@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
 import { HttpError, type AgentModelState, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
@@ -782,12 +783,13 @@ function reconcileMessages(prev: readonly MessageInfo[], next: MessageInfo[]): {
 const emptySet: ReadonlySet<string> = new Set()
 export type SessionMetaPatch = { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }
 
+type WriteSink = (k: keyof StateFields, v: unknown) => void
+const writeSinks = new AsyncLocalStorage<WriteSink>()
+
 export function createAppStore() {
   const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: (a, b) => (a === null || typeof a !== "object") && Object.is(a, b) })])) as unknown as Signals
   const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0)
-  // Counts writes per field, so a caller can tell whether a field was written during an await even when the value is unchanged.
-  const writes = new Map<keyof StateFields, number>()
-  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { writes.set(k, (writes.get(k) ?? 0) + 1); (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { writeSinks.getStore()?.(k, v); (signals[k][1] as (val: StateFields[K]) => void)(v) }
   const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
   const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
@@ -900,7 +902,8 @@ export function createAppStore() {
     setTools: (v: boolean) => batch(() => { set("tools", v); set("toolToggles", new Map()) }), toggleTool: (id: string, exp: boolean) => set("toolToggles", new Map(state.toolToggles).set(id, !exp)),
     rememberShell: (id: string, cmd: string) => { if (id) set("shellCommands", new Map(state.shellCommands).set(id, cmd)) }, rememberCommand: (id: string, text: string) => { if (id) set("commandDisplay", new Map(state.commandDisplay).set(id, text)) },
     setVcs: (v: VcsStatus | undefined) => { if ((v?.branch ?? "") !== state.gitBranch) set("gitBranch", v?.branch ?? ""); if (JSON.stringify(v) !== JSON.stringify(state.vcs)) set("vcs", v) },
-    writeCount: (k: keyof StateFields) => writes.get(k) ?? 0,
+    // Calls onWrite for every field write made in run's async context (awaits and timers included), whoever else writes meanwhile.
+    observeWrites: <T,>(onWrite: WriteSink, run: () => T): T => writeSinks.run(onWrite, run),
     followTranscript: () => batch(() => { set("view", "chat"); set("followTick", state.followTick + 1) }),
     beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("turnId", ""); set("turnStartedAt", undefined) }),
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),

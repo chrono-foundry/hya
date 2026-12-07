@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
 import { extensionManager } from "../src/extensions/manager"
 import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
@@ -232,5 +232,36 @@ describe("slash command feedback", () => {
     await app.controller.submit("/open hya://relay.example/room#topsecret", "command")
     await app.waitForText("Not sent · the input holds a relay link")
     expect(app.frame()).not.toContain("topsecret")
+  })
+
+  test("each overlapping command reports its own result, and a result for a session the user left is dropped", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } })),
+      onRequest: async (method, path) => { if (held || method !== "GET" || path !== "/v2/no-such-route") return undefined; held = true; await gate; return undefined },
+    } })
+    const notices = () => app!.store.state.dividers.map((d) => d.text)
+    await Promise.all([app.controller.submit("/thinking on", "command"), app.controller.submit("/thinking off", "command")])
+    expect(notices()).toEqual(expect.arrayContaining(["Reasoning expanded", "Reasoning collapsed"]))
+    await app.controller.openSession("s1")
+    const api = app.controller.submit("/api GET /v2/no-such-route", "command")
+    await app.waitFor(() => held, "API request pending")
+    await app.controller.openSession("s2")
+    release(); await api
+    expect(app.store.state.selected?.id).toBe("s2")
+    expect(notices().some((t) => t.includes("no-such-route"))).toBe(false)
+  })
+
+  test("/editor and extension commands report their results", async () => {
+    app = await renderApp({ env: { ...process.env, VISUAL: "/bin/false", EDITOR: "/bin/false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await app.controller.submit("/editor", "command")
+    expect(app.store.state.dividers.at(-1)?.text).toContain("exited with status 1")
+    // The production notice callback writes the extension's notice to the status, inside the command's call.
+    const commands = spyOn(extensionManager, "commands").mockReturnValue([{ extension: "acme/flow", name: "flow", description: "Run a flow", key: "acme/flow#flow" } as unknown as ReturnType<typeof extensionManager.commands>[number]])
+    const run = spyOn(extensionManager, "runSlashCommand").mockImplementation(async () => { await Promise.resolve(); app!.store.set("status", "Usage: /flow info <name>"); return true })
+    try {
+      await app.controller.submit("/flow info", "command")
+      expect(app.store.state.dividers.at(-1)?.text).toBe("Usage: /flow info <name>")
+    } finally { commands.mockRestore(); run.mockRestore() }
   })
 })

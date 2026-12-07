@@ -693,14 +693,15 @@ export function createController({ client, store, directory, remote: startedRemo
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
   let unsubscribeFocus: (() => void) | undefined, secretFlags: BridgeFlags = {}, composer: ComposerAccess | undefined, editing = false
   const status = (text: string) => { const label = store.state.serverLabel, url = (client.baseUrl ?? "").replace(/\/+$/, ""); store.set("status", redactRelayLinks(label && url ? text.split(url).join(label) : text)) }
-  // No pane renders the status state, so a slash command's or picker choice's last status (or its error) becomes a transcript notice.
-  // Write counts tie status and view writes to the invocation they happened in, even when others overlap it; a status already reported is not repeated.
-  let reportedStatus = -1
+  // No pane renders the status state, so the last status a slash command or picker choice writes (or its error) becomes a transcript notice.
+  // Writes are captured in the invocation's own async context, so overlapping invocations and background updates never swap results.
   async function reported(run: () => unknown) {
-    const statusAt = store.writeCount("status"), viewAt = store.writeCount("view"); let failed = false
-    try { await run() } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`) }
-    const n = store.writeCount("status"), text = store.state.status; if (n === statusAt || n === reportedStatus || !text) return
-    reportedStatus = n; store.addTranscriptNotice(text); if (failed || store.writeCount("view") === viewAt) store.followTranscript()
+    const origin = store.state.selected?.id; let text = "", viewSet = false, switchedTo: string | undefined, failed = false
+    const onWrite = (k: keyof AppState, v: unknown) => { if (k === "status") text = v as string; else if (k === "view") viewSet = true; else if (k === "selected") switchedTo = (v as SessionInfo | undefined)?.id }
+    try { await store.observeWrites(onWrite, run) } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`); text = store.state.status }
+    // Only the selected session's transcript is shown, so a result for a session the user has since left is not posted into another one.
+    const now = store.state.selected?.id; if (!text || (now !== origin && now !== switchedTo)) return
+    store.addTranscriptNotice(text); if (failed || !viewSet) store.followTranscript()
   }
   if (stateDir) ui.composerHistory = new InputHistory(200, fileHistory(promptHistoryPath(stateDir, directory), chips, status))
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
@@ -775,7 +776,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
   const commandEntries = (): CommandEntry[] => mergeCommandEntries(registry.list().filter((s) => !(store.state.webTab && s.terminalOnly)), store.state.backendCommands, { skillCommands: store.state.structure.commands.skill_commands, extensionCommands: extensionManager.commands() })
   const openHelp = () => openPicker({ title: "Help · keys and commands", rows: helpPickerRows(commandEntries()), hint: helpPickerHint, maxRows: 40, detailPane: true, onSelect: () => undefined })
-  function openEditor() { if (!composer || !terminal) { status("External editor unavailable: no terminal"); return }; if (editing) return; editing = true; const orig = composer.text(), inp = composer; void editText(orig, { env, suspend: () => terminal.suspend(), resume: () => terminal.resume() }).then((r) => { if (!r.ok) { status(`${r.error} · input unchanged`); return }; inp.setText(r.text); status(r.text === orig ? "Editor closed · input unchanged" : "Edited in the external editor · Enter sends") }).finally(() => { editing = false }) }
+  function openEditor() { if (!composer || !terminal) { status("External editor unavailable: no terminal"); return }; if (editing) return; editing = true; const orig = composer.text(), inp = composer; return editText(orig, { env, suspend: () => terminal.suspend(), resume: () => terminal.resume() }).then((r) => { if (!r.ok) { status(`${r.error} · input unchanged`); return }; inp.setText(r.text); status(r.text === orig ? "Editor closed · input unchanged" : "Edited in the external editor · Enter sends") }).finally(() => { editing = false }) }
   function focusProjects() { if (!extensionManager.hasSurface("projects")) { status("Projects sidebar unavailable: no TUI bundles loaded"); return }; if (!store.state.structure.sidebar.enabled && structure) structure.setEnabled("sidebar", true); if (!paneLeaves(store.state.paneLayout.root).some((p) => p.kind === "projects")) { status("No Projects pane · /layout split left projects to add one"); return }; if (!projectsSidebarVisible(store.state.projectsSidebar, store.state.columns)) store.set("projectsSidebar", "open"); store.setProjectsFocus(true) }
   async function openProjectOverlay() { await extensionManager.settled(); const panel = extensionManager.replacement("project_view"); if (!panel) { status(extensionManager.placeholder("project_view") ?? "Projects are loading…"); return }; store.set("extensionOverlay", panel.key); void refreshProjects().catch(() => undefined) }
   const invokeBundleApi = async (req: ResolvedBundleApiRequest): Promise<JsonValue | undefined> => { const r = await client.request<unknown>(req.method, req.urlPath, req.body); return isJson(r) ? r : undefined }
@@ -854,7 +855,7 @@ export function createController({ client, store, directory, remote: startedRemo
     const text = value.trim(); if (!text || trust.exiting || store.state.picker?.description) return
     try {
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { await reported(() => status(relayLinkRefusedStatus)); return }
-      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await reported(() => registry.dispatch(text, { store, client, actions })); return }
+      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await reported(() => extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text)); return }; await reported(() => registry.dispatch(text, { store, client, actions })); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) { status(readOnlyStatus); return }
