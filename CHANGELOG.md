@@ -1,21 +1,20 @@
-# 0.59.3
+# 0.60.0
 
 ## Highlights
 
-- **OpenCode-style `bash` timeout kills process groups immediately (#180).**
-  - Built-in `bash` now defaults to a **120-second** timeout (down from 300 s) and terminates the command's entire process group when a timeout expires instead of leaving it running in the background. Tool output preserves captured stdout/stderr and instructs the agent to pass an explicit larger `timeout` (in seconds) if the command needs longer.
-- **Tool-result images forward to custom/unknown-capability models (#179).**
-  - `HttpProvider::sends_tool_images` now forwards tool-result images (such as PNGs from `read`) whenever `modalities.input` does not explicitly exclude images (`image_input != Some(false)`), matching prompt-attachment handling and fixing custom/proxy models configured with `models_dev = false`.
-- **Single-engine permission model with five builtin modes (#172).**
-  - Removed the legacy permission rules engine and unified `PermissionModel` around the five builtins (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), compiling session snapshots under the plane's active mode so subagents and parallel batches in `bypass`/`--yolo` no longer hang on mismatched prompts (#172, #179).
-- **Deliverable gate under `--time-budget` (#171).**
-  - Headless budgeted runs track absolute paths mentioned in the prompt that do not exist at startup and prompt the model to create any missing deliverables before ending the run (up to two follow-up turns; disabled unless `--time-budget` is passed).
-- **Per-profile servers and persistent TUI prompt history (#169, #170).**
-  - Configuration profiles now isolate their own state directories, servers, and bundle enable/disable overrides, with `session list --all-profiles` (#169).
-  - The TUI composer persists prompt history per working directory with Claude Code / Codex-style recall (#170).
+- **Multi-language JS process provider bundles (#165, #185, #187).**
+  - Added host runtime support for out-of-process JavaScript/TypeScript provider bundles speaking JSON-RPC over stdio (with `--protocol-smoke` verification, isolated per-provider credentials, bounded stream framing, and strict event scoping), enabling `hya/provider-anthropic` to run on the official TypeScript `@anthropic-ai/claude-agent-sdk`.
+- **Multi-account provider storage, declarative accounts, and ABI v3 account-selection primitives (#167, #186).**
+  - Extended `auth.json` to store multiple labeled API-key and OAuth accounts per provider with optional bound `base_url` and `headers`, plus declarative `[providers.<id>.accounts.<label>]` declarations in `models.toml`.
+  - Added Native ABI v3 `bundle.Hook` rev 2 (`provider.select_account` with `pool_exhausted`, `provider.attempt` with `attempt_id`) and `host.ProviderAccounts` (interface 14, rev 1) so community bundles such as `anyin233/switch` can manage account pooling, failover, and probing across both `HttpProvider` and `ProcessProvider` routes with pinned retry endpoints and sanitized hook diagnostics.
+- **`hya migrate` for Claude Code, Codex, and Pi configs (#166, #183, #187).**
+  - Added `hya migrate` (with preview, conflict checking, secret hygiene, atomic non-destructive writes, and a first-run onboarding hint) to import providers, credentials, MCP servers, skills, and commands from existing Claude Code, Codex, and Pi installations.
+- **Clean-exit session resume hint (#164, #182, #187).**
+  - Interactive TUI sessions now print a shell-quoted `hya --resume <id>` command (targeting the active daemon/server when applicable) upon clean exit, skipping ephemeral or archived sessions and redacting credentials in attach logs.
 
 ## Fixes
 
-- **TUI slash commands, startup trust, layout hints, and `/exit` cleanup (#168, #174, #175, #176, #177).**
-  - Re-read the session command catalog when switching sessions/agents and exclude stripped native libraries from TUI extension files (#168).
-  - Run only typed, completed, or picked commands on command-pane Enter, keep selections across catalog refreshes, archive command-only sessions on `/exit`, rehydrate after trusting a project at startup, and fix the `/layout split` hint in `/extensions` (#174, #175, #176, #177).
+- **Native ABI v3 RPC envelope overflow handling (#178, #184, #187).**
+  - Added a 16 KiB per-packet inline text spill budget, increased the `Protocol.Encode` / `CompactRequest` provider envelope ceiling to 4 MiB, introduced `ProviderError::Encode`, and ensured overflow diagnostics never leak prompt or tool payloads (including untrusted peer status-8 frames).
+- **Security and correctness hardening across migration, native ABI v3, stdio transport, and TUI exit paths (#187).**
+  - Hardened migration credential-to-endpoint binding, literal header/URL secret filtering, symlink-safe parent/leaf directory installation, and exclusive no-force writes; fixed oversized stdio notification handling, standalone gRPC resume hints, and exit-file permission preservation.
