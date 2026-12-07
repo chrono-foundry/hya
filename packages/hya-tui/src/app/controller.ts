@@ -693,13 +693,13 @@ export function createController({ client, store, directory, remote: startedRemo
   let unsubscribeFocus: (() => void) | undefined, secretFlags: BridgeFlags = {}, composer: ComposerAccess | undefined, editing = false
   const status = (text: string) => { const label = store.state.serverLabel, url = (client.baseUrl ?? "").replace(/\/+$/, ""); store.set("status", redactRelayLinks(label && url ? text.split(url).join(label) : text)) }
   // No pane renders the status state, so a slash command's or picker choice's last status (or its error) becomes a transcript notice.
-  let reporting = false
+  // Write counts tie status and view writes to the invocation they happened in, even when others overlap it; a status already reported is not repeated.
+  let reportedStatus = -1
   async function reported(run: () => unknown) {
-    if (reporting) return run()
-    const view = store.state.view; let failed = false; reporting = true; store.set("status", "")
-    try { await run() } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`) } finally { reporting = false }
-    const text = store.state.status; if (!text) return
-    store.addTranscriptNotice(text); if (failed || store.state.view === view) store.followTranscript()
+    const statusAt = store.writeCount("status"), viewAt = store.writeCount("view"); let failed = false
+    try { await run() } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`) }
+    const n = store.writeCount("status"), text = store.state.status; if (n === statusAt || n === reportedStatus || !text) return
+    reportedStatus = n; store.addTranscriptNotice(text); if (failed || store.writeCount("view") === viewAt) store.followTranscript()
   }
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
   const notifyAsk = (id: string, kind: "permission" | "question", detail: string) => { if (id && !notifiedAsks.has(id)) { notifiedAsks.add(id); sendNotification(kind, detail) } }
@@ -851,7 +851,7 @@ export function createController({ client, store, directory, remote: startedRemo
   async function submit(value: string, source: "auto" | "message" | "command" = "auto") {
     const text = value.trim(); if (!text || trust.exiting || store.state.picker?.description) return
     try {
-      if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { status(relayLinkRefusedStatus); return }
+      if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { await reported(() => status(relayLinkRefusedStatus)); return }
       if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await reported(() => registry.dispatch(text, { store, client, actions })); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return

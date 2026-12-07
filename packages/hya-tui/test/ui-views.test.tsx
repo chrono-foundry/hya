@@ -206,4 +206,31 @@ describe("slash command feedback", () => {
     await app.waitForText(/Error: .*no-such-route|Error: .*404|Error: .*not found/i)
     expect(app.frame()).not.toContain("API commands")
   })
+
+  test("overlapping commands report only their own result, and a requested view stays", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+      onRequest: async (method, path) => { if (held || method !== "GET" || path !== "/v2/agents") return undefined; held = true; await gate; return undefined },
+    } })
+    const notices = (t: string) => app!.store.state.dividers.filter((d) => d.text === t).length
+    // The API view lists "…ListCommands", so these submit directly instead of waiting for the command pane to close.
+    const api = app.controller.submit("/api GET /v2/agents", "command")
+    await app.waitFor(() => held, "API request pending")
+    await app.controller.submit("/thinking on", "command")
+    await app.waitFor(() => notices("Reasoning expanded") === 1, "thinking reported")
+    release(); await api
+    expect(notices("Reasoning expanded")).toBe(1)
+    await app.controller.submit("/config", "command")
+    await app.waitFor(() => app!.store.state.view === "config", "config view")
+    await app.controller.submit("/config reload", "command")
+    await app.waitFor(() => app!.store.state.dividers.some((d) => d.text.startsWith("Reloaded tui.toml")), "reload reported")
+    expect(app.store.state.view).toBe("config")
+    await app.controller.submit("/reload", "command")
+    await app.waitFor(() => app!.store.state.dividers.at(-1)!.text.startsWith("Reloaded"), "reload summary is the last notice")
+    expect(notices("Reloading…")).toBe(0)
+    await app.controller.submit("/open hya://relay.example/room#topsecret", "command")
+    await app.waitForText("Not sent · the input holds a relay link")
+    expect(app.frame()).not.toContain("topsecret")
+  })
 })
