@@ -279,7 +279,7 @@ async function runExtensions({ store, actions }: CommandContext, { args: [c, tar
       ...(co?.interceptors.length ? [`  intercepts   ${co.interceptors.map((i) => `${i.id} → ${i.target} p${i.priority}`).join(", ")}`] : []),
       ...e.warnings.map((w) => `  ! ${w}`), ...e.log.slice(-3).map((l) => `  log: ${l}`))
   }
-  lines.push("", "/extensions enable|disable|reload|trust|untrust <id> · /extensions sandbox <required|best-effort|disabled> · /layout split vertical extension <bundle>#<panel>")
+  lines.push("", "/extensions enable|disable|reload|trust|untrust <id> · /extensions sandbox <required|best-effort|disabled> · /layout split left extension <bundle>#<panel>")
   store.set("statusText", lines.join("\n")); store.set("view", "status")
 }
 
