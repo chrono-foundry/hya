@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { promptHistoryStateDir } from "../src/app/run"
+import { promptHistoryPath } from "../src/composer/input"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -172,5 +174,34 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     app = await renderApp({ seed, configDir }); await app.waitForText("No messages yet")
     await app.press("ARROW_UP"); expect(input().text).toBe("draft")
     await app.press("ARROW_UP"); expect(input().text).toBe("second prompt")
+  })
+
+  test("default and non-default profiles keep prompt history isolated across TUI restarts for the same directory", async () => {
+    const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
+    const home = mkdtempSync(join(tmpdir(), "hya-tui-profile-history-")); cleanup.push(home)
+    const defaultEnv = { HYA_HOME: home }, autoEnv = { HYA_HOME: home, HYA_PROFILE: "auto" }
+    const defaultStateDir = promptHistoryStateDir(defaultEnv), autoStateDir = promptHistoryStateDir(autoEnv)
+    expect(dirname(promptHistoryPath(defaultStateDir, "/workspace"))).toBe(join(home, "state", "prompt-history"))
+    expect(dirname(promptHistoryPath(autoStateDir, "/workspace"))).toBe(join(home, "state", "profiles", "auto", "prompt-history"))
+
+    const input = () => app!.controller.ui.composerInput ?? { text: "", cursor: 0 }
+    const idle = () => app!.waitFor(() => !app!.store.state.running, "turn finished")
+
+    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir })
+    await app.submit("default profile prompt"); await idle()
+    await app.dispose()
+
+    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir })
+    await app.submit("auto profile prompt"); await idle()
+    await app.dispose()
+
+    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
+    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
+    await app.dispose()
+
+    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
+    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
   })
 })

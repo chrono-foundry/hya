@@ -3,6 +3,8 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { attachmentLabel, attachmentName, chipRow, chipRows, ChipTable, createQuitGuard, defaultPasteOptions, editorCommand, editText, escapeAction, fileHistory, historyMaxEntryBytes, historyTailBytes, promptHistoryPath, exceedsTurnBudget, findPattern, firstLine, foldAttachments, foldedAttachments, foldsPaste, formatBytes, imageMentionPaths, initialVimState, InputHistory, insertMention, isImagePath, isShellInput, looksLikeText, mentionAt, mentionPaths, mimeForPath, pastedImagePath, pastedPaths, prepareImage, quoteMentionPath, rankPaths, sanitizePaste, shellWords, sniffImage, spacedImageMentions, validateAttachmentBytes, vimKey } from "../src/composer/input"
+import { promptHistoryStateDir } from "../src/app/run"
+import { hyaProfileStateDir } from "../src/paths"
 import type { KeyLike } from "../src/keys"
 
 const dirs: string[] = []
@@ -274,6 +276,45 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(reloaded.previous("from a 2")).toBe("from b 1")
     expect(reloaded.previous("from b 1")).toBe("from a 1")
     expect(reloaded.previous("from a 1")).toBeUndefined()
+    expect(errors).toEqual([])
+  })
+
+  test("promptHistoryStateDir isolates default and non-default profile history for the same working directory", () => {
+    const home = tempDir(), workdir = "/work/shared-repo", errors: string[] = []
+    const defaultEnv = { HYA_HOME: home }, autoEnv = { HYA_HOME: home, HYA_PROFILE: "auto" }, launcherAutoEnv = { HYA_HOME: home, HYA_STATE_PROFILE: "auto" }
+    const defaultStateDir = promptHistoryStateDir(defaultEnv), autoStateDir = promptHistoryStateDir(autoEnv)
+    expect(defaultStateDir).toBe(join(home, "state"))
+    expect(defaultStateDir).toBe(hyaProfileStateDir(defaultEnv))
+    expect(autoStateDir).toBe(join(home, "state", "profiles", "auto"))
+    expect(autoStateDir).toBe(hyaProfileStateDir(autoEnv))
+    expect(promptHistoryStateDir(launcherAutoEnv)).toBe(autoStateDir)
+
+    const defaultPath = promptHistoryPath(defaultStateDir, workdir)
+    const autoPath = promptHistoryPath(autoStateDir, workdir)
+    expect(dirname(defaultPath)).toBe(join(home, "state", "prompt-history"))
+    expect(dirname(autoPath)).toBe(join(home, "state", "profiles", "auto", "prompt-history"))
+    expect(defaultPath).not.toBe(autoPath)
+
+    const defaultChips = new ChipTable(), defaultFile = defaultChips.addFile("secret.txt", "default-only-secret")
+    new InputHistory(200, fileHistory(defaultPath, defaultChips, (e) => errors.push(e))).push(`default prompt ${defaultFile.token}`)
+    const autoChips = new ChipTable(), autoFile = autoChips.addFile("secret.txt", "auto-only-secret")
+    new InputHistory(200, fileHistory(autoPath, autoChips, (e) => errors.push(e))).push(`auto prompt ${autoFile.token}`)
+
+    // Reloading each profile across restarts recalls only that profile's history and chip contents.
+    const reloadedDefaultChips = new ChipTable()
+    const reloadedDefault = new InputHistory(200, fileHistory(promptHistoryPath(promptHistoryStateDir({ HYA_HOME: home, HYA_PROFILE: "default" }), workdir), reloadedDefaultChips, (e) => errors.push(e)))
+    const defaultRecalled = reloadedDefault.previous("")!
+    expect(reloadedDefaultChips.expand(defaultRecalled, { wrap: false }).text).toBe("default prompt default-only-secret")
+    expect(reloadedDefault.previous(defaultRecalled)).toBeUndefined()
+
+    // Also verify config.toml `profile = "auto"` resolves to the same non-default profile path.
+    mkdirSync(join(home, "config"), { recursive: true })
+    writeFileSync(join(home, "config", "config.toml"), 'profile = "auto"\n')
+    const reloadedAutoChips = new ChipTable()
+    const reloadedAuto = new InputHistory(200, fileHistory(promptHistoryPath(promptHistoryStateDir({ HYA_HOME: home }), workdir), reloadedAutoChips, (e) => errors.push(e)))
+    const autoRecalled = reloadedAuto.previous("")!
+    expect(reloadedAutoChips.expand(autoRecalled, { wrap: false }).text).toBe("auto prompt auto-only-secret")
+    expect(reloadedAuto.previous(autoRecalled)).toBeUndefined()
     expect(errors).toEqual([])
   })
 

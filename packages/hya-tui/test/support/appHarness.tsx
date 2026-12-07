@@ -73,6 +73,8 @@ export interface RenderAppOptions {
   preferences?: TuiPreferences
   /** Persist preferences to a caller-managed directory instead of a fresh temp dir (tests restart persistence). */
   configDir?: string
+  /** Override the state directory passed to `createController` (defaults to `configDir`). */
+  stateDir?: string
   remote?: boolean
   serverLabel?: string
   web?: WebInfo
@@ -194,7 +196,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     remote: options.remote === true,
     quit: (mode) => quitCalls.push(mode),
     startup: options.startup ?? { continue: false },
-    preferencesPath, stateDir: configDir,
+    preferencesPath, stateDir: options.stateDir ?? configDir,
     preferredPermissionMode: structure.preferredPermissionMode(),
     terminal,
     env: options.env ?? process.env,

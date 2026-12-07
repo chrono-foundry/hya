@@ -77,7 +77,7 @@ HYA_PROFILE=review hya exec "Review staged changes against main"
 
 Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and connect to any of them with `hya --profile <name>`:
 
-| Profile | Session database, server discovery/lock/log, `tui-state.json`, `hya.log` |
+| Profile | Session database, server discovery/lock/log, `tui-state.json`, `prompt-history/`, `hya.log` |
 | --- | --- |
 | `default` | The state directory itself (`~/.local/state/hya/`) |
 | any other `<name>` | `~/.local/state/hya/profiles/<name>/` |
