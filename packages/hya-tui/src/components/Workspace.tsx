@@ -235,22 +235,25 @@ export function CommandPane() {
   const { store, controller, ui } = useApp(), size = useTerminalDimensions()
   const width = () => Math.max(20, Math.min(96, size().width - 4)), left = () => Math.max(0, Math.floor((size().width - width()) / 2))
   let editor: InputRenderable | undefined, originSidebar = ui.commandInput?.originSidebar ?? false, replaced: string | undefined
-  const [active, setActive] = createSignal(ui.commandInput?.active ?? false), [menu, setMenu] = createSignal<{ items: CommandSuggestion[]; index: number; scope: string } | undefined>()
+  const [active, setActive] = createSignal(ui.commandInput?.active ?? false), [menu, setMenu] = createSignal<{ items: CommandSuggestion[]; index: number; scope: string; text: string; chosen?: string } | undefined>()
   const visibleMenu = createMemo(() => { const s = menu(); if (!s) return undefined; const w = pickerWindow(s.items.length, s.index, Math.max(1, Math.min(commandSuggestionLimit, size().height - 6))); return { items: s.items.slice(w.start, w.end), index: s.index - w.start } }), history = ui.commandHistory ??= new InputHistory()
-  const updateMenu = () => { if (!active() || !editor) return setMenu(undefined); const text = editor.plainText, items = suggestCommandInput(text, controller.commandEntries, controller.complete), prev = menu(), scope = text.slice(0, text.lastIndexOf(" ") + 1); setMenu(items.length ? { items, index: prev?.scope === scope ? Math.min(prev.index, items.length - 1) : 0, scope } : undefined) }
+  const updateMenu = () => { if (!active() || !editor) return setMenu(undefined); const text = editor.plainText, items = suggestCommandInput(text, controller.commandEntries, controller.complete), prev = menu(), scope = text.slice(0, text.lastIndexOf(" ") + 1); const kept = prev?.chosen !== undefined && prev.text === text ? items.findIndex((i) => i.replacement === prev.chosen) : -1; setMenu(items.length ? { items, index: kept >= 0 ? kept : prev?.scope === scope ? Math.min(prev.index, items.length - 1) : 0, scope, text, ...(kept >= 0 ? { chosen: prev!.chosen } : {}) } : undefined) }
+  // A pick is remembered by its command, so a catalog refresh that reorders the list cannot move it to another command.
+  const pickAt = (s: NonNullable<ReturnType<typeof menu>>, i: number) => setMenu({ ...s, index: i, chosen: s.items[i]!.replacement })
   const replace = (t: string) => { if (!editor) return; replaced = t; editor.setText(t); editor.cursorOffset = t.length; ui.commandInput = { text: editor.plainText, active: active(), originSidebar }; updateMenu() }
   const close = () => { if (editor) { const s = historyEntry(editor.plainText); if (s !== editor.plainText) replace(s) }; setActive(false); ui.commandInput = { text: editor?.plainText ?? "", active: false, originSidebar }; setMenu(undefined) }
   const open = (t?: string) => { if (active()) { if (t !== undefined) replace(t); return }; originSidebar = store.state.projectsFocus; ui.commandInput = { text: editor?.plainText ?? "", active: true, originSidebar }; setActive(true); if (t !== undefined) replace(t); else if (!editor?.plainText.startsWith("/")) replace("/"); else updateMenu() }
   const submit = () => { if (!active() || !editor) return; const text = editor.plainText.trim(); if (text.length < 2 || !text.startsWith("/")) return; history.push(historyEntry(text)); close(); replace(""); void controller.submit(text, "command") }
-  const acceptEntry = (run: boolean) => { const s = menu(), e = s?.items[s.index]; if (!e) return; if (run && e.runOnEnter) { replace(e.replacement); submit() } else replace(`${e.replacement} `) }
+  // Enter takes a highlighted command only when it was picked or completes what was typed; a fuzzy match would run or complete a different command.
+  const acceptEntry = (run: boolean) => { const s = menu(), e = s?.items[s.index]; if (!e) return; if (run && e.kind === "command" && s.chosen !== e.replacement && !e.replacement.toLowerCase().startsWith(s.text.trim().toLowerCase())) return submit(); if (run && e.runOnEnter) { replace(e.replacement); submit() } else replace(`${e.replacement} `) }
   function key(ev: KeyEvent): boolean {
     if (!active()) return false; updateMenu()
     if ((ev.name === "escape" && !ev.ctrl && !ev.meta) || (ev.name === "c" && ev.ctrl && !ev.meta)) { close(); return true }
     if (ev.name === "backspace" && !ev.ctrl && !ev.meta && editor) { editor.deleteCharBackward(); if (!editor.plainText) close(); return true }
     const shown = menu()
     if (ev.shift && !ev.ctrl && !ev.meta && (ev.name === "up" || ev.name === "down") && editor) { const t = ev.name === "up" ? history.previous(editor.plainText) : history.next(); if (t !== undefined) replace(t); return true }
-    if (isShiftTab(ev) && shown) { setMenu({ ...shown, index: (shown.index - 1 + shown.items.length) % shown.items.length }); return true }
-    if (!ev.ctrl && !ev.meta && (ev.name === "up" || ev.name === "down")) { if (shown) setMenu({ ...shown, index: (shown.index + (ev.name === "up" ? -1 : 1) + shown.items.length) % shown.items.length }); else if (editor) { const t = ev.name === "up" ? history.previous(editor.plainText) : history.next(); if (t !== undefined) replace(t) }; return true }
+    if (isShiftTab(ev) && shown) { pickAt(shown, (shown.index - 1 + shown.items.length) % shown.items.length); return true }
+    if (!ev.ctrl && !ev.meta && (ev.name === "up" || ev.name === "down")) { if (shown) pickAt(shown, (shown.index + (ev.name === "up" ? -1 : 1) + shown.items.length) % shown.items.length); else if (editor) { const t = ev.name === "up" ? history.previous(editor.plainText) : history.next(); if (t !== undefined) replace(t) }; return true }
     if (!ev.ctrl && !ev.meta && ev.name === "tab") { if (shown) acceptEntry(false); return true }
     if (!ev.ctrl && !ev.meta && !ev.shift && (ev.name === "return" || ev.name === "kpenter")) { if (/^\/keybind\s+show\s*$/.test(editor?.plainText ?? "")) submit(); else if (shown) acceptEntry(true); else submit(); return true }
     return false
