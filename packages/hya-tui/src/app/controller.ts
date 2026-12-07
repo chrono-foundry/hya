@@ -696,11 +696,11 @@ export function createController({ client, store, directory, remote: startedRemo
   // No pane renders the status state, so the last status a slash command or picker choice writes (or its error) becomes a transcript notice.
   // Writes are captured in the invocation's own async context, so overlapping invocations and background updates never swap results.
   async function reported(run: () => unknown) {
-    const origin = store.state.selected?.id; let text = "", viewSet = false, switchedTo: string | undefined, failed = false
-    const onWrite = (k: keyof AppState, v: unknown) => { if (k === "status") text = v as string; else if (k === "view") viewSet = true; else if (k === "selected") switchedTo = (v as SessionInfo | undefined)?.id }
+    const origin = store.state.selected?.id; let text = "", viewSet = false, switched = false, switchedTo: string | undefined, failed = false
+    const onWrite = (k: keyof AppState, v: unknown) => { if (k === "status") text = v as string; else if (k === "view") viewSet = true; else if (k === "selected") { const id = (v as SessionInfo | undefined)?.id; if (id !== store.state.selected?.id) { switched = true; switchedTo = id } } }
     try { await store.observeWrites(onWrite, run) } catch (e) { if (e instanceof NoProjectError) return; failed = true; status(`Error: ${e instanceof Error ? e.message : String(e)}`); text = store.state.status }
     // Only the selected session's transcript is shown, so a result for a session the user has since left is not posted into another one.
-    const now = store.state.selected?.id; if (!text || (now !== origin && now !== switchedTo)) return
+    const now = store.state.selected?.id; if (!text || (now !== origin && !(switched && now === switchedTo))) return
     store.addTranscriptNotice(text); if (failed || !viewSet) store.followTranscript()
   }
   if (stateDir) ui.composerHistory = new InputHistory(200, fileHistory(promptHistoryPath(stateDir, directory), chips, status))

@@ -252,6 +252,22 @@ describe("slash command feedback", () => {
     expect(notices().some((t) => t.includes("no-such-route"))).toBe(false)
   })
 
+  test("a catalog refresh that rewrites the open session does not count as the command switching to it", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let armed = false, held = false
+    app = await renderApp({ seed: {
+      sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } })),
+      onRequest: async (method, path) => { if (!armed || held || method !== "GET" || !path.startsWith("/v2/sessions?")) return undefined; held = true; await gate; return undefined },
+    } })
+    await app.controller.openSession("s1")
+    armed = true
+    const agent = app.controller.submit("/agent hya-main", "command")
+    await app.waitFor(() => held, "refresh after /agent pending")
+    await app.controller.openSession("s2")
+    release(); await agent
+    expect(app.store.state.selected?.id).toBe("s2")
+    expect(app.store.state.dividers.some((d) => d.text.includes("Agent → hya-main"))).toBe(false)
+  })
+
   test("/editor and extension commands report their results", async () => {
     app = await renderApp({ env: { ...process.env, VISUAL: "/bin/false", EDITOR: "/bin/false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
     await app.controller.submit("/editor", "command")
