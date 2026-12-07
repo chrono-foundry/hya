@@ -339,20 +339,7 @@ pub(crate) async fn tui_extension_rows(
         .filter_map(|bnd| {
             let (tui, id, digest) = (bnd.tui()?, bnd.identity(), bnd.digest().to_string());
             let cached = known.contains(&digest);
-            let mut files = if cached {
-                Vec::new()
-            } else {
-                bnd.extensions()
-                    .iter()
-                    .filter(|r| r.binary_base64.is_none())
-                    .map(|r| pb::TuiExtensionFile {
-                        path: r.source_path.clone(),
-                        sha256: r.digest.clone(),
-                        content: r.content.clone(),
-                    })
-                    .collect()
-            };
-            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            let files = if cached { Vec::new() } else { tui_files(bnd) };
             Some(pb::TuiExtensionDescriptor {
                 bundle_id: id.id.clone(),
                 bundle_version: id.version.clone(),
@@ -367,6 +354,24 @@ pub(crate) async fn tui_extension_rows(
             })
         })
         .collect())
+}
+
+fn tui_files(b: &crate::bundle::Bundle) -> Vec<pb::TuiExtensionFile> {
+    // The TUI gets UTF-8 sources only. The catalog strips the native library's
+    // payload, so that binary is found by its `library` stable id, not `binary_base64`.
+    let lib = format!("bundle:{}/library/", b.identity().id);
+    let mut files: Vec<_> = b
+        .extensions()
+        .iter()
+        .filter(|r| r.binary_base64.is_none() && !r.stable_id.starts_with(&lib))
+        .map(|r| pb::TuiExtensionFile {
+            path: r.source_path.clone(),
+            sha256: r.digest.clone(),
+            content: r.content.clone(),
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
 async fn reload_catalog(st: &ServerState) {
@@ -1159,4 +1164,38 @@ pub(super) async fn set_agent_effort(
         agent_id: id,
         effort,
     }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::bundle::{
+        BundleSource, SourceFile, prepare::prepare_package, without_native_library_payload,
+    };
+
+    #[test]
+    fn tui_files_skip_a_native_library_whose_payload_was_stripped() {
+        let p = prepare_package(BundleSource::new(
+            "native-tui",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: test/native-tui, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/libdemo.so }\nassets:\n  - { id: tui-main, path: tui/main.ts }\ntui: { api_version: 2, entry: tui/main.ts, sdk: \"2.1.0\", permissions: [tui.render] }\n",
+                ),
+                SourceFile::new("tui/main.ts", "export default {}\n"),
+                SourceFile::new("native/libdemo.so", b"\x7fELFdemo".as_slice()),
+            ],
+        ))
+        .unwrap();
+        let files = super::tui_files(&without_native_library_payload(&p.bundles()[0]));
+        assert!(
+            files.iter().all(|f| f.path != "native/libdemo.so"),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path == "tui/main.ts" && !f.content.is_empty())
+        );
+    }
 }
