@@ -1,0 +1,220 @@
+# Sidecar Plugins, Custom Tools & Hooks
+
+When Markdown skills aren't enough—because you want to expose a custom tool, veto dangerous commands before they run, patch model parameters per turn, or serve custom HTTP routes—write a **Sidecar Plugin**.
+
+Every sidecar runs in its own child process and speaks **newline-delimited JSON-RPC 2.0 (NDJSON)** over `stdin` and `stdout` (**plugin protocol version 1**). A crash or timeout in a plugin never brings down Hya.
+
+## Two Ways to Write a Plugin
+
+### Option 1: Managed Bun JS Module (`mode: managed`)
+
+For JavaScript or TypeScript tools and hooks inside a bundle, export `{ id, server }` for Hya's built-in Bun adapter (see runnable examples in [`docs/examples/bun-resident/`](../examples/bun-resident/), [`docs/examples/bun-transient/`](../examples/bun-transient/), and [`docs/examples/bun-disjoint/`](../examples/bun-disjoint/)):
+
+```yaml
+# bundle.yaml
+kind: Bundle
+schema_version: 2
+identity: { id: acme/sql-guard, version: 1.0.0, publisher: acme }
+runtime:
+  kind: js
+  mode: managed
+  entry: extensions/runtime.js
+resources:
+  tools:
+    - { id: echo, path: tools/echo.json }
+  hooks:
+    - { id: tool.execute.before, path: hooks/hooks.json }
+```
+
+```js
+// extensions/runtime.js
+export default {
+  id: "acme-sql-guard",
+  server: async () => ({
+    tool: {
+      echo: {
+        description: "Echo a message back with session metadata.",
+        args: {
+          type: "object",
+          properties: { text: { type: "string" } },
+          required: ["text"],
+        },
+        effects: { effect_class: "read_only" },
+        async execute(input, context) {
+          context.metadata({ title: "Echo", metadata: { session: context.sessionID } })
+          return `Echo: ${input.text}`
+        },
+      },
+    },
+    "tool.execute.before": async ({ tool, input }) => {
+      if (tool === "bash" && String(input?.command ?? "").includes("DROP DATABASE")) {
+        return { outcome: "veto", reason: "Refusing destructive SQL in bash" }
+      }
+      return { outcome: "continue", input }
+    },
+  }),
+}
+```
+
+- `execute(input, context)` receives `{ sessionID: string, metadata({ title?, metadata? }): void }`.
+- If your TypeScript entrypoint imports local helper files, pre-bundle it into a single self-contained file before running `hya bundle pack` (managed activation loads only the declared `entry` file).
+
+### Option 2: Language-Agnostic JSON-RPC 2.0 Process (`mode: process` or `config.toml`)
+
+When you want to write your sidecar in **Rust, Go, Python, or standalone TypeScript**—or when you need `host/capability` callbacks, custom `apis:` HTTP endpoints, or custom `permission_modes:`—run a standalone process speaking NDJSON JSON-RPC 2.0 on `stdin`/`stdout`.
+
+Here is a complete, zero-dependency 30-line process plugin in TypeScript:
+
+```ts
+// guard.ts — works identically in Node, Bun, Python, Go, or Rust
+import { createInterface } from "node:readline"
+
+const reply = (id: unknown, result: unknown) =>
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`)
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line)
+  if (msg.id === undefined || msg.id === null) continue // one-way notification (`event`)
+
+  switch (msg.method) {
+    case "initialize":
+      reply(msg.id, {
+        protocol_version: 1,
+        plugin: { id: "my-guard", version: "1.0.0", kind: "bun" },
+        hooks: [{ name: "tool.execute.before", matcher: "bash" }],
+        tools: [],
+      })
+      break
+    case "hook/tool.execute.before":
+      reply(msg.id, { outcome: "continue", input: msg.params.input })
+      break
+    default:
+      reply(msg.id, {}) // handles `shutdown` cleanly
+  }
+}
+```
+
+You can package a process plugin inside a [`.hyabundle`](bundles.md) (`runtime: { kind: js, mode: process, command: ["bun", "run", "${BUNDLE_ROOT}/guard.ts"] }`) or register it directly in `~/.config/hya/config.toml` (see [Configuration Reference](../reference/configuration.md)):
+
+```toml
+schema_version = 3
+
+[plugins.my-guard]
+kind = "bun"
+command = ["bun", "run", "/opt/hya-plugins/guard.ts"]
+timeout_ms = 30000
+```
+
+## Wire Protocol & Concurrency
+
+Write one UTF-8 JSON object per line to `stdout` and send all diagnostic logs to `stderr`.
+
+| Method | Direction | Summary |
+| --- | --- | --- |
+| `initialize` | Host → Plugin | Handshake (`{ protocol_version: 1, host: { name, version } }`, 5 s timeout). Reply with `{ protocol_version: 1, plugin: { id, version, kind }, hooks, tools, apis? }`. |
+| `shutdown` | Host → Plugin | Graceful drain request (`{}` → `{}`) before process exit. |
+| `event` | Host → Plugin | One-way notification (`{ envelope }`, no `id`) when subscribed to `{ name: "event" }` (256-slot buffer; `seq: 0` live deltas vs `seq > 0` durable commits). |
+| `tool/call` | Host → Plugin | Run a custom tool (`{ tool, session, call, input, host_capability? }` → `{ ok: boolean, output, time_ms? }`). |
+| `api/request` | Host → Plugin | Handle a bundle `apis:` HTTP/gRPC route (`{ api, method, path, path_params, query, body, session?, call, host_capability }` → `{ status?: 200..599, body? }`). |
+| `host/capability` | Plugin → Host | Call back into Hya during an active `tool/call` or `api/request` using its `host_capability` token. |
+| `hook/<name>` | Host → Plugin | Execute a registered lifecycle hook (default 30 s timeout, configurable via `timeout_ms`). |
+
+**Framing & pipelining rules to keep in mind:**
+- **Frame size:** Ordinary frames allow up to **1 MiB** (including `\n`). `hook/chat.params` negotiated with `scope: "full_history"` allows up to **16 MiB** in each direction.
+- **Concurrent in-flight calls:** Each connection admits up to **64 concurrent requests**. Read `stdin` continuously and match responses by JSON-RPC `id`—replies to `host/capability` use a priority queue so nested host calls never deadlock behind queued requests.
+
+## Defining Custom Tools & Call Effects
+
+When registering a tool (in `tools/<id>.json` inside a bundle, in `tool.<name>` in managed Bun, or in `initialize.tools` in a standalone process), declare its `effects` so Hya knows whether parallel calls can run safely at the same time:
+
+```json
+{
+  "name": "update_doc",
+  "description": "Update one Markdown file in place.",
+  "inputSchema": {
+    "type": "object",
+    "properties": { "path": { "type": "string" }, "body": { "type": "string" } },
+    "required": ["path", "body"]
+  },
+  "effects": {
+    "effect_class": "workspace_write",
+    "read_set": ["/path"],
+    "write_set": ["/path"],
+    "exclusivity": "concurrent"
+  }
+}
+```
+
+- `effect_class` is one of `read_only`, `workspace_write`, `process_exec`, `network_external`, `session_control`, or `irreversible`.
+- `read_set` and `write_set` are JSON Pointers into the tool's arguments (after `tool.execute.before` rewrites). Non-overlapping `read_only` and bounded `workspace_write` calls can run concurrently when `exclusivity` is `"concurrent"`; other effect classes run exclusively.
+
+## Calling Back into Hya (`host/capability`)
+
+While handling `tool/call` or `api/request`, an installed bundle process receives a short-lived `host_capability` string. Before sending your final tool or API response, you can send `host/capability` requests back to Hya over `stdout` and read the matching reply from `stdin`:
+
+```json
+{"jsonrpc":"2.0","id":"cap-1","method":"host/capability","params":{"host_capability":"<token>","method":"tool.call","params":{"name":"read","input":{"filePath":"README.md"}}}}
+```
+
+| Capability `method` | Allowed in | What it does |
+| --- | --- | --- |
+| `context.describe` | Tool & API | Returns active session ID, parent session ID, and bound working directory. |
+| `session.usage` | Tool & Session API | Returns token counts (`input`, `cache_read`, `cache_write`, `output`, `thinking`) for `session`, `tree`, or `root`. |
+| `workspace.state` | Tool only | Returns an opaque `"<session>:<file-revision>"` stamp so read-only tools can cache results until a workspace file changes. |
+| `permission.assert` | Tool only | Evaluates `{ action, resource }` against the active session's permission rules. |
+| `tools.list` | Tool only | Lists the tools visible in the calling agent's view (name, description, JSON Schema). |
+| `tool.call` | Tool only | Invokes another tool (`{ name, input }`) on behalf of the agent, enforcing all user approval prompts and project boundaries. |
+
+## Lifecycle Hooks Reference
+
+Register only the hooks your plugin uses so Hya skips unnecessary process round-trips:
+
+| Hook name | Mode & failure behavior | What it can do |
+| --- | --- | --- |
+| `tool.execute.before` | Guard (fail-closed) or observe | Rewrite tool arguments (`{ outcome: "continue", input }`), block execution (`{ outcome: "veto", reason }`), or issue a turn grant (`{ outcome: "grant", directory? }`). |
+| `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. |
+| `tool.visibility` | Enrich (fail-open) | Filter tool visibility before a model round. |
+| `permission.ask` | Chain | Auto-answer permission prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
+| `permission.approve` | Mode approver | Handle approvals when the user selects your bundle's custom `permission_modes:` mode. |
+| `chat.params` | Enrich (fail-open) | Patch `system`, `model`, `temperature`, `max_output_tokens`, `reasoning_effort`, `extra` headers, or scoped `messages`/`tools`. |
+| `model.fallback` | Failover | Return `{ outcome: "retry", model: "provider/model" }` or `{ outcome: "give_up" }` on pre-stream provider errors. |
+| `message.user.before` | Enrich (fail-open) | Rewrite incoming user prompt text before turn admission. |
+| `command.execute.before` | Enrich (fail-open) | Rewrite slash-command text before admission (note: `!` direct-shell turns are claimed by native `hya/direct-shell`). |
+| `experimental.text.complete` | Enrich (fail-open) | Observe or adjust completed assistant text blocks. |
+| `compaction.before` / `compaction.after` | Observe | Notified in a 1:1 pair before and after automatic 80% context reductions and manual `/summarize` runs. |
+| `session.start` / `session.end` / `event` | Observe | Track session lifecycle or receive streamed event envelopes. |
+| `<bundle-id>:<point>` | First non-`null` wins | Implement a hook point declared by another bundle—such as `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, or `hya/multi-agent:spawn` (see [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#customizing-goal--loop-evaluators)). |
+
+### Filtering Tool Hooks with Matchers & Turn Grants
+
+Hya evaluates `matcher` in the host before dispatching, so unrelated tools pay zero IPC cost:
+
+```js
+// Managed Bun registration metadata next to the handler:
+export default {
+  id: "read-observer",
+  server: async () => ({
+    "tool.execute.before.registration": {
+      mode: "observe",
+      matcher: "read|grep && effect == read_only",
+    },
+    "tool.execute.before": async ({ tool, call }) => {
+      console.error(`observed ${tool} (${call})`)
+    },
+  }),
+}
+```
+
+In a process plugin's `initialize` reply, set `cache_grants: true` on a `tool.execute.before` interceptor (`{ "name": "tool.execute.before", "mode": "intercept", "matcher": "read", "cache_grants": true }`) to reuse `{ "outcome": "grant", "directory": "docs" }` for subsequent `read` calls under `docs/` during the same turn without extra round-trips. Normal Hya permission checks still run on every call.
+
+### Scoped `chat.params` Patches
+
+By default, `chat.params` sends `scope: "params_only"` so system-prompt and sampling tweaks don't copy long transcripts over stdio. Request a wider scope only when needed:
+
+| `scope` | Included fields in `request` | Frame cap |
+| --- | --- | --- |
+| `params_only` *(default)* | `model`, `system`, `temperature`, `top_p`, `max_output_tokens`, `reasoning_effort`, `extra` | 1 MiB |
+| `last_message` | Above + `messages` containing only the final message | 1 MiB |
+| `full_history` | Above + full `messages` array and `tools` schemas | 16 MiB |
+
+In managed Bun, set `"chat.params.scope": "last_message"` alongside `"chat.params"` and return the changed fields directly (e.g. `{ system: "Be concise.\n" + (request.system ?? "") }`). In a JSON-RPC process, reply with `{ "outcome": "continue", "patch": { ... } }` (omitted keys stay unchanged; `null` clears optional scalars).

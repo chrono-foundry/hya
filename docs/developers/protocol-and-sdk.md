@@ -1,0 +1,217 @@
+# hya.v2 Protocol & Client SDK
+
+Every Hya client—the built-in terminal UI (`packages/hya-tui`), the browser WebUI, editor integrations via [`hya acp`](../guide/editor-integration.md), CLI commands talking to the daemon, and your own custom scripts or services—uses one unified contract: **`hya.v2`** (defined in `proto/hya/v2`).
+
+- **[Full `hya.v2` API Reference](../protocol/api-reference.md)** — Generated service, RPC, route, and message documentation.
+- **[OpenAPI 3.1 Schema](../protocol/openapi.json)** — Machine-readable HTTP/JSON specification for codegen and API explorers.
+
+---
+
+## How `hya.v2` Works
+
+### Single-port HTTP/JSON, SSE, WebSocket & gRPC
+
+A running Hya daemon (`hya server run --bind 127.0.0.1:8080` or auto-started via `hya server start --json`) serves both protocols **on the exact same TCP port**:
+
+- **HTTP/JSON + SSE + WebSocket** under `/v2/*` (e.g. `POST /v2/sessions`, `GET /v2/sessions/{id}/events/stream`, WebSocket `/v2/pty/{id}/ws`).
+- **gRPC** (`hya.v2.*` over HTTP/2 `h2c`) — Any request with `content-type: application/grpc*` dispatches automatically to the in-process `V2Grpc` router against the exact same live server state.
+
+All HTTP/JSON bodies follow canonical **ProtoJSON**:
+- `lowerCamelCase` field names; unset/default values are omitted.
+- Full string enum names (e.g. `"TURN_STATE_RUNNING"`, `"SESSION_KIND_PROJECT"`).
+- **64-bit integers (`int64`, `uint64`) serialize as decimal strings** (e.g. `"seq": "42"`).
+- RFC 3339 timestamps and standard padded base64 for `bytes`.
+
+### Host allowlist & directory scoping
+
+- **DNS-rebinding guard (`Host` / `:authority`):** Requests must target `localhost`, `127.0.0.1`, `[::1]`, an explicit `--bind` IP, or a name passed via `--allow-host <name>`. Other `Host` headers fail immediately with `403 permission_denied`. When connecting through a local [encrypted relay bridge](../advanced/daemon-and-relay.md) (`hya relay bridge --json`), attach `x-hya-bridge-token: <token>` on every request from a native/Node/Bun client (browser `Origin`/`Sec-Fetch-*` headers are rejected over the relay).
+- **Zero server `cwd` (`directory`):** The daemon has no working directory of its own. Pass an absolute `directory` path on workspace-scoped calls (`?directory=/abs/path` on `GET`/`DELETE`, `"directory": "/abs/path"` in JSON mutation bodies). Session-bound calls (`CreateTurn`, `ForkSession`, `InvokeSessionBundleApi`) inherit the session's recorded `workdir` automatically. *(Do not send the retired `x-hya-directory` header; the server rejects it with `400 invalid_argument`.)*
+
+### Live `seq = 0` deltas vs. durable `seq > 0` events
+
+`StreamSessionEvents` (`GET /v2/sessions/{id}/events/stream`) and `StreamGlobalEvents` (`GET /v2/events/stream`) emit ordered `StreamFrame` messages combining two tiers:
+
+- **`seq == "0"` (transient live deltas):** Token/reasoning `partAppended` chunks (coalesced at ~17 ms intervals under load), `busy` transitions, `sessionGrantChanged`, `catalogUpdated`, `projectsUpdated`, and `serverStopping`. Never written to or replayed from SQLite.
+- **`seq > "0"` (durable events):** Atomic SQLite commits—`partStarted`, `partReplaced`, `partDeleted`, `toolStateChanged` (carrying complete `inputJson` / output), `tokensRecorded`, `extensionEvent`, and `messageFinished`.
+- **`resync`:** Sent if a slow client falls behind the in-memory ring buffer. Reconcile from `GET /v2/sessions/{id}/events?sinceSeq=<last_seq>` or re-page `GET /v2/sessions/{id}/messages`.
+
+---
+
+## Driving a Session in 4 `curl` Calls
+
+### 1. Ensure a Project & create a Session
+
+```sh
+base=http://127.0.0.1:8080
+
+# Register or look up the Project for a workspace folder
+curl -sS -X POST "$base/v2/projects/ensure" \
+  -H 'content-type: application/json' \
+  -d '{"path": "/home/me/my-app"}'
+
+# Create a session (pass "ephemeral": true for unused auto-cleanup, or "tempChat": true for throwaway runs)
+curl -sS -X POST "$base/v2/sessions" \
+  -H 'content-type: application/json' \
+  -d '{"agent": "hya-main", "model": "anthropic/claude-sonnet-4-6", "workdir": "/home/me/my-app"}'
+```
+
+*(Full UIs can also call `GET /v2/bootstrap?directory=/home/me/my-app` to load models, agents, skills, slash commands, and pending prompts in one round trip.)*
+
+### 2. Open the SSE event stream
+
+Subscribe **before** starting a turn so you receive early `seq = 0` deltas:
+
+```sh
+curl -N "$base/v2/sessions/$session/events/stream"
+```
+
+### 3. Create a Turn
+
+```sh
+curl -sS -X POST "$base/v2/sessions/$session/turns" \
+  -H 'content-type: application/json' \
+  -d '{"prompt": {"text": "Run the unit tests and summarize any failures"}}'
+```
+
+`CreateTurn` returns immediately while events stream over SSE until `messageFinished` (`409 session_busy` if a turn is already active; `429 overloaded` if admission queues are full). Scripts that prefer blocking over streaming can wait on `POST $base/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000` (or cancel with `POST .../cancel`).
+
+### 4. Respond to Interactions (permissions & questions)
+
+When a tool requests approval or calls `ask_user`, a `permissionRequested` or `questionRequested` frame arrives on the stream (and in `GET /v2/interactions`). Reply to resume the turn:
+
+```sh
+# Single permission reply ("persist": true saves an Always rule)
+curl -sS -X POST "$base/v2/interactions/$request/respond" \
+  -H 'content-type: application/json' \
+  -d '{"permission": {"allowed": true, "persist": false}}'
+
+# Or answer a batched permission group with a scoped budget (CALL, STEP, TURN, SESSION, ALWAYS)
+curl -sS -X POST "$base/v2/interactions/$request/respond" \
+  -H 'content-type: application/json' \
+  -d '{"permissionGroup": {"decision": "PERMISSION_GROUP_DECISION_ALLOW", "scope": "APPROVAL_SCOPE_SESSION", "budget": 5}}'
+```
+
+---
+
+## Rust Client SDK (`hya-api`) & Direct gRPC
+
+In Rust, enable the `client` feature on `crates/hya-api` to get both the typed HTTP/SSE SDK (`hya_api::sdk`) and generated `tonic` gRPC stubs (`hya_api::v2`):
+
+```toml
+[dependencies]
+futures = "0.3"
+hya-api = { path = "crates/hya-api", features = ["client"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+### Streaming a turn with `Sdk` and `SessionMirror`
+
+`hya_api::sdk` provides three core types:
+- **`Sdk`** — Directory-scoped HTTP/SSE client (`Sdk::for_local_daemon` disables env proxies and sets a 5 s connect / 30 s call timeout while leaving `wait_turn`, `stream_session`, and `*_unbounded` bundle calls unbounded).
+- **`Client`** — Low-level unscoped HTTP client (`Client::with_http_client(base_url, http)` lets you attach default headers like `x-hya-bridge-token`).
+- **`SessionMirror`** — Deterministic reducer that reconciles live `seq = 0` part deltas, durable `seq > 0` updates, `ExtensionEvent` frames, and `SessionInfo.extensions` snapshots without duplicating parts.
+
+```rust,ignore
+use futures::StreamExt;
+use hya_api::sdk::{Sdk, SessionMirror};
+use hya_api::v2 as pb;
+use reqwest::Method;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let sdk = Sdk::for_local_daemon("http://127.0.0.1:8080", "/home/me/my-app")?;
+
+    let session = sdk
+        .create_session(pb::CreateSessionRequest {
+            agent: "hya-main".into(),
+            model: "hya/offline".into(),
+            workdir: Some("/home/me/my-app".into()),
+            ..Default::default()
+        })
+        .await?;
+
+    // Open SSE before creating the turn, then fold frames into SessionMirror
+    let mut stream = sdk.stream_session(&session.id, session.last_seq).await?;
+    let mut mirror = SessionMirror::from_session(&session, Vec::new());
+
+    sdk.create_turn(
+        &session.id,
+        pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+            text: "Summarize Cargo.toml".into(),
+            ..Default::default()
+        }),
+    )
+    .await?;
+
+    while let Some(frame) = stream.next().await {
+        let frame = frame?;
+        if mirror.apply(&frame) {
+            // True on `resync` or `sessionReverted`: re-page full transcript before re-seeding
+            let refreshed = sdk.get_session(&session.id).await?;
+            let mut all_msgs = Vec::new();
+            let mut cursor = String::new();
+            loop {
+                let page = sdk
+                    .list_messages_page(&session.id, &pb::PageRequest { limit: 50, cursor })
+                    .await?;
+                all_msgs.extend(page.messages);
+                match page.page {
+                    Some(info) if info.has_more => cursor = info.next_cursor,
+                    _ => break,
+                }
+            }
+            mirror = SessionMirror::from_session(&refreshed, all_msgs);
+            continue;
+        }
+        if let Some(pb::stream_frame::Frame::Event(ev)) = &frame.frame
+            && let Some(pb::stream_event::Payload::MessageFinished(fin)) = &ev.payload
+            && fin.finish != pb::FinishReason::ToolCalls as i32
+            && mirror.message(&fin.message).is_some_and(|m| m.role == pb::Role::Assistant as i32)
+        {
+            break;
+        }
+    }
+
+    println!("Mirrored messages: {}", mirror.messages().len());
+    let workflows = sdk
+        .invoke_global_bundle_api("hya/workflow", Method::GET, "/workflows", None, None)
+        .await?;
+    println!("Workflows: {workflows}");
+    Ok(())
+}
+```
+
+### Direct gRPC & error codes (`x-hya-error-code`)
+
+Point any `tonic`, Go, Python, or Connect/gRPC client at `http://127.0.0.1:<port>` using `proto/hya/v2` (`hya_api::v2::*_client` in Rust).
+
+HTTP errors return `{"error": {"code": "...", "message": "..."}}`. Because multiple wire error codes share a gRPC status (for example, both `session_busy` and `failed_precondition` use gRPC `FailedPrecondition`), **every gRPC error also carries the exact wire code in the `x-hya-error-code` ASCII trailing metadata header**:
+
+| `error.code` (`x-hya-error-code`) | HTTP | gRPC | Meaning |
+| --- | ---: | --- | --- |
+| `invalid_argument` | `400` | `InvalidArgument` | Malformed JSON, missing `directory`, or invalid cursor. |
+| `permission_denied` | `403` | `PermissionDenied` | Disallowed `Host` header, browser over relay, or workspace boundary violation. |
+| `not_found` / `session_not_found` | `404` | `NotFound` | Unknown resource or deleted session. |
+| `session_busy` | `409` | `FailedPrecondition` | Turn already active on this session (queue follow-ups client-side). |
+| `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource in use or stale revision. |
+| `overloaded` | `429` | `ResourceExhausted` | Server step capacity and admission queue full; retry later. |
+| `unavailable` | `503` | `Unavailable` | Daemon shutting down or relay disconnected. |
+
+*(For one-shot CLI scripting without a persistent client, run `hya exec --json "..."` to read committed JSONL events from `stdout`; see [Automation & Headless Mode](../advanced/automation.md).)*
+
+---
+
+## Bundle Endpoints (`BundleApi`) & `ExtensionEvent`s
+
+Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`):
+
+| Route | gRPC Method | Purpose |
+| --- | --- | --- |
+| `GET /v2/bundle-apis` | `BundleApi.ListBundleApis` | List bundle endpoints active in the given `session` or `directory`. |
+| `ANY /v2/sessions/{session}/bundles/{bundle}/{path}` | `BundleApi.InvokeSessionBundleApi` | Call a session-scoped bundle route (e.g. `hya%2Fmulti-agent/steer`, `hya%2Fworkflow/state`, `hya%2Fagent-channels/inbox`). |
+| `ANY /v2/bundles/{bundle}/api/{path}` | `BundleApi.InvokeGlobalBundleApi` | Call a workspace/global route (e.g. `GET /v2/bundles/hya%2Fworkspace-files/api/fs/find?directory=...&pattern=**/*.rs` or `hya%2Fcoding-extras/api/lsp/symbols`). |
+
+Durable domain events emitted by bundles stream inside `StreamEvent.extensionEvent` (`{ sessionId, bundle, kind, payload }`), while each bundle's folded `ProjectionReducer` snapshot is returned on `SessionInfo.extensions["<bundle-id>"]` (accessible via `mirror.extension("hya/workflow")` in Rust).
+
+Explore every message, query parameter, and enum in the **[Full `hya.v2` API Reference](../protocol/api-reference.md)** and **[OpenAPI 3.1 Schema](../protocol/openapi.json)**.

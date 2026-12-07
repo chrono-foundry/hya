@@ -1,83 +1,80 @@
-# Context, Memory & Compaction
+# Context, Memory & AGENTS.md
 
-AI models have a limited **context window**—think of it as the size of the desk Hya works on. Every file Hya reads, every command output, and every message takes up space on that desk (shown in the bottom status bar as `ctx ━━─── 42%`).
+Every model has a finite context window—the working desk shown in your status bar as `ctx ━━─── 42%`. Hya keeps long sessions fast and accurate with three simple tools: **`AGENTS.md`** for permanent repo knowledge, the **`todo`** list for active task state, and **automatic compaction** when the window reaches 80%.
 
-This guide explains how to give Hya permanent project knowledge (`AGENTS.md`) and how Hya automatically cleans off its desk during long sessions so it never crashes with a "context limit exceeded" error.
+## Teaching Hya your repo conventions (`AGENTS.md`)
 
----
+Instead of repeating build commands, folder boundaries, and style rules in every new chat, drop an **`AGENTS.md`** file in your repository.
 
-## 1. Project instructions (`AGENTS.md`)
+When a session starts, Hya walks from your personal config down to your workspace and merges every `AGENTS.md` it finds (general rules first, repo-specific rules last):
 
-Instead of pasting the same coding style, build commands, and folder conventions into every new chat, put an **`AGENTS.md`** file in your repository.
+1. **`~/.config/hya/AGENTS.md`** — your personal preferences across every project.
+2. **Parent folders** — any `AGENTS.md` in directories above your repo.
+3. **`<project-root>/AGENTS.md`** — loaded from every root in your active [Project](projects-and-permissions.md).
 
-When a chat starts, Hya walks from your home config down to your project folder and loads every instructions file it finds (parent folders first, project folder last):
+### Writing an effective `AGENTS.md`
 
-1. Global user instructions (`~/.config/hya/AGENTS.md`)
-2. Any `AGENTS.md` in parent folders above your project
-3. `<project-root>/AGENTS.md` (across all roots of a multi-folder Project)
-
-### Tips for a great `AGENTS.md`
-
-Keep it short and actionable—50 to 150 lines is ideal. Focus on things Hya would otherwise have to guess by trial and error:
+Keep `AGENTS.md` short and concrete (50–150 lines works best), focusing on things Hya would otherwise have to discover by trial and error:
 
 ```markdown
-# Build & Test
-- Build: `cargo build`
-- Test a single package: `cargo test -p my-crate`
+# Build & Checks
+- Typecheck & lint: `bun run check`
+- Run tests for one package: `cargo test -p billing`
 
-# Code Style
-- Never commit `.env` files or change database migrations that already shipped.
-- Put shared API types in `packages/shared/src/types.ts`.
+# Conventions
+- Keep API request/response schemas in `crates/api-types/`.
+- Never edit committed SQL migrations; add a new numbered migration instead.
 ```
 
-- **Generate one automatically:** Run **`/init`** inside Hya and let Hya inspect your repo and draft an `AGENTS.md` for you.
-- **See what loaded:** Check the `[Context]` line at the top of a new chat (or run `/resources`).
-- **Reload after editing:** Hya snapshots `AGENTS.md` on the first turn of a chat so provider prompt caches stay fast and cheap. If you edit `AGENTS.md` mid-session, run **`/reload-context`** to pick up your new text on the next turn.
+- **Draft one automatically:** Run **`/init`** inside Hya—it inspects your repo layout, scripts, and toolchains and proposes a starter `AGENTS.md`.
+- **Check what loaded:** Glance at the `[Context]` banner at the top of a session, or run **`/resources`**.
+- **Refresh after edits:** Hya snapshots `AGENTS.md` on the first turn of a session so provider prompt caches stay warm and inexpensive. If you edit `AGENTS.md` mid-chat, run **`/reload-context`** to apply your updates on the next turn.
 
-### Sharing instructions across multiple folders
+| Where to put it | Loaded when? | Best for |
+| --- | --- | --- |
+| `AGENTS.md` | Every session in that folder | Build/test commands, repo layout, hard safety invariants |
+| [`SKILL.md`](skills-commands-and-mcp.md) | On demand when relevant | Detailed playbooks (migrations, release steps, API checklists) |
+| [`.hya/commands/*.md`](skills-commands-and-mcp.md) | Only when you type `/name` | Repeatable task prompts like `/check-pr` |
 
-Working across a monorepo or a separate shared docs repo? Add that second folder as an extra root on your Project in **`/project`** (press `e` to edit roots)—Hya reads `AGENTS.md` from every root in the Project and lets file tools read across them without extra prompts.
+## Tracking multi-step work with `todo`
 
----
+Whenever a task spans more than a couple of edits, Hya maintains a structured **`todo`** checklist (`pending`, `in_progress`, `completed`). You can watch progress live above the prompt in `dock` mode, in the `Todos` sidebar pane in `workspace` mode, or anytime via **`/todos`**.
 
-## 2. Keeping Hya on track with the `todo` list
+Because the todo list lives in durable session state rather than getting buried in chat scrollback, Hya always knows which steps are finished and what comes next—even hours into a large refactor.
 
-During multi-step tasks, Hya keeps a structured **session todo list** (`todo` tool). You can see open items in the sidebar, above the dock, or anytime by running **`/todos`**.
+## Automatic compaction at 80%
 
-Why does the todo list matter? Because even when a huge conversation gets trimmed down to free up space, **Hya always preserves your original messages and the active todo list**, so it never forgets what is finished and what is still left to do.
+You don't need to throw away a session when the `ctx` bar fills up. Whenever a conversation exceeds **80% of the effective context budget** (capped at 400K tokens by default so turns stay responsive and affordable), Hya automatically frees space in three steps, starting with the lightest touch:
 
----
+1. **Shelve old tool outputs:** Large file reads and test logs from earlier turns move into local `artifact://` storage and leave behind a short reference line. Your chat screen still shows the full output, and if Hya ever needs the exact lines again, it can read that `artifact://` link on demand. Often this alone brings context usage right back down.
+2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
+3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your original prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Every raw message and tool call remains saved in your local session log.
 
-## 3. Automatic compaction (when `ctx` hits 80%)
+## Manual `/compact` & `/summarize`
 
-You never have to start a new chat just because the context bar gets full. Before each round, if the conversation uses **more than 80% of the effective compaction window** (each model's context window capped at 400K tokens by default via `context.compact_max_context`), Hya automatically shrinks it in three steps, starting with the gentlest one:
+Wrapping up one milestone and starting a related follow-up in the same chat? You can tidy the context window anytime without waiting for the 80% threshold:
 
-1. **Step 1 — Shelve old tool outputs (`shake`):** Big file reads and build logs from earlier steps are moved out of the active prompt into local storage (`artifact://...`) and replaced with a one-line note. You still see the full tool outputs in your chat window, and if Hya ever needs one again, it can `read` that `artifact://` link! Usually this drops usage right back down with zero loss of reasoning.
-2. **Step 2 — Provider-native compaction (`remote`):** If the chat is still over 80% and your provider supports native window folding (such as OpenAI Responses / Codex / Grok Build), Hya asks the provider to fold the older history cleanly.
-3. **Step 3 — Clean slate with memory (`Rewrite`):** On providers without native folding (or in `--bare` mode), Hya folds earlier steps into a fail-open structured summary and tracked file list, keeping the current step verbatim when it fits alongside **all of your user prompts verbatim plus the current `todo` list** at the top of the window. Everything stays saved in your local session log on disk.
+- **`/compact`** (or **`/summarize`**) folds earlier turns immediately while keeping your prompts, active todos, and recent context intact.
+- **`/new`** starts a clean slate when you are switching to a completely unrelated topic.
 
----
+### Optional context tuning
 
-## 4. Shrinking the chat manually (`/compact` & `/summarize`)
+Most users never need to change the defaults, but you can adjust how Hya measures tokens or raise/disable the 400K auto-compaction ceiling in `~/.config/hya/config.toml`:
 
-Finishing one task and moving on to a related one in the same session? You can free up context space anytime without waiting for the 80% mark:
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
 
-- **`/compact`** or **`/summarize`** folds earlier turns right away (using provider-native compaction if available, or Hya's clean `Rewrite` marker otherwise).
-- **`/new`** starts a completely fresh session when you are switching to an unrelated topic.
+[context]
+token_accounting = "auto"
+compact_max_context = 400000
+```
 
-### Optional tuning
-
-Most people never need to touch these settings. How many recent messages/steps `shake` keeps untouched before shelving older tool outputs lives in the compaction bundle's own file, `~/.config/hya/bundles/hya/compaction.toml` (env `HYA_COMPACTION_KEEP_RECENT` wins):
+Set `compact_max_context = 0` to use a 1M-token model's full raw window before compacting. You can also choose how many recent steps keep their full inline tool outputs in `~/.config/hya/bundles/hya/compaction.toml`:
 
 ```toml
 [compaction]
 keep_recent = 6
 ```
 
-How Hya measures how full the window is and caps the auto-compaction window belongs to the core, in `~/.config/hya/config.toml` (envs `HYA_TOKEN_ACCOUNTING` and `HYA_COMPACT_MAX_CONTEXT` win):
-
-```toml
-[context]
-token_accounting = "auto"     # auto | provider | estimate
-compact_max_context = 400000  # 0 disables the cap and uses each model's raw max_context
-```
+For deeper runtime and cache tuning, see [Concurrency, Limits & Diagnostics](../advanced/tuning.md) and the [Configuration Reference](../reference/configuration.md).

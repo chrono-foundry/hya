@@ -1,0 +1,173 @@
+# Profiles, Bundles & Code Mode
+
+Hya uses the word **profile** in two distinct places—once when installing bundle packages from a registry, and once when layering configuration overrides across environments—and pairs its `.hyabundle` package system with **Code Mode** for collapsing multi-tool workflows into a single sandboxed script.
+
+---
+
+## 1. Distribution profiles vs Configuration profiles
+
+| Concept | What it controls | Where it lives | How you use it |
+| --- | --- | --- | --- |
+| **Distribution profile** | Which `.hyabundle` packages get downloaded and installed into your user bundle registry | Registry manifest (`/v2/profiles/<name>.json`) installed into `~/.local/share/hya/bundles/` | `hya bundle install --profile default -y` (or `install.sh --profile minimal`) |
+| **Configuration profile** | Which TOML settings (`default_model`, `agents`, `mcp`, `permission_preset`, `tools`, limits) overlay your base `config.toml` | `~/.config/hya/profiles/<name>.toml` | `hya --profile <name>`, `HYA_PROFILE=<name>`, or `profile = "<name>"` in `config.toml` |
+
+### Distribution profiles (installing official bundles)
+
+A distribution profile is a curated list of first-party bundles fetched from the registry at install time:
+
+| Profile | Installed bundles |
+| --- | --- |
+| `default` | All **22** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, Hashline, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, workflow, plan, compaction, session title, and direct shell) |
+| `minimal` | Lightweight coding setup (core agents/skills/commands, TUI components, all four model providers + OpenAI OAuth, Hashline, coding extras, and workspace files) |
+| `providers` | Model providers only (`hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`) |
+| `tui` | Core agents, skills, commands, and `hya/basic-tui-components` |
+
+Switch or populate a distribution profile anytime without reinstalling the `hya` binary:
+
+```sh
+hya bundle install --profile default -y
+hya bundle install --profile minimal -y
+hya bundle install --profile providers -y
+hya bundle install --profile tui -y
+```
+
+### Configuration profiles (`profiles/*.toml`)
+
+Configuration profiles let you keep named environment overlays—such as `work`, `review`, `fast`, or `airgapped`—under `~/.config/hya/profiles/` without duplicating your base `config.toml`.
+
+A profile file accepts the same settings as `config.toml` (except `schema_version` and `profile`) plus `description` and `extends` (inheritance up to 8 levels deep). Save the following as `~/.config/hya/profiles/review.toml`:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/profile.json
+description = "Strict read-heavy code review profile with Code Mode enabled"
+extends = "default"
+permission_preset = "review"
+reasoning = "high"
+
+[roles]
+reviewer = ["anthropic/claude-opus-4-6#high", "openai/gpt-5"]
+
+[agents.hya-main]
+model = "@reviewer"
+
+[tools.code]
+mode = "with_tools"
+
+[bundles."hya/network".webfetch]
+enabled = false
+```
+
+Inspect, validate, and run with a configuration profile from the CLI or environment:
+
+```sh
+# List all profiles in ~/.config/hya/profiles/ and inspect inheritance
+hya profile list
+hya profile show review
+
+# Validate and inspect the final merged config + per-key provenance
+hya config validate --profile review
+hya config show --profile review --effective
+
+# Run interactive or headless Hya under that profile
+hya --profile review
+HYA_PROFILE=review hya exec "Review staged changes against main"
+```
+
+Precedence runs from lowest to highest: user `config.toml` → `extends` profile chain → trusted Project `.hya/config.toml` and `.hya/config.local.toml` → `HYA_PROFILE` / env vars → `--profile` and CLI flags.
+
+---
+
+## 2. Managing `.hyabundle` packages
+
+Bundles package agents, skills, slash commands, workflows, custom JS/TS or native ABI v3 tools, model providers, and TUI extensions into a deterministic `.hyabundle` archive.
+
+```sh
+# Search remote registries or local installed bundles
+hya bundle search --remote ""
+hya bundle search --remote workflow
+
+# Install from the official registry, a pinned version, or a local .hyabundle file
+hya bundle install hya/workflow -y
+hya bundle install acme/weather@1.0.0 --registry acme -y
+hya bundle install ./acme-review-pack-1.0.0.hyabundle -y
+
+# Install into a project's .hya/bundles/ (loaded when project trust is `all`)
+hya bundle install --scope project ./acme-review-pack-1.0.0.hyabundle -y
+
+# Inspect, toggle, upgrade, and remove installed bundles
+hya bundle list
+hya bundle enable acme/weather
+hya bundle disable hya/network
+hya bundle upgrade --all -y
+hya bundle remove acme/weather -y
+```
+
+Installing, upgrading, enabling, or disabling a bundle hot-reloads into a running local daemon automatically (or run `hya bundle refresh` / `/reload-bundles` after editing project-scoped bundle files on disk).
+
+### Importing Claude Code plugins (`--claude`)
+
+Already have a Claude Code plugin directory (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace checkout? Convert and install it directly as a Hya bundle:
+
+```sh
+# Install a Claude Code plugin into user scope or project scope
+hya bundle install --claude ./my-claude-plugin
+hya bundle install --claude './marketplace#code-review'
+hya bundle install --scope project --claude ./my-claude-plugin
+```
+
+Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and standard lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, `SessionEnd`) automatically.
+
+---
+
+## 3. Per-run bundle selection (`--bundles`)
+
+When you want to run a specific mix of installed bundles for a single session, test, or server without editing `config.toml` or toggling global state, pass `--bundles <SPEC>` (or set `HYA_BUILTIN_BUNDLES=<SPEC>`):
+
+```sh
+# Load only workflow, TUI presets/components, and the OpenAI provider
+hya --bundles workflow,tui,provider-openai
+
+# Start with every enabled bundle except network tools and session auto-titling
+hya --bundles full,-network,-session-title
+
+# Run a single headless turn with only loop and Anthropic enabled
+hya --bundles loop,provider-anthropic loop \
+  --target "All unit tests pass" \
+  --until "cargo test"
+```
+
+- **Additive specs** (`workflow,tui,provider-openai`) start from `bare` and enable only the named bundles or presets (`static`, `tui`, `providers`). Short names like `network` resolve to `hya/network`.
+- **Subtractive specs** (`full,-network`) start from all enabled bundles and exclude any `-<name>` or `-<preset>` entries.
+- To make a bundle selection permanent, set `[bundles.builtin]` in `~/.config/hya/config.toml` (see [Configuration Reference](../reference/configuration.md)).
+
+---
+
+## 4. Programmatic Code Mode (`tools.code.mode`)
+
+Normally, if an agent needs to read ten files, grep three symbols, and query two MCP endpoints, it has to spend multiple model round-trips emitting individual tool calls—and if you connect large MCP servers, dozens of tool schemas bloat every prompt window.
+
+**Code Mode** solves both problems by giving the agent a single in-process TypeScript sandbox (`code-mode__run`, powered by QuickJS-NG with static AST validation—no external runtime needed). Inside one script, the agent can call `await Promise.all([tools.read(...), tools.grep(...)])`, filter large outputs in TypeScript, discover MCP tools on demand with `searchTools(...)` and `describeTool(...)`, and return only the distilled result to the model context.
+
+Enable Code Mode in `~/.config/hya/config.toml` and run `hya server restart`:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[tools.code]
+mode = "with_tools"
+
+[mcp.github]
+command = ["npx", "-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
+description = "GitHub repositories, issues, and pull requests"
+exposure = "code"
+```
+
+| `tools.code.mode` | Behavior |
+| --- | --- |
+| `"normal"` *(default)* | Code Mode is off; standard tool calls only. |
+| `"with_tools"` | Offers `code-mode__run` alongside the agent's regular tools, while keeping `exposure = "code"` MCP servers tucked behind `searchTools()` / `tools.*` so their schemas don't crowd every prompt. |
+| `"only"` | Offers `code-mode__run` as the agent's sole tool; all file, shell, and MCP calls execute through TypeScript scripts, while preserving every Project boundary and permission check on each nested call. |
+
+See [Skills, Commands & MCP](../guide/skills-commands-and-mcp.md) for the full sandbox API (`tools.*`, `searchTools`, `describeTool`, `agents.run`, and `models.classify`), and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.

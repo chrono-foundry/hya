@@ -1046,12 +1046,12 @@ pub fn require_native_abi(bid: &str, major: Option<u32>) -> Res<()> {
         Some(3) => Ok(()),
         Some(m @ (1 | 2)) => bail_manifest!(
             bid,
-            "native ABI {m} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/extend/native-abi-migration.md"
+            "native ABI {m} is retired; run `hya bundle upgrade --all -y` or port the bundle using docs/developers/native-abi.md"
         ),
         Some(m) => bail_manifest!(bid, "unsupported runtime.abi_version {m}; expected 3"),
         None => bail_manifest!(
             bid,
-            "native runtime requires explicit runtime.abi_version: 3; see docs/extend/native-abi-migration.md"
+            "native runtime requires explicit runtime.abi_version: 3; see docs/developers/native-abi.md"
         ),
     }
 }

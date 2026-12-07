@@ -920,10 +920,7 @@ fn native_abi_is_explicit_and_retired_majors_point_to_migration() {
         ))
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("docs/extend/native-abi-migration.md"),
-            "{error}"
-        );
+        assert!(error.contains("docs/developers/native-abi.md"), "{error}");
         if major.is_some() {
             assert!(error.contains("hya bundle upgrade --all -y"), "{error}");
         } else {

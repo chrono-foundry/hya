@@ -9,14 +9,14 @@ import { docsRoot, documentId, isDocumentation, repository } from './lib/paths.m
 // Adapt existing GitHub-friendly Markdown without copying it or adding frontmatter.
 const source = glob({
   base: docsRoot,
-  pattern: ['**/*.md', '!changes/**', '!examples/**', '!site/**'],
+  pattern: ['**/*.md', '!changes/**', '!examples/**', '!site/**', '!templates/**'],
   generateId: ({ entry }) => documentId(entry),
 });
 
 const libDir = fileURLToPath(new URL('./lib/', import.meta.url));
 const CACHE_SIGNATURE_KEY = 'hya-docs-cache-signature';
 
-const EXCLUDED_TOP_DIRS = new Set(['changes', 'examples', 'site']);
+const EXCLUDED_TOP_DIRS = new Set(['changes', 'examples', 'site', 'templates']);
 
 async function listDocEntries(dir: string, prefix = ''): Promise<string[]> {
   const out: string[] = [];
