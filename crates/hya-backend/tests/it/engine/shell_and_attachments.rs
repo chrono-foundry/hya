@@ -22,9 +22,7 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
-use hya_backend::tool::{
-    Action, InvocationPolicy, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule,
-};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
@@ -116,8 +114,7 @@ impl NativeHook for OversizedDirectResultHook {
 }
 
 async fn policy_shell_engine(
-    rules: PermissionRules,
-    policy: InvocationPolicy,
+    policy: PermissionPolicy,
 ) -> (
     SessionEngine,
     tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
@@ -127,7 +124,7 @@ async fn policy_shell_engine(
 ) {
     let dir = support::TestDir::new("shell-policy");
     let router = Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![]))));
-    let (permission, asks) = PermissionPlane::new_with_policy(rules, policy);
+    let (permission, asks) = PermissionPlane::new(policy);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         router,
@@ -167,7 +164,7 @@ async fn direct_shell_runs_command_records_artifact_and_binding() {
     let dir = support::TestDir::new("shell-direct");
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+        crate::common::policy(&["Bash"], &[]),
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
@@ -319,7 +316,7 @@ impl NativeHook for ClaimAll {
 
 async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
     let dir = support::TestDir::new("shell-claim");
-    let rules = PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]);
+    let rules = crate::common::policy(&["Bash"], &[]);
     let provider = || Arc::new(FakeProvider::scripted(vec![]));
     let agent = support::agent_spec("hya-main", "fake", dir.path());
 
@@ -401,7 +398,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
 async fn a_claimed_slash_command_fails_its_admission() {
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await
     .with_hooks(Arc::new(ClaimAll));
@@ -429,11 +426,8 @@ async fn a_claimed_slash_command_fails_its_admission() {
 
 async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     // 1. Default policy would ask; user's direct shell runs unprompted.
-    let (engine, mut asks, session, agent, _dir) = policy_shell_engine(
-        PermissionRules::default(),
-        InvocationPolicy::default().with_model(PermissionModel::Default),
-    )
-    .await;
+    let (engine, mut asks, session, agent, _dir) =
+        policy_shell_engine(PermissionPolicy::default()).await;
     let (message, finish) = tokio::time::timeout(
         Duration::from_secs(5),
         support::user_bash(
@@ -454,12 +448,10 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
         ToolPartState::Completed { output, .. } if output["output"].as_str().unwrap().contains("direct-policy")
     ));
 
-    // 2. A PermissionRules Bash Deny blocks.
-    for (rules, policy) in [(
-        PermissionRules::new(vec![Rule::new(Action::Bash, "printf *", Mode::Deny)]),
-        InvocationPolicy::default().with_model(PermissionModel::Default),
-    )] {
-        let (engine, mut asks, session, agent, _dir) = policy_shell_engine(rules, policy).await;
+    // 2. An explicit Bash deny blocks.
+    {
+        let (engine, mut asks, session, agent, _dir) =
+            policy_shell_engine(crate::common::policy(&[], &["Bash(printf *)"])).await;
         let (message, finish) = tokio::time::timeout(
             Duration::from_secs(5),
             support::user_bash(
@@ -487,7 +479,7 @@ async fn direct_shell_caps_oversized_post_hook_coding_envelope() {
     let hook = Arc::new(OversizedDirectResultHook::default());
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+        crate::common::policy(&["Bash"], &[]),
     )
     .await
     .with_hooks(Arc::clone(&hook) as Arc<dyn NativeHook>);
@@ -573,7 +565,7 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
         let dir = support::TestDir::new("shell-hooked");
         let engine = support::engine_with_provider(
             Arc::new(FakeProvider::scripted(vec![])),
-            PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+            crate::common::policy(&["Bash"], &[]),
         )
         .await
         // The model's exclusive tool does not hide `bash` from the user.
@@ -650,7 +642,7 @@ async fn prompt_media_and_file_context_replay_correctly() {
         Arc::new(RecordingProvider {
             requests: Arc::clone(&requests),
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -703,7 +695,7 @@ async fn prompt_media_and_file_context_replay_correctly() {
         Arc::new(RecordingProvider {
             requests: Arc::clone(&requests),
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -836,7 +828,7 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
     )
     .unwrap();
     let engine =
-        support::engine_with_provider(Arc::new(provider), PermissionRules::default()).await;
+        support::engine_with_provider(Arc::new(provider), PermissionPolicy::default()).await;
     let agent = support::agent_spec("build", "openai/gpt-5.6-luna", dir.path());
     let session =
         support::create_root_session(&engine, "build", "openai/gpt-5.6-luna", dir.path()).await;
@@ -903,7 +895,7 @@ async fn session_workdir_wins_over_agent_workdir_for_skills() {
         Arc::new(RecordingProvider {
             requests: Arc::clone(&requests),
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session =
@@ -952,7 +944,7 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let bash_rules = || PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]);
+    let bash_rules = || crate::common::policy(&["Bash"], &[]);
 
     // 1. Model `bash` tool runs in session_dir.
     let provider = FakeProvider::scripted_turns(vec![
@@ -1057,7 +1049,7 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
     let hook = Arc::new(OversizedDirectResultHook::default());
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+        crate::common::policy(&["Bash"], &[]),
     )
     .await
     .with_hooks(hook);

@@ -26,7 +26,9 @@ use hya_backend::provider::{
 };
 use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::host_runtime::TurnStart;
-use hya_backend::tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
+use hya_backend::tool::{
+    PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
+};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
@@ -436,7 +438,7 @@ async fn scripted_engine_with_perm(
 
 async fn engine_with_script() -> (Arc<SessionEngine>, AgentSpec, Arc<ScriptProvider>) {
     let provider = Arc::new(ScriptProvider::default());
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let (engine, agent) = scripted_engine_with_perm(
         provider.clone(),
         Arc::new(support::stand_in_registry()),
@@ -447,7 +449,7 @@ async fn engine_with_script() -> (Arc<SessionEngine>, AgentSpec, Arc<ScriptProvi
 }
 
 fn next_engine(engine: &SessionEngine, provider: Arc<ScriptProvider>) -> SessionEngine {
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
     SessionEngine::new(
         engine.store().clone(),
         Arc::new(ProviderRouter::new().with(provider)),
@@ -1072,7 +1074,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
             release: Notify::new(),
         }))
         .unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
     let (engine, agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
     let session = make_session(&engine, None, "hya-main").await;
     provider.script(session, Script::Tool);
@@ -1116,7 +1118,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     let tools = Arc::new(support::stand_in_registry());
     tools.remove("bash");
     tools.register(shell.clone()).unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
     let (engine, agent) =
         scripted_engine_with_perm(Arc::new(ScriptProvider::default()), tools, perm).await;
     let hooks = Arc::new(BoundaryHooks::default());
@@ -1192,7 +1194,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         let name = if shell { "bash" } else { "write" };
         tools.remove(name);
         tools.register(Arc::new(WriteAndCancel(name))).unwrap();
-        let (perm, _) = PermissionPlane::new(PermissionRules::default());
+        let (perm, _) = PermissionPlane::new(crate::common::bypass());
         let (engine, mut agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
         let dir = support::TestDir::new("completed-cancel");
         if shell {
@@ -1259,7 +1261,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         written: Notify::new(),
     });
     tools.register(tool.clone()).unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
     let (engine, mut agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
     let dir = support::TestDir::new("cancel-written");
     agent.workdir = dir.path().to_path_buf();
@@ -1299,9 +1301,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
-        let policy = hya_backend::tool::InvocationPolicy::default();
-        let (permission, mut asks) =
-            PermissionPlane::new_with_policy(PermissionRules::default(), policy);
+        let (permission, mut asks) = PermissionPlane::new(PermissionPolicy::default());
         let (engine, mut agent) = scripted_engine_with_perm(
             provider.clone(),
             Arc::new(support::stand_in_registry()),
@@ -1400,7 +1400,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
 // ---------------------------------------------------------------------------
 
 async fn recovery_engine(store: SessionStore) -> SessionEngine {
-    let (permission, _) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _) = PermissionPlane::new(PermissionPolicy::default());
     SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new()),
@@ -1591,7 +1591,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
             receiver: Mutex::new(Some(rx)),
             entered: Notify::new(),
         });
-        let (perm, _) = PermissionPlane::new(PermissionRules::default());
+        let (perm, _) = PermissionPlane::new(crate::common::bypass());
         let engine = Arc::new(SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new().with(provider.clone())),

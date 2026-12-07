@@ -23,9 +23,7 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_backend::tool::rewrite::{
     ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript,
 };
-use hya_backend::tool::{
-    Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError,
-};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
@@ -227,12 +225,7 @@ impl Fixture {
 }
 
 fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![
-        Rule::new(Action::Read, "*", Mode::Allow),
-        Rule::new(Action::Edit, "*", Mode::Allow),
-        Rule::new(Action::Bash, "*", Mode::Allow),
-        Rule::new(Action::Grep, "*", Mode::Allow),
-    ]));
+    let (permission, _rx) = PermissionPlane::new(crate::common::bypass());
     ToolCtx::new(workdir.to_path_buf(), permission, cancel.clone())
 }
 
@@ -2580,12 +2573,7 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
             for cancel in [false, true] {
                 let token = CancellationToken::new();
                 let mut ctx = tool_ctx(dir.path(), &token);
-                ctx.permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-                    Action::Bash,
-                    "*",
-                    Mode::Allow,
-                )]))
-                .0;
+                ctx.permission = PermissionPlane::new(crate::common::bypass()).0;
                 let call = bash.execute(&ctx, json!({"command": "./worker; exit 7"}));
                 let observe = async {
                     let (pid, tid) = loop {
@@ -4649,7 +4637,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let engine = super::support::kernel_engine_with_registry(
         store.clone(),
         Arc::new(router),
-        PermissionPlane::new(PermissionRules::default()).0,
+        PermissionPlane::new(PermissionPolicy::default()).0,
         registry,
     );
     let agent = AgentSpec {
@@ -4759,11 +4747,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             .with_max_context(4_000),
         );
         let router = ProviderRouter::new().with(provider);
-        let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-            Action::Bash,
-            "*",
-            Mode::Allow,
-        )]));
+        let (perm, _rx) = PermissionPlane::new(crate::common::bypass());
         let engine = super::support::kernel_engine_with_registry(
             store.clone(),
             Arc::new(router),
@@ -4861,11 +4845,7 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         .with_max_context(4_000),
     );
     let router = ProviderRouter::new().with(Arc::clone(&provider) as Arc<dyn Provider>);
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-        Action::Bash,
-        "*",
-        Mode::Allow,
-    )]));
+    let (perm, _rx) = PermissionPlane::new(crate::common::bypass());
     let engine = super::support::kernel_engine_with_registry(
         store.clone(),
         Arc::new(router),
@@ -4966,7 +4946,7 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         .with_max_context(10_000),
     );
     let router = ProviderRouter::new().with(provider);
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = super::support::kernel_engine_with_registry(
         store.clone(),
         Arc::new(router),

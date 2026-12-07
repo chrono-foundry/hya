@@ -5,20 +5,16 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use hya_backend::core_kernel::kernel;
-use hya_backend::tool::{
-    Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError,
-};
+use hya_backend::tool::{PermissionPlane, Tool, ToolCtx, ToolError};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![
-        Rule::new(Action::Read, "*", Mode::Allow),
-        Rule::new(Action::Edit, "*", Mode::Allow),
-        Rule::new(Action::Bash, "*", Mode::Allow),
-        Rule::new(Action::Grep, "*", Mode::Allow),
-    ]));
+    let (permission, _rx) = PermissionPlane::new(crate::common::policy(
+        &["Read", "Edit", "Bash", "Read"],
+        &[],
+    ));
     ToolCtx::new(workdir.to_path_buf(), permission, cancel.clone())
 }
 

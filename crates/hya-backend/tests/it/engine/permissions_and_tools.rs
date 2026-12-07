@@ -34,8 +34,8 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{
-    Action, AskRequest, Decision, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
-    PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError, ToolRegistry,
+    Action, AskRequest, Decision, InteractionPlane, PermissionModel, PermissionPlane,
+    PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
@@ -67,10 +67,7 @@ fn bash_turn(command: &str) -> [Vec<FakeStep>; 2] {
 }
 
 fn process_plane(model: PermissionModel) -> (PermissionPlane, UnboundedReceiver<AskRequest>) {
-    PermissionPlane::new_with_policy(
-        PermissionRules::default(),
-        InvocationPolicy::default().with_model(model),
-    )
+    PermissionPlane::new(PermissionPolicy::with_mode(model))
 }
 
 async fn mode_engine(
@@ -202,7 +199,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
             .session
             .permission_mode
             .as_deref(),
-        Some("yolo")
+        Some("bypass")
     );
     assert_eq!(
         join_turn(spawn_mode_turn(&engine, session, dir.path())).await,
@@ -218,7 +215,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     assert_eq!(join_turn(task).await, FinishReason::Stop);
 
     // 2. Unknown modes & missing session rejected; builtin modes listed.
-    for bad in ["", "danger", "acme/approver/careful", "careful"] {
+    for bad in ["", "strict", "acme/approver/careful", "careful"] {
         assert!(matches!(
             engine.set_permission_mode(session, bad).await,
             Err(hya_backend::core_kernel::CoreError::Invalid(_))
@@ -239,8 +236,6 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     assert_eq!(
         ids,
         [
-            ("manual".into(), "builtin".into()),
-            ("yolo".into(), "builtin".into()),
             ("default".into(), "builtin".into()),
             ("accept_edits".into(), "builtin".into()),
             ("plan".into(), "builtin".into()),
@@ -249,11 +244,11 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
         ]
     );
 
-    // 3. Danger process defaults to yolo; manual still asks.
+    // 3. A bypass process starts sessions in bypass; default still asks.
     let (engine, mut asks) =
-        mode_engine(&["printf one", "printf two"], PermissionModel::Danger, rt()).await;
+        mode_engine(&["printf one", "printf two"], PermissionModel::Bypass, rt()).await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    assert_eq!(engine.permission_mode(session).await.unwrap(), "yolo");
+    assert_eq!(engine.permission_mode(session).await.unwrap(), "bypass");
     assert_eq!(
         join_turn(spawn_mode_turn(&engine, session, dir.path())).await,
         FinishReason::Stop
@@ -267,6 +262,22 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
         .send(Decision::AllowOnce)
         .unwrap();
     assert_eq!(join_turn(task).await, FinishReason::Stop);
+
+    // 4. Labels recorded by older releases report their canonical mode.
+    for (old, canonical) in [("yolo", "bypass"), ("manual", "default")] {
+        engine
+            .store()
+            .append_event(
+                session,
+                &Event::SessionPermissionModeSet {
+                    session,
+                    mode: old.into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.permission_mode(session).await.unwrap(), canonical);
+    }
 }
 
 async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
@@ -296,7 +307,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             .session
             .permission_mode
             .as_deref(),
-        Some("yolo")
+        Some("bypass")
     );
     assert_eq!(
         engine
@@ -307,7 +318,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             .permission_mode,
         None
     );
-    assert_eq!(engine.permission_mode(child).await.unwrap(), "yolo");
+    assert_eq!(engine.permission_mode(child).await.unwrap(), "bypass");
     assert_eq!(
         join_turn(spawn_mode_turn(&engine, child, dir.path())).await,
         FinishReason::Stop
@@ -354,7 +365,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
 
 async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch() {
     let dir = support::TestDir::new("permission-snapshot-race");
-    let (permission, mut asks) = PermissionPlane::new(PermissionRules::default());
+    let (permission, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let permission = permission.with_policy(
         hya_backend::tool::PermissionPolicy::compile(
             hya_backend::tool::PermissionRuleSpec::default(),
@@ -599,7 +610,7 @@ async fn capture_request(
             id: provider_id,
             requests: Arc::clone(&requests),
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await
     .with_hook_list(hooks)
@@ -880,12 +891,13 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog())),
-        PermissionRules::new(vec![
-            Rule::new(Action::Tool, "nester", Mode::Allow),
-            Rule::new(Action::Tool, "probe", Mode::Allow),
-            Rule::new(Action::Edit, "**", Mode::Allow),
-            Rule::new(Action::Edit, denied.to_string_lossy(), Mode::Deny),
-        ]),
+        crate::common::policy(
+            &["Tool(nester)", "Tool(probe)", "Edit(**)"],
+            &[&hya_backend::tool::format_rule_for_grant(
+                Action::Edit,
+                &denied.to_string_lossy(),
+            )],
+        ),
     )
     .await
     .with_hook_list(vec![Arc::new(HideHumanAnswerToolsWhenAlone)]);
@@ -967,10 +979,7 @@ async fn nested_workspace_state_is_sessions_file_revision() {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         Arc::new(RuntimeRegistry::new(nested_tools(), nested_catalog())),
-        PermissionRules::new(vec![
-            Rule::new(Action::Tool, "stater", Mode::Allow),
-            Rule::new(Action::Edit, "**", Mode::Allow),
-        ]),
+        crate::common::policy(&["Tool(stater)", "Edit"], &[]),
     )
     .await;
     let session =
@@ -1081,11 +1090,7 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     ]);
     let engine = support::engine_with_provider(
         Arc::new(provider),
-        PermissionRules::new(vec![
-            Rule::new(Action::Tool, "*", Mode::Allow),
-            Rule::new(Action::Edit, "**", Mode::Allow),
-            Rule::new(Action::Read, "**", Mode::Allow),
-        ]),
+        crate::common::policy(&["Tool", "Edit", "Read"], &[]),
     )
     .await
     .with_hook_list(vec![Arc::new(FormatAfterWrite {
@@ -1150,11 +1155,9 @@ async fn tool_errors_record_structured_payload_for_provider_replay() {
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
-    let engine = support::engine_with_provider(
-        Arc::new(provider),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Deny)]),
-    )
-    .await;
+    let engine =
+        support::engine_with_provider(Arc::new(provider), crate::common::policy(&[], &["Read"]))
+            .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "read".into())
@@ -1306,7 +1309,7 @@ async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> Arc<SessionEngine> {
     ])
     .with_max_context(40_000);
     Arc::new(
-        support::engine_with_provider(Arc::new(provider), PermissionRules::default())
+        support::engine_with_provider(Arc::new(provider), PermissionPolicy::default())
             .await
             .with_hooks(hooks),
     )
@@ -1395,7 +1398,7 @@ async fn session_lifecycle_hooks_fire_best_effort() {
                 FakeStep::Text("MEMBERTEXT".into()),
                 FakeStep::Finish(FinishReason::Stop),
             ])),
-            PermissionRules::default(),
+            PermissionPolicy::default(),
         )
         .await
         .with_hooks(hooks.clone()),
@@ -1445,7 +1448,7 @@ async fn compaction_commit_is_atomic_single_transaction() {
     let mut observer = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
         .await
         .unwrap();
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
         store,
         Arc::new(

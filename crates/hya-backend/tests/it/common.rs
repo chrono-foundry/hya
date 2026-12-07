@@ -12,6 +12,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// A `default`-mode permission policy with `permissions.toml`-style rules.
+pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
+    let list = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();
+    hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
+        allow: list(allow),
+        deny: list(deny),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("compile test policy: {e}"))
+}
+
+/// A `bypass`-mode policy: everything not explicitly denied runs unprompted.
+pub fn bypass() -> hya_backend::tool::PermissionPolicy {
+    hya_backend::tool::PermissionPolicy::with_mode(hya_backend::tool::PermissionModel::Bypass)
+}
+
 /// Resolve the `hya` binary path, preferring nextest's runtime-remapped
 /// `NEXTEST_BIN_EXE_hya` so archived test runs work across directories.
 pub fn hya_bin() -> String {

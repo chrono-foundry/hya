@@ -11,6 +11,7 @@ use crate::app::bundle_registry::{
     BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, RequiredUnchangedBundle,
     VerifiedInstallCandidate, trust_tier_label,
 };
+use crate::app::config::state_profile;
 use crate::bundle::{PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
 use crate::bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
@@ -31,8 +32,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     FindBackend, ReadScope, RegistryCommand, WriteScope, check, installed_record_if_exists,
-    post_refresh, project_bundles_dir, project_dir, refresh_daemon, report_refresh_errors_for,
-    stage_claude_source,
+    post_refresh, project_bundles_dir, project_dir, refresh_daemon, refresh_other_profiles,
+    report_refresh_errors_for, stage_claude_source,
 };
 
 const BUILTIN_SCOPE: &str = "builtin";
@@ -367,6 +368,19 @@ async fn prove_activation_many(
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
+    let here = prove_activation_here(db, scope, items, reg, fb).await;
+    if scope == WriteScope::User && !items.is_empty() {
+        refresh_other_profiles(db, fb).await;
+    }
+    here
+}
+async fn prove_activation_here(
+    db: &str,
+    scope: WriteScope,
+    items: &[(String, String)],
+    reg: Option<&BundleRegistry>,
+    fb: &FindBackend,
+) -> anyhow::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -379,7 +393,7 @@ async fn prove_activation_many(
         }
     };
     let disabled = match reg_ref {
-        Some(r) => r.disabled_bundle_ids().await?,
+        Some(r) => r.disabled_bundle_ids(&state_profile()?).await?,
         None => BTreeSet::new(),
     };
     let all_disabled = items.iter().all(|(id, _)| disabled.contains(id));
@@ -613,7 +627,7 @@ pub(super) async fn remove(
         .transpose()?;
     let sum = match &proj {
         None => {
-            let Some(rec) = bundle_admin::listings(None, None)
+            let Some(rec) = bundle_admin::listings(&state_profile()?, None, None)
                 .await?
                 .into_iter()
                 .find(|r| r.id == id && r.scope == bundle_admin::SCOPE_USER)
@@ -641,7 +655,11 @@ pub(super) async fn remove(
         Removed::User { generation } => println!("removed {id} scope=user generation={generation}"),
         Removed::Project { path } => println!("removed {id} scope=project path={}", path.display()),
     }
-    refresh_daemon(db, Some(id), fb).await
+    let here = refresh_daemon(db, Some(id), fb).await;
+    if proj.is_none() {
+        refresh_other_profiles(db, fb).await;
+    }
+    here
 }
 async fn scoped_rows(
     scope: ReadScope,
@@ -649,7 +667,7 @@ async fn scoped_rows(
     pure: bool,
 ) -> anyhow::Result<Vec<Row>> {
     let pdir = (!pure).then(project_bundles_dir).flatten();
-    let mut rows: Vec<_> = bundle_admin::listings(pdir.as_deref(), sel)
+    let mut rows: Vec<_> = bundle_admin::listings(&state_profile()?, pdir.as_deref(), sel)
         .await?
         .into_iter()
         .map(to_row)

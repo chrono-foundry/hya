@@ -176,7 +176,8 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       const knownExtensions = typeof client.knownExtensionDigests === "function" ? await client.knownExtensionDigests() : []
       const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true })
       let h = await client.hydrateTui(req()); requireCompatible(h.location?.version ?? h.bootstrap?.location?.version)
-      if (!remote && h.trusted === false) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
+      // proto3 omits `trusted: false`, so an untrusted response has no `trusted` field.
+      if (!remote && !h.trusted) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
       else if (!remote && h.trust?.length && allowProjectDecisions) await allowProjectDecisions(h.trust, false, [directory, ...(h.activeProject?.roots ?? [])])
       const bootstrap = h.bootstrap ?? { location: h.location }; let missing = h.initialSessionMissing ? ` · ${h.initialSessionMissing}` : ""
       batch(() => {

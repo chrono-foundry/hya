@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createDevHandler, withSession } from "../dev/main"
 import { createController, createDebounce, createReconnector, createSessionKeeper, SessionViews } from "../src/app/controller"
-import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveHyaBinary, startBridge, takeServerToken, type BridgeProcess } from "../src/cli"
+import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveDaemonTarget, resolveHyaBinary, startBridge, startDaemonArgv, takeServerToken, type BridgeProcess } from "../src/cli"
 import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder } from "../src/client"
 import { preferencesPath, tuiConfigPath } from "../src/config/tuiConfig"
 import { GrpcHyaClient, resolveGrpcOperation, resolveProtoRoot } from "../src/grpc_client"
@@ -254,6 +254,48 @@ describe("Backend launch, discovery, and reload supervision", () => {
     expect(fresh.started).toBe(true)
     const failFetch = (async () => { throw new Error("down") }) as unknown as typeof fetch
     expect(await probeHealth("http://127.0.0.1:1", failFetch, 50)).toBe(false)
+  })
+
+  test("standalone TUI with config.toml profile = 'auto' resolves auto DB/state and omits --db when spawning daemon", async () => {
+    const home = tempDir(), work = tempDir(), cfgDir = join(home, "config"), autoState = join(home, "state", "profiles", "auto")
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(join(cfgDir, "config.toml"), 'schema_version = 3\nprofile = "auto"\n')
+    const env: Record<string, string | undefined> = { HYA_HOME: home, PATH: process.env.PATH }
+    const autoDb = join(autoState, "sessions.db")
+
+    // Standalone target resolves auto's DB and preferences dir with explicitDb = false.
+    const target = resolveDaemonTarget({}, env)
+    expect(target).toEqual({ db: autoDb, explicitDb: false })
+    expect(preferencesPath(env)).toBe(join(autoState, "tui-state.json"))
+    expect(startDaemonArgv({ bin: "/bin/hya", db: target.db!, explicitDb: target.explicitDb })).toEqual(["/bin/hya", "server", "start", "--json"])
+    // Explicit --db or launcher-provided HYA_STATE_PROFILE passes --db.
+    expect(resolveDaemonTarget({ db: "/custom/s.db" }, env)).toEqual({ db: "/custom/s.db", explicitDb: true })
+    expect(startDaemonArgv({ bin: "/bin/hya", db: "/custom/s.db", explicitDb: true })).toEqual(["/bin/hya", "server", "start", "--json", "--db", "/custom/s.db"])
+    expect(resolveDaemonTarget({}, { ...env, HYA_STATE_PROFILE: "auto" })).toEqual({ db: autoDb, explicitDb: true })
+    expect(resolveDaemonTarget({ server: "http://127.0.0.1:4096" }, env)).toEqual({ explicitDb: false })
+
+    // When no auto daemon is running, connectOrStart spawns `hya server start --json` without passing default sessions.db.
+    const argsFile = join(home, "spawned-args.json")
+    const fakeHya = join(home, "fake-hya.sh")
+    writeFileSync(
+      fakeHya,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsFile)}\nprintf '{"url":"http://127.0.0.1:43123","pid":4321,"version":"0.60.0","startedAt":123,"db":%s,"started":true}\\n' ${JSON.stringify(JSON.stringify(autoDb))}\n`,
+    )
+    chmodSync(fakeHya, 0o755)
+    const started = await connectOrStart({ bin: fakeHya, directory: work, db: target.db!, explicitDb: target.explicitDb, env })
+    expect(started.db).toBe(autoDb)
+    expect(started.started).toBe(true)
+    const spawnedArgs = readFileSync(argsFile, "utf8").trim().split("\n")
+    expect(spawnedArgs).toEqual(["server", "start", "--json"])
+    expect(spawnedArgs).not.toContain("--db")
+    expect(spawnedArgs).not.toContain(join(home, "state", "sessions.db"))
+
+    // When auto's daemon is already running, connectOrStart discovers and reuses it from auto's state dir.
+    mkdirSync(autoState, { recursive: true })
+    writeFileSync(`${autoDb}.server.json`, JSON.stringify({ url: "http://127.0.0.1:43124", pid: 9999, version: "0.60.0", startedAt: 456 }))
+    const okFetch = (async () => Response.json({ ok: true })) as unknown as typeof fetch
+    const reused = await connectOrStart({ bin: fakeHya, directory: work, db: target.db!, explicitDb: target.explicitDb, env }, { alive: () => true, fetcher: okFetch })
+    expect(reused).toEqual({ url: "http://127.0.0.1:43124", pid: 9999, version: "0.60.0", startedAt: 456, db: autoDb, started: false })
   })
 
   test("reloadArguments, requestReload, and supervise loop on reload exit code", async () => {

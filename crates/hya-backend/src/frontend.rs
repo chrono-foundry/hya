@@ -112,6 +112,8 @@ pub(crate) struct LaunchRequest {
     pub(crate) resume: Option<Resume>,
     pub(crate) flags: crate::headless::RunFlags,
     pub(crate) state_dir: PathBuf,
+    /// The profile that chose `db`; the TUI uses it for its own state and for `/reconnect`.
+    pub(crate) profile: Option<String>,
     pub(crate) connect: Option<crate::relay_net::link::RelayLink>,
     pub(crate) connect_relay_ca: Option<PathBuf>,
     pub(crate) allow_hosts: Vec<String>,
@@ -126,6 +128,7 @@ struct LaunchCtx {
     port: u16,
     web_status: PathBuf,
     web_slot: Arc<tokio::sync::Mutex<Option<Child>>>,
+    profile: Option<String>,
 }
 
 impl LaunchCtx {
@@ -169,7 +172,15 @@ impl LaunchCtx {
         a
     }
     async fn run_web(&self, b: &BackendLink) {
-        let res = start_web_host(&self.web_argv(b), &self.web, self.port, b, &self.web_slot).await;
+        let res = start_web_host(
+            &self.web_argv(b),
+            &self.web,
+            self.port,
+            b,
+            self.profile.as_deref(),
+            &self.web_slot,
+        )
+        .await;
         crate::app::startup_trace::mark("frontend_web_ready", None);
         let (msg, val) = match res {
             Ok(u) => (format!("hya: WebUI Ready({u:?})"), json!({ "url": u })),
@@ -180,8 +191,20 @@ impl LaunchCtx {
     }
 }
 
-fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink) {
+fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink, profile: Option<&str>) {
     cmd.env_remove(relay::LINK_ENV);
+    // The TUI finds its state by HYA_STATE_PROFILE. HYA_PROFILE goes on only for an explicit
+    // --profile: a server the TUI starts must keep applying Projects' own `profile` overlays.
+    if let Some(p) = profile {
+        cmd.env("HYA_STATE_PROFILE", p);
+    }
+    if let Some(p) = crate::app::config::cli_profile() {
+        cmd.env("HYA_PROFILE", p);
+    }
+    // A server the TUI starts must read the same config, and so the same profiles.
+    if let Some(c) = crate::app::config::selected_config_path() {
+        cmd.env("HYA_CONFIG", std::path::absolute(&c).unwrap_or(c));
+    }
     match &b.token {
         Some(t) => cmd.env(relay::TOKEN_ENV, t),
         None => cmd.env_remove(relay::TOKEN_ENV),
@@ -326,6 +349,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
         port: req.port,
         web_status: launch_dir.path().join("web-status.json"),
         web_slot: Arc::new(tokio::sync::Mutex::new(None)),
+        profile: req.profile.clone(),
     });
 
     let (tui_backend, sr_file, bg) = if let Some(bl) = ready_link {
@@ -411,6 +435,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
         &ctx.tui,
         &term,
         &tui_backend,
+        ctx.profile.as_deref(),
         &mut signals,
         launch_dir.path(),
     )
@@ -438,13 +463,14 @@ async fn start_web_host(
     dir: &Path,
     port: u16,
     b: &BackendLink,
+    profile: Option<&str>,
     slot: &Arc<tokio::sync::Mutex<Option<Child>>>,
 ) -> Result<String, String> {
     let Some((prog, args)) = argv.split_first() else {
         return Err("empty web host command".into());
     };
     let mut cmd = Command::new(prog);
-    frontend_env(cmd.as_std_mut(), b);
+    frontend_env(cmd.as_std_mut(), b, profile);
     let mut ch = cmd
         .args(args)
         .current_dir(dir)
@@ -543,6 +569,7 @@ async fn run_tui(
     dir: &Path,
     term: &Terminal,
     b: &BackendLink,
+    profile: Option<&str>,
     signals: &mut crate::headless::HangupSignals,
     tmp: &Path,
 ) -> Result<i32> {
@@ -558,7 +585,7 @@ async fn run_tui(
         let [stdin, stdout, stderr] = term.stdio()?;
         let mut cmd = Command::new(prog);
         let sc = cmd.as_std_mut();
-        frontend_env(sc, b);
+        frontend_env(sc, b, profile);
         for k in [
             "HYA_SERVER_VERIFIED",
             "HYA_SERVER_PID",

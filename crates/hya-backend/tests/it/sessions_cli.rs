@@ -1,6 +1,5 @@
-//! Real-binary round-trip for `hya sessions archive|unarchive` on a direct DB.
-//! Filtering/ordering formatting lives in `src/sessions_cmd.rs` unit tests, and
-//! live-server routed archive/unarchive is covered in `db_writers.rs`.
+//! Real-binary round-trip for `hya session archive|unarchive|list` on direct DBs.
+//! Live-server routed archive/unarchive is covered in `db_writers.rs`.
 
 use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId};
@@ -73,5 +72,61 @@ async fn sessions_archive_and_unarchive_round_trip_and_reject_child_or_unknown()
     let out = run(&["unarchive", &parked])?;
     assert_success("unarchive", &out);
     assert!(String::from_utf8(run(&["list"])?.stdout)?.contains(&parked));
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_list_all_profiles_reads_every_profile_database_read_only() -> TestResult {
+    let scratch = Scratch::new("hya-sessions-all-profiles")?;
+    let (state, profiles) = (
+        scratch.0.join("state/hya"),
+        scratch.0.join("config/hya/profiles"),
+    );
+    std::fs::create_dir_all(state.join("profiles/review"))?;
+    std::fs::create_dir_all(&profiles)?;
+    for p in ["review", "empty", "default"] {
+        std::fs::write(profiles.join(format!("{p}.toml")), "")?;
+    }
+    let main = seed(&state.join("sessions.db"), None).await?.to_string();
+    let review = seed(&state.join("profiles/review/sessions.db"), None)
+        .await?
+        .to_string();
+    let list = |extra: &[&str]| {
+        scratch
+            .hya()
+            .args(["session", "list", "--all-profiles"])
+            .args(extra)
+            .output()
+    };
+
+    let out = list(&[])?;
+    assert_success("list", &out);
+    let text = String::from_utf8(out.stdout)?;
+    assert!(
+        text.contains(&format!("default  {main}  events=1"))
+            && text.contains(&format!("review  {review}  events=1"))
+            && text.lines().count() == 2,
+        "{text}"
+    );
+    let out = list(&["--json"])?;
+    assert_success("list json", &out);
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let mut got: Vec<_> = rows
+        .as_array()
+        .ok_or("array")?
+        .iter()
+        .map(|r| (r["profile"].clone(), r["id"].clone()))
+        .collect();
+    got.sort_by_key(|(p, _)| p.to_string());
+    assert_eq!(
+        got,
+        [
+            (serde_json::json!("default"), serde_json::json!(main)),
+            (serde_json::json!("review"), serde_json::json!(review)),
+        ]
+    );
+    assert!(!state.join("profiles/empty").exists());
+    assert!(!state.join("sessions.db.runtime-owner.lock").exists());
+    assert!(!list(&["--db", "x.db"])?.status.success());
     Ok(())
 }

@@ -67,16 +67,44 @@ pub(crate) fn state_dir() -> PathBuf {
     dir
 }
 
-pub(crate) fn resolve_default_db(cli_db: Option<&str>) -> String {
-    cli_db.map_or_else(
-        || {
-            state_dir()
-                .join("sessions.db")
-                .to_string_lossy()
-                .into_owned()
-        },
-        str::to_owned,
-    )
+/// `default` keeps its state in the state directory itself; other profiles in `profiles/<name>`.
+pub(crate) fn profile_state_dir(state: &std::path::Path, profile: &str) -> PathBuf {
+    if profile == "default" {
+        state.to_path_buf()
+    } else {
+        state.join("profiles").join(profile)
+    }
+}
+
+/// `default` and every `profiles/*.toml` profile with its default database path. Creates nothing.
+pub(crate) fn profile_dbs() -> Result<Vec<(String, String)>> {
+    let state = crate::version::paths::state_dir().context("resolve the hya state directory")?;
+    let names = app::config::profile_names(&app::config::active_config_path())?;
+    Ok(std::iter::once("default".to_owned())
+        .chain(names.into_iter().filter(|n| n != "default"))
+        .map(|n| {
+            let db = profile_state_dir(&state, &n).join("sessions.db");
+            (n, db.to_string_lossy().into_owned())
+        })
+        .collect())
+}
+
+/// The active profile's state directory, created on demand.
+pub(crate) fn active_state_dir() -> Result<PathBuf> {
+    let dir = profile_state_dir(&state_dir(), &app::config::state_profile()?);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `--db`, else the active profile's `sessions.db`; its server sidecars sit beside it.
+pub(crate) fn resolve_default_db(cli_db: Option<&str>) -> Result<String> {
+    match cli_db {
+        Some(db) => Ok(db.to_owned()),
+        None => Ok(active_state_dir()?
+            .join("sessions.db")
+            .to_string_lossy()
+            .into_owned()),
+    }
 }
 
 pub(crate) fn absolute_db(db: String) -> String {
@@ -190,7 +218,7 @@ pub fn cli_main() -> Result<()> {
 }
 
 fn uses_single_rt(cli: &Cli) -> bool {
-    use ServerCommand::{Logs, Restart, Start, Status, Stop};
+    use ServerCommand::{List as ServerList, Logs, Restart, Start, Status, Stop};
     use bundle_tooling::cli::BundleCommand::List;
     matches!(
         &cli.command,
@@ -204,7 +232,12 @@ fn uses_single_rt(cli: &Cli) -> bool {
                     command: List { .. }
                 }
                 | Command::Server {
-                    action: Start { .. } | Stop { .. } | Restart { .. } | Status(_) | Logs { .. }
+                    action: Start { .. }
+                        | Stop { .. }
+                        | Restart { .. }
+                        | Status(_)
+                        | ServerList(_)
+                        | Logs { .. }
                 }
         )
     )
@@ -334,7 +367,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         bundles: cli.bundles.clone(),
         pure: cli.pure,
     };
-    let db = || absolute_db(resolve_default_db(cli.db.as_deref()));
+    let db = || resolve_default_db(cli.db.as_deref()).map(absolute_db);
     let is_tty = || {
         frontend::should_launch(
             std::io::stdin().is_terminal(),
@@ -353,18 +386,18 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             session: None,
             continue_session: false,
         };
-        return headless::exec_entry(run, &db(), run_flags(&cli)?).await;
+        return headless::exec_entry(run, &db()?, run_flags(&cli)?).await;
     }
     match cli.command.take() {
         Some(Command::Trust { .. } | Command::Profile { .. } | Command::Abi { .. }) => {
             unreachable!()
         }
-        Some(Command::Permissions { command }) => admin::cmd_permissions(command, &db()).await,
+        Some(Command::Permissions { command }) => admin::cmd_permissions(command, &db()?).await,
         Some(Command::Config { command }) => {
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
             admin::cmd_config(
                 command,
-                &db(),
+                db(),
                 model,
                 cli.bare,
                 cli.bundles.as_deref(),
@@ -381,11 +414,12 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             if is_tty() {
                 let req = frontend::LaunchRequest {
                     port,
-                    db: db(),
+                    db: db()?,
                     backend: None,
                     resume,
                     flags,
-                    state_dir: state_dir(),
+                    state_dir: active_state_dir()?,
+                    profile: Some(app::config::state_profile()?),
                     connect: None,
                     connect_relay_ca: None,
                     allow_hosts,
@@ -426,7 +460,8 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 backend,
                 resume: cli_args::resolve_resume(args.continue_session, args.resume.as_deref()),
                 flags,
-                state_dir: state_dir(),
+                state_dir: active_state_dir()?,
+                profile: Some(app::config::state_profile()?),
                 connect,
                 connect_relay_ca,
                 allow_hosts: Vec::new(),
@@ -462,12 +497,12 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 session,
                 continue_session,
             };
-            let path = if ephemeral { String::new() } else { db() };
+            let path = if ephemeral { String::new() } else { db()? };
             headless::exec_entry(run, &path, run_flags(&cli)?).await
         }
         Some(Command::Acp(a)) => {
             headless::preflight_project_trust(&cli)?;
-            acp::run(db(), run_flags(&cli)?, a.temp).await
+            acp::run(db()?, run_flags(&cli)?, a.temp).await
         }
         Some(Command::Server { action }) => match action {
             ServerCommand::Run {
@@ -480,23 +515,24 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                     !(ephemeral && cli.db.is_some()),
                     "--ephemeral conflicts with --db"
                 );
-                let path = if ephemeral { String::new() } else { db() };
+                let path = if ephemeral { String::new() } else { db()? };
                 daemon::cmd_serve(bind, path, run_flags(&cli)?, relay, allow_host).await
             }
             a @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
-                daemon::cmd_server_action(a, db(), run_flags(&cli)?).await
+                daemon::cmd_server_action(a, db()?, run_flags(&cli)?).await
             }
-            a => daemon::cmd_server_action(a, db(), Default::default()).await,
+            ServerCommand::List(jf) => daemon::cmd_server_list(jf.json).await,
+            a => daemon::cmd_server_action(a, db()?, Default::default()).await,
         },
         Some(Command::Relay { command }) => match command {
             RelayCommand::Proxy(a) => relay::cmd_proxy(a).await,
             RelayCommand::Bridge(a) => relay::cmd_bridge(a).await,
             RelayCommand::Doctor(a) => std::process::exit(relay::cmd_doctor(a).await?),
-            other => relay::run_control(other, &db()).await,
+            other => relay::run_control(other, &db()?).await,
         },
-        Some(Command::Auth { command }) => admin::cmd_auth(command, &db(), &rt_flags()).await,
+        Some(Command::Auth { command }) => admin::cmd_auth(command, &db()?, &rt_flags()).await,
         Some(Command::Provider { command }) => {
-            admin::cmd_provider(command, db(), &rt_flags()).await
+            admin::cmd_provider(command, db()?, &rt_flags()).await
         }
         Some(Command::Model { command }) => match command {
             cli_args::ModelCommand::Default { model, json } => {
@@ -506,17 +542,32 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 provider,
                 refresh,
                 json,
-            } => admin::cmd_model_list(&db(), provider, refresh, json, &rt_flags()).await,
+            } => admin::cmd_model_list(&db()?, provider, refresh, json, &rt_flags()).await,
         },
+        Some(Command::Session {
+            command:
+                cli_args::SessionCommand::List {
+                    all,
+                    archived,
+                    all_profiles: true,
+                    json,
+                },
+        }) => {
+            ensure!(
+                cli.db.is_none(),
+                "--all-profiles reads every profile's database; it cannot be combined with --db"
+            );
+            admin::cmd_session_list_all_profiles(all, archived, json).await
+        }
         Some(Command::Session { command }) => {
-            admin::cmd_session(resolve_default_db(cli.db.as_deref()), command).await
+            admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
         }
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             bundle_tooling::cli::run_with_selection(
                 command,
-                db(),
+                db()?,
                 &daemon::find_backend,
                 &sel,
                 cli.pure,
@@ -524,10 +575,10 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             .await
         }
         Some(Command::Doctor(jf)) => {
-            std::process::exit(admin::cmd_doctor(&db(), &rt_flags(), jf.json).await?)
+            std::process::exit(admin::cmd_doctor(db(), &rt_flags(), jf.json).await?)
         }
         Some(Command::UpdatePreflight { socket, args }) => update::preflight(&socket, &args).await,
-        Some(Command::Update(a)) => update::run(&a, &resolve_default_db(cli.db.as_deref())).await,
+        Some(Command::Update(a)) => update::run(&a, cli.db.as_deref()).await,
         Some(Command::Completions { shell }) => {
             let cmd =
                 bundle_cli::build_full_command(cli.bare, cli.bundles.as_deref(), cli.pure).await?;

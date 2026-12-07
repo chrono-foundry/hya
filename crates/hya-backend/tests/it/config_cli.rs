@@ -29,6 +29,33 @@ fn json(output: Output) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+/// Diagnostics still report a broken config.toml or an unknown profile, which now also
+/// decide the state directory.
+#[test]
+fn validate_and_doctor_report_a_broken_config_or_unknown_profile() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    for (setup, unknown) in [("profile = [", false), ("profile = \"nope\"", true)] {
+        write(home.path(), "config/config.toml", setup)?;
+        let validate = run(home.path(), &["config", "validate", "--json"])?;
+        assert!(!validate.status.success());
+        let report: Value = serde_json::from_slice(&validate.stdout)?;
+        assert_eq!(report["ok"], false, "{report}");
+        let doctor = run(home.path(), &["doctor", "--json"])?;
+        let report: Value = serde_json::from_slice(&doctor.stdout)
+            .with_context(|| String::from_utf8_lossy(&doctor.stderr).into_owned())?;
+        let text = report.to_string();
+        assert!(
+            text.contains(if unknown {
+                "hya profile create"
+            } else {
+                "config.toml"
+            }),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn schema_outputs_all_published_ids_and_writes_files() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
@@ -152,13 +179,33 @@ fn paths_and_validate_resolve_inherited_models_and_tui() -> anyhow::Result<()> {
             .to_str()
             .context("UTF-8 path")?
     );
+    let review_state = home.path().join("state/profiles/review");
     assert_eq!(
         paths["db_file"],
+        review_state
+            .join("sessions.db")
+            .to_str()
+            .context("UTF-8 path")?
+    );
+    assert_eq!(
+        paths["tui_state_file"],
+        review_state
+            .join("tui-state.json")
+            .to_str()
+            .context("UTF-8 path")?
+    );
+    let base = json(run(home.path(), &["config", "paths", "--json"])?)?;
+    assert_eq!(
+        base["db_file"],
         home.path()
             .join("state/sessions.db")
             .to_str()
             .context("UTF-8 path")?
     );
+    let missing = run(home.path(), &["--profile", "nope", "config", "paths"])?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("hya profile create nope"));
+    assert!(!home.path().join("state/profiles/nope").exists());
     let args = ["config", "validate", "--profile", "review", "--json"];
     assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
     for (path, contents, diagnostic) in [

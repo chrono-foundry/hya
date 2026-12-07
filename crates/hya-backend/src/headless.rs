@@ -137,7 +137,7 @@ impl HeadlessRt {
                     flags.runtime.bundles.as_deref(),
                 )?;
                 let kinds = std::sync::Arc::new(crate::app::provider_kinds::ProviderKinds::core());
-                let mut rt = crate::app::offline_runtime(flags.model, false, kinds)
+                let mut rt = crate::app::offline_runtime(flags.model, kinds)
                     .with_active_permissions()?
                     .with_flags(flags.runtime);
                 rt.settings.set_builtin_bundles(sel);
@@ -945,7 +945,7 @@ pub(crate) async fn cmd_database_api(
     args: serde_json::Value,
     flags: RunFlags,
 ) -> Result<()> {
-    let db_path = crate::resolve_default_db(cli.db.as_deref());
+    let db_path = crate::resolve_default_db(cli.db.as_deref())?;
     crate::store::validate_database_arg(&db_path)?;
     let cmd = db_cfg.command.as_str();
     if db_cfg.read {

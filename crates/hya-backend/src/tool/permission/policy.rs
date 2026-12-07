@@ -861,6 +861,11 @@ impl RuleTier {
     }
 }
 
+impl Default for PermissionPolicy {
+    fn default() -> Self {
+        Self::with_mode(PermissionModel::Default)
+    }
+}
 impl PermissionPolicy {
     pub fn compile(spec: PermissionRuleSpec) -> Result<Self, PermissionRuleError> {
         let dirs = spec
@@ -889,6 +894,14 @@ impl PermissionPolicy {
         })
     }
     getters! { pub fn default_mode -> PermissionModel: |s| s.spec.default_mode; }
+    /// A policy without rules that runs in mode `m`.
+    pub fn with_mode(m: PermissionModel) -> Self {
+        Self::compile(PermissionRuleSpec {
+            default_mode: m,
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| unreachable!("an empty permission spec compiles: {e}"))
+    }
     pub fn resolve_subject_path(p: &Path) -> Option<PathBuf> {
         resolve_path(p).ok()
     }
@@ -901,9 +914,6 @@ impl PermissionPolicy {
         subs: &[Subject],
         mut matched: impl FnMut(&str, &str),
     ) -> Option<Mode> {
-        if m == PermissionModel::Danger {
-            return Some(Mode::Allow);
-        }
         if !(m == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
             && let Some(r) = self.deny.matching(subs)
         {

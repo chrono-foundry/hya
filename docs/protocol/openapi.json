@@ -202,7 +202,7 @@
     "/v2/bundles:set-enabled": {
       "post": {
         "operationId": "Catalog.SetBundleEnabled",
-        "summary": "Enable or disable a bundle by id in every scope (`hya bundle",
+        "summary": "Enable or disable a bundle by id in every scope for the serving",
         "tags": [
           "Catalog"
         ],

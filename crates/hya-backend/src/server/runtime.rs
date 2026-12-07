@@ -1303,8 +1303,6 @@ impl AppStateBuilder {
             Some(s.engine.clone()),
             &self.handlers,
         );
-        s.permission_requests
-            .set_permissions_control(s.permissions_control.is_some());
         self
     }
     pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
@@ -1313,7 +1311,6 @@ impl AppStateBuilder {
     }
     pub fn with_permissions_control(mut self, control: Arc<dyn PermissionsControl>) -> Self {
         self.state.permissions_control = Some(control);
-        self.state.permission_requests.set_permissions_control(true);
         self
     }
 }

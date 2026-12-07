@@ -119,7 +119,7 @@ models = [{{ id = "model" }}]
     fs::write(
         cfg_dir.join("permissions.toml"),
         format!(
-            "schema_version = 1\ndefault_mode = 'allow'\n[projects.{:?}]\ntrust = 'all'\n",
+            "schema_version = 1\ndefault_mode = 'bypass'\n[projects.{:?}]\ntrust = 'all'\n",
             work
         ),
     )?;

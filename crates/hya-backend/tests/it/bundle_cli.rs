@@ -243,6 +243,103 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
     Ok(())
 }
 
+fn bundle_state(root: &Path, profile: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let out = bundle_cmd(root)
+        .args(["--profile", profile, "bundle", "list", "--json"])
+        .output()?;
+    assert_success("list json", &out);
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let row = rows
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["name"] == BUNDLE_ID))
+        .ok_or("bundle row")?;
+    Ok(row["state"].as_str().ok_or("state")?.to_owned())
+}
+
+#[tokio::test]
+async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile() -> TestResult {
+    use sqlx::{Connection as _, SqliteConnection};
+    let scratch = Scratch::new("hya-bundle-profile-disable")?;
+    let root = &scratch.0;
+    let profiles = root.join("config/hya/profiles");
+    fs::create_dir_all(&profiles)?;
+    fs::write(profiles.join("review.toml"), "")?;
+    let pkg = write_fixture(root)?;
+    ok(
+        "install",
+        root,
+        &["install", "-y", pkg.to_str().ok_or("pkg")?],
+    )?;
+
+    let out = ok(
+        "disable review",
+        root,
+        &["disable", "--profile", "review", BUNDLE_ID],
+    )?;
+    assert!(out.contains("in profile review"), "{out}");
+    assert_eq!(bundle_state(root, "review")?, "disabled");
+    assert_eq!(bundle_state(root, "default")?, "active");
+    ok(
+        "enable review",
+        root,
+        &["enable", "--profile", "review", BUNDLE_ID],
+    )?;
+
+    // A registry from before per-profile disables (0.59.2 and earlier): its one global
+    // disable reaches every existing profile, with a notice printed once.
+    let reg = root.join("hya/bundles/registry.sqlite3");
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", reg.display())).await?;
+    for sql in [
+        "DROP TABLE bundle_profile_disabled",
+        "DROP TABLE bundle_notice",
+        "INSERT INTO bundle_disabled VALUES ('hya/valid-public')",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await?;
+    }
+    conn.close().await?;
+    let first = run(root, &["list"])?;
+    assert_success("migrate", &first);
+    let notice = String::from_utf8(first.stderr)?;
+    assert!(
+        notice.contains("now applies per profile") && notice.contains("default, review"),
+        "{notice}"
+    );
+    let again = run(root, &["list"])?;
+    assert!(!String::from_utf8(again.stderr)?.contains("per profile"));
+    assert_eq!(bundle_state(root, "default")?, "disabled");
+    assert_eq!(bundle_state(root, "review")?, "disabled");
+
+    // `bundle install --profile` names a registry distribution profile, not a configuration
+    // one, and the configuration profile never leaks into it.
+    let dist = run(root, &["install", "--profile", "missing-dist", "-y"])?;
+    assert!(!dist.status.success());
+    assert!(!String::from_utf8(dist.stderr)?.contains("hya profile create"));
+    let pkg = pkg.to_str().ok_or("pkg")?;
+    let flag = bundle_cmd(root)
+        .args(["--profile", "review", "bundle", "install", "-y", pkg])
+        .output()?;
+    assert_success("install under --profile", &flag);
+    let env = bundle_cmd(root)
+        .env("HYA_PROFILE", "review")
+        .args(["bundle", "install", "-y", pkg])
+        .output()?;
+    assert_success("install under HYA_PROFILE", &env);
+    let mirror = bundle_cmd(root)
+        .args([
+            "--profile",
+            "review",
+            "bundle",
+            "mirror",
+            "--profile",
+            "nodist",
+        ])
+        .args(["--target", "x", "--out", "o"])
+        .output()?;
+    let err = String::from_utf8(mirror.stderr)?;
+    assert!(err.contains("\"nodist\" not found"), "{err}");
+    Ok(())
+}
+
 #[test]
 fn bundle_install_and_remove_confirmation_prompt_wiring() -> TestResult {
     let scratch = Scratch::new("hya-bundle-confirm")?;
@@ -454,5 +551,45 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     assert!(activation.contains("activation: published in the backend"));
     assert!(activation.contains("/reload or 3600s idle"));
     assert!(String::from_utf8(installed.stderr)?.contains("acme/dead-process"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_list_succeeds_under_concurrent_wal_writer_when_notices_are_empty() -> TestResult {
+    use sqlx::Connection as _;
+
+    let scratch = Scratch::new("hya-bundle-list-ro")?;
+    let root = &scratch.0;
+    let pkg = write_fixture(root)?;
+    ok(
+        "install",
+        root,
+        &["install", "-y", pkg.to_str().ok_or("pkg")?],
+    )?;
+
+    let registry_path = root.join("hya/bundles/registry.sqlite3");
+    let mut writer =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", registry_path.to_string_lossy()))
+            .await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
+
+    let started = std::time::Instant::now();
+    let root_dir = root.to_path_buf();
+    let list_out = tokio::task::spawn_blocking(move || run(&root_dir, &["list"])).await??;
+    let elapsed = started.elapsed();
+
+    sqlx::query("ROLLBACK").execute(&mut writer).await?;
+    writer.close().await?;
+
+    assert_success("bundle list under concurrent writer", &list_out);
+    assert!(
+        String::from_utf8_lossy(&list_out.stdout).contains(BUNDLE_ID),
+        "expected {BUNDLE_ID} in stdout: {}",
+        String::from_utf8_lossy(&list_out.stdout)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "bundle list waited on write lock ({elapsed:?})"
+    );
     Ok(())
 }

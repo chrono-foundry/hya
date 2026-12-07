@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_backend::app::{
-    BuiltSessionEngine, InvocationPolicy, agent_with_model, build_session_engine,
-    config::EngineSettings, open_store,
+    BuiltSessionEngine, agent_with_model, build_session_engine, config::EngineSettings, open_store,
 };
 use hya_backend::engine::CreateSession;
 use hya_backend::provider::{DevProvider, ProviderRouter};
+use hya_backend::tool::PermissionModel;
 use hya_backend::tool::host_runtime::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
 };
@@ -39,7 +39,7 @@ async fn fixture() -> Fixture {
         &agent,
         BTreeMap::new(),
         Vec::new(),
-        (InvocationPolicy::default(), EngineSettings::default()),
+        (PermissionModel::Default, EngineSettings::default()),
         hya_backend::app::EngineBuild {
             pure: true,
             ..Default::default()
@@ -368,7 +368,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         &agent,
         BTreeMap::new(),
         Vec::new(),
-        (InvocationPolicy::default(), EngineSettings::default()),
+        (PermissionModel::Default, EngineSettings::default()),
         hya_backend::app::EngineBuild {
             pure: true,
             ..Default::default()

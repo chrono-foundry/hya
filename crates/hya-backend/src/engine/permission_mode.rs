@@ -7,53 +7,40 @@ use hya_native_v3_wire::domain::{AgentName, SessionId};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub const MANUAL: &str = "manual";
-pub const YOLO: &str = "yolo";
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";
 
+/// A session's selected permission mode: one of the five built-in modes, or a
+/// mode a bundle publishes as `<bundle-id>/<mode-id>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionPermissionMode {
-    Manual,
-    Yolo,
-    Policy(PermissionModel),
+    Builtin(PermissionModel),
     Bundle { bundle: String, mode: String },
 }
 
 impl SessionPermissionMode {
+    /// Parse a requested or recorded mode id. Built-in ids also accept the
+    /// labels older releases recorded, such as `manual` and `yolo`.
     pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            MANUAL => Self::Manual,
-            YOLO => Self::Yolo,
-            "default" => Self::Policy(PermissionModel::Default),
-            "accept_edits" => Self::Policy(PermissionModel::AcceptEdits),
-            "plan" => Self::Policy(PermissionModel::Plan),
-            "dont_ask" => Self::Policy(PermissionModel::DontAsk),
-            "bypass" => Self::Policy(PermissionModel::Bypass),
-            _ => {
-                let (b, m) = text.rsplit_once('/')?;
-                if m.is_empty() || !b.contains('/') || b.starts_with('/') {
-                    return None;
-                }
-                Self::Bundle {
-                    bundle: b.into(),
-                    mode: m.into(),
-                }
-            }
+        if let Some(m) = PermissionModel::from_label(text) {
+            return Some(Self::Builtin(m));
+        }
+        let (b, m) = text.rsplit_once('/')?;
+        if m.is_empty() || !b.contains('/') || b.starts_with('/') {
+            return None;
+        }
+        Some(Self::Bundle {
+            bundle: b.into(),
+            mode: m.into(),
         })
+    }
+    /// A recorded mode; labels from older releases resolve to their canonical mode.
+    pub(crate) fn from_recorded(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self::Builtin(PermissionModel::Default))
     }
     pub(crate) fn as_wire(&self) -> String {
         match self {
-            Self::Manual => MANUAL.into(),
-            Self::Yolo => YOLO.into(),
-            Self::Policy(m) => m.as_str().into(),
+            Self::Builtin(m) => m.as_str().into(),
             Self::Bundle { bundle, mode } => format!("{bundle}/{mode}"),
-        }
-    }
-    pub(crate) fn process_default(model: Option<PermissionModel>) -> Self {
-        match model {
-            Some(PermissionModel::Danger) => Self::Yolo,
-            Some(PermissionModel::Allow | PermissionModel::Strict) | None => Self::Manual,
-            Some(m) => Self::Policy(m),
         }
     }
 }
@@ -69,77 +56,61 @@ mode_dto! {
 }
 
 pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
-    [
-        (
-            MANUAL,
-            "Manual",
-            "Ask the user before actions that need permission.",
-        ),
-        (
-            YOLO,
-            "Yolo",
-            "Allow every action without asking, including explicitly denied ones.",
-        ),
-        (
-            "default",
-            "Default",
-            "Ask before actions that need permission.",
-        ),
-        (
-            "accept_edits",
-            "Accept edits",
-            "Also allow workspace edits and writes.",
-        ),
-        (
-            "plan",
-            "Plan",
-            "Allow read-only analysis and ask before mutations.",
-        ),
-        (
-            "dont_ask",
-            "Don't ask",
-            "Reject actions that would require approval.",
-        ),
-        (
-            "bypass",
-            "Bypass",
-            "Skip prompts while honoring explicit denies by default.",
-        ),
-    ]
-    .into_iter()
-    .map(|(id, t, d)| PublishedPermissionMode {
-        id: id.into(),
-        title: t.into(),
-        description: d.into(),
-        source: BUILTIN_SOURCE.into(),
-    })
-    .collect()
+    PermissionModel::ALL
+        .into_iter()
+        .map(|m| {
+            let (title, description) = match m {
+                PermissionModel::Default => (
+                    "Default",
+                    "Allow workspace reads and ask for other actions.",
+                ),
+                PermissionModel::AcceptEdits => {
+                    ("Accept edits", "Allow workspace reads, edits, and writes.")
+                }
+                PermissionModel::Plan => (
+                    "Plan",
+                    "Allow read-only analysis and require approval for mutations.",
+                ),
+                PermissionModel::DontAsk => ("Don't ask", "Reject actions that require prompting."),
+                PermissionModel::Bypass => (
+                    "Bypass",
+                    "Skip permission prompts. Policy controls explicit denials.",
+                ),
+            };
+            PublishedPermissionMode {
+                id: m.as_str().into(),
+                title: title.into(),
+                description: description.into(),
+                source: BUILTIN_SOURCE.into(),
+            }
+        })
+        .collect()
 }
 
+/// The built-in model a session runs on. A bundle mode keeps the process
+/// model, except that `bypass` drops to `default` so actions that need
+/// approval still reach the bundle approver.
+pub(crate) fn effective_model(
+    process: PermissionModel,
+    mode: Option<&SessionPermissionMode>,
+) -> PermissionModel {
+    match mode {
+        Some(SessionPermissionMode::Builtin(m)) => *m,
+        Some(SessionPermissionMode::Bundle { .. }) if process == PermissionModel::Bypass => {
+            PermissionModel::Default
+        }
+        Some(SessionPermissionMode::Bundle { .. }) | None => process,
+    }
+}
+
+/// Apply a session mode to a process plane.
 pub(crate) fn derive_plane(
     process: &PermissionPlane,
     mode: &SessionPermissionMode,
     approver: Option<Arc<dyn PermissionInterceptor>>,
 ) -> PermissionPlane {
-    match mode {
-        SessionPermissionMode::Yolo => process.with_invocation_model(if process.has_policy() {
-            PermissionModel::Bypass
-        } else {
-            PermissionModel::Danger
-        }),
-        SessionPermissionMode::Policy(m) => process.with_invocation_model(*m),
-        SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. } => {
-            let p = if matches!(
-                process.invocation_model(),
-                Some(PermissionModel::Danger | PermissionModel::Bypass)
-            ) {
-                process.with_invocation_model(PermissionModel::Default)
-            } else {
-                process.clone()
-            };
-            approver.map_or(p.clone(), |a| p.append_interceptor(a))
-        }
-    }
+    let p = process.with_invocation_model(effective_model(process.invocation_model(), Some(mode)));
+    approver.map_or(p.clone(), |a| p.append_interceptor(a))
 }
 
 pub(crate) struct ModeApprover {
@@ -199,17 +170,28 @@ impl PermissionInterceptor for ModeApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::{Invocation, Mode, PermissionPolicy, PermissionRuleSpec};
 
     #[test]
-    fn permission_mode_parse_default_and_plane_derivation() {
+    fn session_modes_are_the_five_builtins_or_bundle_modes() {
+        let ids: Vec<_> = builtin_permission_modes()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(
-            SessionPermissionMode::parse("manual"),
-            Some(SessionPermissionMode::Manual)
+            ids,
+            ["default", "accept_edits", "plan", "dont_ask", "bypass"]
         );
-        assert_eq!(
-            SessionPermissionMode::parse("yolo"),
-            Some(SessionPermissionMode::Yolo)
-        );
+        for (label, m) in [
+            ("manual", PermissionModel::Default),
+            ("yolo", PermissionModel::Bypass),
+            ("bypass", PermissionModel::Bypass),
+            ("accept_edits", PermissionModel::AcceptEdits),
+        ] {
+            let parsed = SessionPermissionMode::parse(label);
+            assert_eq!(parsed, Some(SessionPermissionMode::Builtin(m)), "{label}");
+            assert_eq!(parsed.map(|p| p.as_wire()).as_deref(), Some(m.as_str()));
+        }
         let b = SessionPermissionMode::parse("acme/approver/careful");
         assert_eq!(
             b,
@@ -222,92 +204,60 @@ mod tests {
             b.map(|m| m.as_wire()).as_deref(),
             Some("acme/approver/careful")
         );
-        for bad in ["", "danger", "careful", "acme/", "acme/approver/", "/x/y"] {
+        for bad in [
+            "",
+            "strict",
+            "allow",
+            "careful",
+            "acme/",
+            "acme/approver/",
+            "/x/y",
+        ] {
             assert_eq!(SessionPermissionMode::parse(bad), None, "{bad}");
         }
-        assert_eq!(
-            SessionPermissionMode::process_default(Some(PermissionModel::Danger)),
-            SessionPermissionMode::Yolo
-        );
-        for m in [
-            None,
-            Some(PermissionModel::Allow),
-            Some(PermissionModel::Strict),
-        ] {
-            assert_eq!(
-                SessionPermissionMode::process_default(m),
-                SessionPermissionMode::Manual
-            );
+    }
+
+    #[test]
+    fn derived_modes_follow_the_session_and_bypass_honors_denies() {
+        let (base, _) = PermissionPlane::new(PermissionPolicy::default());
+        let bypass = base.with_invocation_model(PermissionModel::Bypass);
+        for m in PermissionModel::ALL {
+            let mode = SessionPermissionMode::Builtin(m);
+            assert_eq!(derive_plane(&bypass, &mode, None).invocation_model(), m);
         }
-        for m in [
-            PermissionModel::Default,
-            PermissionModel::AcceptEdits,
-            PermissionModel::Plan,
-            PermissionModel::DontAsk,
-            PermissionModel::Bypass,
-        ] {
-            assert_eq!(
-                SessionPermissionMode::process_default(Some(m)),
-                SessionPermissionMode::Policy(m)
-            );
-        }
-        let (danger, _) = PermissionPlane::new_with_policy(
-            Default::default(),
-            crate::tool::InvocationPolicy::default().with_model(PermissionModel::Danger),
-        );
+        let bundle = SessionPermissionMode::parse("acme/approver/careful")
+            .unwrap_or_else(|| unreachable!("valid bundle mode"));
         assert_eq!(
-            (
-                derive_plane(&danger, &SessionPermissionMode::Manual, None).invocation_model(),
-                danger.invocation_model()
-            ),
-            (
-                Some(PermissionModel::Default),
-                Some(PermissionModel::Danger)
-            )
+            derive_plane(&bypass, &bundle, None).invocation_model(),
+            PermissionModel::Default
         );
-        let (strict, _) = PermissionPlane::new_with_policy(
-            Default::default(),
-            crate::tool::InvocationPolicy::default().with_model(PermissionModel::Strict),
-        );
+        let plan = base.with_invocation_model(PermissionModel::Plan);
         assert_eq!(
-            (
-                derive_plane(&strict, &SessionPermissionMode::Yolo, None).invocation_model(),
-                derive_plane(&strict, &SessionPermissionMode::Manual, None).invocation_model(),
-                strict.invocation_model()
-            ),
-            (
-                Some(PermissionModel::Danger),
-                Some(PermissionModel::Strict),
-                Some(PermissionModel::Strict)
-            )
+            derive_plane(&plan, &bundle, None).invocation_model(),
+            PermissionModel::Plan
         );
-        let (base, _) = PermissionPlane::new(Default::default());
-        for (ignore_deny, expected_rm) in [
-            (false, crate::tool::Mode::Deny),
-            (true, crate::tool::Mode::Allow),
-        ] {
-            let policy = crate::tool::PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
-                default_mode: PermissionModel::Default,
+        for (ignore_deny, expected_rm) in [(false, Mode::Deny), (true, Mode::Allow)] {
+            let policy = PermissionPolicy::compile(PermissionRuleSpec {
                 bypass_ignores_deny: ignore_deny,
                 deny: vec!["Bash(rm -rf *)".into()],
                 ..Default::default()
             })
             .unwrap_or_else(|e| panic!("compile policy: {e}"));
-            let yolo = derive_plane(
+            let p = derive_plane(
                 &base.with_policy(policy),
-                &SessionPermissionMode::Yolo,
+                &SessionPermissionMode::Builtin(PermissionModel::Bypass),
                 None,
             );
-            assert_eq!(yolo.invocation_model(), Some(PermissionModel::Bypass));
+            assert_eq!(p.invocation_model(), PermissionModel::Bypass);
             assert_eq!(
-                yolo.evaluate_invocation(&crate::tool::Invocation::command("bash", "rm -rf /"))
+                p.evaluate_invocation(&Invocation::command("bash", "rm -rf /"))
                     .mode,
                 expected_rm
             );
             assert_eq!(
-                yolo.evaluate_invocation(&crate::tool::Invocation::command("bash", "git status"))
+                p.evaluate_invocation(&Invocation::command("bash", "git status"))
                     .mode,
-                crate::tool::Mode::Allow
+                Mode::Allow
             );
         }
     }

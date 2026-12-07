@@ -136,6 +136,24 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
             redact_config_json(&mut eff);
             print_json(&eff)?;
         }
+        ProfileCommand::Create { name } => {
+            let p = config::profile_path(&cfg, &name)?;
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(
+                        &mut f,
+                        b"#:schema https://hya.ed-aisys.com/schema/v3/profile.json\n",
+                    )
+                })
+                .with_context(|| format!("create profile {}", p.display()))?;
+            println!("{}", p.display());
+        }
     }
     Ok(())
 }
@@ -318,60 +336,122 @@ pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()>
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct SessionRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    id: String,
+    events: u64,
+    started_ms: i64,
+    archived_ms: Option<i64>,
+    parent: Option<String>,
+}
+
+impl SessionRow {
+    fn line(&self) -> String {
+        format!(
+            "{}{}  events={}  started_ms={}{}",
+            self.profile
+                .as_deref()
+                .map_or_else(String::new, |p| format!("{p}  ")),
+            self.id,
+            self.events,
+            self.started_ms,
+            self.archived_ms
+                .map_or_else(String::new, |ms| format!("  archived_ms={ms}"))
+        )
+    }
+}
+
+/// The rows `hya session list` shows from one database, newest first.
+async fn session_rows(db: &str, all: bool, archived: bool) -> Result<Vec<SessionRow>> {
+    let store = open_ro_store(db).await?;
+    let mut list = store.list_sessions().await?;
+    list.sort_by(|a, b| {
+        b.started_millis
+            .cmp(&a.started_millis)
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    let mut rows = Vec::new();
+    for row in list {
+        let p = store.read_projection_shared(row.session).await?;
+        let arch = p.session.archived_at_millis();
+        if if archived {
+            arch.is_some()
+        } else {
+            all || (p.session.parent.is_none() && arch.is_none())
+        } {
+            rows.push(SessionRow {
+                profile: None,
+                id: row.session.to_string(),
+                events: row.events,
+                started_ms: row.started_millis,
+                archived_ms: arch,
+                parent: p.session.parent.map(|x| x.to_string()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn print_session_rows(rows: &[SessionRow], json: bool, archived: bool, place: &str) -> Result<()> {
+    if json {
+        return print_json(&rows);
+    }
+    if rows.is_empty() {
+        let what = if archived {
+            "no archived sessions"
+        } else {
+            "no sessions"
+        };
+        println!("{what} found in {place}");
+    }
+    for r in rows {
+        println!("{}", r.line());
+    }
+    Ok(())
+}
+
+/// `hya session list --all-profiles`: every profile's database, read-only; profiles that
+/// have no database yet are skipped and nothing is created.
+pub(crate) async fn cmd_session_list_all_profiles(
+    all: bool,
+    archived: bool,
+    json: bool,
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for (profile, db) in crate::profile_dbs()? {
+        if !Path::new(&db)
+            .try_exists()
+            .with_context(|| format!("check {db}"))?
+        {
+            continue;
+        }
+        let found = session_rows(&db, all, archived)
+            .await
+            .with_context(|| format!("profile {profile}"))?;
+        rows.extend(found.into_iter().map(|r| SessionRow {
+            profile: Some(profile.clone()),
+            ..r
+        }));
+    }
+    rows.sort_by(|a, b| (b.started_ms, &a.profile, &a.id).cmp(&(a.started_ms, &b.profile, &b.id)));
+    print_session_rows(&rows, json, archived, "any profile")
+}
+
 pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
     match cmd {
         SessionCommand::List {
             all,
             archived,
+            all_profiles: _,
             json,
-        } => {
-            let store = open_ro_store(&db).await?;
-            let mut list = store.list_sessions().await?;
-            list.sort_by(|a, b| {
-                b.started_millis
-                    .cmp(&a.started_millis)
-                    .then_with(|| a.session.cmp(&b.session))
-            });
-            let mut rows = Vec::new();
-            for row in list {
-                let p = store.read_projection_shared(row.session).await?;
-                let arch = p.session.archived_at_millis();
-                if if archived {
-                    arch.is_some()
-                } else {
-                    all || (p.session.parent.is_none() && arch.is_none())
-                } {
-                    rows.push((
-                        row.session.to_string(),
-                        row.events,
-                        row.started_millis,
-                        arch,
-                        p.session.parent.map(|x| x.to_string()),
-                    ));
-                }
-            }
-            if json {
-                let items: Vec<_> = rows.into_iter().map(|(id, ev, st, ar, pa)| jobj! { "id": id, "events": ev, "started_ms": st, "archived_ms": ar, "parent": pa }).collect();
-                return print_json(&items);
-            }
-            if rows.is_empty() {
-                println!(
-                    "{} found in {db}",
-                    if archived {
-                        "no archived sessions"
-                    } else {
-                        "no sessions"
-                    }
-                );
-            } else {
-                for (id, ev, st, ar, _) in rows {
-                    println!(
-                        "{id}  events={ev}  started_ms={st}{}",
-                        ar.map_or_else(String::new, |ms| format!("  archived_ms={ms}"))
-                    );
-                }
-            }
-        }
+        } => print_session_rows(
+            &session_rows(&db, all, archived).await?,
+            json,
+            archived,
+            &db,
+        )?,
         SessionCommand::Archive { ref id } | SessionCommand::Unarchive { ref id } => {
             let archived = matches!(cmd, SessionCommand::Archive { .. });
             let session: SessionId = id
@@ -515,7 +595,7 @@ fn redact_val(v: &mut Value, sens: bool) {
 
 pub(crate) async fn cmd_config(
     cmd: ConfigCommand,
-    db: &str,
+    db: Result<String>,
     model: Option<String>,
     bare: bool,
     bundles: Option<&str>,
@@ -526,11 +606,8 @@ pub(crate) async fn cmd_config(
         .state_dir
         .as_deref()
         .unwrap_or(Path::new(".local/state/hya"));
-    let db = crate::absolute_db(if db.is_empty() {
-        state.join("sessions.db").to_string_lossy().into_owned()
-    } else {
-        db.to_owned()
-    });
+    // An unknown profile or broken config.toml is what `config validate` reports.
+    let db = db.map(crate::absolute_db);
     let cfg = active_config_path();
     let tui = crate::env_path("HYA_TUI_TOML")
         .or_else(|| crate::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
@@ -542,7 +619,8 @@ pub(crate) async fn cmd_config(
                 .join("tui.toml")
         });
     let load = async |dir, show| -> Result<_> {
-        let roots = registered_roots(&db, dir).await?;
+        let db = db.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let roots = registered_roots(db, dir).await?;
         let r = (|| {
             let pol = PermissionsStore::open(config::active_permissions_path()?)?;
             load_effective_config(
@@ -628,18 +706,19 @@ pub(crate) async fn cmd_config(
         ConfigCommand::Paths(jf) => {
             let (rep, roots) = load(None, false).await?;
             let (ap, root) = (rep.settings.active_profile(), roots.first());
+            let prof_state = crate::profile_state_dir(state, &config::state_profile()?);
             let tui_st = crate::env_path("HYA_TUI_STATE")
                 .or_else(|| crate::env_path("HYA_TUI_CONFIG"))
-                .unwrap_or_else(|| state.join("tui-state.json"));
+                .unwrap_or_else(|| prof_state.join("tui-state.json"));
             let vals = jobj! {
                 "hya_home": crate::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
-                "state_dir": state, "cache_dir": paths.cache_dir, "config_file": cfg,
+                "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
                 "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
                 "auth_file": auth::auth_file_path(), "tui_config_file": tui, "tui_state_file": tui_st,
                 "models_registry_cache": paths.cache_dir.as_ref().map(|p| p.join("models-registry.json")),
                 "models_discovered_dir": paths.cache_dir.as_ref().map(|p| p.join("models-discovered")),
-                "db_file": db, "project_root": root,
+                "db_file": db?, "project_root": root,
                 "project_config_file": root.map(|p| p.join(".hya/config.toml")),
                 "project_local_config_file": root.map(|p| p.join(".hya/config.local.toml")),
             };
@@ -902,7 +981,7 @@ async fn offline_grants(db: &str, session: SessionId) -> Result<Vec<Value>> {
 }
 
 pub(crate) async fn cmd_doctor(
-    db: &str,
+    db: Result<String>,
     flags: &crate::app::RuntimeFlags,
     json: bool,
 ) -> Result<i32> {
@@ -991,20 +1070,27 @@ pub(crate) async fn cmd_doctor(
             }
         }
     };
-    let c_dm = match daemon::running(db).await {
-        Some(f) => (
-            true,
-            format!(
-                "running pid {} at {} (v{}, db {db})",
-                f.pid, f.url, f.version
+    let c_dm = match &db {
+        Err(e) => (
+            false,
+            format!("{e:#}"),
+            Some("fix `profile` in config.toml, or create the profile with `hya profile create`"),
+        ),
+        Ok(db) => match daemon::running(db).await {
+            Some(f) => (
+                true,
+                format!(
+                    "running pid {} at {} (v{}, db {db})",
+                    f.pid, f.url, f.version
+                ),
+                None,
             ),
-            None,
-        ),
-        None => (
-            true,
-            format!("stopped for {db}"),
-            Some("start with `hya server start` or launch bare `hya`"),
-        ),
+            None => (
+                true,
+                format!("stopped for {db}"),
+                Some("start with `hya server start` or launch bare `hya`"),
+            ),
+        },
     };
     let c_fe = match crate::frontend::check_bun(crate::app::plugins::find_bun()) {
         Ok(p) => (true, format!("Bun available at {}", p.display()), None),

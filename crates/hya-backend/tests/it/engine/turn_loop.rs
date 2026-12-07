@@ -20,7 +20,7 @@ use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
@@ -59,11 +59,9 @@ async fn text_tool_result_text_round_trip_and_order() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]);
-    let engine = support::engine_with_provider(
-        Arc::new(provider),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
-    )
-    .await;
+    let engine =
+        support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Read"], &[]))
+            .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "read foo.txt".into())
@@ -136,7 +134,7 @@ async fn turn_continues_past_twenty_five_tool_rounds() {
     ]);
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted_turns(scripts)),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -166,7 +164,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
             FakeStep::Text("hi".into()),
             FakeStep::Finish(FinishReason::Stop),
         ]])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -199,7 +197,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
             FakeStep::Usage(usage),
             FakeStep::Finish(FinishReason::Stop),
         ]])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -226,7 +224,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "no-such-model", dir.path()).await;
@@ -279,7 +277,7 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
         ])
         .with_max_context(40_000),
     );
-    let engine = support::engine_with_provider(provider.clone(), PermissionRules::default()).await;
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     let agent = support::agent_spec("build", "fake", dir.path());
 
@@ -507,11 +505,8 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
             requests: Arc::new(Mutex::new(Vec::new())),
         },
     };
-    let engine = support::engine_with_provider(
-        Arc::new(route),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
-    )
-    .await;
+    let engine =
+        support::engine_with_provider(Arc::new(route), crate::common::policy(&["Read"], &[])).await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "work".into())
@@ -608,10 +603,7 @@ async fn invalid_tool_argument_json_fails_without_running() {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider.clone())),
         support::test_runtime(Arc::new(tools)),
-        PermissionRules::new(vec![
-            Rule::new(Action::Tool, "*", Mode::Allow),
-            Rule::new(Action::Read, "/**", Mode::Allow),
-        ]),
+        crate::common::policy(&["Tool", "Read"], &[]),
     )
     .await;
     let session = support::create_root_session(&engine, "general", "fake", dir.path()).await;
@@ -811,7 +803,7 @@ async fn next_text_delta(live: &mut broadcast::Receiver<Envelope>, expected: &st
 async fn live_delta_flood_does_not_lag_host_observers() {
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let mut durable = engine.bus().subscribe();
@@ -881,7 +873,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
                 release: Arc::clone(&release),
                 request: Arc::new(Mutex::new(None)),
             }),
-            PermissionRules::default(),
+            PermissionPolicy::default(),
         )
         .await,
     );
@@ -929,7 +921,7 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
             FakeStep::Reasoning("think one and two".into()),
             FakeStep::Finish(FinishReason::Stop),
         ])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -965,9 +957,11 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     );
 
     // 3. Partial text and reasoning persist on mid-stream decode failure.
-    let engine =
-        support::engine_with_provider(Arc::new(PartialFailureProvider), PermissionRules::default())
-            .await;
+    let engine = support::engine_with_provider(
+        Arc::new(PartialFailureProvider),
+        PermissionPolicy::default(),
+    )
+    .await;
     let session =
         support::create_root_session(&engine, "build", "partial-failure", dir.path()).await;
     engine
@@ -1061,11 +1055,8 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
         resume: Arc::clone(&resume),
     };
     let engine = Arc::new(
-        support::engine_with_provider(
-            Arc::new(provider),
-            PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
-        )
-        .await,
+        support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Read"], &[]))
+            .await,
     );
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
@@ -1142,7 +1133,7 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
             release,
             request: Arc::clone(&request),
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
@@ -1279,8 +1270,9 @@ impl Provider for GateProvider {
 
 async fn gate_engine() -> (Arc<SessionEngine>, AgentSpec, Arc<GateProvider>) {
     let provider = Arc::new(GateProvider::default());
-    let engine =
-        Arc::new(support::engine_with_provider(provider.clone(), PermissionRules::default()).await);
+    let engine = Arc::new(
+        support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await,
+    );
     let agent = support::agent_spec("hya-task", "hya/offline", "/tmp");
     (engine, agent, provider)
 }
@@ -1428,7 +1420,7 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
         ]
     };
     let make_engine = |script: Vec<Vec<FakeStep>>| {
-        let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+        let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
         support::fixture_engine(
             store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
@@ -1521,7 +1513,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     let (release_tx, release_rx) = mpsc::channel();
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await
     .with_hooks(Arc::new(BlockingObserver {
