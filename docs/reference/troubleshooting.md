@@ -37,6 +37,7 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **State** | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery metadata, single-writer OS lock, and daemon log (follow `--db`). |
 | **State** | `sessions.db.relay-identity.json` | Relay room identity and pre-shared key (`0600`; follows `--db`). |
 | **State** | `tui-state.json` | Interactive TUI state (theme, `/keybind` overrides, pane layout, extension trust). |
+| **State** | `prompt-history/<hash>.jsonl` | TUI prompt history per launch directory (`0600`; stored under `<state>/prompt-history/` for `default` and `<state>/profiles/<name>/prompt-history/` for non-default profiles; see [Prompt history](../guide/interactive.md#prompt-history)). |
 | **State** | `hya.log` | Terminal launcher and WebUI host log (rotates at 4 MiB). |
 | **Cache** | `models-registry.json`, `models-discovered/` | Cached `models.dev` catalog and per-provider `/models` discovery results. |
 | **Cache** | `registry/`, `scratch/<session_id>/` | Verified bundle download cache and temporary `--temp` session directories. |

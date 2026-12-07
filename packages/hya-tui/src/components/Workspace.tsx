@@ -84,6 +84,8 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   createEffect(() => { props.width; queueMicrotask(() => measure()) })
   const closeMenu = () => { if (lookupTimer) { clearTimeout(lookupTimer); lookupTimer = undefined }; lookupTicket++; if (menu() !== undefined) setMenu(undefined) }
   const replace = (text: string, cursor = text.length) => { if (!editor) return; replaced = text; editor.setText(text); editor.cursorOffset = cursor; sync() }
+  // A cleared prompt stays reachable with Up; clearing an unedited recalled entry keeps the draft stashed before browsing instead.
+  const clearInput = () => { history.push(historyEntry(history.navigating ? history.leave() : editor?.plainText ?? "")); replace("") }
   const clearChord = () => { if (chord && store.state.status === chordHint) store.set("status", beforeChord); chord = undefined }
   function updateMention(knownText?: string, knownCursor?: number) {
     if (!editor || overlayOpen()) return closeMenu()
@@ -172,16 +174,18 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     if (shown) { const draft = editor?.plainText ?? value(), r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft }, key); if (r.type !== "none") { consume(); quitGuard.disarm(); if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index }); else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action); else { if (draft.trim()) { history.push(historyEntry(draft)); replace("") }; controller.answer(shown.interaction, r.choice) }; return } }
     if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, editor.cursorOffset) : controller.chips.tokenStartingAt(t, editor.cursorOffset); if (sp) { consume(); editor.replaceText(t.slice(0, sp.start) + t.slice(sp.end)); editor.cursorOffset = sp.start; return } }
-    if (!key.ctrl && !key.meta && !key.shift && (key.name === "up" || key.name === "down")) {
-      if (open) { consume(); setMenu({ ...open, index: (open.index + (key.name === "up" ? -1 : 1) + open.items.length) % open.items.length }); return }
-      if (editor) { const row = editor.logicalCursor.row; if (key.name === "up" && row === 0) { const o = history.previous(editor.plainText); if (o !== undefined) { consume(); replace(o); return } }; if (key.name === "down" && row >= editor.lineCount - 1 && history.navigating) { const n = history.next(); if (n !== undefined) { consume(); replace(n); return } } }
+    const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined
+    if (vertical) {
+      if (open) { consume(); setMenu({ ...open, index: (open.index + (vertical === "up" ? -1 : 1) + open.items.length) % open.items.length }); return }
+      // Like Claude Code: history only from the first/last wrapped row; Up recalls with the cursor at the end, Down at the start (the restored draft at its end).
+      if (editor) { const row = editor.visualCursor.visualRow; if (vertical === "up" && row === 0) { const o = history.previous(editor.plainText); if (o !== undefined) { consume(); replace(o); return } }; if (vertical === "down" && row >= editor.virtualLineCount - 1 && history.navigating) { const n = history.next(); if (n !== undefined) { consume(); replace(n, history.navigating ? 0 : n.length); return } } }
     }
     const action = resolveBinding(key, { composerEmpty: !(editor?.plainText ?? value()) }); if (action !== "quit") quitGuard.disarm(); if (!action) return
     const transcript = store.state.view === "chat" ? (focusedPane(store.state)?.kind === "composer" ? ui.transcript : ui.panes?.get(store.state.paneLayout.active)) : undefined
     if (action !== "refresh") consume()
     const handlers: Record<string, () => void> = {
-      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: store.state.running, subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") replace("") },
-      quit: () => { const o = quitGuard.press(!value()); if (o === "quit") controller.quit("archive"); else { if (o === "clear") { closeMenu(); replace("") }; showQuitHint() } },
+      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: store.state.running, subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") clearInput() },
+      quit: () => { const o = quitGuard.press(!value()); if (o === "quit") controller.quit("archive"); else { if (o === "clear") { closeMenu(); clearInput() }; showQuitHint() } },
       eof: controller.toBackground, cycleMode: controller.modes.cycle, reviewPending: controller.reviewPending, refresh: controller.refreshAll, toggleProjectsCapture: toggleProjectsFocus,
       toggleSidebar: () => { if (!store.state.structure.sidebar.enabled) void controller.submit("/sidebar on", "command"); else if (store.state.columns < layoutBreakpoints.sidebar) store.set("status", sidebarTooNarrowNotice); else store.toggleSidebar() },
       pasteClipboard: () => { if (!readOnly()) void pasteClipboard(false) }, help: controller.openHelp, externalEditor: controller.openEditor,
