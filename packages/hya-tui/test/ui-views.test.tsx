@@ -268,6 +268,12 @@ describe("slash command feedback", () => {
     expect(app.store.state.dividers.some((d) => d.text.includes("Agent → hya-main"))).toBe(false)
   })
 
+  test("/permissions reports one mode change once", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await app.controller.submit("/permissions plan", "command")
+    expect(app.store.state.dividers.filter((d) => d.text.startsWith("Permission mode →"))).toHaveLength(1)
+  })
+
   test("/editor and extension commands report their results", async () => {
     app = await renderApp({ env: { ...process.env, VISUAL: "/bin/false", EDITOR: "/bin/false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
     await app.controller.submit("/editor", "command")

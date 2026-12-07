@@ -539,7 +539,8 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
   const current = () => effectiveMode(store.state), label = (m: string) => modeDisplay(m, store.state.permissionModes).text
   async function apply(mode: string) {
     const sel = store.state.selected; if (!sel) { store.set("pendingMode", mode); store.set("status", `Permission mode → ${mode} · applies when the session is created`); return }
-    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); store.set("status", err ? `Permission mode → ${label(applied)} · default could not be saved: ${err}` : `Permission mode → ${label(applied)} · /permissions lists`); store.setInteractions(await client.listInteractions()) }
+    // applyPermissionMode posts the change as a transcript notice; the status adds only a failure to save the default.
+    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); store.setInteractions(await client.listInteractions()) }
     catch (e) { store.set("status", `Permission mode failed: ${String(e)}`) }
   }
   function request(mode: string, opts: { confirmed?: boolean } = {}): Promise<void> {
