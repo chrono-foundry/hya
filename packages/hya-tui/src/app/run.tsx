@@ -2,7 +2,7 @@ import { existsSync, readFileSync, watch as watchFs, type FSWatcher } from "node
 import { basename, dirname } from "node:path"
 import { createCliRenderer, type CliRenderer, type MouseEvent, type Selection } from "@opentui/core"
 import { render, useRenderer, useSelectionHandler, useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createRoot, Show } from "solid-js"
+import { createEffect, createMemo, createRoot, on, Show } from "solid-js"
 import { startBridge, takeServerToken, type Options, type WebInfo, BackendError, connectOrStart, defaultDatabase, findRunningServer, probeHealth, resolveHyaBinary, type Connection } from "../cli"
 import { HyaClient } from "../client"
 import { paintSelection } from "../components/Transcript"
@@ -43,6 +43,8 @@ export function App() {
   })
   createEffect(() => extensionManager.setRoots(store.state.projects.find((p) => p.id === store.state.activeProjectId)?.roots ?? []))
   createEffect(() => store.set("columns", size().width))
+  const sessionAgent = createMemo(() => store.state.selected ? `${store.state.selected.id}\n${store.state.selected.agent}` : "")
+  createEffect(on(sessionAgent, (key) => { if (key) controller.refreshSessionCatalog() }))
   return <box width="100%" height="100%" flexDirection="row" backgroundColor={colors.bg} onMouseDrag={paint}><CommandPane /><box width="100%" height="100%" flexGrow={1}><PaneWorkspace /></box><Show when={Boolean(store.state.activeView)}><ActiveViewOverlay /></Show><Show when={Boolean(store.state.picker)}><Picker /></Show><Show when={Boolean(store.state.extensionOverlay)}><ExtensionOverlay /></Show></box>
 }
 
