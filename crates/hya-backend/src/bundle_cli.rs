@@ -96,6 +96,8 @@ pub(crate) enum Parsed {
 pub(crate) struct FlagScan {
     config: Option<std::path::PathBuf>,
     profile: Option<String>,
+    /// A subcommand's own `--profile` (`hya bundle install|mirror`): a registry distribution.
+    local_profile: Option<String>,
     bare: bool,
     bundles: Option<String>,
     pure: bool,
@@ -157,6 +159,11 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     .any(|a| !a.is_global_set() && a.get_long() == k.strip_prefix("--"))
             });
             if local {
+                if k == "--profile" {
+                    s.local_profile = eq
+                        .map(str::to_owned)
+                        .or_else(|| nxt.and_then(|v| v.to_str()).map(str::to_owned));
+                }
                 i += step;
                 continue;
             }
@@ -243,16 +250,39 @@ pub(crate) async fn build_full_command(
     Ok(build_command(&c)?.0)
 }
 
+/// clap gives the global `--profile` (and `HYA_PROFILE`) and the own `--profile` of
+/// `hya bundle install|mirror` (a registry distribution) one id, so each value lands in
+/// both fields; keep only the one the scan found after the subcommand.
+fn own_profile(cli: &mut Cli, scan: FlagScan) {
+    use crate::bundle_tooling::cli::BundleCommand as B;
+    use crate::cli_args::Command;
+    match &mut cli.command {
+        Some(Command::Bundle {
+            command: B::Install { profile, .. },
+        }) => *profile = scan.local_profile,
+        // clap requires mirror's own `--profile`, so the scan always finds it.
+        Some(Command::Bundle {
+            command: B::Mirror { profile, .. },
+        }) => {
+            if let Some(p) = scan.local_profile {
+                *profile = p;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
     match Cli::try_parse_from(argv) {
-        Ok(cli) => {
+        Ok(mut cli) => {
             if let Some(p) = &cli.config {
                 crate::app::config::set_cli_config_path(std::path::absolute(p)?);
             }
-            // The scan, not `cli.profile`: clap copies a subcommand's own `--profile` into it.
-            if let Some(p) = scan_global_flags(argv, &Cli::command()).profile {
-                crate::app::config::set_cli_profile(p);
+            let scan = scan_global_flags(argv, &Cli::command());
+            if let Some(p) = &scan.profile {
+                crate::app::config::set_cli_profile(p.clone());
             }
+            own_profile(&mut cli, scan);
             Ok(Ok(cli))
         }
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => e.exit(),
@@ -434,6 +464,7 @@ fn build_command<'a>(contribs: &'a [CliContribution]) -> Result<(ClapCommand, Mo
 
 fn parse_with(argv: Vec<OsString>, contribs: &[CliContribution]) -> Result<Parsed> {
     let (cmd, mounted) = build_command(contribs)?;
+    let scan = scan_global_flags(&argv, &cmd);
     let mut matches = cmd.try_get_matches_from(argv)?;
     let (mut path, mut cur, mut deepest) = (Vec::new(), &matches, None);
     while let Some((n, sub)) = cur.subcommand() {
@@ -444,7 +475,9 @@ fn parse_with(argv: Vec<OsString>, contribs: &[CliContribution]) -> Result<Parse
         cur = sub;
     }
     let Some((mp, c)) = deepest else {
-        return Ok(Parsed::Core(Cli::from_arg_matches(&matches)?));
+        let mut cli = Cli::from_arg_matches(&matches)?;
+        own_profile(&mut cli, scan);
+        return Ok(Parsed::Core(cli));
     };
     let mut leaf = &matches;
     for seg in &mp {

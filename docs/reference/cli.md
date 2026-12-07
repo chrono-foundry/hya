@@ -301,7 +301,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | Command | Description |
 | --- | --- |
 | `hya bundle install <TARGET> [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Install a `.hyabundle` file, `<publisher/name[@version]>`, or `'git:<url>[?subdir=<path>]#<ref>'` with dependency resolution and verification. |
-| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). |
+| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. |
 | `hya bundle install --claude <SOURCE> [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 | `hya bundle upgrade [<BUNDLE_ID> \| --all] [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. |
 | `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Uninstall a bundle. |

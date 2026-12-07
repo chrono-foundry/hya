@@ -311,10 +311,34 @@ async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile()
     assert_eq!(bundle_state(root, "default")?, "disabled");
     assert_eq!(bundle_state(root, "review")?, "disabled");
 
-    // `bundle install --profile` names a registry distribution profile, not a configuration one.
+    // `bundle install --profile` names a registry distribution profile, not a configuration
+    // one, and the configuration profile never leaks into it.
     let dist = run(root, &["install", "--profile", "missing-dist", "-y"])?;
     assert!(!dist.status.success());
     assert!(!String::from_utf8(dist.stderr)?.contains("hya profile create"));
+    let pkg = pkg.to_str().ok_or("pkg")?;
+    let flag = bundle_cmd(root)
+        .args(["--profile", "review", "bundle", "install", "-y", pkg])
+        .output()?;
+    assert_success("install under --profile", &flag);
+    let env = bundle_cmd(root)
+        .env("HYA_PROFILE", "review")
+        .args(["bundle", "install", "-y", pkg])
+        .output()?;
+    assert_success("install under HYA_PROFILE", &env);
+    let mirror = bundle_cmd(root)
+        .args([
+            "--profile",
+            "review",
+            "bundle",
+            "mirror",
+            "--profile",
+            "nodist",
+        ])
+        .args(["--target", "x", "--out", "o"])
+        .output()?;
+    let err = String::from_utf8(mirror.stderr)?;
+    assert!(err.contains("\"nodist\" not found"), "{err}");
     Ok(())
 }
 
