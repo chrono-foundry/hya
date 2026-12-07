@@ -797,7 +797,7 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
 /// User-scope install, upgrade and remove change the registry that every profile reads, so
 /// refresh the other profiles' running servers too. The change itself already succeeded, so
 /// anything that goes wrong here only warns.
-async fn refresh_other_profiles(db: &str, fb: &FindBackend) {
+pub(crate) async fn refresh_other_profiles(db: &str, fb: &FindBackend) {
     let profiles = match crate::profile_dbs() {
         Ok(p) => p,
         Err(e) => {

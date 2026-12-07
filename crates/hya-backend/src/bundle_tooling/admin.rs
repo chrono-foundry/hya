@@ -52,6 +52,8 @@ pub(crate) struct BundleManager {
     builtin_selection: BuiltinBundleSelection,
     /// The configuration profile whose enable state this server reads and writes.
     profile: String,
+    /// This server's database, which tells its own discovery apart from other profiles'.
+    db: String,
 }
 
 fn err(code: &'static str, msg: impl std::fmt::Display) -> BundleControlError {
@@ -607,11 +609,25 @@ pub(crate) async fn listings(
 }
 
 impl BundleManager {
-    pub(crate) fn new(builtin_selection: BuiltinBundleSelection, profile: String) -> Self {
+    pub(crate) fn new(
+        builtin_selection: BuiltinBundleSelection,
+        profile: String,
+        db: String,
+    ) -> Self {
         Self {
             builtin_selection,
             profile,
+            db,
         }
+    }
+    /// After a user-scope install or uninstall, refresh the other profiles' running servers in
+    /// the background, as the CLI does; this server refreshes itself in the request.
+    pub(crate) fn refresh_other_profiles(&self) {
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            crate::bundle_tooling::cli::refresh_other_profiles(&db, &crate::daemon::find_backend)
+                .await;
+        });
     }
     pub(crate) async fn list(
         &self,
