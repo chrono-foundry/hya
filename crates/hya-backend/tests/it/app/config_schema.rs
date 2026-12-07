@@ -186,12 +186,18 @@ schema_version = 1
 refresh_ttl_hours = 48
 [providers.anthropic]
 models = ["claude", { id = "custom", reasoning = false }]
+[providers.anthropic.accounts.ci-backup]
+api_key = "{env:ANTHROPIC_BACKUP_KEY}"
 [providers.corp]
 kind = "openai"
 base_url = "https://llm.example.test/v1"
 include = ["internal-*"]
 exclude = ["*-preview"]
 compat = { reasoning_field = "reasoning_content", max_tokens_field = "max_completion_tokens" }
+[providers.corp.accounts.relay-us]
+base_url = "https://us.llm.example.test/v1"
+api_key = "{env:CORP_US_KEY}"
+headers = { X-Region = "us-east" }
 [providers.corp.models.internal]
 limit = { context = 131072, output = 16384 }
 reasoning = { default = "high", variants = ["low", "high"] }
@@ -203,6 +209,8 @@ cost = { input = 0.55, output = 2.19 }
                 "schema_version = 1\n[providers.openai]\nmodels = [{ reasoning = false }]",
                 "schema_version = 1\n[providers.openai.models.sample]\nlimit = { unknown = 10 }",
                 "schema_version = 1\n[providers.openai]\ncompat = { max_tokens_field = 'typo' }",
+                "schema_version = 1\n[providers.openai.accounts.backup]\nunknown = true",
+                "schema_version = 1\n[providers.openai.accounts.backup]\nheaders = { X-Test = 123 }",
             ][..],
         ),
         (
@@ -405,5 +413,48 @@ fn models_schema_covers_provider_wire_fields() -> anyhow::Result<()> {
         serialized.sort();
         assert_eq!(declared, serialized, "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn models_accounts_validate_labels_and_urls() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("models.toml");
+
+    std::fs::write(
+        &file,
+        r#"
+schema_version = 1
+[providers.anthropic.accounts.ci-backup]
+api_key = "{env:ANTHROPIC_BACKUP_KEY}"
+base_url = "https://relay.example.com/v1"
+headers = { X-Tenant = "ci" }
+"#,
+    )?;
+    hya_backend::app::config::validate_models_file(&file)?;
+
+    // Numeric-only account label must be rejected.
+    std::fs::write(
+        &file,
+        r#"
+schema_version = 1
+[providers.anthropic.accounts."123"]
+api_key = "sk-test"
+"#,
+    )?;
+    assert!(hya_backend::app::config::validate_models_file(&file).is_err());
+
+    // Credentials embedded in account base_url must be rejected.
+    std::fs::write(
+        &file,
+        r#"
+schema_version = 1
+[providers.anthropic.accounts.relay]
+base_url = "https://user:pass@relay.example.com/v1"
+api_key = "sk-test"
+"#,
+    )?;
+    assert!(hya_backend::app::config::validate_models_file(&file).is_err());
+
     Ok(())
 }

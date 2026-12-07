@@ -18,6 +18,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub use crate::provider::ProviderAccountCandidate;
 use crate::tool::{Action, Decision, Resource};
 
 pub const SIDECAR_LOST: &str = "sidecar lost";
@@ -32,7 +33,7 @@ macro_rules! define_hook_points {
     ($($v:ident => $w:literal),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum HookPoint { $($v),* }
         impl HookPoint {
-            pub const ALL: [Self; 21] = [$(Self::$v),*];
+            pub const ALL: [Self; 23] = [$(Self::$v),*];
             pub const fn name(self) -> &'static str { match self { $(Self::$v => $w),* } }
             pub fn from_name(n: &str) -> Option<Self> { Self::ALL.into_iter().find(|p| p.name() == n) }
         }
@@ -211,6 +212,11 @@ dto! {
     #[derive(Eq)] struct NativeCommandBeforeInput { session: SessionId, command: String, arguments: String, text: String } #[derive(Eq)] struct NativeMessageUserBeforeInput { session: SessionId, text: String }
     #[derive(Eq)] struct NativeTextCompleteInput { session: SessionId, message: MessageId, part: PartId, text: String } #[derive(Eq)] struct NativeTurnStopInput { session: SessionId, cause: FinishCause }
     #[derive(Eq)] struct NativeModelFallbackInput { session: SessionId, root_session: SessionId, agent: Option<AgentName>, message: MessageId, model: ModelRef, error_class: String, error_message: String, attempt: u32, tried: Vec<ModelRef> }
+    #[derive(Eq)] struct NativeProviderAttemptError { error_class: String, http_status: Option<u32>, retry_after_secs: Option<u64>, message: String }
+    #[derive(Eq)] struct NativeProviderAccountSelectInput { session: SessionId, root_session: SessionId, agent: Option<AgentName>, provider: String, model: String, attempt: u32, candidates: Vec<ProviderAccountCandidate>, tried_accounts: Vec<String>, last_error: Option<NativeProviderAttemptError> }
+    #[derive(Eq)] struct NativeProviderAccountSelectOutcome { select_account: Option<String>, skip_same_account_retry: bool }
+    #[derive(Eq)] struct NativeProviderAttemptObservation { session: SessionId, root_session: SessionId, agent: Option<AgentName>, provider: String, model: String, account_id: String, outcome: String, http_status: Option<u32>, retry_after_secs: Option<u64>, latency_ms: u64, input_tokens: Option<u64>, output_tokens: Option<u64>, error_class: Option<String> }
+    #[derive(Eq)] struct ProviderAccountProbeResult { ok: bool, http_status: Option<u32>, latency_ms: u64, error: Option<String> }
     #[derive(Eq)] struct NativeHeadlessRunInput { session: SessionId, phase: HeadlessRunPhase } #[derive(Eq, Default)] struct DriverReport { stdout: String, stderr: String, exit_code: i32 }
     struct ModelCallRequest { model: Option<ModelRef>, system: Option<String>, messages: Vec<Message>, tools: Vec<ToolSchema>, temperature: Option<f32>, max_tokens: Option<u32>, reasoning_effort: Option<String>, json_schema: Option<Value>, purpose: Option<UsagePurpose> }
     struct ModelToolCall { id: ToolCallId, name: ToolName, arguments: Value }
@@ -309,6 +315,7 @@ define_hook_points! {
     SessionStart => "session.start", SessionEnd => "session.end", CommandExecuteBefore => "command.execute.before", MessageUserBefore => "message.user.before", TurnAdmit => "turn.admit",
     TextComplete => "experimental.text.complete", ChatParams => "chat.params", ModelFallback => "model.fallback", PermissionAsk => "permission.ask", PermissionApprove => "permission.approve",
     EventObserve => "event", TurnStop => "turn.stop", SessionClose => "session.close.before", HeadlessRun => "run.headless", SessionRestore => "session.restore", RuntimeRestored => "runtime.restored",
+    ProviderSelectAccount => "provider.select_account", ProviderAttempt => "provider.attempt",
 }
 
 pub trait HostRuntime: Send + Sync {
@@ -388,6 +395,9 @@ pub trait HostRuntime: Send + Sync {
         fn invoke_bundle_api(_c: BundleApiInvocation) -> BundleApiResult => unavailable("extension registry unavailable");
         fn has_hook(_s: Option<SessionId>, _p: &'a str) -> bool => Ok(false);
         fn invoke_hook(_s: Option<SessionId>, _p: &'a str, _i: Value) -> Option<Value> => Ok(None);
+        fn list_provider_accounts(_p: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> => unavailable("provider accounts unavailable");
+        fn set_active_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountCandidate => unavailable("provider accounts unavailable");
+        fn probe_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountProbeResult => unavailable("provider accounts unavailable");
     }
     fn run_turn_with_admission<'a>(
         &'a self,
@@ -456,5 +466,7 @@ pub trait NativeHook: Send + Sync {
         fn headless_run(_i: NativeHeadlessRunInput) -> Option<String> => Ok(None);
         fn session_restore(_i: NativeSessionRestoreInput) -> Option<String> => Ok(None);
         fn runtime_restored() -> () => Ok(());
+        fn provider_select_account(_i: NativeProviderAccountSelectInput) -> Option<NativeProviderAccountSelectOutcome> => Ok(None);
+        fn provider_attempt(_i: NativeProviderAttemptObservation) -> () => Ok(());
     }
 }

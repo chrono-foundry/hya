@@ -67,6 +67,8 @@ fn map_turn(e: CoreError) -> HostError {
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
+    auth_file: Option<PathBuf>,
+    models_file: Option<PathBuf>,
     default_agent: AgentSpec,
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
@@ -171,6 +173,8 @@ async fn open_model_rx(
             .as_deref()
             .and_then(ReasoningEffort::parse),
         headers: Default::default(),
+        account_selector: None,
+        skip_transient_retry: false,
     };
     let router = engine.provider_router();
     let mut stream = tokio::select! {
@@ -240,6 +244,8 @@ impl AppHostRuntime {
         Self {
             storage: StoreHostAdapter::new(store, owner_run_id),
             config_file,
+            auth_file: None,
+            models_file: None,
             default_agent,
             categories,
             tokio_handle: tokio::runtime::Handle::current(),
@@ -265,6 +271,12 @@ impl AppHostRuntime {
     #[cfg(unix)]
     pub(crate) fn governor(&self) -> &crate::app::native_v3::governor::Control {
         &self.governor
+    }
+    #[cfg(test)]
+    pub(crate) fn with_account_files(mut self, auth_file: PathBuf, models_file: PathBuf) -> Self {
+        self.auth_file = Some(auth_file);
+        self.models_file = Some(models_file);
+        self
     }
     #[cfg(all(test, unix))]
     pub(crate) fn declare_native_v3_hook_points(&self, pts: &[String]) {
@@ -984,6 +996,145 @@ impl HostRuntime for AppHostRuntime {
         has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
         invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
         has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
+        list_provider_accounts(provider: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let filter = provider.map(str::to_owned);
+            self.on_host(async move {
+                crate::app::config::merged_provider_accounts(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    filter.as_deref(),
+                )
+                .map_err(|e| bad(e.to_string()))
+            })
+            .await
+        }
+        set_active_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountCandidate {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let provider = provider.to_owned();
+            let account_ref = account_ref.to_owned();
+            self.on_host(async move {
+                crate::app::auth::validate_provider_id(&provider)
+                    .map_err(|e| bad(e.to_string()))?;
+                if account_ref.trim().starts_with("cfg:") {
+                    return Err(bad(
+                        "declarative models.toml accounts cannot be set as active in auth.json",
+                    ));
+                }
+                let path = auth_file
+                    .clone()
+                    .or_else(crate::app::auth::auth_file_path)
+                    .ok_or_else(|| unavail(crate::app::auth::MISSING_DATA_DIR))?;
+                let store = crate::app::auth::JsonFileCredentialStore::new(path);
+                let id = store.activate_by_ref(&provider, &account_ref).map_err(|e| {
+                    match e.kind() {
+                        std::io::ErrorKind::NotFound => HostError::NotFound(e.to_string()),
+                        std::io::ErrorKind::PermissionDenied => {
+                            HostError::PermissionDenied(e.to_string())
+                        }
+                        std::io::ErrorKind::InvalidInput => HostError::InvalidInput(e.to_string()),
+                        _ => HostError::Storage(e.to_string()),
+                    }
+                })?;
+                let groups = crate::app::config::merged_provider_accounts(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    Some(&provider),
+                )
+                .map_err(|e| HostError::Storage(e.to_string()))?;
+                let id_str = id.to_string();
+                groups
+                    .into_iter()
+                    .flat_map(|(_, accs)| accs)
+                    .find(|a| a.account_id == id_str)
+                    .ok_or_else(|| HostError::NotFound(format!("account {id} not found")))
+            })
+            .await
+        }
+        probe_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountProbeResult {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let provider = provider.to_owned();
+            let account_ref = account_ref.to_owned();
+            self.on_host(async move {
+                let target = crate::app::config::resolve_probe_target(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    &provider,
+                    &account_ref,
+                )?;
+                crate::app::config::validate_base_url(&target.base_url).map_err(bad)?;
+                let probe_url = format!("{}/models", target.base_url.trim_end_matches('/'));
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::ACCEPT,
+                    reqwest::header::HeaderValue::from_static("application/json"),
+                );
+                let has_explicit_auth = target
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key"));
+                if !has_explicit_auth
+                    && let Some(cred) = &target.credential
+                {
+                    let mut val = reqwest::header::HeaderValue::from_str(&format!(
+                        "Bearer {}",
+                        cred.token()
+                    ))
+                    .map_err(|_| bad("invalid credential header"))?;
+                    val.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, val);
+                }
+                for (k, v) in &target.headers {
+                    let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                        .map_err(|_| bad("invalid account header name"))?;
+                    let mut val = reqwest::header::HeaderValue::from_str(v)
+                        .map_err(|_| bad("invalid account header value"))?;
+                    val.set_sensitive(true);
+                    headers.insert(name, val);
+                }
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| HostError::Internal(e.to_string()))?;
+                let started = std::time::Instant::now();
+                match client.get(&probe_url).headers(headers).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let code = u32::from(status.as_u16());
+                        let ok = status.is_success();
+                        Ok(ProviderAccountProbeResult {
+                            ok,
+                            http_status: Some(code),
+                            latency_ms,
+                            error: (!ok).then(|| format!("HTTP {code}")),
+                        })
+                    }
+                    Err(e) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let msg = if e.is_timeout() {
+                            "probe timed out".to_owned()
+                        } else if e.is_connect() {
+                            "connection failed".to_owned()
+                        } else {
+                            "transport error".to_owned()
+                        };
+                        Ok(ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: None,
+                            latency_ms,
+                            error: Some(msg),
+                        })
+                    }
+                }
+            })
+            .await
+        }
     }
 }
 

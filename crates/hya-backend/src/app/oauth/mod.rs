@@ -62,6 +62,8 @@ pub(crate) struct OAuthLoginOptions {
     pub provider: String,
     pub oauth_type: String,
     pub account: Option<u32>,
+    pub new_account: bool,
+    pub label: Option<String>,
     pub loopback: bool,
     pub browser: Option<bool>,
     pub model: Option<String>,
@@ -87,6 +89,8 @@ pub(crate) struct OAuthLoginResult {
 pub(crate) struct OAuthStatus {
     pub provider: String,
     pub account: u32,
+    pub label: Option<String>,
+    pub base_url: Option<String>,
     pub active: bool,
     pub signed_in: bool,
     pub kind: String,
@@ -108,6 +112,13 @@ pub(crate) async fn login(
         ));
     }
     crate::app::auth::validate_provider_id(p).map_err(|e| OAuthError::Protocol(e.to_string()))?;
+    if let Some(ref lbl) = opts.label {
+        crate::app::auth::validate_account_label(lbl)
+            .map_err(|e| OAuthError::Config(e.to_string()))?;
+    }
+    if let Some(ref url) = opts.base_url {
+        config::validate_base_url(url).map_err(OAuthError::Config)?;
+    }
     let Some(crate::provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&opts.oauth_type)
     else {
         let sup = kinds.oauth_types().collect::<Vec<_>>().join(", ");
@@ -193,7 +204,13 @@ pub(crate) async fn login(
                     )));
                 }
             }
-            if !store.replace_account(p, a.id, &auth_cred)? {
+            if !store.replace_account_with_meta(
+                p,
+                a.id,
+                &auth_cred,
+                opts.label.clone(),
+                opts.base_url.clone(),
+            )? {
                 return Err(OAuthError::Protocol(format!(
                     "account {} of `{p}` was removed during login; nothing was saved",
                     a.id
@@ -201,7 +218,20 @@ pub(crate) async fn login(
             }
             a.id
         }
-        None => store.save(p, &auth_cred)?,
+        None => store.save_account(
+            p,
+            &auth_cred,
+            crate::app::auth::SaveAccountOptions {
+                mode: if opts.new_account {
+                    crate::app::auth::SaveAccountMode::InsertNew
+                } else {
+                    crate::app::auth::SaveAccountMode::ReplaceOrInsert
+                },
+                label: opts.label.clone(),
+                base_url: opts.base_url.clone(),
+                headers: Default::default(),
+            },
+        )?,
     };
     let base_url = opts
         .base_url
@@ -325,31 +355,44 @@ fn unwrap_usable<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn ensure_token(
     auth: &CachedAuth,
     p: &str,
     flow: &dyn ProviderAuthFlow,
     stale: Option<&str>,
 ) -> Result<SecretString, OAuthError> {
+    ensure_token_for(auth, p, None, flow, stale).await
+}
+
+pub(crate) async fn ensure_token_for(
+    auth: &CachedAuth,
+    p: &str,
+    account_ref: Option<&str>,
+    flow: &dyn ProviderAuthFlow,
+    stale: Option<&str>,
+) -> Result<SecretString, OAuthError> {
     let exp = flow.oauth_type();
+    let initial = match auth.credential_for(p, account_ref, stale.is_some())? {
+        Some(c) => Some(c),
+        None => auth.credential_for(p, account_ref, true)?,
+    }
+    .ok_or_else(|| needs_login(p, exp))?;
+    let account_id = initial.id();
     if stale.is_none() {
-        let cred = match auth.credential(p, false)? {
-            Some(c) => Some(c),
-            None => auth.credential(p, true)?,
-        }
-        .ok_or_else(|| needs_login(p, exp))?;
-        match unwrap_usable(cred.credential(), p, exp)? {
+        match unwrap_usable(initial.credential(), p, exp)? {
             Ok(tok) => return Ok(tok),
-            Err(o) if !cred.expired(DEFAULT_SKEW)? => {
+            Err(o) if !initial.expired(DEFAULT_SKEW)? => {
                 return Ok(SecretString::new(o.access_token.clone()));
             }
             Err(_) => {}
         }
     }
-    let lock = auth.refresh_lock(p);
+    let lock = auth.refresh_lock_for(p, account_id);
     let _guard = lock.lock().await;
+    let id_str = account_id.to_string();
     let latest = auth
-        .credential(p, stale.is_some())?
+        .credential_for(p, Some(id_str.as_str()), stale.is_some())?
         .ok_or_else(|| needs_login(p, exp))?;
     let oauth = match unwrap_usable(latest.credential(), p, exp)? {
         Ok(tok) => return Ok(tok),
@@ -369,7 +412,10 @@ pub(crate) async fn ensure_token(
                 c.account_id = oauth.account_id.clone();
             }
             let access = SecretString::new(c.access_token.clone());
-            if auth.store().save_refresh(p, oauth, c)? {
+            if auth
+                .store()
+                .save_refresh_for(p, Some(account_id), oauth, c)?
+            {
                 return Ok(access);
             }
             needs_login(p, exp)
@@ -399,7 +445,7 @@ pub(crate) async fn ensure_token(
         Err(e) => return Err(e),
     };
     match auth
-        .credential(p, true)?
+        .credential_for(p, Some(id_str.as_str()), true)?
         .as_deref()
         .map(|entry| unwrap_usable(entry.credential(), p, exp))
         .transpose()?
@@ -426,6 +472,8 @@ pub(crate) fn oauth_status_in(
             let mut s = OAuthStatus {
                 provider: p.clone(),
                 account: a.id,
+                label: a.label,
+                base_url: a.base_url,
                 active: a.active,
                 signed_in: a.credential.signed_in(),
                 kind: "api".into(),

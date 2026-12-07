@@ -601,7 +601,7 @@ mod tests {
                 "changed or removed",
             ),
             (
-                additive.replace("interface_id) = 1;", "interface_id) = 14;"),
+                additive.replace("interface_id) = 1;", "interface_id) = 99;"),
                 "removed interface",
             ),
         ];

@@ -316,6 +316,42 @@
           ],
           "description": "Optional per-route override; defaults to whether the kind supports it.",
           "default": null
+        },
+        "accounts": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ProviderAccountConfig"
+          },
+          "description": "Optional declarative named accounts for this provider (each binding optional base_url, api_key, and headers).",
+          "default": {}
+        }
+      }
+    },
+    "ProviderAccountConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Literal, `{env:VAR}`, or `{file:path}`.",
+          "default": null
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
         }
       }
     },

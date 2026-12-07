@@ -32,8 +32,9 @@ mod provider;
 
 pub use permissions_file::*;
 pub(crate) use provider::{
-    DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, preset as provider_preset,
-    probe_provider, rebuild_providers, refresh_pending_catalogs, resolve_secret, store_discovery,
+    DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, merged_provider_accounts,
+    preset as provider_preset, probe_provider, rebuild_providers, refresh_pending_catalogs,
+    resolve_probe_target, resolve_secret, store_discovery,
     unavailable_bundles as unavailable_provider_bundles, unknown_kind, validate_base_url,
 };
 pub use provider::{

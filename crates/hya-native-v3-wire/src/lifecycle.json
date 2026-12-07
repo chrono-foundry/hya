@@ -184,6 +184,17 @@
       ]
     },
     {
+      "name": "hya.native.v3.host.ProviderAccounts",
+      "id": 14,
+      "revision": 1,
+      "introduced_in": "0.59.0",
+      "methods": [
+        {"name": "ListAccounts", "id": 1, "revision": 1, "introduced_in": "0.59.0"},
+        {"name": "SetActiveAccount", "id": 2, "revision": 1, "introduced_in": "0.59.0"},
+        {"name": "ProbeAccount", "id": 3, "revision": 1, "introduced_in": "0.59.0"}
+      ]
+    },
+    {
       "name": "hya.native.v3.handshake.Handshake",
       "id": 100,
       "revision": 1,
@@ -209,7 +220,7 @@
     {
       "name": "hya.native.v3.bundle.Hook",
       "id": 102,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Intercept", "id": 1, "revision": 1, "introduced_in": "0.55.0"},

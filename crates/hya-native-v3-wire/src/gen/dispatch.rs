@@ -181,6 +181,14 @@ pub const TOOL_HOST_READ_SKILL: u32 = 6;
 pub const TOOL_HOST_READ_CONTEXT: u32 = 7;
 /// Dispatch method ID for ToolHost.StoreArtifact.
 pub const TOOL_HOST_STORE_ARTIFACT: u32 = 8;
+/// Dispatch interface ID for ProviderAccounts.
+pub const INTERFACE_PROVIDER_ACCOUNTS: u32 = 14;
+/// Dispatch method ID for ProviderAccounts.ListAccounts.
+pub const PROVIDER_ACCOUNTS_LIST_ACCOUNTS: u32 = 1;
+/// Dispatch method ID for ProviderAccounts.SetActiveAccount.
+pub const PROVIDER_ACCOUNTS_SET_ACTIVE_ACCOUNT: u32 = 2;
+/// Dispatch method ID for ProviderAccounts.ProbeAccount.
+pub const PROVIDER_ACCOUNTS_PROBE_ACCOUNT: u32 = 3;
 /// Dispatch interface ID for Handshake.
 pub const INTERFACE_HANDSHAKE: u32 = 100;
 /// Dispatch method ID for Handshake.Describe.
@@ -310,6 +318,7 @@ pub const INTERFACES: &[(&str, u32)] = &[
     ("hya.native.v3.host.StreamGovernor", 11),
     ("hya.native.v3.host.RewriteHost", 12),
     ("hya.native.v3.host.ToolHost", 13),
+    ("hya.native.v3.host.ProviderAccounts", 14),
     ("hya.native.v3.handshake.Handshake", 100),
     ("hya.native.v3.bundle.Service", 101),
     ("hya.native.v3.bundle.Hook", 102),
@@ -341,9 +350,10 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.host.StreamGovernor", 11, 1),
     ("hya.native.v3.host.RewriteHost", 12, 2),
     ("hya.native.v3.host.ToolHost", 13, 2),
+    ("hya.native.v3.host.ProviderAccounts", 14, 1),
     ("hya.native.v3.handshake.Handshake", 100, 1),
     ("hya.native.v3.bundle.Service", 101, 1),
-    ("hya.native.v3.bundle.Hook", 102, 1),
+    ("hya.native.v3.bundle.Hook", 102, 2),
     ("hya.native.v3.bundle.Driver", 103, 1),
     ("hya.native.v3.bundle.BundleApi", 104, 1),
     ("hya.native.v3.bundle.UriHandler", 105, 1),
@@ -368,7 +378,7 @@ pub mod bundle {
         WAIT_SESSION_IDLE: wait_session_idle(crate::wire::bundle::ServiceSession) -> crate::wire::Empty = (5, 1);
     }
     crate::rpc::service! {
-        hook = (102, 1);
+        hook = (102, 2);
         INTERCEPT: intercept(crate::wire::bundle::InterceptRequest) -> crate::wire::bundle::InterceptResponse = (1, 1);
         INVOKE_DECLARED: invoke_declared(crate::wire::bundle::InvokeDeclaredRequest) -> crate::wire::bundle::InvokeDeclaredResponse = (2, 1);
         AWAIT_READINESS: await_readiness(crate::wire::bundle::AwaitReadinessRequest) -> crate::wire::Empty = (3, 1);
@@ -544,6 +554,12 @@ pub mod host {
         READ_SKILL: read_skill(crate::wire::host::ReadSkillRequest) -> crate::wire::host::ReadSkillResponse = (6, 1);
         READ_CONTEXT: read_context(crate::wire::Empty) -> crate::wire::bundle::ToolCallContext = (7, 2);
         STORE_ARTIFACT: store_artifact(crate::wire::host::StoreArtifactRequest) -> crate::wire::host::StoreArtifactResponse = (8, 2);
+    }
+    crate::rpc::service! {
+        provider_accounts = (14, 1);
+        LIST_ACCOUNTS: list_accounts(crate::wire::host::ListAccountsRequest) -> crate::wire::host::ListAccountsResponse = (1, 1);
+        SET_ACTIVE_ACCOUNT: set_active_account(crate::wire::host::SetActiveAccountRequest) -> crate::wire::host::SetActiveAccountResponse = (2, 1);
+        PROBE_ACCOUNT: probe_account(crate::wire::host::ProbeAccountRequest) -> crate::wire::host::ProbeAccountResponse = (3, 1);
     }
 }
 /// Typed provider service contracts.

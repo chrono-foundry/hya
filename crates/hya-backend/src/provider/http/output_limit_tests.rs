@@ -45,6 +45,8 @@ fn request(model: &str, max: Option<u32>, reasoning: Option<ReasoningEffort>) ->
         max_output_tokens: max,
         reasoning,
         headers: Default::default(),
+        account_selector: None,
+        skip_transient_retry: false,
     }
 }
 

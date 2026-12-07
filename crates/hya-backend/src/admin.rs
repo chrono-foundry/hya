@@ -1323,7 +1323,10 @@ fn cred_label(c: &auth::AuthCredential) -> String {
 fn account_choices(p: &str, accs: &[auth::SavedAccount]) -> String {
     let s: Vec<_> = accs
         .iter()
-        .map(|a| format!("{} ({})", a.id, cred_label(&a.credential)))
+        .map(|a| match &a.label {
+            Some(lbl) => format!("{} [{lbl}] ({})", a.id, cred_label(&a.credential)),
+            None => format!("{} ({})", a.id, cred_label(&a.credential)),
+        })
         .collect();
     format!("{} (`hya auth logout {p} <id>`)", s.join(", "))
 }
@@ -1361,6 +1364,8 @@ pub(crate) async fn cmd_auth(
             provider,
             oauth_type: Some(ot),
             account,
+            new_account,
+            label,
             loopback,
             no_browser,
             browser,
@@ -1378,6 +1383,8 @@ pub(crate) async fn cmd_auth(
                 provider,
                 oauth_type: ot.trim().into(),
                 account,
+                new_account,
+                label,
                 loopback,
                 browser: (browser || no_browser).then_some(browser),
                 model: register_model,
@@ -1415,6 +1422,9 @@ pub(crate) async fn cmd_auth(
         AuthCommand::Login {
             provider,
             oauth_type: None,
+            new_account,
+            label,
+            base_url,
             api_key_stdin,
             ..
         } => {
@@ -1422,6 +1432,12 @@ pub(crate) async fn cmd_auth(
                 crate::provider::valid_provider_id(&provider),
                 "invalid provider id `{provider}`: use letters, digits, `-`, or `_`"
             );
+            if let Some(ref lbl) = label {
+                auth::validate_account_label(lbl)?;
+            }
+            if let Some(ref url) = base_url {
+                config::validate_base_url(url).map_err(anyhow::Error::msg)?;
+            }
             let token = if api_key_stdin {
                 read_stdin_key(true)?
             } else {
@@ -1431,8 +1447,28 @@ pub(crate) async fn cmd_auth(
                 ensure!(!e.trim().is_empty(), "API key must not be empty");
                 e.trim().to_owned()
             };
-            let acc = auth::save_token(&provider, &token)?;
-            println!("Saved auth token for provider '{provider}' as account {acc}, now active.");
+            let acc = auth::save_token_with_options(
+                &provider,
+                &token,
+                auth::SaveAccountOptions {
+                    mode: if new_account {
+                        auth::SaveAccountMode::InsertNew
+                    } else {
+                        auth::SaveAccountMode::ReplaceOrInsert
+                    },
+                    label: label.clone(),
+                    base_url,
+                    headers: Default::default(),
+                },
+            )?;
+            match label {
+                Some(lbl) => println!(
+                    "Saved auth token for provider '{provider}' as account {acc} ({lbl}), now active."
+                ),
+                None => println!(
+                    "Saved auth token for provider '{provider}' as account {acc}, now active."
+                ),
+            }
             sync_if(provider).await?;
         }
         AuthCommand::Logout {
@@ -1491,12 +1527,21 @@ pub(crate) async fn cmd_auth(
         }
         AuthCommand::Use { provider, account } => {
             let store = auth::default_store()?;
-            ensure!(
-                store.activate(&provider, account)?,
-                "`{provider}` has no account {account}; saved: {}",
-                account_choices(&provider, &store.accounts(&provider)?)
-            );
-            println!("`{provider}` now uses account {account}.");
+            let id = match store.activate_by_ref(&provider, &account) {
+                Ok(id) => id,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    bail!(
+                        "`{provider}` has no account `{account}`; saved: {}",
+                        account_choices(&provider, &store.accounts(&provider)?)
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if account == id.to_string() {
+                println!("`{provider}` now uses account {id}.");
+            } else {
+                println!("`{provider}` now uses account {id} ({account}).");
+            }
             sync_if(provider).await?;
         }
         AuthCommand::List { provider, json } => {
@@ -1529,7 +1574,7 @@ pub(crate) async fn cmd_auth(
                 .collect();
             if json {
                 let items: Vec<_> = rows.iter().map(|(id, d, accs)| {
-                    let ac: Vec<_> = accs.iter().map(|s| jobj! { "id": s.account, "active": s.active, "signed_in": s.signed_in, "credential": s.kind, "oauth_type": s.oauth_type, "account_id": s.account_id, "email": s.email, "expires_at": s.expires_at, "expired": s.expired }).collect();
+                    let ac: Vec<_> = accs.iter().map(|s| jobj! { "id": s.account, "label": s.label, "base_url": s.base_url, "active": s.active, "signed_in": s.signed_in, "credential": s.kind, "oauth_type": s.oauth_type, "account_id": s.account_id, "email": s.email, "expires_at": s.expires_at, "expired": s.expired }).collect();
                     jobj! { "provider": id, "provider_kind": d.map(|d| &d.kind), "config_api_key": d.is_some_and(|d| d.inline_api_key), "accounts": ac }
                 }).collect();
                 return print_json(&items);
@@ -1556,11 +1601,14 @@ pub(crate) async fn cmd_auth(
                         },
                         None => "api key".into(),
                     };
-                    print!(
-                        "  {} {}  {lbl}",
-                        if s.active { '*' } else { ' ' },
-                        s.account
-                    );
+                    print!("  {} {}", if s.active { '*' } else { ' ' }, s.account);
+                    if let Some(name) = &s.label {
+                        print!(" ({name})");
+                    }
+                    print!("  {lbl}");
+                    if let Some(url) = &s.base_url {
+                        print!("  base_url={url}");
+                    }
                     if !s.signed_in {
                         print!("  signed out");
                     } else if let Some(ot) = &s.oauth_type {
@@ -1572,7 +1620,7 @@ pub(crate) async fn cmd_auth(
                     println!();
                 }
             }
-            println!("* = active account. Switch with `hya auth use <provider> <id>`.");
+            println!("* = active account. Switch with `hya auth use <provider> <id-or-label>`.");
         }
     }
     Ok(())

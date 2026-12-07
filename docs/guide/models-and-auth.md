@@ -60,7 +60,42 @@ hya auth login grok --oauth grok-build
 hya auth list
 ```
 
-Add `--browser` to open the login URL automatically. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2`, or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
+Add `--browser` to open the login URL automatically. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
+
+## Multiple accounts per provider
+
+You can store multiple API-key or OAuth accounts under a single provider—each with an optional human-readable label (`[a-z0-9][a-z0-9_-]*`, not all digits) and optional relay `base_url`:
+
+```sh
+# Add a labeled primary key
+printf '%s\n' "$ANTHROPIC_WORK_KEY" | hya auth login anthropic --label work --api-key-stdin
+
+# Add a second API-key account on a custom relay without overwriting the first
+printf '%s\n' "$ANTHROPIC_RELAY_KEY" | hya auth login anthropic --new --label relay-us --base-url https://relay-us.example.com/v1 --api-key-stdin
+
+# List saved accounts (labels and base URLs are shown; secrets are never printed)
+hya auth list
+
+# Switch the active account by label or numeric ID
+hya auth use anthropic relay-us
+```
+
+For CI or declarative setups, you can also declare named accounts directly in `~/.config/hya/models.toml` under `[providers.<id>.accounts.<label>]`:
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
+
+[providers.anthropic.accounts.ci-backup]
+api_key = "{env:ANTHROPIC_BACKUP_KEY}"
+
+[providers.anthropic.accounts.relay-eu]
+base_url = "https://eu-relay.example.com/v1"
+api_key = "{env:ANTHROPIC_EU_KEY}"
+headers = { X-Region = "eu-west" }
+```
+
+Saved accounts in `auth.json` and declarative `models.toml` accounts share one per-provider candidate list (with secrets kept host-side). Native ABI v3 bundles can subscribe to `provider.select_account` and `provider.attempt` to implement same-model Tier-1 account failover before Hya falls through to `[roles]` cross-model failover.
 
 ## Local servers & custom models (`models.toml`)
 

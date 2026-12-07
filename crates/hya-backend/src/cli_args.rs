@@ -171,9 +171,9 @@ cli_enums! {
         Disconnect(JsonFlag), Status(JsonFlag), Link(JsonFlag), Rotate(JsonFlag),
     }
     AuthCommand [Subcommand, Debug] {
-        Login { provider: String, #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")] oauth_type: Option<String>, #[arg(long, value_name = "ID", requires = "oauth_type")] account: Option<u32>, #[arg(long, requires = "oauth_type")] loopback: bool, #[arg(long, requires = "oauth_type", conflicts_with = "browser")] no_browser: bool, #[arg(long, requires = "oauth_type", conflicts_with = "no_browser")] browser: bool, #[arg(long = "register-model", value_name = "MODEL_ID", requires = "oauth_type")] register_model: Option<String>, #[arg(long, value_name = "URL", requires = "oauth_type")] base_url: Option<String>, #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")] api_key_stdin: bool },
+        Login { provider: String, #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")] oauth_type: Option<String>, #[arg(long, value_name = "ID", requires = "oauth_type", conflicts_with = "new_account")] account: Option<u32>, #[arg(long = "new")] new_account: bool, #[arg(long, value_name = "NAME")] label: Option<String>, #[arg(long, requires = "oauth_type")] loopback: bool, #[arg(long, requires = "oauth_type", conflicts_with = "browser")] no_browser: bool, #[arg(long, requires = "oauth_type", conflicts_with = "no_browser")] browser: bool, #[arg(long = "register-model", value_name = "MODEL_ID", requires = "oauth_type")] register_model: Option<String>, #[arg(long, value_name = "URL")] base_url: Option<String>, #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")] api_key_stdin: bool },
         Logout { provider: String, account: Option<u32>, #[arg(long)] forget: bool },
-        Use { provider: String, account: u32 },
+        Use { provider: String, #[arg(value_name = "ACCOUNT")] account: String },
         #[command(visible_alias = "status")] List { provider: Option<String>, #[arg(long)] json: bool },
     }
     ProviderCommand [Debug, Subcommand] { Add(AddArgs), List { #[arg(long)] refresh: bool, #[arg(long)] json: bool }, Remove { id: String, #[arg(short = 'y', long)] yes: bool } }
@@ -502,5 +502,36 @@ mod tests {
             validate_flag_caps(&p("hya --db /tmp/x migrate"), "hya migrate", FlagCaps::NONE)
                 .is_err()
         );
+
+        let Command::Auth {
+            command:
+                AuthCommand::Login {
+                    provider,
+                    api_key_stdin,
+                    new_account,
+                    label,
+                    base_url,
+                    ..
+                },
+        } = p("hya auth login anthropic --new --label work --base-url https://relay.example/v1 --api-key-stdin")
+            .command
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(provider, "anthropic");
+        assert!(api_key_stdin);
+        assert!(new_account);
+        assert_eq!(label.as_deref(), Some("work"));
+        assert_eq!(base_url.as_deref(), Some("https://relay.example/v1"));
+
+        let Command::Auth {
+            command: AuthCommand::Use { provider, account },
+        } = p("hya auth use anthropic work").command.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(provider, "anthropic");
+        assert_eq!(account, "work");
     }
 }

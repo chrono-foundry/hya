@@ -245,6 +245,151 @@ pub struct ModelFallbackInput {
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AccountCandidate {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "accountId", skip_serializing_if = "String::is_empty")]
+    pub account_id: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    #[serde(rename = "label", skip_serializing_if = "Option::is_none")]
+    pub label: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "authKind", skip_serializing_if = "String::is_empty")]
+    pub auth_kind: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    #[serde(rename = "email", skip_serializing_if = "Option::is_none")]
+    pub email: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    #[serde(rename = "baseUrlHost", skip_serializing_if = "Option::is_none")]
+    pub base_url_host: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "6")]
+    #[serde(rename = "active", skip_serializing_if = "crate::protojson::is_default")]
+    pub active: bool,
+    #[prost(bool, tag = "7")]
+    #[serde(rename = "signedIn", skip_serializing_if = "crate::protojson::is_default")]
+    pub signed_in: bool,
+    #[prost(bool, tag = "8")]
+    #[serde(rename = "expired", skip_serializing_if = "crate::protojson::is_default")]
+    pub expired: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderAttemptError {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "errorClass", skip_serializing_if = "String::is_empty")]
+    pub error_class: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "2")]
+    #[serde(rename = "httpStatus", skip_serializing_if = "Option::is_none")]
+    pub http_status: ::core::option::Option<u32>,
+    #[prost(uint64, optional, tag = "3")]
+    #[serde(
+        rename = "retryAfterSecs",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub retry_after_secs: ::core::option::Option<u64>,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderAccountSelectInput {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "rootSession", skip_serializing_if = "String::is_empty")]
+    pub root_session: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    #[serde(rename = "agent", skip_serializing_if = "Option::is_none")]
+    pub agent: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "provider", skip_serializing_if = "String::is_empty")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "model", skip_serializing_if = "String::is_empty")]
+    pub model: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "5")]
+    #[serde(rename = "attempt", skip_serializing_if = "crate::protojson::is_default")]
+    pub attempt: u32,
+    #[prost(message, repeated, tag = "6")]
+    #[serde(rename = "candidates", skip_serializing_if = "Vec::is_empty")]
+    pub candidates: ::prost::alloc::vec::Vec<AccountCandidate>,
+    #[prost(string, repeated, tag = "7")]
+    #[serde(rename = "triedAccounts", skip_serializing_if = "Vec::is_empty")]
+    pub tried_accounts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "8")]
+    #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
+    pub last_error: ::core::option::Option<ProviderAttemptError>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderAccountSelectOutcome {
+    #[prost(string, optional, tag = "1")]
+    #[serde(rename = "selectAccount", skip_serializing_if = "Option::is_none")]
+    pub select_account: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "skipSameAccountRetry",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub skip_same_account_retry: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderAttemptObservation {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "rootSession", skip_serializing_if = "String::is_empty")]
+    pub root_session: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    #[serde(rename = "agent", skip_serializing_if = "Option::is_none")]
+    pub agent: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "provider", skip_serializing_if = "String::is_empty")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    #[serde(rename = "model", skip_serializing_if = "String::is_empty")]
+    pub model: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    #[serde(rename = "accountId", skip_serializing_if = "String::is_empty")]
+    pub account_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    #[serde(rename = "outcome", skip_serializing_if = "String::is_empty")]
+    pub outcome: ::prost::alloc::string::String,
+    #[prost(uint32, optional, tag = "7")]
+    #[serde(rename = "httpStatus", skip_serializing_if = "Option::is_none")]
+    pub http_status: ::core::option::Option<u32>,
+    #[prost(uint64, optional, tag = "8")]
+    #[serde(
+        rename = "retryAfterSecs",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub retry_after_secs: ::core::option::Option<u64>,
+    #[prost(uint64, tag = "9")]
+    #[serde(
+        rename = "latencyMs",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub latency_ms: u64,
+    #[prost(uint64, optional, tag = "10")]
+    #[serde(
+        rename = "inputTokens",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub input_tokens: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "11")]
+    #[serde(
+        rename = "outputTokens",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub output_tokens: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "errorClass", skip_serializing_if = "Option::is_none")]
+    pub error_class: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionApproveInput {
     #[prost(string, tag = "1")]
     #[serde(rename = "rootSession", skip_serializing_if = "String::is_empty")]
@@ -439,9 +584,11 @@ pub struct InterceptRequest {
     pub session: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(enumeration = "HookPoint", tag = "3")]
     pub point: i32,
+    #[prost(string, tag = "22")]
+    pub hook_point_id: ::prost::alloc::string::String,
     #[prost(
         oneof = "intercept_request::Input",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21"
     )]
     pub input: ::core::option::Option<intercept_request::Input>,
 }
@@ -483,6 +630,8 @@ pub mod intercept_request {
         ModelFallback(super::ModelFallbackInput),
         #[prost(message, tag = "20")]
         PermissionApprove(super::PermissionApproveInput),
+        #[prost(message, tag = "21")]
+        ProviderAccountSelect(super::ProviderAccountSelectInput),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -491,7 +640,7 @@ pub struct InterceptResponse {
     pub decision_scope: i32,
     #[prost(
         oneof = "intercept_response::Outcome",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17"
     )]
     pub outcome: ::core::option::Option<intercept_response::Outcome>,
 }
@@ -529,6 +678,8 @@ pub mod intercept_response {
         ModelFallback(super::super::ModelRef),
         #[prost(message, tag = "15")]
         PermissionApprove(super::super::PermissionOutcome),
+        #[prost(message, tag = "17")]
+        ProviderAccountSelect(super::ProviderAccountSelectOutcome),
     }
 }
 #[derive(serde::Serialize)]

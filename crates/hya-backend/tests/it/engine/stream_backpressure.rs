@@ -192,6 +192,8 @@ async fn stalled_round(store: &SessionStore, db: &std::path::Path, oversized: bo
                 max_output_tokens: None,
                 reasoning: None,
                 headers: Default::default(),
+                account_selector: None,
+                skip_transient_retry: false,
             },
             session,
             message,

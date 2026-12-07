@@ -2483,6 +2483,77 @@ pub struct StoreArtifactResponse {
     #[serde(rename = "uri", skip_serializing_if = "String::is_empty")]
     pub uri: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAccountsRequest {
+    #[prost(string, optional, tag = "1")]
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub provider: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderAccountsGroup {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "provider", skip_serializing_if = "String::is_empty")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    #[serde(rename = "accounts", skip_serializing_if = "Vec::is_empty")]
+    pub accounts: ::prost::alloc::vec::Vec<super::bundle::AccountCandidate>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAccountsResponse {
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "providers", skip_serializing_if = "Vec::is_empty")]
+    pub providers: ::prost::alloc::vec::Vec<ProviderAccountsGroup>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetActiveAccountRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "provider", skip_serializing_if = "String::is_empty")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "accountRef", skip_serializing_if = "String::is_empty")]
+    pub account_ref: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetActiveAccountResponse {
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub account: ::core::option::Option<super::bundle::AccountCandidate>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProbeAccountRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "provider", skip_serializing_if = "String::is_empty")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "accountRef", skip_serializing_if = "String::is_empty")]
+    pub account_ref: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProbeAccountResponse {
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "ok", skip_serializing_if = "crate::protojson::is_default")]
+    pub ok: bool,
+    #[prost(uint32, optional, tag = "2")]
+    #[serde(rename = "httpStatus", skip_serializing_if = "Option::is_none")]
+    pub http_status: ::core::option::Option<u32>,
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "latencyMs",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub latency_ms: u64,
+    #[prost(string, optional, tag = "4")]
+    #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+    pub error: ::core::option::Option<::prost::alloc::string::String>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum TurnStart {

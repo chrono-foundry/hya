@@ -216,11 +216,12 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 
-- **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches.
-- **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs when the host needs a synchronous decision:
+- **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches.
+- **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `2`) when the host needs a synchronous decision:
   - `permission.ask` / `permission.approve` / `tool.visibility` (with `CALL`, `TURN`, or `SESSION` decision caching)
   - `tool.execute.before` (rewrite arguments, veto, or issue a turn-scoped grant) and `tool.execute.after` (stage extension events with optional `CommitObserver` receipts)
   - `chat.params` (patch `model`, `system`, `temperature`, `messages`, `tools`, etc. using `PARAMS_ONLY`, `LAST_MESSAGE`, or `FULL_HISTORY` views)
+  - `provider.select_account` (choose an opaque `select_account` ID from host-supplied redacted `AccountCandidate`s for same-model Tier-1 failover, with optional `skip_same_account_retry`, before Tier-2 `model.fallback`; paired with `provider.attempt` `OBSERVE` telemetry carrying `ProviderAttemptObservation` ProtoJSON). Because ABI v3 forbids adding variants to existing enums, subscribe with `HookInterest { point: HOOK_POINT_UNSPECIFIED, hook_point_id: "provider.select_account" | "provider.attempt" }` (or use `hya_bundle_sdk::{provider_select_account_interest, provider_attempt_interest, decode_provider_attempt_observation}`). Plaintext credentials, header values, and arbitrary bundle-supplied URLs never cross the boundary: the host validates `select_account` against its own candidates for that provider.
   - `turn.admit` (admit, refuse, steer, or park on an asynchronous `AwaitReadiness` handle), `command.execute.before`, `message.user.before`, `model.fallback`, `compaction.before`, `turn.stop`, `run.headless`, `session.restore`, and `session.close.before`
   - Custom bundle-defined points (`<bundle-id>:<point>`) via `Hook.InvokeDeclared`.
 - **Filtered live & replay feeds (`host.EventBus.Subscribe`):** Open a `HOST_TO_BUNDLE` conduit filtered by `sessions`, `event_kinds`, and `owner_bundles`. Pass `after_seq` on a single session to replay durable events from SQLite and seamlessly tail live events.
@@ -239,6 +240,7 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `EventBus` | `5` | Filtered `Subscribe` conduits and `PublishExtension`. |
 | `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, and check agent/permission authorization. |
 | `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
+| `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe with bound credentials and redirect blocking). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 
 Conversely, bundles can export:
 - **`bundle.Service` (`101`):** Background lifecycle (`Start`, `Stop`, `Health`, plus optional `CancelSession` and `WaitSessionIdle`). Spawn background tasks with `ctx.spawn_service(...)` and await `ServiceTask::stop()` on shutdown.

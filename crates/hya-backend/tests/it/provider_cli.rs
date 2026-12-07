@@ -190,7 +190,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert_success("auth list", &auth_list);
     let rows: serde_json::Value = serde_json::from_slice(&auth_list.stdout)?;
     let api_account = serde_json::json!({
-        "id": 1, "active": true, "signed_in": true, "credential": "api", "oauth_type": null,
+        "id": 1, "label": null, "base_url": null, "active": true, "signed_in": true, "credential": "api", "oauth_type": null,
         "account_id": null, "email": null, "expires_at": null, "expired": false,
     });
     assert_eq!(

@@ -32,6 +32,7 @@ use crate::engine::bundle_hooks::restricted_sidecar_hooks;
 use crate::engine::hooks::chat_params::ChatParamsEdits;
 use crate::engine::hooks::{
     ChatParamsContext, HookChain, HookPoint, ModelFailureClass, NativeModelFallbackInput,
+    NativeProviderAccountSelectInput, NativeProviderAttemptError, NativeProviderAttemptObservation,
     ToolVisibilityInput, ToolVisibilityOutcome, activation_hook_for, replace_activation_hooks,
     scope_activation_hooks, scope_optional_activation_hooks,
 };
@@ -57,6 +58,7 @@ pub(super) use exec as tool_gate;
 use exec::{GateCtx, ToolState, TurnContext, TurnToolGate};
 
 const MODEL_FALLBACK_MAX_ATTEMPTS: usize = 8;
+const ACCOUNT_FAILOVER_MAX_ATTEMPTS: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExplicitModelRouteCandidate {
@@ -161,6 +163,50 @@ fn core_route_failure_class(e: &CoreError, cancel: &CancellationToken) -> TurnRo
 
 fn can_advance(e: &ProviderError) -> bool {
     e.is_retryable_before_stream() || matches!(e, ProviderError::UnknownModel(_))
+}
+
+fn can_failover_account(e: &ProviderError) -> bool {
+    matches!(
+        e,
+        ProviderError::HttpStatus { status, .. } if matches!(*status, 401 | 403 | 429 | 500..=599)
+    ) || matches!(
+        e,
+        ProviderError::AuthExpired { .. } | ProviderError::Transport(_) | ProviderError::Http(_)
+    )
+}
+
+fn classify_attempt_error(e: &ProviderError) -> NativeProviderAttemptError {
+    let error_class = match e {
+        ProviderError::HttpStatus { status: 429, .. } => "rate_limited",
+        ProviderError::AuthExpired { .. }
+        | ProviderError::HttpStatus {
+            status: 401 | 403, ..
+        } => "auth",
+        ProviderError::HttpStatus { status, .. } if (500..=599).contains(status) => "server",
+        ProviderError::HttpStatus { status, .. } if (400..500).contains(status) => {
+            "invalid_request"
+        }
+        ProviderError::Transport(_) => "transport",
+        ProviderError::UnknownModel(_) => "unknown_model",
+        ProviderError::Incompatible(_) => "incompatible",
+        ProviderError::Decode(_) => "decode",
+        ProviderError::StreamInterrupted(_) => "stream_interrupted",
+        ProviderError::Http(_) | ProviderError::Json(_) | ProviderError::HttpStatus { .. } => {
+            "http"
+        }
+    };
+    let http_status = match e {
+        ProviderError::HttpStatus { status, .. } => Some(u32::from(*status)),
+        _ => None,
+    };
+    let retry_after_secs = e.retry_after().map(|d| d.as_secs());
+    let message: String = e.to_string().chars().take(500).collect();
+    NativeProviderAttemptError {
+        error_class: error_class.to_owned(),
+        http_status,
+        retry_after_secs,
+        message,
+    }
 }
 
 fn binding_recorded(
@@ -577,6 +623,8 @@ pub(super) mod rewrite_host {
                     max_output_tokens: None,
                     reasoning: None,
                     headers: Default::default(),
+                    account_selector: None,
+                    skip_transient_retry: false,
                 };
                 let fb = CancellationToken::new();
                 let cancel = self.cancel.unwrap_or(&fb);
@@ -983,7 +1031,33 @@ impl TurnRoutes {
         model: &ModelRef,
         reasoning: Option<ReasoningEffort>,
     ) -> Result<BatchEventStream, ProviderError> {
-        let view = CompletionRequestView::new(req, model, reasoning).with_body_cache(body_cache);
+        self.stream_candidate_with_account(
+            req, body_cache, tokens, s, m, model, reasoning, None, false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_candidate_with_account(
+        &mut self,
+        req: &mut CompletionRequest,
+        body_cache: &mut RequestBodyCache,
+        tokens: &mut RequestTokenEstimate,
+        s: SessionId,
+        m: MessageId,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        account_selector: Option<String>,
+        skip_transient_retry: bool,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let mut view =
+            CompletionRequestView::new(req, model, reasoning).with_body_cache(body_cache);
+        if account_selector.is_some() {
+            view = view.with_account_selector(account_selector);
+        }
+        if skip_transient_retry {
+            view = view.with_skip_transient_retry(true);
+        }
         let route = self
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
@@ -2290,6 +2364,26 @@ impl RoundPrompt {
     }
 }
 
+struct ActiveAccountAttempt {
+    provider: String,
+    model: String,
+    account_id: String,
+    started: std::time::Instant,
+}
+
+struct ProviderAttemptReport {
+    provider: String,
+    model: String,
+    account_id: String,
+    outcome: &'static str,
+    http_status: Option<u32>,
+    retry_after_secs: Option<u64>,
+    latency_ms: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    error_class: Option<String>,
+}
+
 #[derive(Default)]
 struct HarnessState {
     route_candidate: Option<usize>,
@@ -2314,6 +2408,7 @@ struct HarnessState {
     output_tokens: Option<u64>,
     last_finish: Option<FinishReason>,
     total_tokens: Option<TokenUsage>,
+    active_account_attempt: Option<ActiveAccountAttempt>,
 }
 
 type RebindState<'a> = (
@@ -2364,23 +2459,254 @@ impl EngineHarness<'_> {
         r
     }
 
+    async fn emit_provider_attempt(&mut self, hooks: &HookChain, report: ProviderAttemptReport) {
+        if !hooks.handles(HookPoint::ProviderAttempt) {
+            return;
+        }
+        let root_session = self.root_session().await;
+        hooks
+            .provider_attempt(NativeProviderAttemptObservation {
+                session: self.session,
+                root_session,
+                agent: Some(AgentName::new(self.stable_id.as_str())),
+                provider: report.provider,
+                model: report.model,
+                account_id: report.account_id,
+                outcome: report.outcome.to_owned(),
+                http_status: report.http_status,
+                retry_after_secs: report.retry_after_secs,
+                latency_ms: report.latency_ms,
+                input_tokens: report.input_tokens,
+                output_tokens: report.output_tokens,
+                error_class: report.error_class,
+            })
+            .await;
+    }
+
     async fn stream_cand(
         &mut self,
         req: &mut CompletionRequest,
         model: &ModelRef,
         reasoning: Option<ReasoningEffort>,
     ) -> Result<BatchEventStream, ProviderError> {
-        self.routes
-            .stream_candidate(
-                req,
-                &mut self.s.request_bodies,
-                &mut self.s.request_tokens,
-                self.tc.session,
-                self.tc.message,
-                model,
-                reasoning,
-            )
-            .await
+        self.s.active_account_attempt = None;
+        let Some(hooks) = self.engine.active_hook_dispatcher(self.session) else {
+            return self
+                .routes
+                .stream_candidate(
+                    req,
+                    &mut self.s.request_bodies,
+                    &mut self.s.request_tokens,
+                    self.tc.session,
+                    self.tc.message,
+                    model,
+                    reasoning,
+                )
+                .await;
+        };
+        let has_select = hooks.handles(HookPoint::ProviderSelectAccount);
+        let has_observe = hooks.handles(HookPoint::ProviderAttempt);
+        if !has_select && !has_observe {
+            return self
+                .routes
+                .stream_candidate(
+                    req,
+                    &mut self.s.request_bodies,
+                    &mut self.s.request_tokens,
+                    self.tc.session,
+                    self.tc.message,
+                    model,
+                    reasoning,
+                )
+                .await;
+        }
+        let route = self
+            .routes
+            .resolve(model)
+            .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
+        let provider_id = route.provider_id().to_owned();
+        let candidates = route.account_candidates();
+        let default_account_id = candidates
+            .iter()
+            .find(|c| c.active)
+            .map_or_else(|| "default".to_owned(), |c| c.account_id.clone());
+
+        if !has_select {
+            let started = std::time::Instant::now();
+            return match self
+                .routes
+                .stream_candidate(
+                    req,
+                    &mut self.s.request_bodies,
+                    &mut self.s.request_tokens,
+                    self.tc.session,
+                    self.tc.message,
+                    model,
+                    reasoning,
+                )
+                .await
+            {
+                Ok(st) => {
+                    self.s.active_account_attempt = Some(ActiveAccountAttempt {
+                        provider: provider_id,
+                        model: model.to_string(),
+                        account_id: default_account_id,
+                        started,
+                    });
+                    Ok(st)
+                }
+                Err(e) => {
+                    let info = classify_attempt_error(&e);
+                    self.emit_provider_attempt(
+                        &hooks,
+                        ProviderAttemptReport {
+                            provider: provider_id,
+                            model: model.to_string(),
+                            account_id: default_account_id,
+                            outcome: "error",
+                            http_status: info.http_status,
+                            retry_after_secs: info.retry_after_secs,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            input_tokens: None,
+                            output_tokens: None,
+                            error_class: Some(info.error_class),
+                        },
+                    )
+                    .await;
+                    Err(e)
+                }
+            };
+        }
+
+        let max_attempts = candidates.len().clamp(1, ACCOUNT_FAILOVER_MAX_ATTEMPTS);
+        let mut tried_accounts: Vec<String> = Vec::new();
+        let mut last_error: Option<NativeProviderAttemptError> = None;
+        let mut last_provider_err: Option<ProviderError> = None;
+        let root_session = self.root_session().await;
+
+        for attempt in 0..max_attempts {
+            let decision = hooks
+                .provider_select_account(NativeProviderAccountSelectInput {
+                    session: self.session,
+                    root_session,
+                    agent: Some(AgentName::new(self.stable_id.as_str())),
+                    provider: provider_id.clone(),
+                    model: model.to_string(),
+                    attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
+                    candidates: candidates.clone(),
+                    tried_accounts: tried_accounts.clone(),
+                    last_error: last_error.clone(),
+                })
+                .await;
+
+            let (selected_account, skip_retry) = match decision {
+                Some(outcome) => match outcome.select_account {
+                    Some(raw_id) => {
+                        let matched = candidates.iter().find(|c| {
+                            c.account_id == raw_id || c.label.as_deref() == Some(raw_id.as_str())
+                        });
+                        if let Some(cand) = matched {
+                            (
+                                Some(cand.account_id.clone()),
+                                outcome.skip_same_account_retry,
+                            )
+                        } else {
+                            tracing::warn!(
+                                provider = %provider_id,
+                                selected = %raw_id,
+                                "provider.select_account chose an account outside host candidates; rejecting"
+                            );
+                            if attempt > 0 {
+                                break;
+                            }
+                            (None, false)
+                        }
+                    }
+                    None => {
+                        if attempt > 0 {
+                            break;
+                        }
+                        (None, outcome.skip_same_account_retry)
+                    }
+                },
+                None => {
+                    if attempt > 0 {
+                        break;
+                    }
+                    (None, false)
+                }
+            };
+
+            let account_id = selected_account
+                .clone()
+                .unwrap_or_else(|| default_account_id.clone());
+            if tried_accounts.contains(&account_id) {
+                tracing::warn!(
+                    provider = %provider_id,
+                    account_id = %account_id,
+                    "provider.select_account chose an account already tried this round; stopping Tier-1 failover"
+                );
+                break;
+            }
+
+            let started = std::time::Instant::now();
+            match self
+                .routes
+                .stream_candidate_with_account(
+                    req,
+                    &mut self.s.request_bodies,
+                    &mut self.s.request_tokens,
+                    self.tc.session,
+                    self.tc.message,
+                    model,
+                    reasoning,
+                    selected_account.clone(),
+                    skip_retry,
+                )
+                .await
+            {
+                Ok(st) => {
+                    self.s.active_account_attempt = Some(ActiveAccountAttempt {
+                        provider: provider_id,
+                        model: model.to_string(),
+                        account_id,
+                        started,
+                    });
+                    return Ok(st);
+                }
+                Err(e) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let info = classify_attempt_error(&e);
+                    self.emit_provider_attempt(
+                        &hooks,
+                        ProviderAttemptReport {
+                            provider: provider_id.clone(),
+                            model: model.to_string(),
+                            account_id: account_id.clone(),
+                            outcome: "error",
+                            http_status: info.http_status,
+                            retry_after_secs: info.retry_after_secs,
+                            latency_ms,
+                            input_tokens: None,
+                            output_tokens: None,
+                            error_class: Some(info.error_class.clone()),
+                        },
+                    )
+                    .await;
+                    let failover = selected_account.is_some() && can_failover_account(&e);
+                    tried_accounts.push(account_id);
+                    last_error = Some(info);
+                    last_provider_err = Some(e);
+                    if !failover {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_provider_err.unwrap_or_else(|| {
+            ProviderError::Http(format!("no account available for provider `{provider_id}`"))
+        }))
     }
 
     fn refresh_transcript(&mut self, proj: &Projection) {
@@ -2957,6 +3283,38 @@ impl Harness for EngineHarness<'_> {
     fn failed<'a>(&'a mut self, failure: &'a Failure) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
             (self.s.stream_permit, self.s.step_permit) = (None, None);
+            if let Some(att) = self.s.active_account_attempt.take()
+                && let Some(hooks) = self.engine.active_hook_dispatcher(self.session)
+            {
+                let (http_status, retry_after_secs, error_class) = match &failure.error {
+                    CoreError::Provider(pe) => {
+                        let info = classify_attempt_error(pe);
+                        (
+                            info.http_status,
+                            info.retry_after_secs,
+                            Some(info.error_class),
+                        )
+                    }
+                    CoreError::Cancelled => (None, None, Some("cancelled".to_owned())),
+                    _ => (None, None, Some("internal".to_owned())),
+                };
+                self.emit_provider_attempt(
+                    &hooks,
+                    ProviderAttemptReport {
+                        provider: att.provider,
+                        model: att.model,
+                        account_id: att.account_id,
+                        outcome: "mid_stream_error",
+                        http_status,
+                        retry_after_secs,
+                        latency_ms: att.started.elapsed().as_millis() as u64,
+                        input_tokens: None,
+                        output_tokens: None,
+                        error_class,
+                    },
+                )
+                .await;
+            }
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
@@ -3032,6 +3390,26 @@ impl Harness for EngineHarness<'_> {
     fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
+            if let Some(att) = self.s.active_account_attempt.take()
+                && let Some(hooks) = self.engine.active_hook_dispatcher(self.session)
+            {
+                self.emit_provider_attempt(
+                    &hooks,
+                    ProviderAttemptReport {
+                        provider: att.provider,
+                        model: att.model,
+                        account_id: att.account_id,
+                        outcome: "ok",
+                        http_status: Some(200),
+                        retry_after_secs: None,
+                        latency_ms: att.started.elapsed().as_millis() as u64,
+                        input_tokens: round.tokens.map(|t| t.input),
+                        output_tokens: round.tokens.map(|t| t.output),
+                        error_class: None,
+                    },
+                )
+                .await;
+            }
             if let Some(ran) = self.ran_known_tool.as_deref_mut()
                 && !*ran
             {
