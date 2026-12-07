@@ -834,6 +834,7 @@ async fn build_session_engine_inner(
         startup_provider_kinds.unwrap_or_else(|| Arc::new(ProviderKinds::core())),
     ));
     installed_refresh.attach_providers(&provider_manager);
+    app_host_runtime.attach_provider_kinds(provider_manager.shared_kinds());
     app_host_runtime.attach_engine(&engine);
     app_host_runtime.attach_sidecar_environment(sidecar_env);
     #[cfg(unix)]

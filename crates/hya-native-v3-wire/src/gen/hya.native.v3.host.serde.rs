@@ -1436,3 +1436,58 @@ crate::protojson::impl_de_msg!(
         (uri, "uri", plain),
     ]
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListAccountsRequest,
+    fields: [
+        (provider, "provider", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProviderAccountsGroup,
+    fields: [
+        (provider, "provider", plain),
+        (accounts, "accounts", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListAccountsResponse,
+    fields: [
+        (providers, "providers", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SetActiveAccountRequest,
+    fields: [
+        (provider, "provider", plain),
+        (account_ref, "accountRef" | "account_ref", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SetActiveAccountResponse,
+    fields: [
+        (account, "account", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProbeAccountRequest,
+    fields: [
+        (provider, "provider", plain),
+        (account_ref, "accountRef" | "account_ref", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProbeAccountResponse,
+    fields: [
+        (ok, "ok", plain),
+        (http_status, "httpStatus" | "http_status", opt_num),
+        (latency_ms, "latencyMs" | "latency_ms", num),
+        (error, "error", opt_plain),
+    ]
+);

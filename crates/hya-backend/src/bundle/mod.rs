@@ -160,6 +160,8 @@ const HOOK_EVENTS: &[&str] = &[
     "run.headless",
     "runtime.restored",
     "model.fallback",
+    "provider.select_account",
+    "provider.attempt",
 ];
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]

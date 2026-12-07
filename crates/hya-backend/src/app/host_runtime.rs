@@ -67,11 +67,14 @@ fn map_turn(e: CoreError) -> HostError {
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
+    auth_file: Option<PathBuf>,
+    models_file: Option<PathBuf>,
     default_agent: AgentSpec,
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
+    provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
     governor: crate::app::native_v3::governor::Control,
     #[cfg(test)]
@@ -171,6 +174,8 @@ async fn open_model_rx(
             .as_deref()
             .and_then(ReasoningEffort::parse),
         headers: Default::default(),
+        account_selector: None,
+        skip_transient_retry: false,
     };
     let router = engine.provider_router();
     let mut stream = tokio::select! {
@@ -240,17 +245,38 @@ impl AppHostRuntime {
         Self {
             storage: StoreHostAdapter::new(store, owner_run_id),
             config_file,
+            auth_file: None,
+            models_file: None,
             default_agent,
             categories,
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
+            provider_kinds: OnceLock::new(),
             #[cfg(unix)]
             governor: crate::app::native_v3::governor::Control::new(Default::default(), false),
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
+    }
+
+    pub(crate) fn attach_provider_kinds(
+        &self,
+        kinds: Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>,
+    ) {
+        let _ = self.provider_kinds.set(kinds);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_provider_kinds(
+        self,
+        kinds: Arc<crate::app::provider_kinds::ProviderKinds>,
+    ) -> Self {
+        let _ = self
+            .provider_kinds
+            .set(Arc::new(arc_swap::ArcSwap::from(kinds)));
+        self
     }
 
     #[cfg(unix)]
@@ -265,6 +291,12 @@ impl AppHostRuntime {
     #[cfg(unix)]
     pub(crate) fn governor(&self) -> &crate::app::native_v3::governor::Control {
         &self.governor
+    }
+    #[cfg(test)]
+    pub(crate) fn with_account_files(mut self, auth_file: PathBuf, models_file: PathBuf) -> Self {
+        self.auth_file = Some(auth_file);
+        self.models_file = Some(models_file);
+        self
     }
     #[cfg(all(test, unix))]
     pub(crate) fn declare_native_v3_hook_points(&self, pts: &[String]) {
@@ -984,6 +1016,185 @@ impl HostRuntime for AppHostRuntime {
         has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
         invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
         has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
+        list_provider_accounts(provider: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let filter = provider.map(str::to_owned);
+            self.on_host(async move {
+                crate::app::config::merged_provider_accounts(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    filter.as_deref(),
+                )
+                .map_err(|e| bad(e.to_string()))
+            })
+            .await
+        }
+        set_active_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountCandidate {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let provider = provider.to_owned();
+            let account_ref = account_ref.to_owned();
+            self.on_host(async move {
+                crate::app::auth::validate_provider_id(&provider)
+                    .map_err(|e| bad(e.to_string()))?;
+                if account_ref.trim().starts_with("cfg:") {
+                    return Err(bad(
+                        "declarative models.toml accounts cannot be set as active in auth.json",
+                    ));
+                }
+                let path = auth_file
+                    .clone()
+                    .or_else(crate::app::auth::auth_file_path)
+                    .ok_or_else(|| unavail(crate::app::auth::MISSING_DATA_DIR))?;
+                let store = crate::app::auth::JsonFileCredentialStore::new(path);
+                let id = store.activate_by_ref(&provider, &account_ref).map_err(|e| {
+                    match e.kind() {
+                        std::io::ErrorKind::NotFound => HostError::NotFound(e.to_string()),
+                        std::io::ErrorKind::PermissionDenied => {
+                            HostError::PermissionDenied(e.to_string())
+                        }
+                        std::io::ErrorKind::InvalidInput => HostError::InvalidInput(e.to_string()),
+                        _ => HostError::Storage(e.to_string()),
+                    }
+                })?;
+                let groups = crate::app::config::merged_provider_accounts(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    Some(&provider),
+                )
+                .map_err(|e| HostError::Storage(e.to_string()))?;
+                let id_str = id.to_string();
+                groups
+                    .into_iter()
+                    .flat_map(|(_, accs)| accs)
+                    .find(|a| a.account_id == id_str)
+                    .ok_or_else(|| HostError::NotFound(format!("account {id} not found")))
+            })
+            .await
+        }
+        probe_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountProbeResult {
+            let auth_file = self.auth_file.clone();
+            let models_file = self.models_file.clone();
+            let kinds = self
+                .provider_kinds
+                .get()
+                .map(|s| s.load_full())
+                .unwrap_or_else(|| Arc::new(crate::app::provider_kinds::ProviderKinds::core()));
+            let provider = provider.to_owned();
+            let account_ref = account_ref.to_owned();
+            self.on_host(async move {
+                use crate::provider::{RequestHeader, RequestPurpose};
+                let target = crate::app::config::resolve_probe_target(
+                    auth_file.as_deref(),
+                    models_file.as_deref(),
+                    &provider,
+                    &account_ref,
+                )?;
+                crate::app::config::validate_base_url(&target.base_url).map_err(bad)?;
+                let pr = kinds.protocol(&target.kind).cloned().ok_or_else(|| {
+                    HostError::Unavailable(format!(
+                        "provider kind `{}` is unavailable for probing",
+                        target.kind
+                    ))
+                })?;
+
+                // Route through process provider discovery when backed by a process provider
+                // (e.g., Anthropic sends x-api-key + anthropic-version with redirects blocked).
+                if let Some(pk) = kinds.process_provider(pr.kind()) {
+                    let probe_timeout = std::time::Duration::from_secs(10);
+                    let started = std::time::Instant::now();
+                    let outcome = tokio::time::timeout(
+                        probe_timeout,
+                        pk.call_models(
+                            &target.provider_id,
+                            Some(&target.kind),
+                            &target.base_url,
+                            target.credential,
+                            &target.headers,
+                            probe_timeout,
+                        ),
+                    )
+                    .await;
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    return Ok(map_process_probe_outcome(outcome, latency_ms));
+                }
+
+                // Route through native ABI v3 HostProtocol catalog_request or built-in Protocol
+                // catalog auth headers (never hardcode generic Bearer).
+                let (probe_url, headers) = if let Some(codec) = kinds.host_codec(pr.kind()) {
+                    crate::provider::http::host_codec::probe_request(
+                        codec.as_ref(),
+                        &target.base_url,
+                        target.credential.as_ref(),
+                        &target.headers,
+                    )
+                    .await
+                    .map_err(|_| bad("failed to build provider catalog probe request"))?
+                } else {
+                    let url_str = pr.models_url(&target.base_url).map_err(|_| {
+                        bad("provider protocol does not support model-list probing")
+                    })?;
+                    let probe_url =
+                        reqwest::Url::parse(&url_str).map_err(|_| bad("invalid probe URL"))?;
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert(
+                        reqwest::header::ACCEPT,
+                        reqwest::header::HeaderValue::from_static("application/json"),
+                    );
+                    let mut ah =
+                        pr.auth_headers(target.credential.as_ref(), RequestPurpose::Catalog, None);
+                    ah.extend(
+                        target
+                            .headers
+                            .iter()
+                            .map(|(k, v)| RequestHeader::new(k.clone(), v.clone(), true)),
+                    );
+                    crate::provider::http::insert_headers(&mut headers, ah)
+                        .map_err(|_| bad("invalid account probe headers"))?;
+                    (probe_url, headers)
+                };
+
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| HostError::Internal(e.to_string()))?;
+                let started = std::time::Instant::now();
+                match client.get(probe_url).headers(headers).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let code = u32::from(status.as_u16());
+                        let ok = status.is_success();
+                        Ok(ProviderAccountProbeResult {
+                            ok,
+                            http_status: Some(code),
+                            latency_ms,
+                            error: (!ok).then(|| format!("HTTP {code}")),
+                        })
+                    }
+                    Err(e) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let msg = if e.is_timeout() {
+                            "probe timed out".to_owned()
+                        } else if e.is_connect() {
+                            "connection failed".to_owned()
+                        } else {
+                            "transport error".to_owned()
+                        };
+                        Ok(ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: None,
+                            latency_ms,
+                            error: Some(msg),
+                        })
+                    }
+                }
+            })
+            .await
+        }
     }
 }
 
@@ -994,6 +1205,115 @@ impl crate::tool_loader::PreparedApi for AppHostRuntime {
         call: BundleApiInvocation,
     ) -> BoxFuture<'a, Result<crate::tool_loader::PreparedApiReply, HostError>> {
         Box::pin(self.invoke_api_with_offers(call))
+    }
+}
+
+fn map_process_probe_outcome(
+    outcome: Result<
+        Result<crate::plugin::messages::ProviderModelsResult, crate::provider::CatalogFailure>,
+        tokio::time::error::Elapsed,
+    >,
+    latency_ms: u64,
+) -> ProviderAccountProbeResult {
+    use crate::plugin::messages::{ProviderAuthWire, ProviderCatalogErrorKindWire};
+    use crate::provider::CatalogFailure;
+
+    match outcome {
+        Err(_) | Ok(Err(CatalogFailure::Timeout)) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("probe timed out".to_owned()),
+        },
+        Ok(Err(CatalogFailure::HttpStatus { status })) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: Some(u32::from(status)),
+            latency_ms,
+            error: Some(format!("HTTP {status}")),
+        },
+        Ok(Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl)) => {
+            ProviderAccountProbeResult {
+                ok: false,
+                http_status: None,
+                latency_ms,
+                error: Some("unsafe probe URL".to_owned()),
+            }
+        }
+        Ok(Err(CatalogFailure::Redirect)) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("redirect blocked".to_owned()),
+        },
+        Ok(Err(
+            CatalogFailure::Transport
+            | CatalogFailure::Decode
+            | CatalogFailure::Schema
+            | CatalogFailure::BodyTooLarge
+            | CatalogFailure::PaginationLimit,
+        )) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("transport error".to_owned()),
+        },
+        Ok(Ok(res)) => {
+            if let Some(err) = res.error {
+                return match err.kind {
+                    ProviderCatalogErrorKindWire::HttpStatus => {
+                        let status = err.status.unwrap_or(500);
+                        ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: Some(u32::from(status)),
+                            latency_ms,
+                            error: Some(format!("HTTP {status}")),
+                        }
+                    }
+                    ProviderCatalogErrorKindWire::Timeout => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("probe timed out".to_owned()),
+                    },
+                    ProviderCatalogErrorKindWire::InvalidUrl => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("unsafe probe URL".to_owned()),
+                    },
+                    ProviderCatalogErrorKindWire::Transport
+                    | ProviderCatalogErrorKindWire::Decode
+                    | ProviderCatalogErrorKindWire::Schema => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("transport error".to_owned()),
+                    },
+                };
+            }
+            match res.auth {
+                ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
+                    ProviderAccountProbeResult {
+                        ok: true,
+                        http_status: Some(200),
+                        latency_ms,
+                        error: None,
+                    }
+                }
+                ProviderAuthWire::AuthRejected => ProviderAccountProbeResult {
+                    ok: false,
+                    http_status: Some(401),
+                    latency_ms,
+                    error: Some("HTTP 401".to_owned()),
+                },
+                ProviderAuthWire::AuthRequired => ProviderAccountProbeResult {
+                    ok: false,
+                    http_status: Some(401),
+                    latency_ms,
+                    error: Some("authentication required".to_owned()),
+                },
+            }
+        }
     }
 }
 
@@ -1116,5 +1436,391 @@ mod tests {
         let (pure_host, _pe) = build(true);
         assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bearer() {
+        use crate::app::auth::{
+            AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
+        };
+        use crate::provider::{
+            CatalogFailure, CompletionRequest, Decoder, Protocol, ProviderError, ProviderKindEntry,
+            ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
+        };
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        struct AnthropicLikeProtocol;
+        impl Protocol for AnthropicLikeProtocol {
+            fn kind(&self) -> &'static str {
+                "anthropic-probe-test"
+            }
+            fn description(&self) -> &'static str {
+                "Anthropic-style x-api-key protocol"
+            }
+            fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
+                Ok(format!("{}/models", base.trim_end_matches('/')))
+            }
+            fn auth_headers(
+                &self,
+                cred: Option<&RouteCredential>,
+                _purpose: RequestPurpose,
+                _model: Option<&str>,
+            ) -> Vec<RequestHeader> {
+                let mut h = vec![RequestHeader::new("anthropic-version", "2023-06-01", false)];
+                if let Some(c) = cred {
+                    h.push(RequestHeader::new("x-api-key", c.token(), true));
+                }
+                h
+            }
+            fn encode(&self, _: &CompletionRequest) -> Result<Value, ProviderError> {
+                Err(ProviderError::Http("unused".into()))
+            }
+            fn decoder(
+                &self,
+                _: SessionId,
+                _: MessageId,
+                _: Option<ReasoningEffort>,
+            ) -> Box<dyn Decoder> {
+                unreachable!()
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let seen = seen.clone();
+                                async move {
+                                    let hdr = |name: &str| {
+                                        req.headers()
+                                            .get(name)
+                                            .and_then(|v| v.to_str().ok())
+                                            .map(str::to_owned)
+                                    };
+                                    seen.lock().unwrap().push((
+                                        req.uri().path().to_owned(),
+                                        hdr("authorization"),
+                                        hdr("x-api-key"),
+                                        hdr("anthropic-version"),
+                                    ));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .body(Full::new(hyper::body::Bytes::from_static(
+                                                br#"{"data":[]}"#,
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let models_path = dir.path().join("models.toml");
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        std::fs::write(
+            &models_path,
+            format!(
+                "schema_version = 1\n[providers.anthropic-custom]\nkind = \"anthropic-probe-test\"\nbase_url = \"{base_url}\"\n"
+            ),
+        )
+        .unwrap();
+        JsonFileCredentialStore::new(auth_path.clone())
+            .save_account(
+                "anthropic-custom",
+                &AuthCredential::Api {
+                    token: "sk-ant-key-123".into(),
+                },
+                SaveAccountOptions {
+                    mode: SaveAccountMode::InsertNew,
+                    label: Some("main".into()),
+                    base_url: None,
+                    headers: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+
+        let mut kinds = crate::app::provider_kinds::ProviderKinds::core();
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(AnthropicLikeProtocol),
+                    auth_flow: None,
+                },
+            )
+            .unwrap();
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = AppHostRuntime::new(
+            store,
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            router,
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        )
+        .with_account_files(auth_path, models_path)
+        .with_provider_kinds(Arc::new(kinds));
+
+        let res = host
+            .probe_provider_account("anthropic-custom", "main")
+            .await
+            .unwrap();
+        srv.abort();
+        assert!(res.ok, "probe failed: {:?}", res.error);
+        assert_eq!(res.http_status, Some(200));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "/v1/models".into(),
+                None, // MUST NOT send Authorization: Bearer
+                Some("sk-ant-key-123".into()),
+                Some("2023-06-01".into()),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_account_process_provider_transport_error_with_auth_required_is_not_http_401() {
+        use crate::app::auth::{
+            AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
+        };
+        use crate::app::installed_bundle_refresh::ActiveBundles;
+        use crate::app::provider_kinds::load_from_active;
+        use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+        use std::collections::BTreeMap;
+
+        const PROBE_MOCK_PY: &str = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-probe-prov", "version": "0.1.0", "kind": "bun"},
+            "tools": [],
+            "hooks": [],
+            "providers": [{
+                "kind": "mock-probe-proc",
+                "aliases": [],
+                "description": "Mock probe error provider",
+                "prompt_cache": False,
+                "tool_images": False,
+                "min_output_tokens": 1,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True
+            }]
+        }})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        break
+    elif method == "provider/models":
+        mode = (params.get("headers") or {}).get("x-test-mode", "")
+        if mode == "transport":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "transport", "message": "claude executable not found"}
+            }})
+        elif mode == "timeout":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "timeout", "message": "probe timed out"}
+            }})
+        elif mode == "http_403":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_rejected",
+                "models": [],
+                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
+            }})
+        elif mode == "auth_required_only":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": []
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "credentialed",
+                "models": [{"id": "claude-ok"}]
+            }})
+"#;
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-probe-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-probe-err
+  version: 0.1.0
+  publisher: test
+namespace: mock-probe-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", PROBE_MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let models_path = dir.path().join("models.toml");
+        std::fs::write(
+            &models_path,
+            "schema_version = 1\n[providers.anthropic-proc]\nkind = \"mock-probe-proc\"\nbase_url = \"https://api.anthropic.com/v1\"\n",
+        )
+        .unwrap();
+        let cred_store = JsonFileCredentialStore::new(auth_path.clone());
+        for (label, mode) in [
+            ("transport", "transport"),
+            ("timeout", "timeout"),
+            ("forbidden", "http_403"),
+            ("unauth", "auth_required_only"),
+            ("healthy", "ok"),
+        ] {
+            cred_store
+                .save_account(
+                    "anthropic-proc",
+                    &AuthCredential::Api {
+                        token: format!("sk-ant-{label}"),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::InsertNew,
+                        label: Some(label.into()),
+                        base_url: None,
+                        headers: BTreeMap::from([("x-test-mode".into(), mode.into())]),
+                    },
+                )
+                .unwrap();
+        }
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = AppHostRuntime::new(
+            store,
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            router,
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        )
+        .with_account_files(auth_path, models_path)
+        .with_provider_kinds(kinds);
+
+        // Transport failure alongside auth_required MUST NOT report HTTP 401.
+        let transport = host
+            .probe_provider_account("anthropic-proc", "transport")
+            .await
+            .unwrap();
+        assert!(!transport.ok);
+        assert_eq!(transport.http_status, None);
+        assert_eq!(transport.error.as_deref(), Some("transport error"));
+
+        // Timeout alongside auth_required MUST NOT report HTTP 401.
+        let timed_out = host
+            .probe_provider_account("anthropic-proc", "timeout")
+            .await
+            .unwrap();
+        assert!(!timed_out.ok);
+        assert_eq!(timed_out.http_status, None);
+        assert_eq!(timed_out.error.as_deref(), Some("probe timed out"));
+
+        // HTTP 403 alongside auth_rejected MUST preserve exact HTTP 403 status.
+        let forbidden = host
+            .probe_provider_account("anthropic-proc", "forbidden")
+            .await
+            .unwrap();
+        assert!(!forbidden.ok);
+        assert_eq!(forbidden.http_status, Some(403));
+        assert_eq!(forbidden.error.as_deref(), Some("HTTP 403"));
+
+        // Pure auth_required with no overriding local error still maps to HTTP 401.
+        let unauth = host
+            .probe_provider_account("anthropic-proc", "unauth")
+            .await
+            .unwrap();
+        assert!(!unauth.ok);
+        assert_eq!(unauth.http_status, Some(401));
+        assert_eq!(unauth.error.as_deref(), Some("authentication required"));
+
+        // Healthy account succeeds with HTTP 200.
+        let healthy = host
+            .probe_provider_account("anthropic-proc", "healthy")
+            .await
+            .unwrap();
+        assert!(healthy.ok);
+        assert_eq!(healthy.http_status, Some(200));
+        assert_eq!(healthy.error, None);
     }
 }

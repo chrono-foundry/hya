@@ -751,6 +751,8 @@ impl SessionEngine {
             max_output_tokens: Some(max_output_tokens.max(1)),
             reasoning: None,
             headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
         };
         let _permit = self
             .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())

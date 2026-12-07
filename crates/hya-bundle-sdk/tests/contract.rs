@@ -496,3 +496,112 @@ async fn claim_mutations_and_log_writes_share_the_batch_commit() {
         .unwrap();
     assert_eq!(next.message.epoch, 2);
 }
+
+#[tokio::test]
+async fn provider_accounts_and_hook_helpers_match_wire_contract() {
+    use hya_bundle_sdk::{
+        HOOK_POINT_PROVIDER_ATTEMPT, HOOK_POINT_PROVIDER_SELECT_ACCOUNT,
+        decode_provider_attempt_observation, provider_account_pool_exhausted,
+        provider_attempt_interest, provider_select_account_interest,
+    };
+    use hya_native_v3_wire::dispatch::host::provider_accounts;
+    use hya_native_v3_wire::wire::bundle as b;
+
+    let select = provider_select_account_interest();
+    assert_eq!(select.point, b::HookPoint::Unspecified as i32);
+    assert_eq!(select.hook_point_id, HOOK_POINT_PROVIDER_SELECT_ACCOUNT);
+    assert_eq!(select.mode, b::HookMode::Intercept as i32);
+
+    let exhausted = provider_account_pool_exhausted();
+    assert_eq!(exhausted.select_account, None);
+    assert!(!exhausted.skip_same_account_retry);
+    assert!(exhausted.pool_exhausted);
+
+    let attempt = provider_attempt_interest("obs-conduit");
+    assert_eq!(attempt.point, b::HookPoint::Unspecified as i32);
+    assert_eq!(attempt.hook_point_id, HOOK_POINT_PROVIDER_ATTEMPT);
+    assert_eq!(attempt.mode, b::HookMode::Observe as i32);
+    assert_eq!(attempt.observe_conduit, "obs-conduit");
+
+    let obs = b::ProviderAttemptObservation {
+        root_session: "s1".into(),
+        agent: Some("build".into()),
+        provider: "anthropic".into(),
+        model: "anthropic/claude".into(),
+        account_id: "1".into(),
+        outcome: "error".into(),
+        http_status: Some(429),
+        retry_after_secs: Some(60),
+        latency_ms: 120,
+        input_tokens: None,
+        output_tokens: None,
+        error_class: Some("rate_limit".into()),
+        attempt_id: "att-123".into(),
+    };
+    let json = serde_json::to_vec(&obs).unwrap();
+    let decoded = decode_provider_attempt_observation(&json).unwrap();
+    assert_eq!(decoded, obs);
+
+    let candidate = b::AccountCandidate {
+        account_id: "1".into(),
+        label: Some("work".into()),
+        auth_kind: "api_key".into(),
+        email: None,
+        base_url_host: Some("https://relay.example.com".into()),
+        active: true,
+        signed_in: true,
+        expired: false,
+    };
+    let host = TestHost::new("example/provider-pool");
+    host.script(
+        provider_accounts::LIST_ACCOUNTS,
+        Ok(Packet::new(h::ListAccountsResponse {
+            providers: vec![h::ProviderAccountsGroup {
+                provider: "anthropic".into(),
+                accounts: vec![candidate.clone()],
+            }],
+        })),
+    )
+    .unwrap();
+    host.script(
+        provider_accounts::SET_ACTIVE_ACCOUNT,
+        Ok(Packet::new(h::SetActiveAccountResponse {
+            account: Some(candidate),
+        })),
+    )
+    .unwrap();
+    host.script(
+        provider_accounts::PROBE_ACCOUNT,
+        Ok(Packet::new(h::ProbeAccountResponse {
+            ok: true,
+            http_status: Some(200),
+            latency_ms: 42,
+            error: None,
+        })),
+    )
+    .unwrap();
+
+    let ctx = host.context();
+    let client = ctx.host();
+    let listed = client
+        .list_provider_accounts(Some("anthropic".into()))
+        .await
+        .unwrap();
+    assert_eq!(listed.providers.len(), 1);
+    assert_eq!(listed.providers[0].provider, "anthropic");
+    assert_eq!(listed.providers[0].accounts[0].account_id, "1");
+
+    let switched = client
+        .set_active_provider_account("anthropic", "work")
+        .await
+        .unwrap();
+    assert_eq!(switched.account.unwrap().account_id, "1");
+
+    let probed = client
+        .probe_provider_account("anthropic", "1")
+        .await
+        .unwrap();
+    assert!(probed.ok);
+    assert_eq!(probed.http_status, Some(200));
+    assert_eq!(probed.latency_ms, 42);
+}

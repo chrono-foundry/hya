@@ -144,6 +144,73 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
+    AccountCandidate,
+    fields: [
+        (account_id, "accountId" | "account_id", plain),
+        (label, "label", opt_plain),
+        (auth_kind, "authKind" | "auth_kind", plain),
+        (email, "email", opt_plain),
+        (base_url_host, "baseUrlHost" | "base_url_host", opt_plain),
+        (active, "active", plain),
+        (signed_in, "signedIn" | "signed_in", plain),
+        (expired, "expired", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProviderAttemptError,
+    fields: [
+        (error_class, "errorClass" | "error_class", plain),
+        (http_status, "httpStatus" | "http_status", opt_num),
+        (retry_after_secs, "retryAfterSecs" | "retry_after_secs", opt_num),
+        (message, "message", plain),
+        (attempt_id, "attemptId" | "attempt_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProviderAccountSelectInput,
+    fields: [
+        (root_session, "rootSession" | "root_session", plain),
+        (agent, "agent", opt_plain),
+        (provider, "provider", plain),
+        (model, "model", plain),
+        (attempt, "attempt", num),
+        (candidates, "candidates", plain),
+        (tried_accounts, "triedAccounts" | "tried_accounts", plain),
+        (last_error, "lastError" | "last_error", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProviderAccountSelectOutcome,
+    fields: [
+        (select_account, "selectAccount" | "select_account", opt_plain),
+        (skip_same_account_retry, "skipSameAccountRetry" | "skip_same_account_retry", plain),
+        (pool_exhausted, "poolExhausted" | "pool_exhausted", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProviderAttemptObservation,
+    fields: [
+        (root_session, "rootSession" | "root_session", plain),
+        (agent, "agent", opt_plain),
+        (provider, "provider", plain),
+        (model, "model", plain),
+        (account_id, "accountId" | "account_id", plain),
+        (outcome, "outcome", plain),
+        (http_status, "httpStatus" | "http_status", opt_num),
+        (retry_after_secs, "retryAfterSecs" | "retry_after_secs", opt_num),
+        (latency_ms, "latencyMs" | "latency_ms", num),
+        (input_tokens, "inputTokens" | "input_tokens", opt_num),
+        (output_tokens, "outputTokens" | "output_tokens", opt_num),
+        (error_class, "errorClass" | "error_class", opt_plain),
+        (attempt_id, "attemptId" | "attempt_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
     PermissionApproveInput,
     fields: [
         (root_session, "rootSession" | "root_session", plain),
@@ -262,6 +329,7 @@ crate::protojson::impl_oneof_msg!(
         (handle, "handle", u64),
         (session, "session", opt_plain),
         (point, "point", enum(crate::wire::bundle::HookPoint)),
+        (hook_point_id, "hookPointId" | "hook_point_id", string),
     ],
     oneof: input => intercept_request::Input {
         ("toolAfter" | "tool_after") => ToolAfter(plain),
@@ -281,6 +349,7 @@ crate::protojson::impl_oneof_msg!(
         ("textComplete" | "text_complete") => TextComplete(plain),
         ("modelFallback" | "model_fallback") => ModelFallback(plain),
         ("permissionApprove" | "permission_approve") => PermissionApprove(plain),
+        ("providerAccountSelect" | "provider_account_select") => ProviderAccountSelect(plain),
     }
 );
 crate::protojson::impl_oneof_msg!(
@@ -305,6 +374,7 @@ crate::protojson::impl_oneof_msg!(
         ("textComplete" | "text_complete") => TextComplete(plain),
         ("modelFallback" | "model_fallback") => ModelFallback(plain),
         ("permissionApprove" | "permission_approve") => PermissionApprove(plain),
+        ("providerAccountSelect" | "provider_account_select") => ProviderAccountSelect(plain),
     }
 );
 crate::protojson::impl_de_msg!(

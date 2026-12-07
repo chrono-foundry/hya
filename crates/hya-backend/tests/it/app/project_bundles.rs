@@ -783,6 +783,8 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
                     max_output_tokens: None,
                     reasoning: None,
                     headers: Default::default(),
+                    account_selector: None,
+                    skip_transient_retry: false,
                 },
                 session,
                 message,

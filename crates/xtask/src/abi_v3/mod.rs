@@ -159,8 +159,8 @@ fn check_lifecycle(lc: Lifecycle<'_>, host_minor: u64) -> Result<u64> {
     };
     let intro = parse(lc.introduced_in)?;
     ensure!(
-        intro <= host_minor,
-        "introduced_in is after the current host minor"
+        intro <= host_minor.saturating_add(1),
+        "introduced_in is after the next shipping host minor"
     );
     match (lc.deprecated_in, lc.remove_after) {
         (Some(dep), Some(rem)) => {

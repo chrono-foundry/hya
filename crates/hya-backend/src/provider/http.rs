@@ -29,6 +29,7 @@ use crate::provider::{
 use host_codec::{Authority, EncodeInput, Encoded, HostDecoder, HostProtocol, Purpose, SseRead};
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+const MAX_PARSED_RETRY_AFTER: Duration = Duration::from_secs(86_400);
 const CLIENT_SHARDS: usize = 16;
 const STREAMS_PER_SHARD: usize = 80;
 const ROUTE_REQUESTS: usize = CLIENT_SHARDS * STREAMS_PER_SHARD;
@@ -40,6 +41,19 @@ pub type BearerResolver = Arc<dyn Fn() -> BoxRes<SecretString> + Send + Sync>;
 pub type CredentialResolver =
     Arc<dyn Fn() -> BoxRes<(Option<RouteCredential>, bool)> + Send + Sync>;
 pub type AuthRefresher = Arc<dyn Fn(SecretString) -> BoxRes<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ResolvedAccount {
+    pub account_key: String,
+    pub credential: Option<RouteCredential>,
+    pub session_headers: bool,
+    pub base_url_override: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+pub type AccountResolver = Arc<dyn Fn(Option<String>) -> BoxRes<ResolvedAccount> + Send + Sync>;
+pub type AccountRefresher = Arc<dyn Fn(Option<String>, SecretString) -> BoxRes<()> + Send + Sync>;
+pub type AccountLister = Arc<dyn Fn() -> Vec<ProviderAccountCandidate> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryConfig {
@@ -84,6 +98,8 @@ struct RouteModel {
 }
 struct HostEncoderCache {
     route: Arc<()>,
+    account_key: String,
+    base_url: String,
     encoder: Box<dyn host_codec::HostEncoder>,
     unchanged: usize,
     prepared: Option<HostPrepared>,
@@ -171,7 +187,6 @@ enum HttpBody<'a> {
     Host {
         encoded: &'a Encoded,
         base_url: &'a str,
-        initial_credential: Option<&'a RouteCredential>,
         authority: Authority<'a>,
     },
 }
@@ -202,6 +217,9 @@ pub struct HttpProvider {
     bearer_resolver: Option<BearerResolver>,
     credential_resolver: Option<CredentialResolver>,
     auth_refresher: Option<AuthRefresher>,
+    account_resolver: Option<AccountResolver>,
+    account_refresher: Option<AccountRefresher>,
+    account_lister: Option<AccountLister>,
     response_header_timeout: Duration,
     retry: RetryConfig,
     clients: [ClientShard; CLIENT_SHARDS],
@@ -251,6 +269,9 @@ impl HttpProvider {
             bearer_resolver: None,
             credential_resolver: None,
             auth_refresher: None,
+            account_resolver: None,
+            account_refresher: None,
+            account_lister: None,
             response_header_timeout: Duration::from_secs(60),
             retry: RetryConfig::default(),
             clients: std::array::from_fn(|_| ClientShard::default()),
@@ -291,6 +312,9 @@ impl HttpProvider {
             with_bearer_resolver -> bearer_resolver: BearerResolver;
             with_credential_resolver -> credential_resolver: CredentialResolver;
             with_auth_refresher -> auth_refresher: AuthRefresher;
+            with_account_resolver -> account_resolver: AccountResolver;
+            with_account_refresher -> account_refresher: AccountRefresher;
+            with_account_lister -> account_lister: AccountLister;
         }
         val {
             with_session_headers -> session_headers: bool;
@@ -548,8 +572,11 @@ impl HttpProvider {
                 .stream_view(CompletionRequestView::new(&mut req, &model, r), s, m)
                 .await;
         }
+        let account_selector = req.account_selector.clone();
+        let skip_transient_retry = req.skip_transient_retry;
         let p = self.prepare_bytes(&mut req, None)?;
-        self.open_encoded(p, s, m).await
+        self.open_encoded(p, account_selector.as_deref(), skip_transient_retry, s, m)
+            .await
     }
 
     pub async fn stream_view(
@@ -559,28 +586,56 @@ impl HttpProvider {
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
         if let Some(codec) = &self.host_codec {
-            let (req, model, r, cache) = view.into_host_parts();
+            let (req, model, r, cache, account_selector, skip_transient_retry) =
+                view.into_host_parts();
             return self
-                .open_host_encoded(codec.as_ref(), req, model, r, cache, s, m)
+                .open_host_encoded(
+                    codec.as_ref(),
+                    req,
+                    model,
+                    r,
+                    cache,
+                    account_selector.as_deref(),
+                    skip_transient_retry,
+                    s,
+                    m,
+                )
                 .await;
         }
+        let account_selector = view.account_selector().map(str::to_owned);
+        let skip_transient_retry = view.skip_transient_retry();
         let p = view.encode(|r, c| self.prepare_bytes(r, c))?;
-        self.open_encoded(p, s, m).await
+        self.open_encoded(p, account_selector.as_deref(), skip_transient_retry, s, m)
+            .await
+    }
+
+    fn effective_base_url<'a>(&'a self, resolved: &'a ResolvedAccount) -> &'a str {
+        resolved
+            .base_url_override
+            .as_deref()
+            .unwrap_or(&self.base_url)
     }
 
     async fn open_encoded(
         &self,
         p: PreparedRequest,
+        account_selector: Option<&str>,
+        skip_transient_retry: bool,
         s: SessionId,
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
+        let resolved = self.resolve_account(account_selector).await?;
+        let base_url = self.effective_base_url(&resolved).to_owned();
+        let endpoint = self.protocol.endpoint_url(&base_url, p.model.as_str());
         let (resp, slot) = self
             .send_request(
-                &self.protocol.endpoint_url(&self.base_url, p.model.as_str()),
+                &endpoint,
                 HttpBody::Bytes(&p.body),
                 &p.headers,
                 Some(p.model.as_str()),
                 self.retry.max_attempts,
+                skip_transient_retry,
+                &resolved,
             )
             .await?;
         Ok(start_decoder(
@@ -599,6 +654,8 @@ impl HttpProvider {
         model: &ModelRef,
         reasoning: Option<ReasoningEffort>,
         cache: Option<&mut RequestBodyCache>,
+        account_selector: Option<&str>,
+        skip_transient_retry: bool,
         s: SessionId,
         m: MessageId,
     ) -> Result<BatchEventStream, ProviderError> {
@@ -609,18 +666,29 @@ impl HttpProvider {
             .apply_compat(&served_model, &mut headers, row)
             .unwrap_or_default();
         compat.headers.clear();
-        let (cred, sh) = self.active_credential().await?;
-        let authority = Authority::new(Purpose::Completion, cred.as_ref(), sh);
+        let resolved = self.resolve_account(account_selector).await?;
+        let base_url = self.effective_base_url(&resolved).to_owned();
+        let authority = Authority::new(
+            Purpose::Completion,
+            resolved.credential.as_ref(),
+            resolved.session_headers,
+        );
         let (mut temp, tool_rev);
         let entry = if let Some(c) = cache {
             tool_rev = c.tool_revision;
             let idx = c
                 .host_encoders
                 .iter()
-                .position(|e| Arc::ptr_eq(&e.route, &self.identity))
+                .position(|e| {
+                    Arc::ptr_eq(&e.route, &self.identity)
+                        && e.account_key == resolved.account_key
+                        && e.base_url == base_url
+                })
                 .unwrap_or_else(|| {
                     c.host_encoders.push(HostEncoderCache {
                         route: self.identity.clone(),
+                        account_key: resolved.account_key.clone(),
+                        base_url: base_url.clone(),
                         encoder: codec.encoder(),
                         unchanged: 0,
                         prepared: None,
@@ -632,6 +700,8 @@ impl HttpProvider {
             tool_rev = None;
             temp = HostEncoderCache {
                 route: self.identity.clone(),
+                account_key: resolved.account_key.clone(),
+                base_url: base_url.clone(),
                 encoder: codec.encoder(),
                 unchanged: 0,
                 prepared: None,
@@ -651,7 +721,7 @@ impl HttpProvider {
                 entry
                     .encoder
                     .encode(EncodeInput {
-                        base_url: &self.base_url,
+                        base_url: &base_url,
                         model: &served_model,
                         session: Some(s),
                         authority,
@@ -688,13 +758,14 @@ impl HttpProvider {
                 &encoded.url,
                 HttpBody::Host {
                     encoded: &encoded,
-                    base_url: &self.base_url,
-                    initial_credential: cred.as_ref(),
+                    base_url: &base_url,
                     authority,
                 },
                 &headers,
                 Some(served_model.as_str()),
                 self.retry.max_attempts,
+                skip_transient_retry,
+                &resolved,
             )
             .await?;
         Ok(start_decoder(
@@ -703,6 +774,23 @@ impl HttpProvider {
             ReadDecoder::Host(codec.decoder(s, m, reasoning).await?),
             self.stream_idle_timeout,
         ))
+    }
+
+    async fn resolve_account(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<ResolvedAccount, ProviderError> {
+        if let Some(r) = &self.account_resolver {
+            return r(selector.map(str::to_owned)).await;
+        }
+        let (credential, session_headers) = self.active_credential().await?;
+        Ok(ResolvedAccount {
+            account_key: selector.unwrap_or("default").to_owned(),
+            credential,
+            session_headers,
+            base_url_override: None,
+            extra_headers: BTreeMap::new(),
+        })
     }
 
     async fn active_credential(&self) -> Result<(Option<RouteCredential>, bool), ProviderError> {
@@ -721,23 +809,29 @@ impl HttpProvider {
         Ok((cred, self.session_headers))
     }
 
-    async fn request_headers(
+    fn build_request_headers(
         &self,
+        resolved: &ResolvedAccount,
         extra: &BTreeMap<String, String>,
         model: Option<&str>,
     ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
-        let (cred, sh) = self.active_credential().await?;
         let mut headers = HeaderMap::new();
-        let proto = if sh {
-            self.protocol
-                .auth_headers(cred.as_ref(), RequestPurpose::Completion, model)
+        let proto = if resolved.session_headers {
+            self.protocol.auth_headers(
+                resolved.credential.as_ref(),
+                RequestPurpose::Completion,
+                model,
+            )
         } else {
-            self.protocol
-                .gateway_auth_headers(cred.as_ref(), RequestPurpose::Completion, model)
+            self.protocol.gateway_auth_headers(
+                resolved.credential.as_ref(),
+                RequestPurpose::Completion,
+                model,
+            )
         };
         insert_headers(&mut headers, proto)?;
-        let mut refresh = cred.map(|c| c.token);
-        for (k, v) in extra {
+        let mut refresh = resolved.credential.as_ref().map(|c| c.token.clone());
+        for (k, v) in resolved.extra_headers.iter().chain(extra.iter()) {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| ProviderError::Http("invalid request header name".into()))?;
             if name == AUTHORIZATION {
@@ -790,6 +884,7 @@ impl HttpProvider {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_request(
         &self,
         url: &str,
@@ -797,6 +892,8 @@ impl HttpProvider {
         extra: &BTreeMap<String, String>,
         model: Option<&str>,
         max_attempts: usize,
+        skip_transient_retry: bool,
+        pinned: &ResolvedAccount,
     ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
         let (shard, slot) = self.request_slot().await?;
         let client = shard
@@ -809,38 +906,40 @@ impl HttpProvider {
             })
             .as_ref()
             .map_err(|e| ProviderError::Http(e.clone()))?;
-        let (max_attempts, started, mut auth_recovered) =
-            (max_attempts.max(1), Instant::now(), false);
-        for attempt in 0..max_attempts {
+        let max_attempts = max_attempts.max(1);
+        let max_transient = if skip_transient_retry {
+            1
+        } else {
+            max_attempts
+        };
+        let pinned_base_url = self.effective_base_url(pinned).to_owned();
+        let mut current = pinned.clone();
+        let (started, mut auth_recovered) = (Instant::now(), false);
+        let mut attempt = 0usize;
+        loop {
             let (mut headers, attempted) = match body {
-                HttpBody::Bytes(_) => self.request_headers(extra, model).await?,
+                HttpBody::Bytes(_) => self.build_request_headers(&current, extra, model)?,
                 HttpBody::Host {
                     encoded,
                     base_url,
-                    initial_credential,
                     authority,
                 } => {
-                    let refreshed;
-                    let cred = if attempt == 0 {
-                        initial_credential
-                    } else {
-                        let (c, sh) = self.active_credential().await?;
-                        if Authority::new(authority.purpose, c.as_ref(), sh) != authority {
-                            return Err(ProviderError::Http(
-                                "route credential scope changed during retry".into(),
-                            ));
-                        }
-                        refreshed = c;
-                        refreshed.as_ref()
-                    };
+                    let cred = current.credential.as_ref();
+                    let mut merged_extra = current.extra_headers.clone();
+                    merged_extra.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
                     let att = (!encoded.bindings.is_empty()
-                        && !extra
+                        && !merged_extra
                             .keys()
                             .any(|k| k.eq_ignore_ascii_case("authorization")))
                     .then(|| cred.map(|c| c.token.clone()))
                     .flatten();
                     (
-                        encoded.header_map(base_url, cred, !authority.gateway_partition, extra)?,
+                        encoded.header_map(
+                            base_url,
+                            cred,
+                            !authority.gateway_partition,
+                            &merged_extra,
+                        )?,
                         att,
                     )
                 }
@@ -865,25 +964,65 @@ impl HttpProvider {
             {
                 Ok(Ok(r)) if r.status().is_success() => return Ok((r, slot)),
                 Ok(Ok(r)) => {
+                    // Never re-resolve an absent selector against a changed active slot;
+                    // refresh only the pinned account slot.
+                    let can_refresh = if self.account_resolver.is_some() {
+                        self.account_refresher.is_some() && pinned.account_key != "default"
+                    } else {
+                        self.account_refresher.is_some() || self.auth_refresher.is_some()
+                    };
                     if !auth_recovered
                         && matches!(r.status().as_u16(), 401 | 403)
-                        && attempt + 1 < max_attempts
-                        && let Some(refresher) = &self.auth_refresher
+                        && (attempt + 1 < max_attempts || skip_transient_retry)
+                        && can_refresh
                     {
                         let original = response_error(r).await;
                         if let Some(stale) = attempted {
-                            match refresher(stale.clone()).await {
+                            let pinned_sel = self
+                                .account_resolver
+                                .is_some()
+                                .then_some(pinned.account_key.as_str());
+                            let refresh_res = if let Some(refresher) = &self.account_refresher {
+                                refresher(pinned_sel.map(str::to_owned), stale.clone()).await
+                            } else if let Some(refresher) = &self.auth_refresher {
+                                refresher(stale.clone()).await
+                            } else {
                                 Ok(())
-                                    if self.active_credential().await.is_ok_and(|(cur, _)| {
-                                        cur.as_ref().map(RouteCredential::token)
-                                            != Some(stale.expose_secret().as_str())
-                                    }) =>
-                                {
-                                    auth_recovered = true;
-                                    continue;
+                            };
+                            match refresh_res {
+                                Ok(()) => {
+                                    let refreshed = self.resolve_account(pinned_sel).await?;
+                                    if refreshed.account_key != pinned.account_key
+                                        || self.effective_base_url(&refreshed) != pinned_base_url
+                                        || refreshed.extra_headers != pinned.extra_headers
+                                        || refreshed.session_headers != pinned.session_headers
+                                    {
+                                        return Err(ProviderError::Http(
+                                            "pinned account binding changed during auth refresh"
+                                                .into(),
+                                        ));
+                                    }
+                                    if let HttpBody::Host { authority, .. } = body
+                                        && Authority::new(
+                                            authority.purpose,
+                                            refreshed.credential.as_ref(),
+                                            refreshed.session_headers,
+                                        ) != authority
+                                    {
+                                        return Err(ProviderError::Http(
+                                            "route credential scope changed during retry".into(),
+                                        ));
+                                    }
+                                    if refreshed.credential.as_ref().map(RouteCredential::token)
+                                        != Some(stale.expose_secret().as_str())
+                                    {
+                                        current = refreshed;
+                                        auth_recovered = true;
+                                        continue;
+                                    }
                                 }
                                 Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
-                                _ => {}
+                                Err(_) => {}
                             }
                         }
                         return Err(original);
@@ -896,7 +1035,7 @@ impl HttpProvider {
                     self.response_header_timeout
                 )),
             };
-            if attempt + 1 == max_attempts || !error.is_retryable_before_stream() {
+            if attempt + 1 >= max_transient || !error.is_retryable_before_stream() {
                 if attempt > 0 && error.is_retryable_before_stream() {
                     let d = format!(
                         "after {} attempts over {:.1}s",
@@ -922,10 +1061,8 @@ impl HttpProvider {
                 return Err(error);
             }
             sleep(retry_delay(&error, attempt, &self.retry)).await;
+            attempt += 1;
         }
-        Err(ProviderError::Transport(
-            "provider request exhausted without a response".into(),
-        ))
     }
 }
 
@@ -1010,7 +1147,7 @@ async fn response_error(resp: reqwest::Response) -> ProviderError {
                         .ok()
                         .map(|t| t.duration_since(SystemTime::now()).unwrap_or_default())
                 })
-                .map(|d| d.min(MAX_RETRY_AFTER))
+                .map(|d| d.min(MAX_PARSED_RETRY_AFTER))
         });
     let text = timeout(Duration::from_secs(2), resp.text())
         .await
@@ -1099,6 +1236,10 @@ impl Provider for HttpProvider {
             .collect()
     }
 
+    fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
+        self.account_lister.as_ref().map_or_else(Vec::new, |f| f())
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -1121,11 +1262,16 @@ impl Provider for HttpProvider {
             .is_some_and(|c| self.sends_tool_images(&c));
         let model_id = self.served_model_name(model).unwrap_or(model.as_str());
         let (resp, slot) = if let Some(codec) = &self.host_codec {
-            let (mref, (cred, sh)) = (ModelRef::new(model_id), self.active_credential().await?);
-            let authority = Authority::new(Purpose::Compaction, cred.as_ref(), sh);
+            let (mref, resolved) = (ModelRef::new(model_id), self.resolve_account(None).await?);
+            let base_url = self.effective_base_url(&resolved).to_owned();
+            let authority = Authority::new(
+                Purpose::Compaction,
+                resolved.credential.as_ref(),
+                resolved.session_headers,
+            );
             let Some(encoded) = codec
                 .compact_request(EncodeInput {
-                    base_url: &self.base_url,
+                    base_url: &base_url,
                     model: &mref,
                     session: None,
                     authority,
@@ -1150,29 +1296,34 @@ impl Provider for HttpProvider {
                 &encoded.url,
                 HttpBody::Host {
                     encoded: &encoded,
-                    base_url: &self.base_url,
-                    initial_credential: cred.as_ref(),
+                    base_url: &base_url,
                     authority,
                 },
                 &BTreeMap::new(),
                 Some(model_id),
                 1,
+                false,
+                &resolved,
             )
             .await?
         } else {
             let Some(wire) = self.protocol.compaction() else {
                 return Ok(None);
             };
+            let resolved = self.resolve_account(None).await?;
+            let base_url = self.effective_base_url(&resolved).to_owned();
             let body = Bytes::from(
                 serde_json::to_vec(&wire.encode(messages, system, model_id, images)?)
                     .map_err(|e| ProviderError::Http(e.to_string()))?,
             );
             self.send_request(
-                &wire.endpoint(&self.base_url),
+                &wire.endpoint(&base_url),
                 HttpBody::Bytes(&body),
                 &BTreeMap::new(),
                 Some(model_id),
                 1,
+                false,
+                &resolved,
             )
             .await?
         };
@@ -1403,6 +1554,22 @@ pub mod host_codec {
             &'a self,
             payload: Vec<u8>,
         ) -> BoxFuture<'a, Result<CatalogPage, ProviderError>>;
+    }
+
+    pub async fn probe_request(
+        codec: &dyn HostProtocol,
+        base: &str,
+        cred: Option<&RouteCredential>,
+        extra: &BTreeMap<String, String>,
+    ) -> Result<(reqwest::Url, HeaderMap), ProviderError> {
+        let authority = Authority::new(Purpose::Catalog, cred, true);
+        let req = codec.catalog_request(base, None, None, authority).await?;
+        let mut headers = req.header_map(base, cred, true, extra)?;
+        headers
+            .entry(HeaderName::from_static("accept"))
+            .or_insert(HeaderValue::from_static("application/json"));
+        let url = checked_url(base, &req.url)?;
+        Ok((url, headers))
     }
 
     pub async fn discover(
@@ -1970,6 +2137,361 @@ mod stream_tests {
             ProviderError::HttpStatus { status: 429, .. }
         ));
         pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_pins_account_and_never_sends_account_b_credential_to_endpoint_a() {
+        use futures::StreamExt as _;
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let endpoint_a = format!("http://127.0.0.1:{}/v1", addr_a.port());
+        let endpoint_b = "http://127.0.0.1:1/v1".to_owned();
+
+        let active = Arc::new(Mutex::new("1".to_owned()));
+        let seen_auth_a = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+
+        let active_srv = active.clone();
+        let seen_srv = seen_auth_a.clone();
+        let hits_srv = hits_a.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener_a.accept().await else {
+                    break;
+                };
+                let active = active_srv.clone();
+                let seen = seen_srv.clone();
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let active = active.clone();
+                                let seen = seen.clone();
+                                let hits = hits.clone();
+                                async move {
+                                    let auth = req
+                                        .headers()
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    seen.lock().unwrap().push(auth);
+                                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                                    if n == 0 {
+                                        // Simulate SetActiveAccount switching active slot from A ("1")
+                                        // to B ("2") while this request is in retry backoff.
+                                        *active.lock().unwrap() = "2".into();
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(429)
+                                                .body(Full::new(hyper::body::Bytes::from_static(
+                                                    b"rate limited",
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    } else {
+                                        let sse = concat!(
+                                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok-from-a\"}}]}\n\n",
+                                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                            "data: [DONE]\n\n"
+                                        );
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(200)
+                                                .header("content-type", "text/event-stream")
+                                                .body(Full::new(hyper::body::Bytes::from_static(
+                                                    sse.as_bytes(),
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let active_res = active.clone();
+        let ep_a = endpoint_a.clone();
+        let ep_b = endpoint_b.clone();
+        let provider =
+            HttpProvider::new_openai_chat("openai", &endpoint_a, None, ["gpt-test".to_owned()])
+                .unwrap()
+                .with_retry(RetryConfig {
+                    max_attempts: 3,
+                    backoff_base: Duration::from_millis(5),
+                    backoff_max: Duration::from_millis(20),
+                })
+                .with_account_resolver(Arc::new(move |sel| {
+                    let active = active_res.clone();
+                    let ep_a = ep_a.clone();
+                    let ep_b = ep_b.clone();
+                    Box::pin(async move {
+                        let key = sel.unwrap_or_else(|| active.lock().unwrap().clone());
+                        match key.as_str() {
+                            "1" => Ok(ResolvedAccount {
+                                account_key: "1".into(),
+                                credential: Some(RouteCredential::new("sk-account-A", None)),
+                                session_headers: false,
+                                base_url_override: Some(ep_a),
+                                extra_headers: BTreeMap::new(),
+                            }),
+                            "2" => Ok(ResolvedAccount {
+                                account_key: "2".into(),
+                                credential: Some(RouteCredential::new("sk-account-B", None)),
+                                session_headers: false,
+                                base_url_override: Some(ep_b),
+                                extra_headers: BTreeMap::new(),
+                            }),
+                            other => Err(ProviderError::Http(format!("unknown account {other}"))),
+                        }
+                    })
+                }));
+
+        let req = CompletionRequest {
+            model: ModelRef::new("gpt-test"),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            system: None,
+            max_output_tokens: None,
+            temperature: None,
+            reasoning: None,
+            headers: BTreeMap::new(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut st = provider
+            .stream(req, SessionId::new(), MessageId::new())
+            .await
+            .unwrap();
+        while let Some(ev) = st.next().await {
+            ev.unwrap();
+        }
+        srv.abort();
+
+        // Both the initial request and the retry after 429 must send account A's key
+        // to endpoint A; account B's key must NEVER be sent to endpoint A.
+        let seen = seen_auth_a.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                Some("Bearer sk-account-A".into()),
+                Some("Bearer sk-account-A".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_401_refresh_pins_slot_and_aborts_if_base_url_changes() {
+        use futures::StreamExt as _;
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ep_a = format!("http://127.0.0.1:{}/v1", addr.port());
+        let ep_changed = format!("http://127.0.0.1:{}/v2-changed", addr.port());
+
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_srv = seen_auth.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let seen = seen.clone();
+                                async move {
+                                    let auth = req
+                                        .headers()
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    seen.lock().unwrap().push(auth.clone());
+                                    if auth.as_deref() == Some("Bearer tok-a-refreshed") {
+                                        let sse = concat!(
+                                            "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed-ok\"}}]}\n\n",
+                                            "data: [DONE]\n\n"
+                                        );
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(200)
+                                                .header("content-type", "text/event-stream")
+                                                .body(Full::new(hyper::body::Bytes::from_static(
+                                                    sse.as_bytes(),
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    } else {
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(401)
+                                                .body(Full::new(hyper::body::Bytes::from_static(
+                                                    b"expired",
+                                                )))
+                                                .unwrap(),
+                                        )
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // Subcase 1: active changes from "1" to "2" before 401 refresh; refresh must target
+        // pinned selector Some("1") and send slot 1's refreshed token, never slot 2's.
+        let active = Arc::new(Mutex::new("1".to_owned()));
+        let slot1_token = Arc::new(Mutex::new("tok-a-stale".to_owned()));
+        let slot1_url = Arc::new(Mutex::new(ep_a.clone()));
+        let refresh_selectors = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let make_provider = |active: Arc<Mutex<String>>,
+                             slot1_token: Arc<Mutex<String>>,
+                             slot1_url: Arc<Mutex<String>>,
+                             refresh_selectors: Arc<Mutex<Vec<Option<String>>>>,
+                             mutate_url: Option<String>| {
+            let active_r = active.clone();
+            let tok_r = slot1_token.clone();
+            let url_r = slot1_url.clone();
+            let tok_ref = slot1_token;
+            let url_ref = slot1_url;
+            let sel_ref = refresh_selectors;
+            let active_ref = active;
+            HttpProvider::new_openai_chat("openai", &ep_a, None, ["gpt-test".to_owned()])
+                .unwrap()
+                .with_retry(RetryConfig {
+                    max_attempts: 2,
+                    backoff_base: Duration::from_millis(5),
+                    backoff_max: Duration::from_millis(20),
+                })
+                .with_account_resolver(Arc::new(move |sel| {
+                    let active = active_r.clone();
+                    let tok = tok_r.clone();
+                    let url = url_r.clone();
+                    Box::pin(async move {
+                        let key = sel.unwrap_or_else(|| active.lock().unwrap().clone());
+                        match key.as_str() {
+                            "1" => Ok(ResolvedAccount {
+                                account_key: "1".into(),
+                                credential: Some(RouteCredential::new(
+                                    tok.lock().unwrap().clone(),
+                                    None,
+                                )),
+                                session_headers: false,
+                                base_url_override: Some(url.lock().unwrap().clone()),
+                                extra_headers: BTreeMap::new(),
+                            }),
+                            "2" => Ok(ResolvedAccount {
+                                account_key: "2".into(),
+                                credential: Some(RouteCredential::new("tok-b-secret", None)),
+                                session_headers: false,
+                                base_url_override: Some("http://127.0.0.1:1/v1".into()),
+                                extra_headers: BTreeMap::new(),
+                            }),
+                            other => Err(ProviderError::Http(format!("unknown {other}"))),
+                        }
+                    })
+                }))
+                .with_account_refresher(Arc::new(move |sel, _stale| {
+                    let tok = tok_ref.clone();
+                    let url = url_ref.clone();
+                    let sels = sel_ref.clone();
+                    let active = active_ref.clone();
+                    let mutate_url = mutate_url.clone();
+                    Box::pin(async move {
+                        sels.lock().unwrap().push(sel);
+                        *active.lock().unwrap() = "2".into();
+                        *tok.lock().unwrap() = "tok-a-refreshed".into();
+                        if let Some(new_u) = mutate_url {
+                            *url.lock().unwrap() = new_u;
+                        }
+                        Ok(())
+                    })
+                }))
+        };
+
+        let provider = make_provider(
+            active,
+            slot1_token,
+            slot1_url,
+            refresh_selectors.clone(),
+            None,
+        );
+        let mk_req = || CompletionRequest {
+            model: ModelRef::new("gpt-test"),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            system: None,
+            max_output_tokens: None,
+            temperature: None,
+            reasoning: None,
+            headers: BTreeMap::new(),
+            account_selector: None,
+            skip_transient_retry: false,
+        };
+        let mut st = provider
+            .stream(mk_req(), SessionId::new(), MessageId::new())
+            .await
+            .unwrap();
+        while let Some(ev) = st.next().await {
+            ev.unwrap();
+        }
+        assert_eq!(*refresh_selectors.lock().unwrap(), vec![Some("1".into())]);
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![
+                Some("Bearer tok-a-stale".into()),
+                Some("Bearer tok-a-refreshed".into()),
+            ]
+        );
+
+        // Subcase 2: slot 1's base_url mutates during 401 refresh -> attempt must abort cleanly
+        // without posting the refreshed credential to the stale endpoint.
+        seen_auth.lock().unwrap().clear();
+        let provider2 = make_provider(
+            Arc::new(Mutex::new("1".to_owned())),
+            Arc::new(Mutex::new("tok-a-stale".to_owned())),
+            Arc::new(Mutex::new(ep_a.clone())),
+            Arc::new(Mutex::new(Vec::new())),
+            Some(ep_changed),
+        );
+        let err = match provider2
+            .stream(mk_req(), SessionId::new(), MessageId::new())
+            .await
+        {
+            Ok(_) => panic!("expected abort when pinned base_url changed during refresh"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, ProviderError::Http(ref m) if m.contains("binding changed")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![Some("Bearer tok-a-stale".into())]
+        );
+
+        srv.abort();
     }
 }
 

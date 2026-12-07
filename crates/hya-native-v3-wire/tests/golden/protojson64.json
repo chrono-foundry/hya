@@ -113,6 +113,15 @@
     "handle": "18446744073709551615",
     "reservationToken": "18446744073709551615"
   },
+  "hya.native.v3.bundle.ProviderAttemptError": {
+    "retryAfterSecs": "18446744073709551615"
+  },
+  "hya.native.v3.bundle.ProviderAttemptObservation": {
+    "retryAfterSecs": "18446744073709551615",
+    "latencyMs": "18446744073709551615",
+    "inputTokens": "18446744073709551615",
+    "outputTokens": "18446744073709551615"
+  },
   "hya.native.v3.bundle.ReducerReadRequest": {
     "handle": "18446744073709551615",
     "stateId": "18446744073709551615"
@@ -240,6 +249,9 @@
   },
   "hya.native.v3.host.PostWriteEffect": {
     "reservationToken": "18446744073709551615"
+  },
+  "hya.native.v3.host.ProbeAccountResponse": {
+    "latencyMs": "18446744073709551615"
   },
   "hya.native.v3.host.ProjectChangesRequest": {
     "sinceMillis": "-9223372036854775808"

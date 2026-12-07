@@ -185,7 +185,7 @@ fn compatible_additions_and_ledger_validation() {
         ifaces[0]["methods"].as_array_mut().unwrap().push(json!({"name": "AddedMethod", "id": 14, "revision": 2, "introduced_in": "0.55.0"}));
         ifaces.push(json!({"name": "hya.native.v3.provider.AddedInterface", "id": 204, "revision": 1, "introduced_in": "0.55.0", "methods": [{"name": "AddedRpc", "id": 1, "revision": 1, "introduced_in": "0.55.0"}]}));
     });
-    assert_eq!(check(f.0.path(), BASELINE).unwrap(), (29, 122));
+    assert_eq!(check(f.0.path(), BASELINE).unwrap(), (30, 125));
 
     // Misspelled ledger keys rejected & reserved field tags enforced
     let f2 = Fixture::new();
@@ -234,19 +234,19 @@ fn retirement_window_and_id_reservation() {
                 } else {
                     iface
                 };
-                row["deprecated_in"] = json!("0.55.0");
+                row["deprecated_in"] = json!("0.57.0");
                 row["remove_after"] = json!(rem);
                 row["retired"] = json!(true);
             })
         };
-        retire("0.57.0");
-        f.host_release(57);
-        f.rejects(BASELINE, "at least three host minor releases");
-        retire("0.58.0");
-        f.rejects(BASELINE, "retirement requires a host release after 0.58.0");
-        f.host_release(58);
-        f.rejects(BASELINE, "retirement requires a host release after 0.58.0");
+        retire("0.59.0");
         f.host_release(59);
+        f.rejects(BASELINE, "at least three host minor releases");
+        retire("0.60.0");
+        f.rejects(BASELINE, "retirement requires a host release after 0.60.0");
+        f.host_release(60);
+        f.rejects(BASELINE, "retirement requires a host release after 0.60.0");
+        f.host_release(61);
         check(f.0.path(), BASELINE).unwrap();
     }
 

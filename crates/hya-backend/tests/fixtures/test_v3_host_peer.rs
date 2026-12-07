@@ -222,11 +222,18 @@ async fn serve(
                 encodings: vec![ENCODING_PROTOBUF as i32, ENCODING_PROTOJSON as i32],
                 concurrency: hs::Concurrency::Concurrent as i32,
                 requires,
-                optional: vec![hs::InterfaceRequirement {
-                    interface: "hya.native.v3.host.StreamGovernor".into(),
-                    min_revision: 1,
-                    ..Default::default()
-                }],
+                optional: vec![
+                    hs::InterfaceRequirement {
+                        interface: "hya.native.v3.host.StreamGovernor".into(),
+                        min_revision: 1,
+                        ..Default::default()
+                    },
+                    hs::InterfaceRequirement {
+                        interface: "hya.native.v3.host.ProviderAccounts".into(),
+                        min_revision: 1,
+                        ..Default::default()
+                    },
+                ],
                 conduits: [
                     ("hooks", w::DeliveryClass::LosslessOrdered),
                     ("latest", w::DeliveryClass::Conflatable),
@@ -1070,16 +1077,22 @@ fn hook_registration() -> hs::Registration {
         }
         interests.push(row);
     }
-    for point in ["session.idle", "session.error", "test/host-peer:custom"] {
-        let custom = point.contains(':');
+    for point in [
+        "session.idle",
+        "session.error",
+        "provider.attempt",
+        "provider.select_account",
+        "test/host-peer:custom",
+    ] {
+        let intercept = point.contains(':') || point == "provider.select_account";
         interests.push(b::HookInterest {
             hook_point_id: point.into(),
-            mode: if custom {
+            mode: if intercept {
                 HookMode::Intercept
             } else {
                 HookMode::Observe
             } as i32,
-            observe_conduit: if custom {
+            observe_conduit: if intercept {
                 String::new()
             } else {
                 "hooks".into()
@@ -1352,6 +1365,20 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
             assert!(request.message.session.is_none());
             observer.restored.fetch_add(1, Ordering::SeqCst);
             None
+        }
+        Input::ProviderAccountSelect(input) => {
+            let chosen = input
+                .candidates
+                .iter()
+                .find(|c| c.signed_in && !input.tried_accounts.contains(&c.account_id))
+                .map(|c| c.account_id.clone());
+            Some(Outcome::ProviderAccountSelect(
+                b::ProviderAccountSelectOutcome {
+                    select_account: chosen,
+                    skip_same_account_retry: true,
+                    pool_exhausted: false,
+                },
+            ))
         }
     };
     reply.encode(encoding).into()

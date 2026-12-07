@@ -734,6 +734,8 @@ impl State {
                     .as_deref()
                     .and_then(hya_backend::provider::ReasoningEffort::parse),
                 headers: BTreeMap::new(),
+                account_selector: None,
+                skip_transient_retry: false,
             };
             let body = if input.model == "claude-fixture" {
                 signed_thinking_body(&request, input.prompt_cache)

@@ -31,6 +31,8 @@ fn req(model: &str) -> CompletionRequest {
         max_output_tokens: None,
         reasoning: None,
         headers: Default::default(),
+        account_selector: None,
+        skip_transient_retry: false,
     }
 }
 

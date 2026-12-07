@@ -21,10 +21,11 @@ use crate::app::{
 use crate::provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure as CF, ExposeSecret as _, HttpProvider,
     ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, Protocol,
-    ProviderAuthFlow, ProviderAuthState as PAS, ProviderCatalogResult as PCR,
-    ProviderCatalogSnapshot as Snap, ProviderCatalogSource as PCS, ProviderCatalogState,
-    ProviderDiscoveryOutcome as PDO, ProviderError as PE, ProviderModel, ProviderRouter,
-    ReasoningEffort, RetryConfig, RouteCredential, SecretString, discover_models,
+    ProviderAccountCandidate, ProviderAuthFlow, ProviderAuthState as PAS,
+    ProviderCatalogResult as PCR, ProviderCatalogSnapshot as Snap, ProviderCatalogSource as PCS,
+    ProviderCatalogState, ProviderDiscoveryOutcome as PDO, ProviderError as PE, ProviderModel,
+    ProviderRouter, ReasoningEffort, ResolvedAccount, RetryConfig, RouteCredential, SecretString,
+    discover_models,
     http::ModelMetadata,
     registry::{ModelRegistry, RegistryModel, embedded_registry},
 };
@@ -67,6 +68,13 @@ struct ModelEntry {
     meta: ModelMetadata,
 }
 #[derive(Clone, Debug, Default)]
+pub(crate) struct ParsedAccount {
+    label: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedProvider {
     id: String,
     kind: String,
@@ -79,6 +87,7 @@ pub(crate) struct ParsedProvider {
     compat: ModelCompat,
     include: Vec<String>,
     exclude: Vec<String>,
+    accounts: Vec<ParsedAccount>,
     registry: Option<Arc<ModelRegistry>>,
     auth_disc: bool,
 }
@@ -136,10 +145,18 @@ struct Plan {
     models: Vec<ProviderModel>,
     state: ProviderCatalogState,
 }
+struct DeclarativeAccount {
+    label: String,
+    base_url: Option<String>,
+    credential: Result<Option<RouteCredential>, String>,
+    headers: BTreeMap<String, String>,
+}
 struct LiveAuth {
-    auth: Arc<crate::app::auth::CachedAuth>,
+    auth: Option<Arc<crate::app::auth::CachedAuth>>,
     flows: HashMap<String, Arc<dyn ProviderAuthFlow>>,
     fallback: Result<Option<RouteCredential>, String>,
+    declarative: Vec<DeclarativeAccount>,
+    default_base_url: String,
     id: String,
     own_proto: bool,
     proto: String,
@@ -162,6 +179,14 @@ impl Default for CatalogFile {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ProviderAccountConfig {
+    pub(super) base_url: Option<String>,
+    pub(super) api_key: Option<String>,
+    pub(super) headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ProviderConfig {
@@ -178,6 +203,7 @@ pub(super) struct ProviderConfig {
     pub(super) models: Vec<ModelConfig>,
     pub(super) retry: Option<ProviderRetryFile>,
     prompt_cache: Option<bool>,
+    pub(super) accounts: BTreeMap<String, ProviderAccountConfig>,
 }
 fn yes() -> bool {
     true
@@ -628,6 +654,25 @@ pub(super) fn resolve_providers_filtered(
                 models.push(parse_model_entry(id, kind, mid, det, expand)?);
             }
         }
+        let mut accounts = Vec::with_capacity(p.accounts.len());
+        for (label, acc) in &p.accounts {
+            crate::app::auth::validate_account_label(label)
+                .map_err(|e| anyhow::anyhow!("provider {id}: {e}"))?;
+            let acc_base_url = match acc.base_url.as_deref() {
+                Some(u) => {
+                    validate_base_url(u)
+                        .map_err(|e| anyhow::anyhow!("provider {id} account {label}: {e}"))?;
+                    Some(u.trim_end_matches('/').to_owned())
+                }
+                None => None,
+            };
+            accounts.push(ParsedAccount {
+                label: label.clone(),
+                base_url: acc_base_url,
+                api_key: acc.api_key.clone(),
+                headers: expand_hdrs(&acc.headers, expand)?,
+            });
+        }
         out.push(ParsedProvider {
             id: id.clone(),
             kind: kind.into(),
@@ -640,6 +685,7 @@ pub(super) fn resolve_providers_filtered(
             compat: expand_compat(&p.compat, expand)?,
             include: p.include.clone(),
             exclude: p.exclude.clone(),
+            accounts,
             ..Default::default()
         });
     }
@@ -992,60 +1038,147 @@ impl LiveAuth {
             self.expired(format!("OAuth type `{ot}` is unavailable in this runtime"))
         })
     }
-    fn load(&self, force: bool) -> Result<Option<Arc<crate::app::auth::CachedCredential>>, PE> {
-        self.auth.credential(&self.id, force).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                self.expired(e.to_string())
-            } else {
-                PE::Http(e.to_string())
-            }
-        })
+    fn load_for(
+        &self,
+        account_ref: Option<&str>,
+        force: bool,
+    ) -> Result<Option<Arc<crate::app::auth::CachedCredential>>, PE> {
+        let Some(auth) = &self.auth else {
+            return Ok(None);
+        };
+        auth.credential_for(&self.id, account_ref, force)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    self.expired(e.to_string())
+                } else {
+                    PE::Http(e.to_string())
+                }
+            })
     }
-    async fn resolve(&self) -> Result<(Option<RouteCredential>, bool), PE> {
-        let saved = self.load(false)?;
-        match saved.as_deref().map(|s| s.credential()) {
+    fn resolve_declarative(&self, label: &str) -> Option<Result<ResolvedAccount, PE>> {
+        let acc = self.declarative.iter().find(|d| d.label == label)?;
+        Some(
+            acc.credential
+                .clone()
+                .map_err(PE::Http)
+                .map(|credential| ResolvedAccount {
+                    account_key: format!("cfg:{}", acc.label),
+                    credential,
+                    session_headers: self.own_proto,
+                    base_url_override: acc.base_url.clone(),
+                    extra_headers: acc.headers.clone(),
+                }),
+        )
+    }
+    async fn resolve_account(&self, selector: Option<&str>) -> Result<ResolvedAccount, PE> {
+        if let Some(sel) = selector {
+            if let Some(label) = sel.strip_prefix("cfg:") {
+                return self.resolve_declarative(label).unwrap_or_else(|| {
+                    Err(PE::Http(format!(
+                        "unknown account `{sel}` for provider `{}`",
+                        self.id
+                    )))
+                });
+            }
+            if let Some(entry) = self.load_for(Some(sel), false)? {
+                return self.resolve_cached_entry(entry).await;
+            }
+            if let Some(res) = self.resolve_declarative(sel) {
+                return res;
+            }
+            return Err(PE::Http(format!(
+                "unknown account `{sel}` for provider `{}`",
+                self.id
+            )));
+        }
+        match self.load_for(None, false)? {
+            Some(entry) => self.resolve_cached_entry(entry).await,
             None => self
                 .fallback
                 .clone()
-                .map(|c| (c, self.own_proto))
+                .map(|credential| ResolvedAccount {
+                    account_key: "default".into(),
+                    credential,
+                    session_headers: self.own_proto,
+                    base_url_override: None,
+                    extra_headers: BTreeMap::new(),
+                })
                 .map_err(PE::Http),
-            Some(AuthCredential::SignedOut(_)) => unreachable!("cached usable credential"),
-            Some(AuthCredential::Api { token }) => Ok((
-                Some(RouteCredential::new(token.clone(), None)),
-                self.own_proto,
-            )),
-            Some(AuthCredential::OAuth(o)) => {
+        }
+    }
+    async fn resolve_cached_entry(
+        &self,
+        entry: Arc<crate::app::auth::CachedCredential>,
+    ) -> Result<ResolvedAccount, PE> {
+        let account_key = entry.id().to_string();
+        let base_url_override = entry.base_url().map(str::to_owned);
+        let extra_headers = entry.headers().clone();
+        match entry.credential() {
+            AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
+            AuthCredential::Api { token } => Ok(ResolvedAccount {
+                account_key,
+                credential: Some(RouteCredential::new(token.clone(), None)),
+                session_headers: self.own_proto,
+                base_url_override,
+                extra_headers,
+            }),
+            AuthCredential::OAuth(o) => {
+                let auth = self
+                    .auth
+                    .as_ref()
+                    .ok_or_else(|| self.expired("credential store unavailable"))?;
                 let flow = self.flow(&o.oauth_type)?;
-                let tok = crate::app::oauth::ensure_token(&self.auth, &self.id, flow, None)
-                    .await
-                    .map_err(map_oauth_err)?;
-                let cur = self.load(false)?;
-                let cur = cur.as_deref().map(|entry| entry.credential());
-                if cur.is_none_or(|c| c.access_token() != *tok.expose_secret()) {
+                let tok = crate::app::oauth::ensure_token_for(
+                    auth,
+                    &self.id,
+                    Some(&account_key),
+                    flow,
+                    None,
+                )
+                .await
+                .map_err(map_oauth_err)?;
+                let cur = self.load_for(Some(&account_key), false)?;
+                let cur_cred = cur.as_deref().map(|e| e.credential());
+                if cur_cred.is_none_or(|c| c.access_token() != *tok.expose_secret()) {
                     return Err(self.expired(
-                        "the active credential changed during request preparation; retry the request",
+                        "the selected credential changed during request preparation; retry the request",
                     ));
                 }
-                let co = cur.and_then(AuthCredential::oauth);
-                Ok((
-                    Some(RouteCredential {
+                let co = cur_cred.and_then(AuthCredential::oauth);
+                Ok(ResolvedAccount {
+                    account_key,
+                    credential: Some(RouteCredential {
                         token: tok,
                         account_id: co.and_then(|o| o.account_id.clone()),
                     }),
-                    self.own_proto || co.is_some_and(|o| o.oauth_type == self.proto),
-                ))
+                    session_headers: self.own_proto
+                        || co.is_some_and(|o| o.oauth_type == self.proto),
+                    base_url_override: cur.as_deref().and_then(|e| e.base_url().map(str::to_owned)),
+                    extra_headers: cur
+                        .as_deref()
+                        .map_or(extra_headers, |e| e.headers().clone()),
+                })
             }
         }
     }
-    async fn refresh(&self, stale: SecretString) -> Result<(), PE> {
-        let cur = self.load(true)?;
-        if let Some(o) = cur.as_deref().and_then(|entry| entry.credential().oauth())
+    async fn refresh_account(&self, selector: Option<&str>, stale: SecretString) -> Result<(), PE> {
+        if selector.is_some_and(|s| s.starts_with("cfg:")) {
+            return Ok(());
+        }
+        let Some(auth) = &self.auth else {
+            return Ok(());
+        };
+        let cur = self.load_for(selector, true)?;
+        if let Some(entry) = cur.as_deref()
+            && let Some(o) = entry.credential().oauth()
             && o.access_token == *stale.expose_secret()
         {
             let flow = self.flow(&o.oauth_type)?;
-            crate::app::oauth::ensure_token(
-                &self.auth,
+            let id_str = entry.id().to_string();
+            crate::app::oauth::ensure_token_for(
+                auth,
                 &self.id,
+                Some(&id_str),
                 flow,
                 Some(stale.expose_secret()),
             )
@@ -1053,6 +1186,44 @@ impl LiveAuth {
             .map_err(map_oauth_err)?;
         }
         Ok(())
+    }
+    fn list_candidates(&self) -> Vec<ProviderAccountCandidate> {
+        let default_host = crate::app::auth::base_url_host(&self.default_base_url);
+        let mut out = Vec::new();
+        if let Some(auth) = &self.auth
+            && let Ok(metas) = auth.accounts_meta(&self.id, false)
+        {
+            for m in metas {
+                out.push(ProviderAccountCandidate {
+                    account_id: m.account_id,
+                    label: m.label,
+                    auth_kind: m.auth_kind,
+                    email: m.email,
+                    base_url_host: m.base_url_host.or_else(|| default_host.clone()),
+                    active: m.active,
+                    signed_in: m.signed_in,
+                    expired: m.expired,
+                });
+            }
+        }
+        for d in &self.declarative {
+            let signed_in = d.credential.as_ref().is_ok_and(Option::is_some) || is_local(&self.id);
+            out.push(ProviderAccountCandidate {
+                account_id: format!("cfg:{}", d.label),
+                label: Some(d.label.clone()),
+                auth_kind: "config_api".into(),
+                email: None,
+                base_url_host: d
+                    .base_url
+                    .as_deref()
+                    .and_then(crate::app::auth::base_url_host)
+                    .or_else(|| default_host.clone()),
+                active: false,
+                signed_in,
+                expired: false,
+            });
+        }
+        out
     }
 }
 
@@ -1069,7 +1240,10 @@ fn build_route(
         ms.iter().map(|m| m.id.clone()),
     );
     let live_auth = |proto_kind: &str| -> Option<Arc<LiveAuth>> {
-        let ap = crate::app::auth::auth_file_path()?;
+        let auth_path = crate::app::auth::auth_file_path();
+        if auth_path.is_none() && p.accounts.is_empty() {
+            return None;
+        }
         let fb = if cred.saved {
             configured_token(p)
                 .map(|k| k.map(|k| RouteCredential::new(k, None)))
@@ -1077,13 +1251,36 @@ fn build_route(
         } else {
             Ok(cred.route())
         };
+        let declarative = p
+            .accounts
+            .iter()
+            .map(|a| {
+                let credential = match a.api_key.as_deref() {
+                    Some(raw) => resolve_secret(raw)
+                        .map(|s| {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| RouteCredential::new(t.to_owned(), None))
+                        })
+                        .map_err(|e| e.to_string()),
+                    None => Ok(None),
+                };
+                DeclarativeAccount {
+                    label: a.label.clone(),
+                    base_url: a.base_url.clone(),
+                    credential,
+                    headers: a.headers.clone(),
+                }
+            })
+            .collect();
         Some(Arc::new(LiveAuth {
-            auth: crate::app::auth::cached_auth_file(ap),
+            auth: auth_path.map(crate::app::auth::cached_auth_file),
             flows: kinds
                 .oauth_types()
                 .filter_map(|k| Some((k.into(), Arc::clone(kinds.auth_flow(k)?))))
                 .collect(),
             fallback: fb,
+            declarative,
+            default_base_url: p.base_url.clone(),
             id: p.id.clone(),
             own_proto: sh,
             proto: proto_kind.into(),
@@ -1124,15 +1321,17 @@ fn build_route(
         );
         if let Some(live) = live_auth(r.kind()) {
             let l2 = Arc::clone(&live);
+            let l3 = Arc::clone(&live);
             r = r
-                .with_credential_resolver(Arc::new(move || {
+                .with_account_resolver(Arc::new(move |sel| {
                     let l = Arc::clone(&l2);
-                    Box::pin(async move { l.resolve().await })
+                    Box::pin(async move { l.resolve_account(sel.as_deref()).await })
                 }))
-                .with_auth_refresher(Arc::new(move |s| {
-                    let l = Arc::clone(&live);
-                    Box::pin(async move { l.refresh(s).await })
-                }));
+                .with_account_refresher(Arc::new(move |sel, s| {
+                    let l = Arc::clone(&l3);
+                    Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
+                }))
+                .with_account_lister(Arc::new(move || live.list_candidates()));
         }
         return Ok(PlannedRoute::Process(Arc::new(r)));
     }
@@ -1174,15 +1373,17 @@ fn build_route(
     }
     if let Some(live) = live_auth(r.kind()) {
         let l2 = Arc::clone(&live);
+        let l3 = Arc::clone(&live);
         r = r
-            .with_credential_resolver(Arc::new(move || {
+            .with_account_resolver(Arc::new(move |sel| {
                 let l = Arc::clone(&l2);
-                Box::pin(async move { l.resolve().await })
+                Box::pin(async move { l.resolve_account(sel.as_deref()).await })
             }))
-            .with_auth_refresher(Arc::new(move |s| {
-                let l = Arc::clone(&live);
-                Box::pin(async move { l.refresh(s).await })
-            }));
+            .with_account_refresher(Arc::new(move |sel, s| {
+                let l = Arc::clone(&l3);
+                Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
+            }))
+            .with_account_lister(Arc::new(move || live.list_candidates()));
     }
     Ok(PlannedRoute::Http(Arc::new(r)))
 }
@@ -1858,4 +2059,247 @@ pub(crate) async fn rebuild_providers(
         configured,
         discovery,
     })
+}
+
+pub(crate) struct ProbeAccountTarget {
+    pub(crate) provider_id: String,
+    pub(crate) kind: String,
+    pub(crate) base_url: String,
+    pub(crate) credential: Option<RouteCredential>,
+    pub(crate) headers: BTreeMap<String, String>,
+}
+
+pub(crate) fn merged_provider_accounts(
+    auth_file: Option<&Path>,
+    models_file: Option<&Path>,
+    provider_filter: Option<&str>,
+) -> anyhow::Result<Vec<(String, Vec<ProviderAccountCandidate>)>> {
+    if let Some(p) = provider_filter {
+        crate::app::auth::validate_provider_id(p)?;
+    }
+    let models = match models_file {
+        Some(path) => load_models_at(path)?,
+        None => match super::active_models_path() {
+            Ok(path) => load_models_at(&path)?,
+            Err(_) => ModelsFile::default(),
+        },
+    };
+    let mut parsed_map: BTreeMap<String, ParsedProvider> = BTreeMap::new();
+    for p in resolve_providers_filtered(&models, None, None, false)? {
+        parsed_map.insert(p.id.clone(), p);
+    }
+    let auth_map = match auth_file
+        .map(Path::to_path_buf)
+        .or_else(crate::app::auth::auth_file_path)
+    {
+        Some(path) => {
+            let cache = crate::app::auth::cached_auth_file(path);
+            match provider_filter {
+                Some(p) => {
+                    let metas = cache.accounts_meta(p, false)?;
+                    if metas.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        BTreeMap::from([(p.to_owned(), metas)])
+                    }
+                }
+                None => cache.all_accounts_meta(false)?,
+            }
+        }
+        None => BTreeMap::new(),
+    };
+    let mut provider_ids: BTreeSet<String> = BTreeSet::new();
+    match provider_filter {
+        Some(p) => {
+            if auth_map.contains_key(p)
+                || parsed_map
+                    .get(p)
+                    .is_some_and(|cfg| !cfg.accounts.is_empty())
+            {
+                provider_ids.insert(p.to_owned());
+            }
+        }
+        None => {
+            provider_ids.extend(auth_map.keys().cloned());
+            for (id, cfg) in &parsed_map {
+                if !cfg.accounts.is_empty() {
+                    provider_ids.insert(id.clone());
+                }
+            }
+        }
+    }
+    let mut groups = Vec::with_capacity(provider_ids.len());
+    for pid in provider_ids {
+        let default_url = parsed_map
+            .get(&pid)
+            .map(|p| p.base_url.as_str())
+            .or_else(|| preset(&pid).map(|pr| pr.1));
+        let default_host = default_url.and_then(crate::app::auth::base_url_host);
+        let mut cands = Vec::new();
+        if let Some(metas) = auth_map.get(&pid) {
+            for m in metas {
+                cands.push(ProviderAccountCandidate {
+                    account_id: m.account_id.clone(),
+                    label: m.label.clone(),
+                    auth_kind: m.auth_kind.clone(),
+                    email: m.email.clone(),
+                    base_url_host: m.base_url_host.clone().or_else(|| default_host.clone()),
+                    active: m.active,
+                    signed_in: m.signed_in,
+                    expired: m.expired,
+                });
+            }
+        }
+        if let Some(cfg) = parsed_map.get(&pid) {
+            for acc in &cfg.accounts {
+                let signed_in = acc
+                    .api_key
+                    .as_deref()
+                    .and_then(|raw| resolve_secret(raw).ok())
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || is_local(&pid);
+                cands.push(ProviderAccountCandidate {
+                    account_id: format!("cfg:{}", acc.label),
+                    label: Some(acc.label.clone()),
+                    auth_kind: "config_api".into(),
+                    email: None,
+                    base_url_host: acc
+                        .base_url
+                        .as_deref()
+                        .and_then(crate::app::auth::base_url_host)
+                        .or_else(|| default_host.clone()),
+                    active: false,
+                    signed_in,
+                    expired: false,
+                });
+            }
+        }
+        groups.push((pid, cands));
+    }
+    Ok(groups)
+}
+
+pub(crate) fn resolve_probe_target(
+    auth_file: Option<&Path>,
+    models_file: Option<&Path>,
+    provider: &str,
+    account_ref: &str,
+) -> std::result::Result<ProbeAccountTarget, crate::tool::host_runtime::HostError> {
+    use crate::tool::host_runtime::HostError;
+    crate::app::auth::validate_provider_id(provider)
+        .map_err(|e| HostError::InvalidInput(e.to_string()))?;
+    let models = match models_file {
+        Some(path) => load_models_at(path),
+        None => match super::active_models_path() {
+            Ok(path) => load_models_at(&path),
+            Err(_) => Ok(ModelsFile::default()),
+        },
+    }
+    .map_err(|e| HostError::Internal(e.to_string()))?;
+    let parsed = resolve_providers_filtered(&models, None, None, true)
+        .map_err(|e| HostError::Internal(e.to_string()))?
+        .into_iter()
+        .find(|p| p.id == provider);
+    let provider_kind = parsed
+        .as_ref()
+        .map(|p| p.kind.clone())
+        .or_else(|| preset(provider).map(|pr| pr.0.to_owned()))
+        .unwrap_or_else(|| "openai".to_owned());
+    let default_base_url = parsed
+        .as_ref()
+        .map(|p| p.base_url.clone())
+        .or_else(|| preset(provider).map(|pr| pr.1.to_owned()));
+    let provider_headers = parsed
+        .as_ref()
+        .map(|p| p.headers.clone())
+        .unwrap_or_default();
+
+    let resolve_decl = |label: &str| -> Option<Result<ProbeAccountTarget, HostError>> {
+        let acc = parsed
+            .as_ref()?
+            .accounts
+            .iter()
+            .find(|a| a.label == label)?;
+        let Some(base_url) = acc.base_url.clone().or_else(|| default_base_url.clone()) else {
+            return Some(Err(HostError::InvalidInput(format!(
+                "provider `{provider}` account `cfg:{label}` has no base_url"
+            ))));
+        };
+        let credential = match acc.api_key.as_deref() {
+            Some(raw) => match resolve_secret(raw) {
+                Ok(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| RouteCredential::new(t.to_owned(), None))
+                }
+                Err(e) => return Some(Err(HostError::InvalidInput(e.to_string()))),
+            },
+            None => None,
+        };
+        let mut headers = provider_headers.clone();
+        headers.extend(acc.headers.clone());
+        Some(Ok(ProbeAccountTarget {
+            provider_id: provider.to_owned(),
+            kind: provider_kind.clone(),
+            base_url,
+            credential,
+            headers,
+        }))
+    };
+
+    if let Some(label) = account_ref.strip_prefix("cfg:") {
+        return resolve_decl(label).unwrap_or_else(|| {
+            Err(HostError::NotFound(format!(
+                "provider `{provider}` has no account `{account_ref}`"
+            )))
+        });
+    }
+
+    if let Some(path) = auth_file
+        .map(Path::to_path_buf)
+        .or_else(crate::app::auth::auth_file_path)
+    {
+        let cache = crate::app::auth::cached_auth_file(path);
+        match cache.credential_for(provider, Some(account_ref), false) {
+            Ok(Some(entry)) => {
+                let Some(base_url) = entry
+                    .base_url()
+                    .map(str::to_owned)
+                    .or_else(|| default_base_url.clone())
+                else {
+                    return Err(HostError::InvalidInput(format!(
+                        "provider `{provider}` account `{account_ref}` has no base_url"
+                    )));
+                };
+                let cred = entry.credential();
+                let credential = (!cred.access_token().is_empty()).then(|| {
+                    RouteCredential::new(
+                        cred.access_token().to_owned(),
+                        cred.oauth().and_then(|o| o.account_id.clone()),
+                    )
+                });
+                let mut headers = provider_headers;
+                headers.extend(entry.headers().clone());
+                return Ok(ProbeAccountTarget {
+                    provider_id: provider.to_owned(),
+                    kind: provider_kind,
+                    base_url,
+                    credential,
+                    headers,
+                });
+            }
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(HostError::PermissionDenied(e.to_string()));
+            }
+            Err(e) => return Err(HostError::Storage(e.to_string())),
+        }
+    }
+
+    if let Some(res) = resolve_decl(account_ref) {
+        return res;
+    }
+
+    Err(HostError::NotFound(format!(
+        "provider `{provider}` has no account `{account_ref}`"
+    )))
 }

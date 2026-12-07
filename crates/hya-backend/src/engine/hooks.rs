@@ -4,9 +4,11 @@ pub use crate::tool::host_runtime::{
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
     NativeCompactionDecision, NativeCompactionTrigger, NativeHeadlessRunInput, NativeHook,
     NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
-    NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
-    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
-    NativeToolBeforeOutcome, NativeToolResult, NativeTurnStopInput, ToolVisibilityInput,
+    NativeProviderAccountSelectInput, NativeProviderAccountSelectOutcome,
+    NativeProviderAttemptError, NativeProviderAttemptObservation, NativeSessionCloseInput,
+    NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeTextCompleteInput,
+    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeToolResult, NativeTurnStopInput, ProviderAccountCandidate, ToolVisibilityInput,
     ToolVisibilityOutcome,
 };
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
@@ -826,11 +828,13 @@ impl HookChain {
         pub async fn permission_ask(session: Option<SessionId>, action: Action, resource: &Resource) -> Option<Decision> [PermissionAsk, "permission.ask"] |h| h.permission_ask(session, action.clone(), resource);
         pub async fn permission_approve(input: NativePermissionApproveInput) -> Option<Decision> [PermissionApprove, "permission.approve"] |h| h.permission_approve(input.clone());
         pub async fn model_fallback(input: NativeModelFallbackInput) -> Option<ModelRef> [ModelFallback, "model.fallback"] |h| h.model_fallback(input.clone());
+        pub async fn provider_select_account(input: NativeProviderAccountSelectInput) -> Option<NativeProviderAccountSelectOutcome> [ProviderSelectAccount, "provider.select_account"] |h| h.provider_select_account(input.clone());
     }
     chain_dispatch! { notify
         pub async fn compaction_after(input: NativeCompactionAfterInput) [CompactionAfter, "compaction.after"] |h| h.compaction_after(input.clone());
         pub async fn session_start(session: SessionId) [SessionStart, "session.start"] |h| h.session_start(NativeSessionLifecycleInput { session });
         pub async fn session_end(session: SessionId) [SessionEnd, "session.end"] |h| h.session_end(NativeSessionLifecycleInput { session });
+        pub async fn provider_attempt(input: NativeProviderAttemptObservation) [ProviderAttempt, "provider.attempt"] |h| h.provider_attempt(input.clone());
     }
     chain_dispatch! { collect_some
         pub async fn headless_run(input: NativeHeadlessRunInput) -> Vec<String> [HeadlessRun, "run.headless"] |h| h.headless_run(input.clone());

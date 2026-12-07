@@ -52,6 +52,8 @@ pub(super) fn wire_request(model: &str) -> hya_backend::provider::CompletionRequ
         max_output_tokens: None,
         reasoning: None,
         headers: BTreeMap::new(),
+        account_selector: None,
+        skip_transient_retry: false,
     }
 }
 

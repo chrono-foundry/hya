@@ -423,6 +423,7 @@ impl Hook {
                     | "session.idle"
                     | "session.error"
                     | "compaction.after"
+                    | "provider.attempt"
             );
             if builtin.is_none() && !obs_only && !custom {
                 return Err(bad(format!("unknown hook point {pt:?}")));
@@ -457,6 +458,8 @@ impl Hook {
                             | "chat.params"
                             | "model.fallback"
                             | "permission.approve"
+                            | "provider.select_account"
+                            | "provider.attempt"
                     ))
                 || (!row.tools.is_empty() && !row.tool_matcher.is_empty());
             if bad_match {
@@ -531,10 +534,16 @@ impl Hook {
         point: HookPoint,
         session: Option<SessionId>,
     ) -> Packet<b::InterceptRequest, Attachment> {
+        let wp = wire_point(point);
         Packet::new(b::InterceptRequest {
             handle: self.handle,
             session: session.map(|s| s.to_string()),
-            point: wire_point(point) as i32,
+            point: wp as i32,
+            hook_point_id: if wp == b::HookPoint::Unspecified {
+                point.name().into()
+            } else {
+                String::new()
+            },
             input: None,
         })
     }
@@ -666,36 +675,40 @@ fn body<M, T: DeserializeOwned>(pkt: &Packet<M, Attachment>, r: &w::AttachmentRe
 }
 
 fn wire_point(point: HookPoint) -> b::HookPoint {
-    macro_rules! pts { ($($n:ident),+) => { match point { $(HookPoint::$n => b::HookPoint::$n,)+ } }; }
-    pts!(
-        ToolExecuteBefore,
-        ToolExecuteAfter,
-        ToolVisibility,
-        CompactionBefore,
-        CompactionAfter,
-        SessionStart,
-        SessionEnd,
-        CommandExecuteBefore,
-        MessageUserBefore,
-        TurnAdmit,
-        TextComplete,
-        ChatParams,
-        ModelFallback,
-        PermissionAsk,
-        PermissionApprove,
-        EventObserve,
-        TurnStop,
-        SessionClose,
-        HeadlessRun,
-        SessionRestore,
-        RuntimeRestored
-    )
+    match point {
+        HookPoint::ToolExecuteBefore => b::HookPoint::ToolExecuteBefore,
+        HookPoint::ToolExecuteAfter => b::HookPoint::ToolExecuteAfter,
+        HookPoint::ToolVisibility => b::HookPoint::ToolVisibility,
+        HookPoint::CompactionBefore => b::HookPoint::CompactionBefore,
+        HookPoint::CompactionAfter => b::HookPoint::CompactionAfter,
+        HookPoint::SessionStart => b::HookPoint::SessionStart,
+        HookPoint::SessionEnd => b::HookPoint::SessionEnd,
+        HookPoint::CommandExecuteBefore => b::HookPoint::CommandExecuteBefore,
+        HookPoint::MessageUserBefore => b::HookPoint::MessageUserBefore,
+        HookPoint::TurnAdmit => b::HookPoint::TurnAdmit,
+        HookPoint::TextComplete => b::HookPoint::TextComplete,
+        HookPoint::ChatParams => b::HookPoint::ChatParams,
+        HookPoint::ModelFallback => b::HookPoint::ModelFallback,
+        HookPoint::PermissionAsk => b::HookPoint::PermissionAsk,
+        HookPoint::PermissionApprove => b::HookPoint::PermissionApprove,
+        HookPoint::EventObserve => b::HookPoint::EventObserve,
+        HookPoint::TurnStop => b::HookPoint::TurnStop,
+        HookPoint::SessionClose => b::HookPoint::SessionClose,
+        HookPoint::HeadlessRun => b::HookPoint::HeadlessRun,
+        HookPoint::SessionRestore => b::HookPoint::SessionRestore,
+        HookPoint::RuntimeRestored => b::HookPoint::RuntimeRestored,
+        HookPoint::ProviderSelectAccount | HookPoint::ProviderAttempt => b::HookPoint::Unspecified,
+    }
 }
 
 fn resolve_point(row: &b::HookInterest) -> Result<&str> {
-    let pt = HookPoint::ALL
-        .into_iter()
-        .find(|&p| wire_point(p) as i32 == row.point);
+    let pt = (row.point != 0)
+        .then(|| {
+            HookPoint::ALL
+                .into_iter()
+                .find(|&p| wire_point(p) as i32 == row.point)
+        })
+        .flatten();
     match (row.hook_point_id.as_str(), pt, row.point) {
         ("", Some(p), _) => Ok(p.name()),
         (id, _, 0) if !id.is_empty() => Ok(id),
@@ -916,6 +929,62 @@ impl NativeHook for Hook {
             match self.call(HookPoint::ModelFallback, Some(i.session), Input::ModelFallback(val)).await? {
                 Some(Outcome::ModelFallback(m)) => Ok(Some(from_wire_model(m))), None => Ok(None), _ => Err(bad("unexpected model.fallback outcome")),
             }
+        }
+        provider_select_account(i: NativeProviderAccountSelectInput) -> Option<NativeProviderAccountSelectOutcome> {
+            let val = b::ProviderAccountSelectInput {
+                root_session: i.root_session.to_string(),
+                agent: i.agent.as_ref().map(ToString::to_string),
+                provider: i.provider,
+                model: i.model,
+                attempt: i.attempt,
+                candidates: i.candidates.into_iter().map(|c| b::AccountCandidate {
+                    account_id: c.account_id,
+                    label: c.label,
+                    auth_kind: c.auth_kind,
+                    email: c.email,
+                    base_url_host: c.base_url_host,
+                    active: c.active,
+                    signed_in: c.signed_in,
+                    expired: c.expired,
+                }).collect(),
+                tried_accounts: i.tried_accounts,
+                last_error: i.last_error.map(|e| b::ProviderAttemptError {
+                    error_class: e.error_class,
+                    http_status: e.http_status,
+                    retry_after_secs: e.retry_after_secs,
+                    message: e.message,
+                    attempt_id: e.attempt_id,
+                }),
+            };
+            if !self.selected(HookPoint::ProviderSelectAccount, Some(i.session), val.agent.as_deref(), &val) { return Ok(None); }
+            match self.call(HookPoint::ProviderSelectAccount, Some(i.session), Input::ProviderAccountSelect(val)).await? {
+                Some(Outcome::ProviderAccountSelect(o)) => Ok(Some(NativeProviderAccountSelectOutcome {
+                    select_account: o.select_account,
+                    skip_same_account_retry: o.skip_same_account_retry,
+                    pool_exhausted: o.pool_exhausted,
+                })),
+                None => Ok(None),
+                _ => Err(bad("unexpected provider.select_account outcome")),
+            }
+        }
+        provider_attempt(i: NativeProviderAttemptObservation) -> () {
+            let obs = b::ProviderAttemptObservation {
+                root_session: i.root_session.to_string(),
+                agent: i.agent.as_ref().map(ToString::to_string),
+                provider: i.provider,
+                model: i.model,
+                account_id: i.account_id,
+                outcome: i.outcome,
+                http_status: i.http_status,
+                retry_after_secs: i.retry_after_secs,
+                latency_ms: i.latency_ms,
+                input_tokens: i.input_tokens,
+                output_tokens: i.output_tokens,
+                error_class: i.error_class,
+                attempt_id: i.attempt_id,
+            };
+            self.selected(HookPoint::ProviderAttempt, Some(i.session), obs.agent.as_deref(), &obs);
+            Ok(())
         }
         compaction_before(i: NativeCompactionBeforeInput) -> NativeCompactionDecision {
             use b::compaction_outcome::Decision::*;

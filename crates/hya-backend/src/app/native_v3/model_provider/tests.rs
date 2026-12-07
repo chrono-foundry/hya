@@ -131,6 +131,8 @@ async fn http_route_flushes_pre_error_events_and_eof_reasoning() {
             max_output_tokens: Some(64),
             reasoning: None,
             headers: Default::default(),
+            account_selector: None,
+            skip_transient_retry: false,
         };
         let mut stream = route
             .stream_batches(req, SessionId::new(), MessageId::new())

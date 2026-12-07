@@ -72,6 +72,7 @@ runtime:
     - { interface_id: 7, min_revision: 1 }
   optional_interfaces:
     - { interface_id: 11, min_revision: 1 }
+    - { interface_id: 14, min_revision: 1 }
   library: native/libhost-peer.so
   capabilities: [apis, hooks, services]
 resources:
@@ -131,14 +132,17 @@ impl Fixture {
             system_prompt: String::new(),
             reasoning: None,
         };
-        let host = Arc::new(AppHostRuntime::new(
-            store.clone(),
-            OwnerRunId::new(),
-            config,
-            router.clone(),
-            agent,
-            Arc::new(CategoryRegistry::default()),
-        ));
+        let host = Arc::new(
+            AppHostRuntime::new(
+                store.clone(),
+                OwnerRunId::new(),
+                config,
+                router.clone(),
+                agent,
+                Arc::new(CategoryRegistry::default()),
+            )
+            .with_account_files(dir.path().join("auth.json"), dir.path().join("models.toml")),
+        );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
         let runtime = Arc::new(RuntimeRegistry::new(
@@ -528,5 +532,201 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
         .find(|e| matches!(&e.event, Event::Extension { session, kind, .. } if session == &target && kind == "hook-stage"))
         .unwrap();
     assert!(event.seq.0 > tool_result.seq.0);
+    f.loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_local_tier_provider_accounts_rpc_redacts_secrets_switches_active_and_probes() {
+    use crate::app::auth::{
+        AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
+    };
+    use http_body_util::Full;
+    use hya_native_v3_wire::dispatch::host::provider_accounts;
+    use hya_native_v3_wire::ffi::STATUS_INVALID_ARGUMENT;
+    use hyper::{Response, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    // Local mock server to verify host-side ProbeAccount attaches bound credentials & headers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(
+        String,
+        Option<String>,
+        Option<String>,
+    )>::new()));
+    let seen_task = seen.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_task.clone();
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let seen = seen.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let auth = req
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let hdr = req
+                                    .headers()
+                                    .get("x-secret-header")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                seen.lock().unwrap().push((path, auth, hdr));
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(200)
+                                        .body(Full::new(hyper::body::Bytes::from_static(
+                                            br#"{"data":[]}"#,
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let f = Fixture::build(Vec::new(), false).await;
+    let store = JsonFileCredentialStore::new(f._dir.path().join("auth.json"));
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Secret-Header".into(), "hdr-secret-val".into());
+    store
+        .save_account(
+            "openai",
+            &AuthCredential::Api {
+                token: "sk-super-secret-work".into(),
+            },
+            SaveAccountOptions {
+                mode: SaveAccountMode::InsertNew,
+                label: Some("work".into()),
+                base_url: Some(format!("http://127.0.0.1:{}/v1", addr.port())),
+                headers,
+            },
+        )
+        .unwrap();
+    store
+        .save_account(
+            "openai",
+            &AuthCredential::Api {
+                token: "sk-super-secret-backup".into(),
+            },
+            SaveAccountOptions {
+                mode: SaveAccountMode::InsertNew,
+                label: Some("backup".into()),
+                base_url: None,
+                headers: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    std::fs::write(
+        f._dir.path().join("models.toml"),
+        format!(
+            r#"
+schema_version = 1
+[providers.openai.accounts.ci-relay]
+api_key = "sk-super-secret-cfg"
+base_url = "http://127.0.0.1:{}/v1"
+"#,
+            addr.port()
+        ),
+    )
+    .unwrap();
+
+    // 1. ListAccounts from a local-tier v3 peer returns both auth.json and models.toml accounts with zero secrets.
+    let list = f
+        .rpc(
+            provider_accounts::LIST_ACCOUNTS,
+            h::ListAccountsRequest {
+                provider: Some("openai".into()),
+            },
+        )
+        .await
+        .message;
+    assert_eq!(list.providers.len(), 1);
+    let accounts = &list.providers[0].accounts;
+    assert_eq!(accounts.len(), 3);
+    let debug = format!("{list:?}");
+    for secret in [
+        "sk-super-secret-work",
+        "sk-super-secret-backup",
+        "sk-super-secret-cfg",
+        "hdr-secret-val",
+    ] {
+        assert!(!debug.contains(secret), "leaked secret {secret} in {debug}");
+    }
+    let work = accounts.iter().find(|a| a.account_id == "1").unwrap();
+    assert_eq!(work.label.as_deref(), Some("work"));
+    assert_eq!(
+        work.base_url_host.as_deref(),
+        Some(format!("http://127.0.0.1:{}", addr.port()).as_str())
+    );
+    assert!(accounts.iter().any(|a| a.account_id == "cfg:ci-relay"));
+
+    // 2. SetActiveAccount switches active account by label.
+    let switched = f
+        .rpc(
+            provider_accounts::SET_ACTIVE_ACCOUNT,
+            h::SetActiveAccountRequest {
+                provider: "openai".into(),
+                account_ref: "work".into(),
+            },
+        )
+        .await
+        .message;
+    assert_eq!(switched.account.unwrap().account_id, "1");
+
+    // Declarative cfg: account cannot be activated in auth.json -> STATUS_INVALID_ARGUMENT.
+    let cfg_err = relay::<_, h::SetActiveAccountResponse>(
+        &f.loaded.client(),
+        701,
+        (provider_accounts::SET_ACTIVE_ACCOUNT.id.interface << 16)
+            | provider_accounts::SET_ACTIVE_ACCOUNT.id.method,
+        Packet::new(h::SetActiveAccountRequest {
+            provider: "openai".into(),
+            account_ref: "cfg:ci-relay".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cfg_err.code, STATUS_INVALID_ARGUMENT);
+
+    // 3. ProbeAccount executes host-side with bound credentials & headers, returning status/latency only.
+    let probe = f
+        .rpc(
+            provider_accounts::PROBE_ACCOUNT,
+            h::ProbeAccountRequest {
+                provider: "openai".into(),
+                account_ref: "1".into(),
+            },
+        )
+        .await
+        .message;
+    assert!(probe.ok, "probe failed: {:?}", probe.error);
+    assert_eq!(probe.http_status, Some(200));
+    let probe_dbg = format!("{probe:?}");
+    assert!(!probe_dbg.contains("sk-super-secret-work"));
+    assert!(!probe_dbg.contains("hdr-secret-val"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(
+            "/v1/models".into(),
+            Some("Bearer sk-super-secret-work".into()),
+            Some("hdr-secret-val".into()),
+        )]
+    );
+
+    srv.abort();
     f.loaded.shutdown().await;
 }

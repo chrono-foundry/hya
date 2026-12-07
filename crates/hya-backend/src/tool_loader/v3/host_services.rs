@@ -127,6 +127,7 @@ macro_rules! runtime_interfaces {
             SessionStore => session_store, BundleStorage => bundle_storage, TurnRunner => turn_runner,
             ModelCaller => model_caller, EventBus => event_bus, CatalogReader => catalog_reader,
             ExtensionRegistry => extension_registry, ToolHost => tool_host, BusyLeases => busy_leases,
+            ProviderAccounts => provider_accounts,
         }
     };
 }
@@ -1727,6 +1728,61 @@ rpc_impl! { extension_registry {
     invoke_hook(self, _c, r: h::InvokeHookRequest) -> h::InvokeHookResponse => {
         let out_v = self.host.invoke_hook(r.message.session.as_deref().map(parse).transpose()?, &r.message.point, body(&r, &r.message.input)?).await.he()?;
         ok_with(|out| { out.message.output = out_v.as_ref().map(|v| json(out, v)).transpose()?; Ok(()) })
+    },
+}}
+
+fn wire_account_candidate(c: abi::ProviderAccountCandidate) -> bundle::AccountCandidate {
+    bundle::AccountCandidate {
+        account_id: c.account_id,
+        label: c.label,
+        auth_kind: c.auth_kind,
+        email: c.email,
+        base_url_host: c.base_url_host,
+        active: c.active,
+        signed_in: c.signed_in,
+        expired: c.expired,
+    }
+}
+
+rpc_impl! { provider_accounts {
+    list_accounts(self, _c, r: h::ListAccountsRequest) -> h::ListAccountsResponse => {
+        let groups = self
+            .host
+            .list_provider_accounts(r.message.provider.as_deref())
+            .await
+            .he()?;
+        ok(h::ListAccountsResponse {
+            providers: groups
+                .into_iter()
+                .map(|(provider, accounts)| h::ProviderAccountsGroup {
+                    provider,
+                    accounts: accounts.into_iter().map(wire_account_candidate).collect(),
+                })
+                .collect(),
+        })
+    },
+    set_active_account(self, _c, r: h::SetActiveAccountRequest) -> h::SetActiveAccountResponse => {
+        let updated = self
+            .host
+            .set_active_provider_account(&r.message.provider, &r.message.account_ref)
+            .await
+            .he()?;
+        ok(h::SetActiveAccountResponse {
+            account: Some(wire_account_candidate(updated)),
+        })
+    },
+    probe_account(self, _c, r: h::ProbeAccountRequest) -> h::ProbeAccountResponse => {
+        let res = self
+            .host
+            .probe_provider_account(&r.message.provider, &r.message.account_ref)
+            .await
+            .he()?;
+        ok(h::ProbeAccountResponse {
+            ok: res.ok,
+            http_status: res.http_status,
+            latency_ms: res.latency_ms,
+            error: res.error,
+        })
     },
 }}
 

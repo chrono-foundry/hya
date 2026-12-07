@@ -52,6 +52,54 @@ pub(crate) use status::{
 /// This crate's independent SDK version.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Hook point identifier for pre-request provider account selection (`INTERCEPT`).
+pub const HOOK_POINT_PROVIDER_SELECT_ACCOUNT: &str = "provider.select_account";
+
+/// Hook point identifier for provider attempt outcome telemetry (`OBSERVE` conduit).
+pub const HOOK_POINT_PROVIDER_ATTEMPT: &str = "provider.attempt";
+
+/// Build a `HookInterest` subscribing to `provider.select_account` intercepts.
+#[must_use]
+pub fn provider_select_account_interest() -> wire::bundle::HookInterest {
+    wire::bundle::HookInterest {
+        point: wire::bundle::HookPoint::Unspecified as i32,
+        mode: wire::bundle::HookMode::Intercept as i32,
+        hook_point_id: HOOK_POINT_PROVIDER_SELECT_ACCOUNT.into(),
+        ..Default::default()
+    }
+}
+
+/// Build a `HookInterest` subscribing to `provider.attempt` observations on `observe_conduit`.
+#[must_use]
+pub fn provider_attempt_interest(observe_conduit: impl Into<String>) -> wire::bundle::HookInterest {
+    wire::bundle::HookInterest {
+        point: wire::bundle::HookPoint::Unspecified as i32,
+        mode: wire::bundle::HookMode::Observe as i32,
+        hook_point_id: HOOK_POINT_PROVIDER_ATTEMPT.into(),
+        observe_conduit: observe_conduit.into(),
+        ..Default::default()
+    }
+}
+
+/// Build a `ProviderAccountSelectOutcome` indicating that no eligible account
+/// remains in the bundle's pool (so the host must skip the default active
+/// account and fall through to Tier-2 model fallback).
+#[must_use]
+pub fn provider_account_pool_exhausted() -> wire::bundle::ProviderAccountSelectOutcome {
+    wire::bundle::ProviderAccountSelectOutcome {
+        select_account: None,
+        skip_same_account_retry: false,
+        pool_exhausted: true,
+    }
+}
+
+/// Decode a `provider.attempt` `HookObservation.payload_json` payload.
+pub fn decode_provider_attempt_observation(
+    payload_json: &[u8],
+) -> Res<wire::bundle::ProviderAttemptObservation> {
+    serde_json::from_slice(payload_json).map_err(|e| err(INVALID, e.to_string()))
+}
+
 pub(crate) type P<M> = Packet<M, AttachmentData>;
 pub(crate) type Res<T> = std::result::Result<T, CallError>;
 pub(crate) type R<M> = Res<P<M>>;
@@ -156,6 +204,50 @@ impl HostRuntime<'_> {
     pub async fn configure_stream_governor(&self, policy: wire::host::ConfigureRequest) -> Res<()> {
         let m = dispatch::host::stream_governor::CONFIGURE;
         self.call(m, Packet::new(policy)).await.map(|_| ())
+    }
+    /// List redacted provider accounts managed by the host (`auth.json` and `models.toml`).
+    pub async fn list_provider_accounts(
+        &self,
+        provider: Option<String>,
+    ) -> Res<wire::host::ListAccountsResponse> {
+        let m = dispatch::host::provider_accounts::LIST_ACCOUNTS;
+        self.call(m, Packet::new(wire::host::ListAccountsRequest { provider }))
+            .await
+            .map(|p| p.message)
+    }
+    /// Switch the host's active saved account for `provider` by numeric ID or label.
+    pub async fn set_active_provider_account(
+        &self,
+        provider: impl Into<String>,
+        account_ref: impl Into<String>,
+    ) -> Res<wire::host::SetActiveAccountResponse> {
+        let m = dispatch::host::provider_accounts::SET_ACTIVE_ACCOUNT;
+        self.call(
+            m,
+            Packet::new(wire::host::SetActiveAccountRequest {
+                provider: provider.into(),
+                account_ref: account_ref.into(),
+            }),
+        )
+        .await
+        .map(|p| p.message)
+    }
+    /// Execute a host-side lightweight health probe for a bound provider account without exposing secrets.
+    pub async fn probe_provider_account(
+        &self,
+        provider: impl Into<String>,
+        account_ref: impl Into<String>,
+    ) -> Res<wire::host::ProbeAccountResponse> {
+        let m = dispatch::host::provider_accounts::PROBE_ACCOUNT;
+        self.call(
+            m,
+            Packet::new(wire::host::ProbeAccountRequest {
+                provider: provider.into(),
+                account_ref: account_ref.into(),
+            }),
+        )
+        .await
+        .map(|p| p.message)
     }
     /// Release one or more unused prepared event grants and other host handles.
     pub fn release_handles(&self, handles: &[u64]) {

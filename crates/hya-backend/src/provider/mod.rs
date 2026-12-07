@@ -24,8 +24,9 @@ pub use {
     compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField},
     dev::DevProvider,
     http::{
-        AuthRefresher, BearerResolver, CredentialResolver, HttpProvider, ModelLimitOverride,
-        ModelMetadata, RetryConfig,
+        AccountLister, AccountRefresher, AccountResolver, AuthRefresher, BearerResolver,
+        CredentialResolver, HttpProvider, ModelLimitOverride, ModelMetadata, ResolvedAccount,
+        RetryConfig,
     },
     hya_native_v3_wire::domain::context::{ReasoningReplayPolicy, current_turn_start},
     kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds},
@@ -117,6 +118,17 @@ pub struct ProviderModel {
     pub display_name: Option<String>,
     pub source: ModelCatalogSource,
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderAccountCandidate {
+    pub account_id: String,
+    pub label: Option<String>,
+    pub auth_kind: String,
+    pub email: Option<String>,
+    pub base_url_host: Option<String>,
+    pub active: bool,
+    pub signed_in: bool,
+    pub expired: bool,
+}
 #[derive(Clone, Debug)]
 pub struct CompletionRequest {
     pub model: ModelRef,
@@ -127,6 +139,8 @@ pub struct CompletionRequest {
     pub max_output_tokens: Option<u32>,
     pub reasoning: Option<ReasoningEffort>,
     pub headers: BTreeMap<String, String>,
+    pub account_selector: Option<String>,
+    pub skip_transient_retry: bool,
 }
 #[derive(Clone, Debug)]
 pub struct CompactedWindow {
@@ -305,6 +319,9 @@ pub trait Provider: Send + Sync {
         false
     }
     fn catalog(&self) -> Vec<ProviderModel> {
+        Vec::new()
+    }
+    fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
         Vec::new()
     }
     fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
@@ -3113,6 +3130,8 @@ pub mod router {
         model: &'a ModelRef,
         reasoning: Option<ReasoningEffort>,
         body_cache: Option<&'a mut RequestBodyCache>,
+        account_selector: Option<String>,
+        skip_transient_retry: bool,
     }
 
     impl<'a> CompletionRequestView<'a> {
@@ -3121,16 +3140,30 @@ pub mod router {
             model: &'a ModelRef,
             reasoning: Option<ReasoningEffort>,
         ) -> Self {
+            let account_selector = request.account_selector.clone();
+            let skip_transient_retry = request.skip_transient_retry;
             Self {
                 request,
                 model,
                 reasoning,
                 body_cache: None,
+                account_selector,
+                skip_transient_retry,
             }
         }
         #[must_use]
         pub fn with_body_cache(mut self, c: &'a mut RequestBodyCache) -> Self {
             self.body_cache = Some(c);
+            self
+        }
+        #[must_use]
+        pub fn with_account_selector(mut self, selector: Option<String>) -> Self {
+            self.account_selector = selector;
+            self
+        }
+        #[must_use]
+        pub fn with_skip_transient_retry(mut self, skip: bool) -> Self {
+            self.skip_transient_retry = skip;
             self
         }
         pub fn model(&self) -> &ModelRef {
@@ -3139,6 +3172,12 @@ pub mod router {
         pub fn request(&self) -> &CompletionRequest {
             self.request
         }
+        pub fn account_selector(&self) -> Option<&str> {
+            self.account_selector.as_deref()
+        }
+        pub fn skip_transient_retry(&self) -> bool {
+            self.skip_transient_retry
+        }
         pub(crate) fn into_host_parts(
             self,
         ) -> (
@@ -3146,8 +3185,17 @@ pub mod router {
             &'a ModelRef,
             Option<ReasoningEffort>,
             Option<&'a mut RequestBodyCache>,
+            Option<String>,
+            bool,
         ) {
-            (self.request, self.model, self.reasoning, self.body_cache)
+            (
+                self.request,
+                self.model,
+                self.reasoning,
+                self.body_cache,
+                self.account_selector,
+                self.skip_transient_retry,
+            )
         }
         pub(crate) fn encode<T>(
             self,
@@ -3343,6 +3391,12 @@ pub mod router {
     }
 
     impl ResolvedRoute {
+        pub fn provider_id(&self) -> &str {
+            self.provider.id()
+        }
+        pub fn account_candidates(&self) -> Vec<crate::provider::ProviderAccountCandidate> {
+            self.provider.account_candidates()
+        }
         pub fn capabilities(&self) -> &Capabilities {
             &self.caps
         }
@@ -3405,7 +3459,17 @@ pub mod router {
                 return http.stream_view(view, s, m).await;
             }
             let mut req = view.request.clone();
-            (req.model, req.reasoning) = (view.model.clone(), view.reasoning);
+            (
+                req.model,
+                req.reasoning,
+                req.account_selector,
+                req.skip_transient_retry,
+            ) = (
+                view.model.clone(),
+                view.reasoning,
+                view.account_selector,
+                view.skip_transient_retry,
+            );
             Ok(Box::pin(
                 self.provider
                     .stream(req, s, m)

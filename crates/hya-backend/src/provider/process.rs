@@ -15,18 +15,20 @@ use uuid::Uuid;
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
-    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
+    ProviderModelsResult, ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind,
+    ReasoningReplayWire,
 };
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::http::{
-    AuthRefresher, CredentialResolver, ModelLimitOverride, ModelMetadata, RetryConfig, retry_delay,
+    AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
+    ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, retry_delay,
 };
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
     AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
     EventStream, ModelCatalogSource, ModelCompat, ModelCost, Protocol, Provider,
-    ProviderDiscoveryOutcome, ProviderError, ProviderModel, ReasoningEffort, ReasoningReplayPolicy,
-    RouteCredential,
+    ProviderAccountCandidate, ProviderDiscoveryOutcome, ProviderError, ProviderModel,
+    ReasoningEffort, ReasoningReplayPolicy, RouteCredential,
 };
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,14 +101,15 @@ impl ProcessProviderKind {
         Arc::new(ProcessFacts(Arc::clone(self)))
     }
 
-    pub async fn discover(
+    pub(crate) async fn call_models(
         &self,
         provider_id: &str,
         route_kind: Option<&str>,
         base_url: &str,
         credential: Option<RouteCredential>,
         headers: &BTreeMap<String, String>,
-    ) -> ProviderDiscoveryOutcome {
+        timeout: Duration,
+    ) -> Result<ProviderModelsResult, CatalogFailure> {
         let params = ProviderModelsParams {
             kind: route_kind.unwrap_or(self.kind()).to_owned(),
             provider_id: provider_id.to_owned(),
@@ -119,50 +122,79 @@ impl ProcessProviderKind {
             }),
             headers: headers.clone(),
         };
+        match self.conn.call_provider_models(params, timeout).await {
+            Ok(res) => Ok(res),
+            Err(PluginError::Timeout { .. }) => Err(CatalogFailure::Timeout),
+            Err(_) => Err(CatalogFailure::Transport),
+        }
+    }
+
+    pub async fn discover(
+        &self,
+        provider_id: &str,
+        route_kind: Option<&str>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        headers: &BTreeMap<String, String>,
+    ) -> ProviderDiscoveryOutcome {
         let res = match self
-            .conn
-            .call_provider_models(params, DISCOVERY_TIMEOUT)
+            .call_models(
+                provider_id,
+                route_kind,
+                base_url,
+                credential,
+                headers,
+                DISCOVERY_TIMEOUT,
+            )
             .await
         {
             Ok(res) => res,
-            Err(PluginError::Timeout { .. }) => {
-                return ProviderDiscoveryOutcome::Failed {
-                    error: CatalogFailure::Timeout,
-                };
-            }
-            Err(_) => {
-                return ProviderDiscoveryOutcome::Failed {
-                    error: CatalogFailure::Transport,
-                };
-            }
+            Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
-        match res.auth {
-            ProviderAuthWire::AuthRequired => return ProviderDiscoveryOutcome::AuthRequired,
-            ProviderAuthWire::AuthRejected => return ProviderDiscoveryOutcome::AuthRejected,
-            ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {}
-        }
-        if let Some(err) = res.error {
+        classify_discovery_result(res)
+    }
+}
+
+fn classify_discovery_result(res: ProviderModelsResult) -> ProviderDiscoveryOutcome {
+    if let Some(err) = res.error {
+        let is_auth_http_status = err.kind == ProviderCatalogErrorKindWire::HttpStatus
+            && matches!(err.status, Some(401 | 403));
+        if !is_auth_http_status {
             return ProviderDiscoveryOutcome::Failed {
                 error: map_catalog_error(err),
             };
         }
-        let auth = match res.auth {
-            ProviderAuthWire::Credentialed => AuthPresence::Credentialed,
-            ProviderAuthWire::Unauthenticated
-            | ProviderAuthWire::AuthRequired
-            | ProviderAuthWire::AuthRejected => AuthPresence::Unauthenticated,
+        return match res.auth {
+            ProviderAuthWire::AuthRequired => ProviderDiscoveryOutcome::AuthRequired,
+            ProviderAuthWire::AuthRejected => ProviderDiscoveryOutcome::AuthRejected,
+            ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
+                ProviderDiscoveryOutcome::Failed {
+                    error: map_catalog_error(err),
+                }
+            }
         };
-        let models: Vec<DiscoveredModel> = res
-            .models
-            .into_iter()
-            .filter(|m| !m.id.trim().is_empty())
-            .map(map_discovered_model)
-            .collect();
-        if models.is_empty() {
-            ProviderDiscoveryOutcome::Empty { auth }
-        } else {
-            ProviderDiscoveryOutcome::Discovered { models, auth }
-        }
+    }
+    match res.auth {
+        ProviderAuthWire::AuthRequired => return ProviderDiscoveryOutcome::AuthRequired,
+        ProviderAuthWire::AuthRejected => return ProviderDiscoveryOutcome::AuthRejected,
+        ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {}
+    }
+    let auth = match res.auth {
+        ProviderAuthWire::Credentialed => AuthPresence::Credentialed,
+        ProviderAuthWire::Unauthenticated
+        | ProviderAuthWire::AuthRequired
+        | ProviderAuthWire::AuthRejected => AuthPresence::Unauthenticated,
+    };
+    let models: Vec<DiscoveredModel> = res
+        .models
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(map_discovered_model)
+        .collect();
+    if models.is_empty() {
+        ProviderDiscoveryOutcome::Empty { auth }
+    } else {
+        ProviderDiscoveryOutcome::Discovered { models, auth }
     }
 }
 
@@ -233,6 +265,9 @@ pub struct ProcessProvider {
     credential: Option<RouteCredential>,
     credential_resolver: Option<CredentialResolver>,
     auth_refresher: Option<AuthRefresher>,
+    account_resolver: Option<AccountResolver>,
+    account_refresher: Option<AccountRefresher>,
+    account_lister: Option<AccountLister>,
     response_header_timeout: Duration,
     stream_idle_timeout: Duration,
     retry: RetryConfig,
@@ -270,6 +305,9 @@ impl ProcessProvider {
             credential: credential.filter(|c| !c.token().is_empty()),
             credential_resolver: None,
             auth_refresher: None,
+            account_resolver: None,
+            account_refresher: None,
+            account_lister: None,
             response_header_timeout: DEFAULT_STREAM_START_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             retry: RetryConfig::default(),
@@ -304,6 +342,9 @@ impl ProcessProvider {
         opt {
             with_credential_resolver -> credential_resolver: CredentialResolver;
             with_auth_refresher -> auth_refresher: AuthRefresher;
+            with_account_resolver -> account_resolver: AccountResolver;
+            with_account_refresher -> account_refresher: AccountRefresher;
+            with_account_lister -> account_lister: AccountLister;
         }
         val {
             with_catalog_source -> catalog_source: ModelCatalogSource;
@@ -484,11 +525,32 @@ impl ProcessProvider {
         compat
     }
 
-    async fn active_credential(&self) -> Result<Option<RouteCredential>, ProviderError> {
-        if let Some(resolver) = &self.credential_resolver {
-            return resolver().await.map(|(cred, _)| cred);
+    fn effective_base_url<'a>(&'a self, resolved: &'a ResolvedAccount) -> &'a str {
+        resolved
+            .base_url_override
+            .as_deref()
+            .unwrap_or(&self.base_url)
+    }
+
+    async fn resolve_account(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<ResolvedAccount, ProviderError> {
+        if let Some(resolver) = &self.account_resolver {
+            return resolver(selector.map(str::to_owned)).await;
         }
-        Ok(self.credential.clone())
+        let (credential, session_headers) = if let Some(resolver) = &self.credential_resolver {
+            resolver().await?
+        } else {
+            (self.credential.clone(), false)
+        };
+        Ok(ResolvedAccount {
+            account_key: selector.unwrap_or("default").to_owned(),
+            credential,
+            session_headers,
+            base_url_override: None,
+            extra_headers: BTreeMap::new(),
+        })
     }
 
     pub async fn stream_batches(
@@ -508,24 +570,45 @@ impl ProcessProvider {
             .unwrap_or(self.prompt_caching);
         let reasoning_effort = req.reasoning.map(|e| e.as_str().to_owned());
 
+        // Pin resolved account, effective base_url, and bound headers ONCE for this attempt.
+        let pinned = self
+            .resolve_account(req.account_selector.as_deref())
+            .await?;
+        let pinned_base_url = self.effective_base_url(&pinned).to_owned();
+        let mut current = pinned.clone();
+
         let max_attempts = self.retry.max_attempts.max(1);
+        let max_transient = if req.skip_transient_retry {
+            1
+        } else {
+            max_attempts
+        };
         let started = Instant::now();
         let mut auth_recovered = false;
+        let mut attempt = 0usize;
 
-        for attempt in 0..max_attempts {
-            let cred = self.active_credential().await?;
-            let attempted = cred.as_ref().map(|c| c.token.clone());
-            let wire_cred =
-                cred.filter(|c| !c.token().is_empty())
-                    .map(|c| ProviderCredentialWire {
-                        token: c.token().to_owned(),
-                        account_id: c.account_id,
-                    });
+        loop {
+            let mut merged_headers = current.extra_headers.clone();
+            merged_headers.extend(headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let has_explicit_auth = merged_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"));
+            let attempted = (!has_explicit_auth)
+                .then(|| current.credential.as_ref().map(|c| c.token.clone()))
+                .flatten();
+            let wire_cred = current
+                .credential
+                .as_ref()
+                .filter(|c| !c.token().is_empty())
+                .map(|c| ProviderCredentialWire {
+                    token: c.token().to_owned(),
+                    account_id: c.account_id.clone(),
+                });
             let params = ProviderStreamStartParams {
                 stream_id: Uuid::new_v4().to_string(),
                 kind: self.route_kind.clone(),
                 provider_id: self.id.clone(),
-                base_url: self.base_url.clone(),
+                base_url: pinned_base_url.clone(),
                 credential: wire_cred,
                 session,
                 message,
@@ -539,7 +622,7 @@ impl ProcessProvider {
                 reasoning_effort: reasoning_effort.clone(),
                 images,
                 prompt_cache,
-                headers: headers.clone(),
+                headers: merged_headers,
                 compat: compat_json.clone(),
             };
 
@@ -586,6 +669,11 @@ impl ProcessProvider {
                 Err(err) => err,
             };
 
+            let can_refresh = if self.account_resolver.is_some() {
+                self.account_refresher.is_some() && pinned.account_key != "default"
+            } else {
+                self.account_refresher.is_some() || self.auth_refresher.is_some()
+            };
             if !auth_recovered
                 && matches!(
                     error,
@@ -594,26 +682,47 @@ impl ProcessProvider {
                         ..
                     }
                 )
-                && attempt + 1 < max_attempts
-                && let Some(refresher) = &self.auth_refresher
+                && (attempt + 1 < max_attempts || req.skip_transient_retry)
+                && can_refresh
                 && let Some(stale) = attempted
             {
-                match refresher(stale.clone()).await {
+                let pinned_sel = self
+                    .account_resolver
+                    .is_some()
+                    .then_some(pinned.account_key.as_str());
+                let refresh_res = if let Some(refresher) = &self.account_refresher {
+                    refresher(pinned_sel.map(str::to_owned), stale.clone()).await
+                } else if let Some(refresher) = &self.auth_refresher {
+                    refresher(stale.clone()).await
+                } else {
                     Ok(())
-                        if self.active_credential().await.is_ok_and(|cur| {
-                            cur.as_ref().map(RouteCredential::token)
-                                != Some(stale.expose_secret().as_str())
-                        }) =>
-                    {
-                        auth_recovered = true;
-                        continue;
+                };
+                match refresh_res {
+                    Ok(()) => {
+                        let refreshed = self.resolve_account(pinned_sel).await?;
+                        if refreshed.account_key != pinned.account_key
+                            || self.effective_base_url(&refreshed) != pinned_base_url
+                            || refreshed.extra_headers != pinned.extra_headers
+                            || refreshed.session_headers != pinned.session_headers
+                        {
+                            return Err(ProviderError::Http(
+                                "pinned account binding changed during auth refresh".into(),
+                            ));
+                        }
+                        if refreshed.credential.as_ref().map(RouteCredential::token)
+                            != Some(stale.expose_secret().as_str())
+                        {
+                            current = refreshed;
+                            auth_recovered = true;
+                            continue;
+                        }
                     }
                     Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
-                    _ => {}
+                    Err(_) => {}
                 }
             }
 
-            if attempt + 1 == max_attempts || !error.is_retryable_before_stream() {
+            if attempt + 1 >= max_transient || !error.is_retryable_before_stream() {
                 if attempt > 0 && error.is_retryable_before_stream() {
                     let detail = format!(
                         "after {} attempts over {:.1}s",
@@ -639,11 +748,8 @@ impl ProcessProvider {
                 return Err(error);
             }
             sleep(retry_delay(&error, attempt, &self.retry)).await;
+            attempt += 1;
         }
-
-        Err(ProviderError::Transport(
-            "provider request exhausted without a response".into(),
-        ))
     }
 }
 
@@ -715,6 +821,12 @@ impl Provider for ProcessProvider {
                 }
             })
             .collect()
+    }
+
+    fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
+        self.account_lister
+            .as_ref()
+            .map_or_else(Vec::new, |lister| lister())
     }
 
     async fn stream(
@@ -1268,6 +1380,8 @@ assets:
             max_output_tokens: Some(1024),
             reasoning: Some(ReasoningEffort::High),
             headers,
+            account_selector: None,
+            skip_transient_retry: false,
         };
 
         let events: Vec<Event> = router
@@ -1383,5 +1497,524 @@ assets:
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(saw_cancel, "expected provider/stream_cancel on stream drop");
+    }
+
+    #[tokio::test]
+    async fn process_provider_multi_account_pre_stream_429_failover_and_bound_endpoints() {
+        use crate::engine::{AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+        use crate::provider::http::{ResolvedAccount, RetryConfig};
+        use crate::provider::{
+            ProcessProvider, Provider as _, ProviderAccountCandidate, ProviderError, ProviderRouter,
+        };
+        use crate::store::SessionStore;
+        use crate::tool::host_runtime::{
+            HookPoint, HostError, NativeHook, NativeProviderAccountSelectInput,
+            NativeProviderAccountSelectOutcome, NativeProviderAttemptObservation,
+        };
+        use crate::tool::{PermissionPlane, PermissionPolicy};
+        use futures::future::BoxFuture;
+        use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionKind};
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tokio_util::sync::CancellationToken;
+
+        const POOL_MOCK_PY: &str = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-pool-prov", "version": "0.1.0", "kind": "bun"},
+            "tools": [],
+            "hooks": [],
+            "providers": [{
+                "kind": "mock-pool-anthropic",
+                "aliases": [],
+                "description": "Mock Anthropic pool provider",
+                "prompt_cache": True,
+                "tool_images": True,
+                "min_output_tokens": 1,
+                "reasoning_replay": "signed_current_turn",
+                "reasoning_variant_labels": ["low", "high"],
+                "supports_subscription_auth": False
+            }]
+        }})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        break
+    elif method == "provider/stream_start":
+        sid = params["stream_id"]
+        sess = params["session"]
+        msg_id = params["message"]
+        token = (params.get("credential") or {}).get("token", "")
+        base_url = params.get("base_url", "")
+        hdr = (params.get("headers") or {}).get("X-Relay-Slot", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+        if token == "sk-acct-1":
+            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {
+                "stream_id": sid,
+                "error": {
+                    "kind": "http_status",
+                    "status": 429,
+                    "message": "rate limited sk-acct-1-raw-secret",
+                    "retry_after_ms": 30000
+                }
+            }})
+        else:
+            t_part = "00000000-0000-4000-8000-000000000010"
+            reply = f"OK:{token}@{base_url}|{hdr}"
+            send({"jsonrpc": "2.0", "method": "provider/stream_event", "params": {"stream_id": sid, "events": [
+                {"type": "text_start", "session": sess, "message": msg_id, "part": t_part},
+                {"type": "text_delta", "session": sess, "message": msg_id, "part": t_part, "delta": reply},
+                {"type": "text_end", "session": sess, "message": msg_id, "part": t_part},
+                {"type": "message_finished", "session": sess, "message": msg_id, "role": "assistant", "finish": "stop", "tokens": {"input": 12, "output": 4}}
+            ]}})
+            send({"jsonrpc": "2.0", "method": "provider/stream_end", "params": {"stream_id": sid, "error": None}})
+"#;
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-pool-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-pool
+  version: 0.1.0
+  publisher: test
+namespace: mock-pool-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", POOL_MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+        let pk = kinds.process_provider("mock-pool-anthropic").unwrap();
+
+        let candidates = vec![
+            ProviderAccountCandidate {
+                account_id: "1".into(),
+                label: Some("acct-1".into()),
+                auth_kind: "api_key".into(),
+                email: None,
+                base_url_host: Some("https://relay-a.example.com".into()),
+                active: true,
+                signed_in: true,
+                expired: false,
+            },
+            ProviderAccountCandidate {
+                account_id: "2".into(),
+                label: Some("acct-2".into()),
+                auth_kind: "api_key".into(),
+                email: None,
+                base_url_host: Some("https://relay-b.example.com".into()),
+                active: false,
+                signed_in: true,
+                expired: false,
+            },
+        ];
+        let cand_lister = candidates.clone();
+        let resolved_selectors = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let sel_log = resolved_selectors.clone();
+        let proc_provider = ProcessProvider::new(
+            "anthropic",
+            Arc::clone(pk),
+            Some("mock-pool-anthropic"),
+            "https://default.example.com/v1",
+            None,
+            ["claude-sonnet".to_owned()],
+        )
+        .with_retry(RetryConfig {
+            max_attempts: 3,
+            backoff_base: Duration::from_millis(5),
+            backoff_max: Duration::from_millis(20),
+        })
+        .with_account_lister(Arc::new(move || cand_lister.clone()))
+        .with_account_resolver(Arc::new(move |sel| {
+            let sel_log = sel_log.clone();
+            Box::pin(async move {
+                sel_log.lock().unwrap().push(sel.clone());
+                match sel.as_deref().unwrap_or("1") {
+                    "1" => Ok(ResolvedAccount {
+                        account_key: "1".into(),
+                        credential: Some(RouteCredential::new("sk-acct-1", None)),
+                        session_headers: false,
+                        base_url_override: Some("https://relay-a.example.com/v1".into()),
+                        extra_headers: BTreeMap::from([("X-Relay-Slot".into(), "slot-a".into())]),
+                    }),
+                    "2" => Ok(ResolvedAccount {
+                        account_key: "2".into(),
+                        credential: Some(RouteCredential::new("sk-acct-2", None)),
+                        session_headers: false,
+                        base_url_override: Some("https://relay-b.example.com/v1".into()),
+                        extra_headers: BTreeMap::from([("X-Relay-Slot".into(), "slot-b".into())]),
+                    }),
+                    other => Err(ProviderError::Http(format!("unknown {other}"))),
+                }
+            })
+        }));
+
+        // Verify ProcessProvider exposes its account candidates directly.
+        assert_eq!(proc_provider.account_candidates().len(), 2);
+
+        struct PoolHook {
+            script: Mutex<VecDeque<NativeProviderAccountSelectOutcome>>,
+            selects: Arc<Mutex<Vec<NativeProviderAccountSelectInput>>>,
+            attempts: Arc<Mutex<Vec<NativeProviderAttemptObservation>>>,
+        }
+        impl NativeHook for PoolHook {
+            fn id(&self) -> &str {
+                "proc-pool-hook"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::ProviderSelectAccount, HookPoint::ProviderAttempt]
+            }
+            fn provider_select_account(
+                &self,
+                input: NativeProviderAccountSelectInput,
+            ) -> BoxFuture<'_, Result<Option<NativeProviderAccountSelectOutcome>, HostError>>
+            {
+                self.selects.lock().unwrap().push(input);
+                let next = self.script.lock().unwrap().pop_front();
+                Box::pin(async move { Ok(next) })
+            }
+            fn provider_attempt(
+                &self,
+                obs: NativeProviderAttemptObservation,
+            ) -> BoxFuture<'_, Result<(), HostError>> {
+                self.attempts.lock().unwrap().push(obs);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let selects = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let hook = Arc::new(PoolHook {
+            script: Mutex::new(VecDeque::from([
+                NativeProviderAccountSelectOutcome {
+                    select_account: Some("1".into()),
+                    skip_same_account_retry: true,
+                    pool_exhausted: false,
+                },
+                NativeProviderAccountSelectOutcome {
+                    select_account: Some("2".into()),
+                    skip_same_account_retry: true,
+                    pool_exhausted: false,
+                },
+            ])),
+            selects: selects.clone(),
+            attempts: attempts.clone(),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let project = store
+            .create_project("proc-pool", std::slice::from_ref(&dir_str))
+            .await
+            .unwrap();
+        let router = Arc::new(ProviderRouter::new().with(Arc::new(proc_provider)));
+        let runtime = Arc::new(RuntimeRegistry::new(
+            crate::core_kernel::kernel::tools::standard_registry(),
+            Arc::new(crate::engine::AgentCatalog::new(Arc::default()).unwrap()),
+        ));
+        let engine = Arc::new(
+            SessionEngine::new(
+                store,
+                router,
+                runtime,
+                PermissionPlane::new(PermissionPolicy::default()).0,
+                EventBus::default(),
+            )
+            .with_hooks(hook),
+        );
+        let session = engine
+            .create(crate::engine::CreateSession {
+                parent: None,
+                project: Some(project.id),
+                kind: SessionKind::default(),
+                agent: AgentName::new("build"),
+                model: ModelRef::new("anthropic/claude-sonnet"),
+                workdir: dir_str,
+            })
+            .await
+            .unwrap();
+        engine
+            .admit_user_prompt(session, "hello".into())
+            .await
+            .unwrap();
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("anthropic/claude-sonnet"),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        assert_eq!(
+            engine
+                .run_turn(session, &agent, CancellationToken::new())
+                .await
+                .unwrap(),
+            FinishReason::Stop
+        );
+
+        // Account 1 failed with 429 once (skip_same_account_retry honored -> no 3x backoff!),
+        // then account 2 succeeded using its own bound base_url and X-Relay-Slot header!
+        assert_eq!(
+            *resolved_selectors.lock().unwrap(),
+            vec![Some("1".into()), Some("2".into())]
+        );
+        let proj = engine.read_projection(session).await.unwrap();
+        let text: String = proj
+            .session
+            .messages
+            .iter()
+            .filter(|m| m.role == hya_native_v3_wire::domain::Role::Assistant)
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                hya_native_v3_wire::domain::PartProjection::Text { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "OK:sk-acct-2@https://relay-b.example.com/v1|slot-b");
+
+        let sels = selects.lock().unwrap();
+        let obs = attempts.lock().unwrap();
+        assert_eq!(sels.len(), 2);
+        assert_eq!(obs.len(), 2);
+        let last_err = sels[1].last_error.as_ref().unwrap();
+        assert_eq!(last_err.http_status, Some(429));
+        assert_eq!(last_err.retry_after_secs, Some(30));
+        assert!(!last_err.message.contains("sk-acct-1-raw-secret"));
+        assert_eq!(obs[0].account_id, "1");
+        assert_eq!(obs[0].outcome, "error");
+        assert_eq!(obs[0].attempt_id, last_err.attempt_id);
+        assert_eq!(obs[1].account_id, "2");
+        assert_eq!(obs[1].outcome, "ok");
+        assert_ne!(obs[0].attempt_id, obs[1].attempt_id);
+    }
+
+    #[tokio::test]
+    async fn process_provider_discover_prefers_transport_error_over_auth_required() {
+        use crate::provider::CatalogFailure;
+
+        const ERROR_MOCK_PY: &str = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-err-prov", "version": "0.1.0", "kind": "bun"},
+            "tools": [],
+            "hooks": [],
+            "providers": [{
+                "kind": "mock-err-proc",
+                "aliases": [],
+                "description": "Mock error classification provider",
+                "prompt_cache": False,
+                "tool_images": False,
+                "min_output_tokens": 1,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True
+            }]
+        }})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        break
+    elif method == "provider/models":
+        mode = (params.get("headers") or {}).get("x-test-mode", "")
+        if mode == "auth_required_transport":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "transport", "message": "claude executable not found"}
+            }})
+        elif mode == "auth_required_timeout":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "timeout", "message": "sdk timed out"}
+            }})
+        elif mode == "auth_required_invalid_url":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "invalid_url", "message": "bad url"}
+            }})
+        elif mode == "auth_required_decode":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "decode", "message": "invalid json"}
+            }})
+        elif mode == "auth_required_schema":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "schema", "message": "unexpected schema"}
+            }})
+        elif mode == "auth_required_http_500":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "http_status", "status": 500, "message": "server error"}
+            }})
+        elif mode == "auth_required_http_401":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "http_status", "status": 401, "message": "unauthorized"}
+            }})
+        elif mode == "auth_rejected_http_403":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_rejected",
+                "models": [],
+                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": []
+            }})
+"#;
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-err-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-err
+  version: 0.1.0
+  publisher: test
+namespace: mock-err-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", ERROR_MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+        let pk = kinds.process_provider("mock-err-proc").unwrap();
+
+        let run = |mode: &str| {
+            let hdrs = BTreeMap::from([("x-test-mode".into(), mode.into())]);
+            async move {
+                pk.discover(
+                    "anthropic",
+                    Some("mock-err-proc"),
+                    "https://api.anthropic.com/v1",
+                    Some(RouteCredential::new("sk-ant-test", None)),
+                    &hdrs,
+                )
+                .await
+            }
+        };
+
+        assert!(matches!(
+            run("auth_required_transport").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Transport
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_timeout").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Timeout
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_invalid_url").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::InvalidUrl
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_decode").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Decode
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_schema").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Schema
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_http_500").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::HttpStatus { status: 500 }
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_http_401").await,
+            ProviderDiscoveryOutcome::AuthRequired
+        ));
+        assert!(matches!(
+            run("auth_rejected_http_403").await,
+            ProviderDiscoveryOutcome::AuthRejected
+        ));
+        assert!(matches!(
+            run("auth_required_only").await,
+            ProviderDiscoveryOutcome::AuthRequired
+        ));
     }
 }

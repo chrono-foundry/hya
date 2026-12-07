@@ -44,6 +44,8 @@ pub fn request_with_messages(
         max_output_tokens: None,
         reasoning,
         headers: Default::default(),
+        account_selector: None,
+        skip_transient_retry: false,
     }
 }
 pub fn request_sha256(req: &CompletionRequest) -> Result<String, CoreError> {

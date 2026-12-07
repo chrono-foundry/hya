@@ -1577,6 +1577,8 @@ async fn retry_backoff_nine_attempt_bound_and_round_reset() {
 }
 
 async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhaustion() {
+    // Reasoning-only partial output (before any visible text) retries cleanly on a
+    // transient 500, discards the partial reasoning part, and reproduces every cut SHA-256.
     let (fx, flaky) = flaky_fixture(
         "retry-partial",
         vec![
@@ -1593,11 +1595,8 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
         vec![
             Attempt::Play,
             Attempt::Stream(
-                vec![
-                    FakeStep::Reasoning("half a thought".into()),
-                    FakeStep::Text("partial answer".into()),
-                ],
-                server_error("retryable with partial text"),
+                vec![FakeStep::Reasoning("half a thought".into())],
+                server_error("retryable before visible text"),
             ),
         ],
     )
@@ -1609,17 +1608,13 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
     assert_eq!(format!("{:?}", requests[1]), format!("{:?}", requests[2]));
     for req in &requests[2..] {
         let sent = format!("{req:?}");
-        assert!(!sent.contains("half a thought") && !sent.contains("partial answer"));
+        assert!(!sent.contains("half a thought"));
     }
     let envelopes = fx.store.replay(fx.session).await.unwrap();
     let log: Vec<_> = envelopes.iter().map(|e| e.event.clone()).collect();
     assert!(
         log.iter()
             .any(|e| matches!(e, Event::ReasoningReplace { text, .. } if text == "half a thought"))
-    );
-    assert!(
-        log.iter()
-            .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "partial answer"))
     );
     // Each recorded cut reproduces its live request SHA-256.
     let mut attempts = 0;
@@ -1650,32 +1645,42 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
     }
     assert_eq!(attempts, 3);
 
-    let (visible, interrupted) = flaky_fixture(
-        "visible-output-interruption",
-        vec![text("unreached")],
-        vec![Attempt::Stream(
-            vec![FakeStep::Text("partial answer".into())],
-            body_break(),
-        )],
-    )
-    .await;
-    assert!(matches!(
-        interrupted.turn(&visible, "plan").await,
-        Err(CoreError::Provider(error)) if matches!(*error, ProviderError::StreamInterrupted(_))
-    ));
-    interrupted.clock.assert_waits(&[]);
-    assert_eq!(interrupted.requests.lock().unwrap().len(), 1);
-    assert_eq!(
-        last_answer(&visible).await.as_deref(),
-        Some("partial answer")
-    );
-    assert!(
-        !visible
-            .log()
-            .await
-            .iter()
-            .any(|e| matches!(e, Event::PartDeleted { .. }))
-    );
+    // Single visible-output boundary: both interrupted-body AND transient 5xx mid-stream
+    // errors after visible text must NOT retry or discard emitted text.
+    for (name, err) in [
+        ("visible-output-interruption", body_break()),
+        (
+            "visible-output-transient",
+            server_error("transient after visible text"),
+        ),
+    ] {
+        let (visible, interrupted) = flaky_fixture(
+            name,
+            vec![text("unreached")],
+            vec![Attempt::Stream(
+                vec![FakeStep::Text("partial answer".into())],
+                err,
+            )],
+        )
+        .await;
+        assert!(matches!(
+            interrupted.turn(&visible, "plan").await,
+            Err(CoreError::Provider(_))
+        ));
+        interrupted.clock.assert_waits(&[]);
+        assert_eq!(interrupted.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            last_answer(&visible).await.as_deref(),
+            Some("partial answer")
+        );
+        assert!(
+            !visible
+                .log()
+                .await
+                .iter()
+                .any(|e| matches!(e, Event::PartDeleted { .. }))
+        );
+    }
 
     // Exhausting retries after partial output logs all 9 but projects only the 9th.
     let failures = (1..=9)
@@ -1823,10 +1828,7 @@ async fn cancel_during_retry_wait_ends_run_with_parts_deleted() {
         "retry-cancelled-wait",
         vec![text("unreached")],
         vec![Attempt::Stream(
-            vec![
-                FakeStep::Reasoning("half a thought".into()),
-                FakeStep::Text("partial answer".into()),
-            ],
+            vec![FakeStep::Reasoning("half a thought".into())],
             server_error("retryable"),
         )],
     )
@@ -1850,7 +1852,7 @@ async fn cancel_during_retry_wait_ends_run_with_parts_deleted() {
             .iter()
             .filter(|e| matches!(e, Event::PartDeleted { .. }))
             .count(),
-        2
+        1
     );
     let projection = fx.store.read_projection(fx.session).await.unwrap();
     assert!(projection.session.messages.last().unwrap().parts.is_empty());
