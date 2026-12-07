@@ -554,19 +554,31 @@ impl BuiltSessionEngine {
         Ok(restored)
     }
 
+    /// Finish in-flight turns while bundle sources stay loaded, so projection
+    /// reads that need their reducers still work until `shutdown`.
+    pub(crate) fn drain_turns(
+        &self,
+        cause: FinishCause,
+    ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
+        let (engine, shutdown) = (self.engine.clone(), self.lifecycle.shutdown());
+        async move {
+            engine.begin_drain(cause);
+            shutdown.await;
+            engine.drain_turns(cause, DRAIN_DEADLINE).await
+        }
+    }
+
     pub(crate) fn drain(
         &self,
         cause: FinishCause,
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
-        let (engine, shutdown, io_tasks) = (
+        let (turns, engine, io_tasks) = (
+            self.drain_turns(cause),
             self.engine.clone(),
-            self.lifecycle.shutdown(),
             self.lifecycle.io_tasks.clone(),
         );
         async move {
-            engine.begin_drain(cause);
-            shutdown.await;
-            let r = engine.drain_turns(cause, DRAIN_DEADLINE).await;
+            let r = turns.await;
             engine.runtime_registry().shutdown_sources().await;
             io_tasks.close();
             io_tasks.wait().await;
