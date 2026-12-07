@@ -11,7 +11,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `Enter` | Composer | Send prompt (or queue it while a turn is running) |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Composer | Insert a newline without sending |
 | `Shift+Tab` | Composer | Cycle permission modes (`default` → `accept_edits` → `plan` → `dont_ask` → `bypass` → bundle modes) |
-| `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Composer (first/last wrapped row) | Recall earlier/later prompts from this directory's history, which persists across restarts. `Up` puts the cursor at the end, `Down` at the start. From a `!` draft only `!` commands are recalled. `Down` past the newest entry restores your draft. See [Prompt history](../guide/interactive.md#prompt-history) |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Composer (first/last wrapped row) | Recall earlier/later prompts from this directory's history, which persists across restarts. `Up` puts the cursor at the end, `Down` at the start. From a `!` draft only `!` commands are recalled. `Down` past the newest entry restores your draft with the cursor at its end. See [Prompt history](../guide/interactive.md#prompt-history) |
 | `@<text>` then `Tab` / `Enter` | Composer | Fuzzy-search project files and insert a `@path` reference |
 | `!<command>` then `Enter` | Composer | Run a shell command directly in the session without calling the model (`hya/direct-shell`) |
 | `/` | Empty composer | Open and focus the slash command bar |

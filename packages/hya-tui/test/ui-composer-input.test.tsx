@@ -160,7 +160,7 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.press("ARROW_UP"); expect(input()).toEqual({ text: "second prompt", cursor: 13 })
     await app.press("p", { ctrl: true }); expect(input().text).toBe("first prompt")
     await app.press("ARROW_DOWN"); expect(input()).toEqual({ text: "second prompt", cursor: 0 })
-    await app.press("n", { ctrl: true }); expect(input().text).toBe("draft")
+    await app.press("n", { ctrl: true }); expect(input()).toEqual({ text: "draft", cursor: 5 })
     await app.press("ESCAPE"); expect(input().text).toBe("")
     await app.press("ARROW_UP"); expect(input().text).toBe("draft")
     await app.press("ESCAPE"); await app.press("ARROW_UP"); expect(input().text).toBe("draft")

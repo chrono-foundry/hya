@@ -177,8 +177,8 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined
     if (vertical) {
       if (open) { consume(); setMenu({ ...open, index: (open.index + (vertical === "up" ? -1 : 1) + open.items.length) % open.items.length }); return }
-      // Like Claude Code: history only from the first/last wrapped row; Up recalls with the cursor at the end, Down at the start.
-      if (editor) { const row = editor.visualCursor.visualRow; if (vertical === "up" && row === 0) { const o = history.previous(editor.plainText); if (o !== undefined) { consume(); replace(o); return } }; if (vertical === "down" && row >= editor.virtualLineCount - 1 && history.navigating) { const n = history.next(); if (n !== undefined) { consume(); replace(n, 0); return } } }
+      // Like Claude Code: history only from the first/last wrapped row; Up recalls with the cursor at the end, Down at the start (the restored draft at its end).
+      if (editor) { const row = editor.visualCursor.visualRow; if (vertical === "up" && row === 0) { const o = history.previous(editor.plainText); if (o !== undefined) { consume(); replace(o); return } }; if (vertical === "down" && row >= editor.virtualLineCount - 1 && history.navigating) { const n = history.next(); if (n !== undefined) { consume(); replace(n, history.navigating ? 0 : n.length); return } } }
     }
     const action = resolveBinding(key, { composerEmpty: !(editor?.plainText ?? value()) }); if (action !== "quit") quitGuard.disarm(); if (!action) return
     const transcript = store.state.view === "chat" ? (focusedPane(store.state)?.kind === "composer" ? ui.transcript : ui.panes?.get(store.state.paneLayout.active)) : undefined

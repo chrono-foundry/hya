@@ -36,7 +36,7 @@ The composer at the bottom handles files, shell commands, images, and queued fol
 
 ### Prompt history
 
-Press **Up** (or **`Ctrl+P`**) on the first row of the composer to bring back an earlier prompt, and **Down** (or **`Ctrl+N`**) on the last row to go forward again. Going past the newest entry brings back what you were typing. Inside a multi-line or wrapped prompt, Up and Down move the cursor row by row and only switch prompts once the cursor reaches the top or bottom row.
+Press **Up** (or **`Ctrl+P`**) on the first row of the composer to bring back an earlier prompt, and **Down** (or **`Ctrl+N`**) on the last row to go forward again. Up leaves the cursor at the end of the recalled prompt and Down at its start. Going past the newest entry brings back what you were typing, with the cursor at its end. Inside a multi-line or wrapped prompt, Up and Down move the cursor row by row and only switch prompts once the cursor reaches the top or bottom row.
 
 - **Remembered per directory, across restarts:** Hya saves prompts sent from the directory you launched it in to `~/.local/state/hya/prompt-history/<hash>.jsonl` (`$XDG_STATE_HOME/hya` or `$HYA_HOME/state` when set; file mode `0600`). Prompts from the current run come first. Older entries are read from the end of the file, up to 200 prompts.
 - **Shell commands:** If the composer starts with `!`, Up steps only through earlier `!` commands.
