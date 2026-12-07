@@ -170,7 +170,7 @@ cli_enums! {
     }
     ProviderCommand [Debug, Subcommand] { Add(AddArgs), List { #[arg(long)] refresh: bool, #[arg(long)] json: bool }, Remove { id: String, #[arg(short = 'y', long)] yes: bool } }
     ModelCommand [Debug, Subcommand] { List { provider: Option<String>, #[arg(long)] refresh: bool, #[arg(long)] json: bool }, Default { #[arg(id = "default_model", value_name = "MODEL")] model: Option<String>, #[arg(long)] json: bool } }
-    SessionCommand [Subcommand, Clone, Debug, PartialEq, Eq] { List { #[arg(long, conflicts_with = "archived")] all: bool, #[arg(long)] archived: bool, #[arg(long)] json: bool }, Archive { id: String }, Unarchive { id: String }, Events { id: String } }
+    SessionCommand [Subcommand, Clone, Debug, PartialEq, Eq] { List { #[arg(long, conflicts_with = "archived")] all: bool, #[arg(long)] archived: bool, #[arg(long)] all_profiles: bool, #[arg(long)] json: bool }, Archive { id: String }, Unarchive { id: String }, Events { id: String } }
     AgentCommand [Subcommand] { List(JsonFlag) }
     ConfigCommand [Subcommand] { Schema { #[arg(default_value = "config", value_parser = ["config", "models", "profile", "tui", "permissions"])] kind: String, #[arg(short, long)] output: Option<PathBuf> }, Validate { #[arg(long)] dir: Option<PathBuf>, #[arg(long)] json: bool }, Show { #[arg(long)] effective: bool, #[arg(long)] json: bool }, Paths(JsonFlag) }
     TrustLevel [Clone, Copy, ValueEnum] { None, Limited, All }

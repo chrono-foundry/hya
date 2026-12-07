@@ -544,6 +544,21 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 json,
             } => admin::cmd_model_list(&db()?, provider, refresh, json, &rt_flags()).await,
         },
+        Some(Command::Session {
+            command:
+                cli_args::SessionCommand::List {
+                    all,
+                    archived,
+                    all_profiles: true,
+                    json,
+                },
+        }) => {
+            ensure!(
+                cli.db.is_none(),
+                "--all-profiles reads every profile's database; it cannot be combined with --db"
+            );
+            admin::cmd_session_list_all_profiles(all, archived, json).await
+        }
         Some(Command::Session { command }) => {
             admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
         }

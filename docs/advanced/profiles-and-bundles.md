@@ -92,7 +92,7 @@ hya                                             # the default profile's server a
 hya server list                                 # the running server of every profile
 ```
 
-Sessions never mix: each server lists and resumes only the sessions in its own profile's database. Sessions that a non-default profile created while every profile shared one database stay in the default profile's database.
+Sessions never mix: each server lists and resumes only the sessions in its own profile's database. `hya session list --all-profiles` reads all of them at once without starting a server. Sessions that a non-default profile created while every profile shared one database stay in the default profile's database.
 
 Precedence runs from lowest to highest: user `config.toml` → `extends` profile chain → trusted Project `.hya/config.toml` and `.hya/config.local.toml` → `HYA_PROFILE` / env vars → `--profile` and CLI flags.
 

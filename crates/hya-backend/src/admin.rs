@@ -336,60 +336,122 @@ pub(crate) fn cmd_model_default(model: Option<String>, json: bool) -> Result<()>
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct SessionRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    id: String,
+    events: u64,
+    started_ms: i64,
+    archived_ms: Option<i64>,
+    parent: Option<String>,
+}
+
+impl SessionRow {
+    fn line(&self) -> String {
+        format!(
+            "{}{}  events={}  started_ms={}{}",
+            self.profile
+                .as_deref()
+                .map_or_else(String::new, |p| format!("{p}  ")),
+            self.id,
+            self.events,
+            self.started_ms,
+            self.archived_ms
+                .map_or_else(String::new, |ms| format!("  archived_ms={ms}"))
+        )
+    }
+}
+
+/// The rows `hya session list` shows from one database, newest first.
+async fn session_rows(db: &str, all: bool, archived: bool) -> Result<Vec<SessionRow>> {
+    let store = open_ro_store(db).await?;
+    let mut list = store.list_sessions().await?;
+    list.sort_by(|a, b| {
+        b.started_millis
+            .cmp(&a.started_millis)
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    let mut rows = Vec::new();
+    for row in list {
+        let p = store.read_projection_shared(row.session).await?;
+        let arch = p.session.archived_at_millis();
+        if if archived {
+            arch.is_some()
+        } else {
+            all || (p.session.parent.is_none() && arch.is_none())
+        } {
+            rows.push(SessionRow {
+                profile: None,
+                id: row.session.to_string(),
+                events: row.events,
+                started_ms: row.started_millis,
+                archived_ms: arch,
+                parent: p.session.parent.map(|x| x.to_string()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn print_session_rows(rows: &[SessionRow], json: bool, archived: bool, place: &str) -> Result<()> {
+    if json {
+        return print_json(&rows);
+    }
+    if rows.is_empty() {
+        let what = if archived {
+            "no archived sessions"
+        } else {
+            "no sessions"
+        };
+        println!("{what} found in {place}");
+    }
+    for r in rows {
+        println!("{}", r.line());
+    }
+    Ok(())
+}
+
+/// `hya session list --all-profiles`: every profile's database, read-only; profiles that
+/// have no database yet are skipped and nothing is created.
+pub(crate) async fn cmd_session_list_all_profiles(
+    all: bool,
+    archived: bool,
+    json: bool,
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for (profile, db) in crate::profile_dbs()? {
+        if !Path::new(&db)
+            .try_exists()
+            .with_context(|| format!("check {db}"))?
+        {
+            continue;
+        }
+        let found = session_rows(&db, all, archived)
+            .await
+            .with_context(|| format!("profile {profile}"))?;
+        rows.extend(found.into_iter().map(|r| SessionRow {
+            profile: Some(profile.clone()),
+            ..r
+        }));
+    }
+    rows.sort_by(|a, b| (b.started_ms, &a.profile, &a.id).cmp(&(a.started_ms, &b.profile, &b.id)));
+    print_session_rows(&rows, json, archived, "any profile")
+}
+
 pub(crate) async fn cmd_session(db: String, cmd: SessionCommand) -> Result<()> {
     match cmd {
         SessionCommand::List {
             all,
             archived,
+            all_profiles: _,
             json,
-        } => {
-            let store = open_ro_store(&db).await?;
-            let mut list = store.list_sessions().await?;
-            list.sort_by(|a, b| {
-                b.started_millis
-                    .cmp(&a.started_millis)
-                    .then_with(|| a.session.cmp(&b.session))
-            });
-            let mut rows = Vec::new();
-            for row in list {
-                let p = store.read_projection_shared(row.session).await?;
-                let arch = p.session.archived_at_millis();
-                if if archived {
-                    arch.is_some()
-                } else {
-                    all || (p.session.parent.is_none() && arch.is_none())
-                } {
-                    rows.push((
-                        row.session.to_string(),
-                        row.events,
-                        row.started_millis,
-                        arch,
-                        p.session.parent.map(|x| x.to_string()),
-                    ));
-                }
-            }
-            if json {
-                let items: Vec<_> = rows.into_iter().map(|(id, ev, st, ar, pa)| jobj! { "id": id, "events": ev, "started_ms": st, "archived_ms": ar, "parent": pa }).collect();
-                return print_json(&items);
-            }
-            if rows.is_empty() {
-                println!(
-                    "{} found in {db}",
-                    if archived {
-                        "no archived sessions"
-                    } else {
-                        "no sessions"
-                    }
-                );
-            } else {
-                for (id, ev, st, ar, _) in rows {
-                    println!(
-                        "{id}  events={ev}  started_ms={st}{}",
-                        ar.map_or_else(String::new, |ms| format!("  archived_ms={ms}"))
-                    );
-                }
-            }
-        }
+        } => print_session_rows(
+            &session_rows(&db, all, archived).await?,
+            json,
+            archived,
+            &db,
+        )?,
         SessionCommand::Archive { ref id } | SessionCommand::Unarchive { ref id } => {
             let archived = matches!(cmd, SessionCommand::Archive { .. });
             let session: SessionId = id
