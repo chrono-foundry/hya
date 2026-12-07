@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
 import { extensionManager } from "../src/extensions/manager"
 import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
@@ -192,5 +192,98 @@ describe("UI ListDetail views (all 7 views)", () => {
     expect(app.frame()).not.toContain("▸ src/two.ts")
     await app.press("ESCAPE")
     await app.waitForGone("afterOne")
+  })
+})
+
+describe("slash command feedback", () => {
+  test("a command's status and a failed command's error land in the transcript", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/thinking on")
+    await app.waitForText("Reasoning expanded")
+    await runCmd(app, "/api GET /v2/agents")
+    await app.waitForText("API commands")
+    await runCmd(app, "/api GET /v2/no-such-route")
+    await app.waitForText(/Error: .*no-such-route|Error: .*404|Error: .*not found/i)
+    expect(app.frame()).not.toContain("API commands")
+  })
+
+  test("overlapping commands report only their own result, and a requested view stays", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+      onRequest: async (method, path) => { if (held || method !== "GET" || path !== "/v2/agents") return undefined; held = true; await gate; return undefined },
+    } })
+    const notices = (t: string) => app!.store.state.dividers.filter((d) => d.text === t).length
+    // The API view lists "…ListCommands", so these submit directly instead of waiting for the command pane to close.
+    const api = app.controller.submit("/api GET /v2/agents", "command")
+    await app.waitFor(() => held, "API request pending")
+    await app.controller.submit("/thinking on", "command")
+    await app.waitFor(() => notices("Reasoning expanded") === 1, "thinking reported")
+    release(); await api
+    expect(notices("Reasoning expanded")).toBe(1)
+    await app.controller.submit("/config", "command")
+    await app.waitFor(() => app!.store.state.view === "config", "config view")
+    await app.controller.submit("/config reload", "command")
+    await app.waitFor(() => app!.store.state.dividers.some((d) => d.text.startsWith("Reloaded tui.toml")), "reload reported")
+    expect(app.store.state.view).toBe("config")
+    await app.controller.submit("/reload", "command")
+    await app.waitFor(() => app!.store.state.dividers.at(-1)!.text.startsWith("Reloaded"), "reload summary is the last notice")
+    expect(notices("Reloading…")).toBe(0)
+    await app.controller.submit("/open hya://relay.example/room#topsecret", "command")
+    await app.waitForText("Not sent · the input holds a relay link")
+    expect(app.frame()).not.toContain("topsecret")
+  })
+
+  test("each overlapping command reports its own result, and a result for a session the user left is dropped", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } })),
+      onRequest: async (method, path) => { if (held || method !== "GET" || path !== "/v2/no-such-route") return undefined; held = true; await gate; return undefined },
+    } })
+    const notices = () => app!.store.state.dividers.map((d) => d.text)
+    await Promise.all([app.controller.submit("/thinking on", "command"), app.controller.submit("/thinking off", "command")])
+    expect(notices()).toEqual(expect.arrayContaining(["Reasoning expanded", "Reasoning collapsed"]))
+    await app.controller.openSession("s1")
+    const api = app.controller.submit("/api GET /v2/no-such-route", "command")
+    await app.waitFor(() => held, "API request pending")
+    await app.controller.openSession("s2")
+    release(); await api
+    expect(app.store.state.selected?.id).toBe("s2")
+    expect(notices().some((t) => t.includes("no-such-route"))).toBe(false)
+  })
+
+  test("a catalog refresh that rewrites the open session does not count as the command switching to it", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let armed = false, held = false
+    app = await renderApp({ seed: {
+      sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } })),
+      onRequest: async (method, path) => { if (!armed || held || method !== "GET" || !path.startsWith("/v2/sessions?")) return undefined; held = true; await gate; return undefined },
+    } })
+    await app.controller.openSession("s1")
+    armed = true
+    const agent = app.controller.submit("/agent hya-main", "command")
+    await app.waitFor(() => held, "refresh after /agent pending")
+    await app.controller.openSession("s2")
+    release(); await agent
+    expect(app.store.state.selected?.id).toBe("s2")
+    expect(app.store.state.dividers.some((d) => d.text.includes("Agent → hya-main"))).toBe(false)
+  })
+
+  test("/permissions reports one mode change once", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await app.controller.submit("/permissions plan", "command")
+    expect(app.store.state.dividers.filter((d) => d.text.startsWith("Permission mode →"))).toHaveLength(1)
+  })
+
+  test("/editor and extension commands report their results", async () => {
+    app = await renderApp({ env: { ...process.env, VISUAL: "/bin/false", EDITOR: "/bin/false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await app.controller.submit("/editor", "command")
+    expect(app.store.state.dividers.at(-1)?.text).toContain("exited with status 1")
+    // The production notice callback writes the extension's notice to the status, inside the command's call.
+    const commands = spyOn(extensionManager, "commands").mockReturnValue([{ extension: "acme/flow", name: "flow", description: "Run a flow", key: "acme/flow#flow" } as unknown as ReturnType<typeof extensionManager.commands>[number]])
+    const run = spyOn(extensionManager, "runSlashCommand").mockImplementation(async () => { await Promise.resolve(); app!.store.set("status", "Usage: /flow info <name>"); return true })
+    try {
+      await app.controller.submit("/flow info", "command")
+      expect(app.store.state.dividers.at(-1)?.text).toBe("Usage: /flow info <name>")
+    } finally { commands.mockRestore(); run.mockRestore() }
   })
 })
