@@ -601,7 +601,8 @@ fn bundle_verify_protocol_smoke_validates_js_process_providers() -> TestResult {
 
     let script = |providers_json: &str| {
         format!(
-            r#"import json, sys
+            r#"import json, os, sys
+assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
 for line in sys.stdin:
     req = json.loads(line)
     if req.get("method") == "initialize":
@@ -628,16 +629,18 @@ for line in sys.stdin:
             ("main.py", script(valid_providers).as_bytes()),
         ],
     )?;
-    let good_out = ok(
-        "verify valid js provider",
-        root,
-        &[
+    let output = bundle_cmd(root)
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-token")
+        .args([
+            "bundle",
             "verify",
             "--strict",
             "--protocol-smoke",
             good.to_str().ok_or("good")?,
-        ],
-    )?;
+        ])
+        .output()?;
+    assert_success("verify valid js provider", &output);
+    let good_out = String::from_utf8(output.stdout)?;
     assert!(good_out.contains("strict=passed"), "{good_out}");
     assert!(good_out.contains("protocol_smoke=passed"), "{good_out}");
 

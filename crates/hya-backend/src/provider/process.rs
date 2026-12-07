@@ -102,12 +102,13 @@ impl ProcessProviderKind {
     pub async fn discover(
         &self,
         provider_id: &str,
+        route_kind: Option<&str>,
         base_url: &str,
         credential: Option<RouteCredential>,
         headers: &BTreeMap<String, String>,
     ) -> ProviderDiscoveryOutcome {
         let params = ProviderModelsParams {
-            kind: self.info.kind.clone(),
+            kind: route_kind.unwrap_or(self.kind()).to_owned(),
             provider_id: provider_id.to_owned(),
             base_url: base_url.trim_end_matches('/').to_owned(),
             credential: credential.filter(|c| !c.token().is_empty()).map(|c| {
@@ -227,6 +228,7 @@ struct ProcessRouteModel {
 pub struct ProcessProvider {
     id: String,
     kind: Arc<ProcessProviderKind>,
+    route_kind: String,
     base_url: String,
     credential: Option<RouteCredential>,
     credential_resolver: Option<CredentialResolver>,
@@ -254,6 +256,7 @@ impl ProcessProvider {
     pub fn new(
         id: impl Into<String>,
         kind: Arc<ProcessProviderKind>,
+        route_kind: Option<&str>,
         base_url: &str,
         credential: Option<RouteCredential>,
         models: impl IntoIterator<Item = String>,
@@ -261,6 +264,7 @@ impl ProcessProvider {
         let prompt_caching = kind.info.prompt_cache;
         Self {
             id: id.into(),
+            route_kind: route_kind.unwrap_or(kind.kind()).to_owned(),
             kind,
             base_url: base_url.trim_end_matches('/').to_owned(),
             credential: credential.filter(|c| !c.token().is_empty()),
@@ -519,7 +523,7 @@ impl ProcessProvider {
                     });
             let params = ProviderStreamStartParams {
                 stream_id: Uuid::new_v4().to_string(),
-                kind: self.kind.kind().to_owned(),
+                kind: self.route_kind.clone(),
                 provider_id: self.id.clone(),
                 base_url: self.base_url.clone(),
                 credential: wire_cred,
@@ -882,7 +886,6 @@ fn map_discovered_model(m: ProviderDiscoveredModelWire) -> DiscoveredModel {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use futures::StreamExt as _;
@@ -894,10 +897,9 @@ mod tests {
     use crate::app::installed_bundle_refresh::ActiveBundles;
     use crate::app::provider_kinds::load_from_active;
     use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
-    use crate::provider::http::RetryConfig;
     use crate::provider::{
-        AuthPresence, CompletionRequest, ProcessProvider, ProviderDiscoveryOutcome, ProviderRouter,
-        ReasoningEffort, ReasoningReplayPolicy, RouteCredential,
+        AuthPresence, CompletionRequest, ProviderDiscoveryOutcome, ReasoningEffort,
+        ReasoningReplayPolicy, RouteCredential,
     };
 
     const MOCK_PROVIDER_PY: &str = r#"
@@ -920,6 +922,7 @@ for line in sys.stdin:
     params = msg.get("params") or {}
 
     if method == "initialize":
+        assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "fixture-token"
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -930,7 +933,7 @@ for line in sys.stdin:
                 "tools": [],
                 "providers": [{
                     "kind": "mock-proc",
-                    "aliases": ["mock-sdk"],
+                    "aliases": ["claude-sdk"],
                     "description": "Mock process provider",
                     "min_output_tokens": 16,
                     "prompt_cache": True,
@@ -946,6 +949,8 @@ for line in sys.stdin:
         break
     elif method == "provider/models":
         cred = params.get("credential")
+        if cred:
+            assert params["kind"] == "claude-sdk"
         hdrs = params.get("headers") or {}
         if hdrs.get("x-test-mode") == "auth_required":
             send({"jsonrpc": "2.0", "id": req_id, "result": {"auth": "auth_required", "models": []}})
@@ -994,6 +999,7 @@ for line in sys.stdin:
                 f.write(sid)
     elif method == "provider/stream_start":
         sid = params["stream_id"]
+        assert params["kind"] == "claude-sdk" and params["credential"]["token"] == "sk-good"
         sess = params["session"]
         msg_id = params["message"]
         model = params["model"]
@@ -1059,48 +1065,96 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn process_provider_end_to_end_discovery_streaming_retry_cancel_and_env() {
-        let env_dir = tempfile::tempdir().unwrap();
-        // Set one allowlisted env var and one non-allowlisted env var for curated env verification.
-        unsafe {
-            std::env::set_var("CLAUDE_CONFIG_DIR", env_dir.path());
-            std::env::set_var("HYA_UNRELATED_SECRET", "must-not-leak");
+        if std::env::var_os("HYA_PROCESS_PROVIDER_TEST_DIR").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("HYA_PROCESS_PROVIDER_TEST_DIR", dir.path())
+                .env("HYA_CONFIG", dir.path().join("config.toml"))
+                .env("HYA_MODELS_CONFIG", dir.path().join("models.toml"))
+                .env("HOME", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("CLAUDE_CONFIG_DIR", dir.path())
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-token")
+                .env("HYA_UNRELATED_SECRET", "must-not-leak")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
         }
-        let prepared = prepare_package(BundleSource::new(
-            "mock-prov",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    br#"kind: Bundle
+        let env_dir =
+            std::path::PathBuf::from(std::env::var_os("HYA_PROCESS_PROVIDER_TEST_DIR").unwrap());
+        std::fs::write(
+            env_dir.join("models.toml"),
+            r#"schema_version = 1
+[catalog]
+discover_local = false
+models_dev = false
+[providers.anthropic]
+kind = "claude-sdk"
+base_url = "https://api.anthropic.com/v1"
+api_key = "sk-good"
+models = ["claude-sub-1"]
+"#,
+        )
+        .unwrap();
+        let prepare = |id: &str, publisher: &str, namespace: &str, script: &str| {
+            prepare_package(BundleSource::new(
+                namespace,
+                vec![
+                    SourceFile::new(
+                        "bundle.yaml",
+                        format!(
+                            r#"kind: Bundle
 schema_version: 2
 identity:
-  id: acme/mock-prov
+  id: {id}
   version: 0.1.0
-  publisher: acme
+  publisher: {publisher}
+namespace: {namespace}
 runtime:
   kind: js
   mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  command: [python3, '${{BUNDLE_ROOT}}/dist/main.py']
   capabilities: [providers]
 assets:
-  - { id: main, path: dist/main.py }
+  - {{ id: main, path: dist/main.py }}
 "#
-                    .as_slice(),
-                ),
-                SourceFile::new("dist/main.py", MOCK_PROVIDER_PY.as_bytes()),
-            ],
-        ))
-        .unwrap();
-
+                        )
+                        .into_bytes(),
+                    ),
+                    SourceFile::new("dist/main.py", script.as_bytes()),
+                ],
+            ))
+            .unwrap()
+        };
+        let mut prepared = prepare(
+            "hya/provider-anthropic",
+            "hya",
+            "mock-prov",
+            MOCK_PROVIDER_PY,
+        );
+        prepared.set_verified_trust(crate::bundle::TrustTier::Official);
+        let other = prepare(
+            "acme/other",
+            "acme",
+            "other",
+            &MOCK_PROVIDER_PY
+                .replace("mock-prov", "other")
+                .replace("mock-proc", "other-kind")
+                .replace("claude-sdk", "other-sdk")
+                .replace("== \"fixture-token\"", "is None"),
+        );
         let active = ActiveBundles {
-            installed: vec![prepared.clone()],
+            installed: vec![prepared.clone(), other],
             disabled: Default::default(),
             unreadable: Vec::new(),
             preloaded: None,
         };
         let kinds = load_from_active(&active).await.unwrap();
         assert!(kinds.protocol("mock-proc").is_some());
-        assert!(kinds.protocol("mock-sdk").is_some());
-        let pk = kinds.process_provider("mock-sdk").unwrap();
+        assert!(kinds.protocol("claude-sdk").is_some());
+        let pk = kinds.process_provider("claude-sdk").unwrap();
         assert_eq!(pk.kind(), "mock-proc");
         assert!(pk.supports_subscription_auth());
         assert_eq!(
@@ -1115,7 +1169,7 @@ assets:
         // Preload reuse check.
         assert!(
             kinds
-                .preloaded_process(&prepared.bundles()[0], None)
+                .preloaded_process(&prepared.bundles()[0], None, true)
                 .is_some()
         );
 
@@ -1123,6 +1177,7 @@ assets:
         let sub = crate::app::config::discover_raw(
             &kinds,
             "anthropic",
+            None,
             pk.protocol_facts(),
             "https://api.anthropic.com/v1",
             None,
@@ -1141,9 +1196,9 @@ assets:
         }
         let probed = crate::app::config::probe_provider(
             "anthropic",
-            "mock-sdk",
+            "claude-sdk",
             "https://api.anthropic.com/v1",
-            None,
+            Some("sk-good"),
             &kinds,
         )
         .await
@@ -1155,6 +1210,7 @@ assets:
         let api_ok = pk
             .discover(
                 "anthropic",
+                Some("claude-sdk"),
                 "https://api.anthropic.com/v1",
                 Some(RouteCredential::new("sk-good", None)),
                 &BTreeMap::new(),
@@ -1168,6 +1224,7 @@ assets:
         let api_bad = pk
             .discover(
                 "anthropic",
+                Some("claude-sdk"),
                 "https://api.anthropic.com/v1",
                 Some(RouteCredential::new("sk-bad", None)),
                 &BTreeMap::new(),
@@ -1177,6 +1234,7 @@ assets:
         let auth_req = pk
             .discover(
                 "anthropic",
+                Some("claude-sdk"),
                 "https://api.anthropic.com/v1",
                 None,
                 &BTreeMap::from([("x-test-mode".into(), "auth_required".into())]),
@@ -1185,19 +1243,11 @@ assets:
         assert!(matches!(auth_req, ProviderDiscoveryOutcome::AuthRequired));
 
         // 3. Full streaming (reasoning + text + tool call + usage) via ProviderRouter.
-        let provider = ProcessProvider::new(
-            "anthropic",
-            Arc::clone(pk),
-            "https://api.anthropic.com/v1",
-            None,
-            vec!["claude-sub-1".into()],
-        )
-        .with_retry(RetryConfig {
-            max_attempts: 3,
-            backoff_base: Duration::from_millis(5),
-            backoff_max: Duration::from_millis(20),
-        });
-        let router = ProviderRouter::new().with(Arc::new(provider));
+        let parsed = crate::app::config::parse().unwrap().unwrap();
+        let router = crate::app::config::resolve(parsed, &kinds)
+            .await
+            .unwrap()
+            .router;
         assert_eq!(
             router.reasoning_replay_policy(&ModelRef::new("anthropic/claude-sub-1")),
             ReasoningReplayPolicy::SignedCurrentTurn
@@ -1304,7 +1354,7 @@ assets:
             .unwrap();
         assert_eq!(
             env_json["claude_dir"].as_str(),
-            Some(env_dir.path().to_string_lossy().as_ref())
+            Some(env_dir.to_string_lossy().as_ref())
         );
         assert!(env_json["unrelated"].is_null());
 
@@ -1323,7 +1373,7 @@ assets:
         let first = hang.next().await.unwrap().unwrap();
         assert!(matches!(first, Event::TextStart { .. }));
         drop(hang);
-        let cancel_file = env_dir.path().join("cancelled.txt");
+        let cancel_file = env_dir.join("cancelled.txt");
         let mut saw_cancel = false;
         for _ in 0..40 {
             if cancel_file.is_file() {
@@ -1333,9 +1383,5 @@ assets:
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(saw_cancel, "expected provider/stream_cancel on stream drop");
-
-        unsafe {
-            std::env::remove_var("HYA_UNRELATED_SECRET");
-        }
     }
 }

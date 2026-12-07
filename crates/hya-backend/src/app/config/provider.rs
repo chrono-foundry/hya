@@ -1095,6 +1095,7 @@ fn build_route(
         let mut r = crate::provider::ProcessProvider::new(
             p.id.clone(),
             Arc::clone(pk),
+            Some(&p.kind),
             &p.base_url,
             cred.route(),
             ids,
@@ -1191,13 +1192,14 @@ fn build_route(
 pub(crate) async fn discover_raw(
     kinds: &ProviderKinds,
     pid: &str,
+    route_kind: Option<&str>,
     pr: Arc<dyn Protocol>,
     url: &str,
     cred: Option<RouteCredential>,
     hdrs: &BTreeMap<String, String>,
 ) -> PDO {
     if let Some(pk) = kinds.process_provider(pr.kind()) {
-        return pk.discover(pid, url, cred, hdrs).await;
+        return pk.discover(pid, route_kind, url, cred, hdrs).await;
     }
     match kinds.host_codec(pr.kind()) {
         Some(c) => crate::provider::http::host_codec::discover(c.as_ref(), url, cred, hdrs).await,
@@ -1250,7 +1252,15 @@ async fn discover(
         .is_some_and(|pk| pk.supports_subscription_auth());
     let (ts, fut) = (
         mc::now_ms(),
-        discover_raw(kinds, &p.id, pr, &p.base_url, cur, &p.headers),
+        discover_raw(
+            kinds,
+            &p.id,
+            Some(&p.kind),
+            pr,
+            &p.base_url,
+            cur,
+            &p.headers,
+        ),
     );
     let outcome = if is_local(&p.id) {
         match tokio::time::timeout(Duration::from_millis(200), fut).await {

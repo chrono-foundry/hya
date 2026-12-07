@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{Event, SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId, ToolCallId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
@@ -27,15 +27,90 @@ use crate::plugin::messages::{
     ProviderStreamEventParams, ProviderStreamStartParams, ProviderStreamStartResult,
     ProviderWireError, ToolCallParams, ToolCallReply,
 };
-use crate::plugin::protocol::{Frame, JsonRpcError, JsonRpcRequest, JsonRpcResponse, codes};
+use crate::plugin::protocol::{
+    Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
+};
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Capabilities = Arc<StdMutex<HashMap<String, RegisteredCapability>>>;
-type ProviderStreams =
-    Arc<StdMutex<Option<HashMap<String, mpsc::UnboundedSender<ProviderStreamFrame>>>>>;
+// Bound both bursts of small deltas and queued wire bytes. One extra channel
+// slot is reserved for termination so the transport reader never waits on a stream.
+const STREAM_BATCH_LIMIT: usize = 256;
+const STREAM_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+type QueuedFrame = (ProviderStreamFrame, Option<OwnedSemaphorePermit>);
+struct ActiveStream {
+    session: SessionId,
+    message: MessageId,
+    tx: mpsc::Sender<QueuedFrame>,
+    bytes: Arc<Semaphore>,
+}
+
+impl ActiveStream {
+    fn enqueue(&self, events: Vec<Event>, size: u32) -> Result<(), &'static str> {
+        for event in &events {
+            let (session, message) = match event {
+                Event::TextStart {
+                    session, message, ..
+                }
+                | Event::TextDelta {
+                    session, message, ..
+                }
+                | Event::TextEnd {
+                    session, message, ..
+                }
+                | Event::ReasoningStart {
+                    session, message, ..
+                }
+                | Event::ReasoningDelta {
+                    session, message, ..
+                }
+                | Event::ReasoningEnd {
+                    session, message, ..
+                }
+                | Event::ToolInputStart {
+                    session, message, ..
+                }
+                | Event::ToolInputDelta {
+                    session, message, ..
+                }
+                | Event::ToolCallRequested {
+                    session, message, ..
+                }
+                | Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    ..
+                } => (session, message),
+                _ => return Err("invalid provider output event"),
+            };
+            if (*session, *message) != (self.session, self.message) {
+                return Err("provider output session or message mismatch");
+            }
+        }
+        let overflow = "provider stream buffer overflow";
+        if self.tx.capacity() <= 1 {
+            return Err(overflow);
+        }
+        let permit = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| overflow)?;
+        self.tx
+            .try_send((ProviderStreamFrame::Events(events), Some(permit)))
+            .map_err(|_| overflow)
+    }
+
+    fn finish(self, frame: ProviderStreamFrame) {
+        let _ = self.tx.try_send((frame, None));
+    }
+}
+
+type ProviderStreams = Arc<StdMutex<Option<HashMap<String, ActiveStream>>>>;
 
 #[derive(Debug, Clone)]
 pub enum ProviderStreamFrame {
@@ -47,8 +122,7 @@ pub enum ProviderStreamFrame {
 pub struct ProviderStreamHandle {
     stream_id: String,
     client: PluginClient,
-    rx: mpsc::UnboundedReceiver<ProviderStreamFrame>,
-    ended: bool,
+    rx: mpsc::Receiver<QueuedFrame>,
 }
 
 impl ProviderStreamHandle {
@@ -58,23 +132,22 @@ impl ProviderStreamHandle {
     }
 
     pub async fn recv(&mut self) -> Option<ProviderStreamFrame> {
-        let frame = self.rx.recv().await;
-        if matches!(
-            frame,
-            None | Some(ProviderStreamFrame::End(_) | ProviderStreamFrame::Closed(_))
-        ) {
-            self.ended = true;
-        }
-        frame
+        self.rx.recv().await.map(|(frame, _)| frame)
     }
 }
 
 impl Drop for ProviderStreamHandle {
     fn drop(&mut self) {
-        if let Some(streams) = lock(&self.client.provider_streams).as_mut() {
-            streams.remove(&self.stream_id);
-        }
-        if !self.ended && !self.client.is_closed() {
+        let active = lock(&self.client.provider_streams)
+            .as_mut()
+            .and_then(|streams| {
+                if self.rx.is_closed() {
+                    None
+                } else {
+                    streams.remove(&self.stream_id)
+                }
+            });
+        if active.is_some() && !self.client.is_closed() {
             let params = json!({ "stream_id": self.stream_id });
             match self
                 .client
@@ -235,13 +308,33 @@ impl PluginClient {
                         return Ok(None);
                     }
                     Frame::Notification(n) if n.method == METHOD_PROVIDER_STREAM_EVENT => {
-                        let params: ProviderStreamEventParams = serde_json::from_value(n.params)
-                            .map_err(|e| PluginError::Json(e.to_string()))?;
-                        let tx = lock(&streams)
-                            .as_ref()
-                            .and_then(|m| m.get(&params.stream_id).cloned());
-                        if let Some(tx) = tx {
-                            let _ = tx.send(ProviderStreamFrame::Events(params.events));
+                        let stream_id = n.params["stream_id"]
+                            .as_str()
+                            .ok_or_else(|| PluginError::Json("missing provider stream_id".into()))?
+                            .to_owned();
+                        let params = serde_json::from_value::<ProviderStreamEventParams>(n.params);
+                        let mut guard = lock(&streams);
+                        if let Some(map) = guard.as_mut()
+                            && let Some(stream) = map.get(&stream_id)
+                            && let Err(reason) = params
+                                .map_err(|_| "invalid provider output event batch")
+                                .and_then(|p| stream.enqueue(p.events, bytes.len() as u32))
+                            && let Some(stream) = map.remove(&stream_id)
+                        {
+                            stream.finish(ProviderStreamFrame::End(Some(ProviderWireError {
+                                kind: crate::plugin::messages::ProviderWireErrorKind::Decode,
+                                message: reason.into(),
+                                status: None,
+                                retry_after_ms: None,
+                            })));
+                            let cancel = JsonRpcNotification::new(
+                                METHOD_PROVIDER_STREAM_CANCEL,
+                                json!({"stream_id": stream_id}),
+                            );
+                            let writer = pri.clone();
+                            return Ok(Some(Box::pin(async move {
+                                let _ = writer.reply(&cancel).await;
+                            })));
                         }
                         return Ok(None);
                     }
@@ -252,7 +345,7 @@ impl PluginClient {
                             .as_mut()
                             .and_then(|m| m.remove(&params.stream_id));
                         if let Some(tx) = tx {
-                            let _ = tx.send(ProviderStreamFrame::End(params.error));
+                            tx.finish(ProviderStreamFrame::End(params.error));
                         }
                         return Ok(None);
                     }
@@ -275,7 +368,7 @@ impl PluginClient {
             move |err| {
                 let reason = err.to_string();
                 for (_, tx) in lock(&close_streams).take().into_iter().flatten() {
-                    let _ = tx.send(ProviderStreamFrame::Closed(reason.clone()));
+                    tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
             },
         );
@@ -451,7 +544,8 @@ impl PluginClient {
         self.io
             .raise_notification_limit(PROVIDER_NOTIFICATION_FRAME_BYTES);
         let stream_id = params.stream_id.clone();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let body = to_json(&params)?;
+        let (tx, rx) = mpsc::channel(STREAM_BATCH_LIMIT + 1);
         {
             let mut guard = lock(&self.provider_streams);
             let Some(streams) = guard.as_mut() else {
@@ -462,16 +556,20 @@ impl PluginClient {
                     "duplicate provider stream id `{stream_id}`"
                 )));
             }
-            streams.insert(stream_id.clone(), tx);
+            streams.insert(
+                stream_id.clone(),
+                ActiveStream {
+                    session: params.session,
+                    message: params.message,
+                    tx,
+                    bytes: Arc::new(Semaphore::new(STREAM_BYTE_LIMIT)),
+                },
+            );
         }
-        let body = match to_json(&params) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(streams) = lock(&self.provider_streams).as_mut() {
-                    streams.remove(&stream_id);
-                }
-                return Err(e);
-            }
+        let handle = ProviderStreamHandle {
+            stream_id,
+            client: self.clone(),
+            rx,
         };
         let reply = self
             .io
@@ -485,27 +583,12 @@ impl PluginClient {
             )
             .await
             .and_then(from_json::<ProviderStreamStartResult>);
-        match reply {
-            Ok(res) if res.ok => Ok(ProviderStreamHandle {
-                stream_id,
-                client: self.clone(),
-                rx,
-                ended: false,
-            }),
-            Ok(_) => {
-                if let Some(streams) = lock(&self.provider_streams).as_mut() {
-                    streams.remove(&stream_id);
-                }
-                Err(PluginError::Json(
-                    "provider/stream_start returned ok=false".into(),
-                ))
-            }
-            Err(e) => {
-                if let Some(streams) = lock(&self.provider_streams).as_mut() {
-                    streams.remove(&stream_id);
-                }
-                Err(e)
-            }
+        if reply?.ok {
+            Ok(handle)
+        } else {
+            Err(PluginError::Json(
+                "provider/stream_start returned ok=false".into(),
+            ))
         }
     }
 
@@ -1341,21 +1424,14 @@ for line in sys.stdin:
         tool_waves_receive_priority_replies_with_a_full_request_lane().await;
     }
 
-    #[tokio::test]
-    async fn provider_stream_multiplexing_cancel_large_frame_and_close() {
-        use std::collections::BTreeMap;
-        use std::time::Duration;
+    use super::ProviderStreamFrame;
+    use crate::plugin::messages::ProviderStreamStartParams;
+    use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
 
-        use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
-
-        use super::ProviderStreamFrame;
-        use crate::plugin::messages::{
-            METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END,
-            METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START, ProviderStreamStartParams,
-            ProviderWireError, ProviderWireErrorKind,
-        };
-
-        let make_start = |stream_id: &str| ProviderStreamStartParams {
+    fn make_start(stream_id: &str) -> ProviderStreamStartParams {
+        ProviderStreamStartParams {
             stream_id: stream_id.into(),
             kind: "mock".into(),
             provider_id: "mock".into(),
@@ -1375,6 +1451,137 @@ for line in sys.stdin:
             prompt_cache: false,
             headers: BTreeMap::new(),
             compat: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cancels_start_before_ack() {
+        for abort in [true, false] {
+            let (reader, mut peer) = duplex(8192);
+            let (writer, peer_reader) = duplex(8192);
+            let client = PluginClient::new(reader, writer);
+            let mut lines = BufReader::new(peer_reader).lines();
+            let task = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .start_provider_stream(
+                            make_start("pending"),
+                            if abort {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_millis(50)
+                            },
+                        )
+                        .await
+                }
+            });
+            let start: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(start["method"], "provider/stream_start");
+            if abort {
+                task.abort();
+                assert!(task.await.err().unwrap().is_cancelled());
+            } else {
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Err(PluginError::Timeout { .. })
+                ));
+            }
+            let cancel: serde_json::Value = serde_json::from_str(
+                &tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cancel["method"], "provider/stream_cancel");
+            assert_eq!(cancel["params"]["stream_id"], "pending");
+            assert!(
+                super::lock(&client.provider_streams)
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+            peer.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_entire_batch_and_isolates_failed_stream() {
+        for mode in ["variant", "session", "message", "overflow"] {
+            let (reader, mut peer) = duplex(65536);
+            let (writer, peer_reader) = duplex(65536);
+            let client = PluginClient::new(reader, writer);
+            let mut lines = BufReader::new(peer_reader).lines();
+            let start = make_start("failed");
+            let event = json!({"type":"text_end", "part":PartId::new(), "session":start.session, "message":start.message});
+            let requests = async {
+                tokio::join!(
+                    client.start_provider_stream(start, Duration::from_secs(2)),
+                    client.start_provider_stream(make_start("sibling"), Duration::from_secs(2))
+                )
+            };
+            let ack = async {
+                for _ in 0..2 {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let ack = json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}});
+                    peer.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+                }
+            };
+            let ((failed, sibling), ()) = tokio::join!(requests, ack);
+            let (mut failed, mut sibling) = (failed.unwrap(), sibling.unwrap());
+            let mut bad = event.clone();
+            match mode {
+                "variant" => bad = json!({"type":"session_unarchived", "session":event["session"]}),
+                "session" => bad["session"] = json!(SessionId::new()),
+                "message" => bad["message"] = json!(MessageId::new()),
+                _ => {}
+            }
+            let count = if mode == "overflow" {
+                super::STREAM_BATCH_LIMIT + 1
+            } else {
+                1
+            };
+            let batch = json!({"jsonrpc":"2.0","method":"provider/stream_event","params":{"stream_id":"failed","events":[event, bad]}});
+            for _ in 0..count {
+                peer.write_all(format!("{batch}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let end = json!({"jsonrpc":"2.0","method":"provider/stream_end","params":{"stream_id":"sibling","error":null}});
+            peer.write_all(format!("{end}\n").as_bytes()).await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), sibling.recv())
+                    .await
+                    .unwrap(),
+                Some(ProviderStreamFrame::End(None))
+            ));
+            let cancel: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cancel["method"], "provider/stream_cancel");
+            assert_eq!(cancel["params"]["stream_id"], "failed");
+            for _ in 1..count {
+                assert!(matches!(
+                    failed.recv().await,
+                    Some(ProviderStreamFrame::Events(_))
+                ));
+            }
+            assert!(
+                matches!(failed.recv().await, Some(ProviderStreamFrame::End(Some(e))) if e.message.contains(match mode {"overflow" => "overflow", "variant" => "invalid", _ => "mismatch"}))
+            );
+            assert!(failed.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_stream_multiplexing_cancel_large_frame_and_close() {
+        use crate::plugin::messages::{
+            METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END,
+            METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START, ProviderWireError,
+            ProviderWireErrorKind,
         };
 
         // 1. Concurrent multiplexing + >1 MiB notification frame + structured RPC error data.
@@ -1448,6 +1655,9 @@ for line in sys.stdin:
                 .await
                 .unwrap();
 
+            let cancelled: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cancelled["params"]["stream_id"], "s-err");
             // 3. Test drop-cancel notification.
             let c_req: serde_json::Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();

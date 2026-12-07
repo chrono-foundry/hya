@@ -190,11 +190,14 @@ impl ProviderKinds {
         &self,
         b: &Bundle,
         config_digest: Option<[u8; 32]>,
+        official: bool,
     ) -> Option<Arc<ProcessProviderHost>> {
         let l = self.bundles.get(&b.identity().id)?;
         match &l.inner {
             BundleKindsInner::Process { digest, host, .. }
-                if *digest == b.digest() && host.config_digest == config_digest =>
+                if *digest == b.digest()
+                    && host.config_digest == config_digest
+                    && host.official == official =>
             {
                 Some(Arc::clone(host))
             }
@@ -345,7 +348,8 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
                     })?;
                     let loc = resolver.location(&id)?;
                     let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
-                    process_specs.push((id, b.clone(), proc, cfg));
+                    let official = cat.trust_tier == crate::bundle::TrustTier::Official;
+                    process_specs.push((id, b.clone(), proc, cfg, official));
                 }
                 _ => {}
             }
@@ -401,8 +405,8 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     if !process_specs.is_empty() {
         let tasks = process_specs
             .into_iter()
-            .map(|(id, b, proc, cfg)| async move {
-                let host = start_process_provider_host(&b, &proc, &cfg, None)
+            .map(|(id, b, proc, cfg, official)| async move {
+                let host = start_process_provider_host(&b, &proc, &cfg, official, None)
                     .await
                     .map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
                 Ok::<_, anyhow::Error>((id, b, host))

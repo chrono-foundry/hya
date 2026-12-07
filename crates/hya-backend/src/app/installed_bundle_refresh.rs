@@ -389,7 +389,7 @@ async fn compose_with_options(
                         },
                         s.startup_provider_kinds
                             .as_ref()
-                            .and_then(|k| k.preloaded_process(bundle, config.digest())),
+                            .and_then(|k| k.preloaded_process(bundle, config.digest(), official)),
                     )
                 };
                 #[cfg(not(unix))]

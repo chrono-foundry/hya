@@ -34,9 +34,6 @@ pub(crate) const PROVIDER_FORWARDED_ENV: &[&str] = &[
     "TMPDIR",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_EXECUTABLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -68,6 +65,7 @@ pub(crate) struct CachedBundleSource {
 
 pub(crate) struct ProcessProviderHost {
     pub(crate) host: Arc<PluginHost>,
+    pub(crate) official: bool,
     pub(crate) config_digest: Option<[u8; 32]>,
     _root: DirGuard,
 }
@@ -369,7 +367,8 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 fn process_env(
     root: &Path,
     cfg: &BundleConfigLocation,
-    declares_providers: bool,
+    provider_id: Option<&str>,
+    official: bool,
 ) -> BTreeMap<String, String> {
     let mut env = cfg.env();
     let r = root.to_string_lossy().into_owned();
@@ -378,8 +377,18 @@ fn process_env(
     if let Ok(path) = std::env::var("PATH") {
         env.insert("PATH".into(), path);
     }
-    if declares_providers {
-        for &key in PROVIDER_FORWARDED_ENV {
+    if let Some(id) = provider_id {
+        let claude = [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_EXECUTABLE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ];
+        let extra = if official && id == "hya/provider-anthropic" {
+            &claude[..]
+        } else {
+            &[]
+        };
+        for &key in PROVIDER_FORWARDED_ENV.iter().chain(extra) {
             if let Ok(val) = std::env::var(key) {
                 env.entry(key.into()).or_insert(val);
             }
@@ -392,6 +401,7 @@ pub(crate) async fn start_process_provider_host(
     bundle: &Bundle,
     proc: &PreparedProcessExtension,
     config: &BundleRuntimeConfig,
+    official: bool,
     reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
 ) -> Result<Arc<ProcessProviderHost>, CoreError> {
     let id = &bundle.identity().id;
@@ -411,7 +421,7 @@ pub(crate) async fn start_process_provider_host(
         kind,
         command,
         timeout_ms: proc.timeout_ms,
-        env: process_env(root, &eff, true),
+        env: process_env(root, &eff, Some(id), official),
         config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
@@ -433,6 +443,7 @@ pub(crate) async fn start_process_provider_host(
     }
     Ok(Arc::new(ProcessProviderHost {
         host,
+        official,
         config_digest: config.digest(),
         _root: root_guard,
     }))
@@ -787,7 +798,12 @@ pub(crate) async fn prepare_source(
                     kind,
                     command,
                     timeout_ms: proc.timeout_ms,
-                    env: process_env(root, eff, declares_providers),
+                    env: process_env(
+                        root,
+                        eff,
+                        declares_providers.then_some(bundle.identity().id.as_str()),
+                        parts.official,
+                    ),
                     config: Default::default(),
                     plugin_dir: None,
                     launch: Default::default(),
@@ -968,6 +984,7 @@ pub(crate) async fn prepare_source(
                 .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
             let proc_host = Arc::new(ProcessProviderHost {
                 host,
+                official: parts.official,
                 config_digest: config.digest(),
                 _root: root_guard,
             });

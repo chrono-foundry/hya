@@ -217,6 +217,7 @@ pub(crate) async fn login(
     let (models, models_from_catalog) = match config::discover_raw(
         kinds,
         "oauth-preview",
+        None,
         Arc::clone(protocol),
         &base_url,
         rc,
