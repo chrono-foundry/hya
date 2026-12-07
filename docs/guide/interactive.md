@@ -34,6 +34,17 @@ The composer at the bottom handles files, shell commands, images, and queued fol
 - **Queue follow-ups while Hya works:** You don't need to wait for a reply to finish. Type your next instruction and press **Enter**—Hya queues it (or steers the active turn) automatically. Press **`Esc`** on an empty composer if you want to stop the current turn instead.
 - **Draft comfortably:** Turn on Vim motions with `/vim on`, open `$EDITOR` for a long prompt with `/editor`, or press **`Ctrl+X` then `/`** to run a slash command without losing a half-written message.
 
+### Prompt history
+
+Press **Up** (or **`Ctrl+P`**) on the first row of the composer to bring back an earlier prompt, and **Down** (or **`Ctrl+N`**) on the last row to go forward again. Going past the newest entry brings back what you were typing. Inside a multi-line or wrapped prompt, Up and Down move the cursor row by row and only switch prompts once the cursor reaches the top or bottom row.
+
+- **Remembered per directory, across restarts:** Hya saves prompts sent from the directory you launched it in to `~/.local/state/hya/prompt-history/<hash>.jsonl` (`$XDG_STATE_HOME/hya` or `$HYA_HOME/state` when set; file mode `0600`). Prompts from the current run come first. Older entries are read from the end of the file, up to 200 prompts.
+- **Shell commands:** If the composer starts with `!`, Up steps only through earlier `!` commands.
+- **Folded pastes and files:** `[paste #N]` and `[file #N]` chips are saved with their content and come back as chips. Clipboard images are not saved, so their `[image #N]` tokens are left out of saved prompts.
+- **Cleared drafts:** Text you clear with **`Esc`** or **`Ctrl+C`** is added to history, so **Up** brings it back.
+- **Editing a recalled prompt** turns it into your new draft. The saved entry does not change.
+- To forget a directory's history, delete its file; to forget all of it, delete the `prompt-history` directory.
+
 ## Reviewing changes, rewinding, and branching
 
 Every edit Hya makes is snapshotted per turn so you can inspect or roll back fearlessly:

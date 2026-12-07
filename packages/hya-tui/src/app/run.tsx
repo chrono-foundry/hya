@@ -9,6 +9,7 @@ import { paintSelection } from "../components/Transcript"
 import { CommandPane, PaneWorkspace, Picker } from "../components/Workspace"
 import { copyNotice, editFile } from "../composer/input"
 import { tuiConfigPath, loadPreferences, preferencesPath } from "../config/tuiConfig"
+import { hyaStateDir } from "../paths"
 import { extensionContext } from "../extensions/context"
 import { ExtensionOverlay } from "../extensions/Host"
 import { extensionCacheRoot } from "../extensions/install"
@@ -119,7 +120,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     connectionHint: db ? `the hya server daemon of ${db} did not answer · hya server status` : options.grpc ? `the gRPC listener ${options.grpc} did not answer · check hya server and HYA_GRPC_BIND` : options.serverLabel ? "the remote backend did not answer · check the link and that its hya server run --relay runs" : "run hya server start or drop --server",
     bridge: (link, flags, onLine) => startBridge({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, link, flags, onLine }),
     ...(db ? { home: connectSwitch, reconnect: connectSwitch, find: async () => { const cur = db; if (!cur) return undefined; const f = await findRunningServer(cur, options.directory); if (!f) return undefined; store.set("backend", { pid: f.pid, db: cur, startedAt: f.startedAt }); return { url: f.url, pid: f.pid, started: false, generation: `${f.pid}:${f.startedAt}`, version: f.version, startedAt: f.startedAt } } } : options.grpc && !options.remote ? { home: async () => { await client.request("GET", "/v2/health"); store.set("backend", { explicit: true }); return { url: `grpc://${options.grpc}`, pid: 0, started: false } } } : options.server && !options.remote ? { home: async () => { if (!(await probeHealth(options.server!))) throw new Error(`${options.server} does not answer`); store.set("backend", { explicit: true }); return { url: options.server!, pid: 0, started: false } } } : {}),
-    ...(db && reloadTui ? { onRestarted: reloadTui } : {}), preferencesPath: prefsPath, refreshExtensions, preferredPermissionMode: structure.preferredPermissionMode(),
+    ...(db && reloadTui ? { onRestarted: reloadTui } : {}), preferencesPath: prefsPath, stateDir: hyaStateDir(process.env), refreshExtensions, preferredPermissionMode: structure.preferredPermissionMode(),
     terminal: { copy: (t) => renderer?.copyToClipboardOSC52(t) ?? false, suspend: () => renderer?.suspend(), resume: () => renderer?.resume(), notify: (seq) => { process.stdout.write(seq) }, onFocusChange: (h) => { const onF = () => h(true), onB = () => h(false), attach = (r: CliRenderer) => { r.on("focus", onF); r.on("blur", onB) }; if (renderer) attach(renderer); else pendingFocusAttach = attach; return () => { if (pendingFocusAttach === attach) pendingFocusAttach = undefined; renderer?.off("focus", onF); renderer?.off("blur", onB) } } },
     onScopeChanged: refreshExtensions, ...(waitForServer ? { waitForServer } : {}), loadPreloadedExtensions: (catalog) => { const sk = extScope(); loadedExtScope = sk; setTimeout(() => { if (!stopping) void applyExtCatalog(catalog, sk) }, 0) },
     ...(reloadTui ? { reloadTui } : {}), interceptSubmit: (t) => extensionManager.interceptSubmit(t), structure,

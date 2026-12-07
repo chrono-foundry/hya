@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
-afterEach(async () => { await app?.dispose(); app = undefined })
+const cleanup: string[] = []
+afterEach(async () => { await app?.dispose(); app = undefined; for (const d of cleanup.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
 async function runCmd(rendered: RenderedApp, text: string) {
   rendered.controller.ui.command?.open(text)
@@ -142,5 +146,31 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.press("RETURN")
     await app.waitForText("Enter resumes")
     expect(app.backend.calls.some((c) => c.path.includes("rasmus"))).toBe(false)
+  })
+
+  test("Up/Down and Ctrl+P/N recall prompt history across wrapped rows and restarts", async () => {
+    const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
+    const configDir = mkdtempSync(join(tmpdir(), "hya-tui-history-")); cleanup.push(configDir)
+    app = await renderApp({ seed, width: 60, configDir })
+    const input = () => app!.controller.ui.composerInput ?? { text: "", cursor: 0 }
+    const idle = () => app!.waitFor(() => !app!.store.state.running, "turn finished")
+    await app.submit("first prompt"); await idle()
+    await app.submit("second prompt"); await idle()
+    await app.type("draft")
+    await app.press("ARROW_UP"); expect(input()).toEqual({ text: "second prompt", cursor: 13 })
+    await app.press("p", { ctrl: true }); expect(input().text).toBe("first prompt")
+    await app.press("ARROW_DOWN"); expect(input()).toEqual({ text: "second prompt", cursor: 0 })
+    await app.press("n", { ctrl: true }); expect(input().text).toBe("draft")
+    await app.press("ESCAPE"); expect(input().text).toBe("")
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ESCAPE"); await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ESCAPE")
+    const long = "a long prompt that wraps onto a second row of the narrow composer input"
+    await app.type(long); await app.press("ARROW_UP"); expect(input().text).toBe(long)
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.dispose()
+    app = await renderApp({ seed, configDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ARROW_UP"); expect(input().text).toBe("second prompt")
   })
 })

@@ -194,7 +194,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     remote: options.remote === true,
     quit: (mode) => quitCalls.push(mode),
     startup: options.startup ?? { continue: false },
-    preferencesPath,
+    preferencesPath, stateDir: configDir,
     preferredPermissionMode: structure.preferredPermissionMode(),
     terminal,
     env: options.env ?? process.env,

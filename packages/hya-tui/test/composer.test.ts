@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { attachmentLabel, attachmentName, chipRow, chipRows, ChipTable, createQuitGuard, defaultPasteOptions, editorCommand, editText, escapeAction, exceedsTurnBudget, findPattern, firstLine, foldAttachments, foldedAttachments, foldsPaste, formatBytes, imageMentionPaths, initialVimState, InputHistory, insertMention, isImagePath, isShellInput, looksLikeText, mentionAt, mentionPaths, mimeForPath, pastedImagePath, pastedPaths, prepareImage, quoteMentionPath, rankPaths, sanitizePaste, shellWords, sniffImage, spacedImageMentions, validateAttachmentBytes, vimKey } from "../src/composer/input"
+import { dirname, join } from "node:path"
+import { attachmentLabel, attachmentName, chipRow, chipRows, ChipTable, createQuitGuard, defaultPasteOptions, editorCommand, editText, escapeAction, fileHistory, historyMaxEntryBytes, historyTailBytes, promptHistoryPath, exceedsTurnBudget, findPattern, firstLine, foldAttachments, foldedAttachments, foldsPaste, formatBytes, imageMentionPaths, initialVimState, InputHistory, insertMention, isImagePath, isShellInput, looksLikeText, mentionAt, mentionPaths, mimeForPath, pastedImagePath, pastedPaths, prepareImage, quoteMentionPath, rankPaths, sanitizePaste, shellWords, sniffImage, spacedImageMentions, validateAttachmentBytes, vimKey } from "../src/composer/input"
 import type { KeyLike } from "../src/keys"
 
 const dirs: string[] = []
@@ -96,6 +96,68 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(h.next()).toBe("second")
     expect(h.next()).toBe("draft")
     expect(h.next()).toBeUndefined()
+  })
+
+  test("InputHistory from a ! draft walks only shell entries and returns the draft", () => {
+    const h = new InputHistory()
+    for (const t of ["!ls", "explain", "!git status", "fix it"]) h.push(t)
+    expect(h.previous("!")).toBe("!git status")
+    expect(h.previous("!git status")).toBe("!ls")
+    expect(h.previous("!ls")).toBeUndefined()
+    expect(h.next()).toBe("!git status")
+    expect(h.next()).toBe("!")
+    expect(h.previous("")).toBe("fix it")
+  })
+
+  test("fileHistory persists prompts per directory, rebuilds paste chips, and drops images", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work/a"), chips = new ChipTable(), errors: string[] = []
+    expect(promptHistoryPath(dir, "/work/b")).not.toBe(path)
+    const paste = chips.addPaste("line 1\nline 2"), image = chips.addImage("shot.png", { mime: "image/png", data: "AA==", size: 1 })
+    const first = new InputHistory(200, fileHistory(path, chips, (e) => errors.push(e)))
+    first.push("first"); first.push(`see ${paste.token} and ${image.token}`); first.push(image.token)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l).text)).toEqual(["first", `see ${paste.token} and `])
+    const fresh = new ChipTable(), second = new InputHistory(200, fileHistory(path, fresh, (e) => errors.push(e)))
+    second.push("this run")
+    expect(second.previous("")).toBe("this run")
+    const recalled = second.previous("this run")!, rebuilt = fresh.present(recalled)
+    expect(rebuilt.map((c) => [c.kind, c.text])).toEqual([["paste", "line 1\nline 2"]])
+    expect(recalled).toBe(`see ${rebuilt[0]!.token} and `)
+    expect(second.previous(recalled)).toBe("first")
+    expect(errors).toEqual([])
+  })
+
+  test("fileHistory rebuilds same-size paste chips without mixing them up", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), saved = new ChipTable(), a = saved.addPaste("AAAAA"), b = saved.addPaste("BBBBB")
+    new InputHistory(200, fileHistory(path, saved, () => undefined)).push(`x ${a.token} y ${b.token} z ${a.token}`)
+    const live = new ChipTable(); live.addPaste("other")
+    const h = new InputHistory(200, fileHistory(path, live, () => undefined))
+    expect(live.expand(h.previous("")!, { wrap: false }).text).toBe("x AAAAA y BBBBB z AAAAA")
+  })
+
+  test("fileHistory keeps relay links and oversized entries off disk", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), chips = new ChipTable()
+    const h = new InputHistory(200, fileHistory(path, chips, () => undefined))
+    h.push("kept"); h.push(chips.addPaste("config\nhya://relay.example/room#topsecret\nend").token); h.push(chips.addPaste("x".repeat(historyMaxEntryBytes)).token)
+    const disk = readFileSync(path, "utf8")
+    expect(disk).not.toContain("topsecret"); expect(disk.trim().split("\n")).toHaveLength(2)
+    expect(h.previous("")).toStartWith("[paste #2")
+  })
+
+  test("fileHistory reads only the file tail and skips malformed lines", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), chips = new ChipTable()
+    new InputHistory(200, fileHistory(path, chips, () => undefined)).push("old")
+    appendFileSync(path, `${JSON.stringify({ text: "x".repeat(historyTailBytes) })}\nnot json\n{"text":7}\n${JSON.stringify({ text: "kept", chips: [{ token: "[bad]", kind: "image" }] })}\n`)
+    const h = new InputHistory(200, fileHistory(path, chips, () => undefined))
+    expect(h.previous("")).toBe("kept")
+    expect(h.previous("kept")).toBeUndefined()
+  })
+
+  test("fileHistory keeps a whole first line that starts exactly at the tail window", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), first = `${JSON.stringify({ text: "first in window" })}\n`
+    mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, `${JSON.stringify({ text: "before window" })}\n${first}${JSON.stringify({ text: "y".repeat(historyTailBytes - first.length - 12) })}\n`)
+    const h = new InputHistory(200, fileHistory(path, new ChipTable(), () => undefined))
+    h.previous(""); expect(h.previous("")).toBe("first in window"); expect(h.previous("")).toBeUndefined()
   })
 
   test("editorCommand and editText invoke external editor cleanly", async () => {
