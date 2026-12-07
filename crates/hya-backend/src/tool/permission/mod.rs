@@ -105,7 +105,6 @@ pub struct PermissionPlane {
     pub(crate) session: Option<SessionId>,
     pub(crate) message_id: Option<MessageId>,
     pub(crate) call_id: Option<ToolCallId>,
-    pub(crate) call_grant: bool,
     own_call: bool,
     pub(crate) interceptor: Option<Arc<dyn PermissionInterceptor>>,
 }
@@ -444,20 +443,18 @@ impl PermissionPlane {
             session: None,
             message_id: None,
             call_id: None,
-            call_grant: false,
             own_call: false,
             interceptor: None,
         };
         (plane, rx)
     }
     clone_setters! {
-        pub(crate) fn with_backend(b: Arc<PolicyBackend>) { policy = Arc::new(RwLock::new(b)); policy_model = None; approved_resource = None; invoked_operation = None; call_grant = false; }
+        pub(crate) fn with_backend(b: Arc<PolicyBackend>) { policy = Arc::new(RwLock::new(b)); policy_model = None; approved_resource = None; invoked_operation = None; }
         pub fn with_permission_workdir(wd: PathBuf) { permission_workdir = Some(wd); }
         pub fn for_session(s: SessionId) { session = Some(s); }
         pub fn with_grant_scope(s: GrantScope) { grant_scope = Some(s); }
         pub fn approving_own_call() { own_call = true; }
         pub fn for_tool_call(m: MessageId, c: ToolCallId) { message_id = Some(m); call_id = Some(c); }
-        pub(crate) fn authorized() { call_grant = true; }
     }
     getters! {
         pub(crate) fn current_policy -> Arc<PolicyBackend>: |s| s.policy.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -553,7 +550,7 @@ impl PermissionPlane {
         let d = policy.invocation_decision(m, inv, self.permission_workdir.as_deref());
         self.enforce_policy_decision(m, d.mode, a.clone(), r.clone())
             .await?;
-        let mut p = self.authorized();
+        let mut p = self.clone();
         p.invoked_operation = inv.operation();
         p.approved_resource = Some((policy, a, r));
         Ok(p)

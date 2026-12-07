@@ -816,7 +816,7 @@ impl CallApproval {
             .into_iter()
             .map(|c| (c.action, c.resource))
             .collect();
-        let mut p = plane.authorized();
+        let mut p = plane.clone();
         p.invoked_operation = inv.operation();
         Ok(Some(p.follow_session_checks(generation, current, approved)))
     }
