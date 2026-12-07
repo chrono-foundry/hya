@@ -1,5 +1,5 @@
 import { createHostClipboard, type HostClipboardService } from "@opentui/core"
-import { appendFileSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { historyEntry } from "../cli"
@@ -144,14 +144,21 @@ export const insertMention = (text: string, tok: MentionToken, path: string) => 
 export const findPattern = (q: string) => `**/*${q}*`
 export const rankPaths = (paths: string[], query: string, limit = 8) => { const q = query.toLowerCase(), tier = (p: string) => { const n = (p.split("/").at(-1) ?? p).toLowerCase(); return n.startsWith(q) ? 0 : n.includes(q) ? 1 : 2 }; return [...new Set(paths)].map((p) => ({ p, t: tier(p) })).sort((a, b) => a.t - b.t || a.p.length - b.p.length || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0)).slice(0, limit).map((x) => x.p) }
 
-interface HistoryItem { text: string; restore?: () => string }
-export interface HistoryPersistence { load(): HistoryItem[]; save(text: string): void }
+interface HistoryItem { text: string; key?: string; restore?: () => string }
+export interface HistoryPersistence { load(): HistoryItem[]; save(text: string): void; key?(text: string): string }
 // Up from a `!` draft walks only `!` entries; Down past the newest entry returns the draft.
 export class InputHistory {
   private readonly items: HistoryItem[]; private index: number | undefined; private draft = ""; private shellOnly = false
   constructor(private readonly limit = 200, private readonly persistence?: HistoryPersistence) { this.items = persistence?.load().slice(-limit) ?? [] }
   get navigating() { return this.index !== undefined }
-  push(t: string) { this.reset(); if (!t.trim() || this.items.at(-1)?.text === t) return; this.items.push({ text: t }); if (this.items.length > this.limit) this.items.splice(0, this.items.length - this.limit); this.persistence?.save(t) }
+  push(t: string) {
+    this.reset(); if (!t.trim()) return
+    const key = this.persistence?.key?.(t), last = this.items.at(-1)
+    if (last && (key !== undefined || last.key !== undefined ? (last.key ?? last.text) === (key ?? t) : last.text === t)) return
+    this.items.push(key !== undefined ? { text: t, key } : { text: t })
+    if (this.items.length > this.limit) this.items.splice(0, this.items.length - this.limit)
+    this.persistence?.save(t)
+  }
   previous(cur: string) {
     if (this.index === undefined) { this.draft = cur; this.shellOnly = isShellInput(cur) }
     for (let i = (this.index ?? this.items.length) - 1; i >= 0; i--) if (this.matches(i)) return this.at(i)
@@ -172,42 +179,79 @@ export class InputHistory {
 // Prompt history persists per launch directory as JSONL: {"text": string, "chips"?: [{token, kind: "paste"|"file", text, name?, path?}]}.
 // Image chips are not saved (their tokens are dropped); paste and file chips are rebuilt on recall.
 interface StoredChip { token: string; kind: "paste" | "file"; text: string; name?: string; path?: string }
+type HistoryKeyChip = Pick<Chip, "token" | "kind" | "text" | "name" | "path" | "image" | "error">
 // Entries larger than historyMaxEntryBytes stay in memory only, so the tail window always holds whole entries.
 export const historyTailBytes = 4 * 1024 * 1024, historyMaxEntryBytes = 1024 * 1024
 export const promptHistoryPath = (stateDir: string, directory: string) => join(stateDir, "prompt-history", `${new Bun.CryptoHasher("sha256").update(directory).digest("hex").slice(0, 16)}.jsonl`)
-const isStoredChip = (c: unknown): c is StoredChip => { const r = c as Record<string, unknown>; return typeof r === "object" && r !== null && typeof r.token === "string" && (r.kind === "paste" || r.kind === "file") && typeof r.text === "string" && (r.name === undefined || typeof r.name === "string") && (r.path === undefined || typeof r.path === "string") }
+const isStoredChip = (c: unknown): c is StoredChip => { const r = c as Record<string, unknown>; return typeof r === "object" && r !== null && typeof r.token === "string" && r.token.length > 0 && (r.kind === "paste" || r.kind === "file") && typeof r.text === "string" && (r.name === undefined || typeof r.name === "string") && (r.path === undefined || typeof r.path === "string") }
+const chipTokenPattern = (tokens: Iterable<string>) => new RegExp([...tokens].sort((a, b) => b.length - a.length).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g")
+function historyKey(text: string, present: readonly HistoryKeyChip[]): string {
+  if (!present.length) return JSON.stringify([text])
+  const byToken = new Map(present.map((c) => [c.token, c])), parts: unknown[] = []
+  let at = 0
+  for (const m of text.matchAll(chipTokenPattern(byToken.keys()))) {
+    if (m.index! > at) parts.push(text.slice(at, m.index!))
+    const c = byToken.get(m[0]!)!
+    parts.push(c.kind === "image"
+      ? { kind: c.kind, ...(c.name ? { name: c.name } : {}), ...(c.path ? { path: c.path } : {}), ...(c.image ? { mime: c.image.mime, data: c.image.data } : {}), ...(c.error ? { error: c.error } : {}) }
+      : { kind: c.kind, text: c.text ?? "", ...(c.name ? { name: c.name } : {}), ...(c.path ? { path: c.path } : {}) })
+    at = m.index! + m[0]!.length
+  }
+  if (at < text.length) parts.push(text.slice(at))
+  return JSON.stringify(parts)
+}
 function readTail(path: string): string {
   const fd = openSync(path, "r")
   // One byte before the window shows whether its first line starts on a line boundary.
-  try { const size = fstatSync(fd).size, start = Math.max(0, size - historyTailBytes - 1), buf = Buffer.alloc(size - start); readSync(fd, buf, 0, buf.length, start); const text = buf.toString("utf8"); return start === 0 ? text : text.slice(text.indexOf("\n") + 1) }
-  finally { closeSync(fd) }
+  try {
+    const size = fstatSync(fd).size, start = Math.max(0, size - historyTailBytes - 1), buf = Buffer.alloc(size - start)
+    let off = 0
+    while (off < buf.length) { const n = readSync(fd, buf, off, buf.length - off, start + off); if (n === 0) break; off += n }
+    const text = buf.toString("utf8", 0, off)
+    if (start === 0) return text
+    const nl = text.indexOf("\n")
+    return nl < 0 ? "" : text.slice(nl + 1)
+  } finally { closeSync(fd) }
+}
+function appendHistoryRecord(path: string, record: string): void {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== "win32" && (statSync(dir).mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
+  const fd = openSync(path, fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_WRONLY, 0o600)
+  try {
+    if (process.platform !== "win32" && (fstatSync(fd).mode & 0o777) !== 0o600) fchmodSync(fd, 0o600)
+    const buf = Buffer.from(record, "utf8")
+    for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off)
+  } finally { closeSync(fd) }
 }
 export function fileHistory(path: string, chips: ChipTable, onError: (message: string) => void): HistoryPersistence {
   // One pass, so a fresh token that equals a not-yet-replaced stored token is never rewritten.
   const restore = (text: string, stored: StoredChip[]) => {
     const byToken = new Map(stored.map((c) => [c.token, c])), fresh = new Map<string, string>()
-    const pattern = new RegExp([...byToken.keys()].sort((a, b) => b.length - a.length).map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g")
-    return text.replace(pattern, (tok) => { let t = fresh.get(tok); if (t === undefined) { const c = byToken.get(tok)!; t = (c.kind === "file" ? chips.addFile(c.path ?? c.name ?? "file", c.text) : chips.addPaste(c.text)).token; fresh.set(tok, t) }; return t })
+    return text.replace(chipTokenPattern(byToken.keys()), (tok) => { let t = fresh.get(tok); if (t === undefined) { const c = byToken.get(tok)!; t = (c.kind === "file" ? chips.addFile(c.path ?? c.name ?? "file", c.text) : chips.addPaste(c.text)).token; fresh.set(tok, t) }; return t })
   }
   return {
+    key: (text) => historyKey(text, chips.present(text)),
     load() {
       let raw: string
       try { raw = readTail(path) } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") onError(`Prompt history not loaded from ${path}: ${e instanceof Error ? e.message : String(e)}`); return [] }
       const items: HistoryItem[] = []
       for (const line of raw.split("\n")) {
+        if (!line.trim()) continue
         let r: unknown; try { r = JSON.parse(line) } catch { continue }
         const rec = r as { text?: unknown; chips?: unknown }; if (typeof rec !== "object" || rec === null || typeof rec.text !== "string") continue
-        const text = rec.text, stored = Array.isArray(rec.chips) ? rec.chips.filter(isStoredChip) : []
-        items.push(stored.length ? { text, restore: () => restore(text, stored) } : { text })
+        const text = rec.text, stored = Array.isArray(rec.chips) ? rec.chips.filter(isStoredChip) : [], key = historyKey(text, stored)
+        items.push(stored.length ? { text, key, restore: () => restore(text, stored) } : { text, key })
       }
       return items
     },
     save(text) {
       const stored: StoredChip[] = []; let out = text
       for (const c of chips.present(text)) { if (c.kind === "image") out = out.split(c.token).join(""); else stored.push({ token: c.token, kind: c.kind, text: historyEntry(c.text ?? ""), ...(c.name ? { name: c.name } : {}), ...(c.path ? { path: c.path } : {}) }) }
-      const line = `${JSON.stringify(stored.length ? { text: out, chips: stored } : { text: out })}\n`
-      if (!out.trim() || Buffer.byteLength(line) > historyMaxEntryBytes) return
-      try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); appendFileSync(path, line, { mode: 0o600 }) }
+      // Leading newline isolates this record if a prior crash left a truncated tail without a trailing newline.
+      const record = `\n${JSON.stringify(stored.length ? { text: out, chips: stored } : { text: out })}\n`
+      if (!out.trim() || Buffer.byteLength(record) > historyMaxEntryBytes) return
+      try { appendHistoryRecord(path, record) }
       catch (e) { onError(`Prompt history not saved to ${path}: ${e instanceof Error ? e.message : String(e)}`) }
     },
   }
