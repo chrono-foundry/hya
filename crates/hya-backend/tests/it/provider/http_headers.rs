@@ -747,9 +747,10 @@ async fn compact_responses_uses_protocol_compact_wire() {
                 .lines()
                 .any(|l| l == "authorization: Bearer tok")
         );
+        // Compaction permits tool-image replay for this model with unknown image support.
         assert_eq!(
             serde_json::from_str::<Value>(&cap[0].body).unwrap(),
-            json!({"model": "m", "count": 0, "system": "sys", "images": false})
+            json!({"model": "m", "count": 0, "system": "sys", "images": true})
         );
     }
 

@@ -161,18 +161,12 @@ struct OwnedArtifact {
 struct BashArtifactGuard {
     bash: bool,
     artifact: Option<OwnedArtifact>,
-    yielded_path: Option<String>,
 }
 
 impl BashArtifactGuard {
     async fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
         let bash = matches!(tool, "bash" | "shell");
         let out = output.filter(|_| bash);
-        let yielded_path = out
-            .and_then(|v| v.get("metadata"))
-            .filter(|m| m["stillRunning"] == true)
-            .and_then(|m| m["outputPath"].as_str())
-            .map(str::to_owned);
         let output_path = out
             .and_then(|o| o["metadata"]["outputPath"].as_str())
             .map(str::to_owned);
@@ -186,11 +180,7 @@ impl BashArtifactGuard {
             }
             None => None,
         };
-        Self {
-            bash,
-            artifact,
-            yielded_path,
-        }
+        Self { bash, artifact }
     }
 
     fn retained_by(&self, o: &Value) -> bool {
@@ -200,13 +190,8 @@ impl BashArtifactGuard {
     }
 
     fn remove_unowned_path(&self, o: &mut Value) {
-        let kept = self.retained_by(o)
-            || self
-                .yielded_path
-                .as_deref()
-                .is_some_and(|p| o["metadata"]["outputPath"].as_str() == Some(p));
         if self.bash
-            && !kept
+            && !self.retained_by(o)
             && let Some(Value::Object(m)) = o.get_mut("metadata")
         {
             m.remove("outputPath");

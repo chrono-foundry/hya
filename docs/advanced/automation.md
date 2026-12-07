@@ -46,6 +46,13 @@ You can also bound total wall-clock execution time with `--time-budget <SECS>`, 
 hya exec --ephemeral --time-budget 300 "Run the test suite and report any flaky tests"
 ```
 
+The built-in `bash` tool kills a command's process group when its effective timeout expires
+and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited
+to one fifth of the total budget, and an explicit `timeout` is limited to two fifths. The
+time remaining in the run can shorten either limit further. See
+[Tools & Bundles](../reference/tools-and-bundles.md#core-hya-bare-tools--code-mode)
+for the tool's default and argument range.
+
 ### Streaming JSONL events (`--json`)
 
 Pass `--json` to `hya exec` to stream committed event envelopes as newline-delimited JSON (JSONL) on `stdout` instead of plain transcript text. In-process runs can add `--include-subagents` to include events from child and grandchild sessions in the same stream:

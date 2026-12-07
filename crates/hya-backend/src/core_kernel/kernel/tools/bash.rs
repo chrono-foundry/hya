@@ -17,6 +17,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
+pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_OUT: u64 = 30_000;
 const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
@@ -61,16 +62,15 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .as_deref()
         .map_or_else(|| wd.clone(), |p| resolve(&ctx.workdir, p));
     let cwd_s = display_path(&cwd);
-    let requested = Duration::from_secs(timeout.unwrap_or(300));
+    let requested = Duration::from_secs(timeout.unwrap_or(DEFAULT_TIMEOUT_SECS));
     let dl = deadline::current();
-    let (limit, capped) = match dl {
+    let limit = match dl {
         Some(d) => {
             let bcap = (d.budget() / 5) * if timeout.is_some() { 2 } else { 1 };
-            let (c, f) = d.cap(Some(requested.min(bcap)));
-            let left = d.remaining();
-            (c.min(left), f || left < c)
+            let (c, _) = d.cap(Some(requested.min(bcap)));
+            c.min(d.remaining())
         }
-        None => (requested, false),
+        None => requested,
     };
     if limit.is_zero() {
         let note = "The command was not started: the run's time budget has no time left.";
@@ -79,7 +79,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         );
     }
     let tmp = tempfile::Builder::new().prefix("hya-bash-").tempdir()?;
-    let (path, exit) = (tmp.path().join("output"), tmp.path().join("exit_code"));
+    let path = tmp.path().join("output");
     let file = OpenOptions::new()
         .append(true)
         .create_new(true)
@@ -94,32 +94,19 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .stderr(file);
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
-    let outcome = BudgetGroup::run(
-        proc,
-        dl,
-        &cancel,
-        tokio::time::sleep(limit),
-        capped,
-        exit.clone(),
-    )
-    .await?;
-    let yielded = matches!(outcome, GroupOutcome::Yielded(_));
-    let (p, wd_c) = (path.clone(), wd.clone());
+    let outcome = BudgetGroup::run(proc, dl, &cancel, tokio::time::sleep(limit)).await?;
     let (output, spilled, trunc) = tokio::task::spawn_blocking(move || {
-        let n = std::fs::metadata(&p)?.len();
-        let sp = if yielded {
-            let _ = tmp.keep();
-            None
-        } else if n > MAX_OUT {
-            Some(spill_output(&p, &wd_c, n).unwrap_or_else(|_| {
+        let n = std::fs::metadata(&path)?.len();
+        let sp = if n > MAX_OUT {
+            Some(spill_output(&path, &wd, n).unwrap_or_else(|_| {
                 let _ = tmp.keep();
-                p.clone()
+                path.clone()
             }))
         } else {
             None
         };
         Ok::<_, io::Error>((
-            read_output(sp.as_deref().unwrap_or(&p), n)?,
+            read_output(sp.as_deref().unwrap_or(&path), n)?,
             sp,
             n > MAX_OUT,
         ))
@@ -144,32 +131,17 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": command, "exit_code": code, "output": fmt_out(output, &format!("exit code: {code}")), "metadata": meta})
         }
         GroupOutcome::Stopped => {
-            let note = format!(
-                "The command was still running after {limit:?} (the run's time budget capped the timeout). Bash killed its process group."
-            );
+            let note = if limit < requested {
+                format!(
+                    "The command timed out after {limit:?} because the run's time budget capped the timeout. Bash killed its process group."
+                )
+            } else {
+                format!(
+                    "The command timed out after {limit:?}. Bash killed its process group. If the command needs longer, rerun it with a larger explicit `timeout` in seconds."
+                )
+            };
             meta["timedOut"] = json!(true);
             json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("stopped: {note}")), "timed_out": note, "metadata": meta})
-        }
-        GroupOutcome::Yielded(pgid) => {
-            let reason = match (limit < requested, timeout.is_some()) {
-                (true, true) => {
-                    "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it"
-                }
-                (true, false) => {
-                    "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget"
-                }
-                (false, true) => "the `timeout` this call passed",
-                (false, false) => "the default; pass `timeout` in seconds to request a longer wait",
-            };
-            let (oq, eq) = (quoted(&path), quoted(&exit));
-            let note = format!(
-                "This call waited {limit:?} ({reason}). The command was still running then and was left running in the background as process group {pgid}; it was not stopped. All its output, what is shown above and whatever it prints from now on, goes to {oq}. Its exit code is written to {eq} when it finishes or the run stops it. To follow it, run for example `tail -n 20 {oq}` and `cat {eq}`. To wait again, sleep briefly in another call before reading the output. To stop it if it is no longer needed, run `kill -- -{pgid}`."
-            );
-            meta["stillRunning"] = json!(true);
-            meta["pgid"] = json!(pgid);
-            meta["outputPath"] = json!(display_path(&path));
-            meta["exitPath"] = json!(display_path(&exit));
-            json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("still running: {note}")), "still_running": note, "metadata": meta})
         }
     })
 }

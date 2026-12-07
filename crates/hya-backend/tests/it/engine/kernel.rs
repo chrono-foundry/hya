@@ -38,8 +38,8 @@ const CHECK: &str = "[hya] Completion check, sent once before this run ends.";
 const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only";
 const REASONING_NOTICE: &str = "[hya] Reasoning replay notice:";
 const BOARD_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
-const BASH_YIELD_COMMAND: &str =
-    "echo $$ > pgid; echo first; while [ ! -e go ]; do sleep 0.01; done; echo second; exit 7";
+const BASH_TIMEOUT_COMMAND: &str =
+    "echo $$ > pgid; sleep 600 & echo $! > child; echo first; echo second >&2; touch ready; wait";
 
 // ============================================================================
 // Shared fixtures & helpers
@@ -2012,7 +2012,7 @@ async fn large_image_result_stays_below_rewrite_pressure() {
 }
 
 // ============================================================================
-// 5. Builtin bash: cancel, background/yield, budget share/cap, shutdown, output
+// 5. Builtin bash: cancel, background/timeout, budget share/cap, shutdown, output
 // ============================================================================
 
 struct PidFile(PathBuf);
@@ -2029,87 +2029,71 @@ impl Drop for PidFile {
     }
 }
 
-struct LeftRunning {
-    go: PathBuf,
-    pgid: Option<libc::pid_t>,
-    dir: Option<PathBuf>,
-}
+struct BashGroupFile(PathBuf);
 
-impl LeftRunning {
-    fn new(workdir: &Path) -> Self {
-        Self {
-            go: workdir.join("go"),
-            pgid: None,
-            dir: None,
-        }
-    }
-}
-
-impl Drop for LeftRunning {
+impl Drop for BashGroupFile {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.go, "");
-        if let Some(pgid) = self.pgid.filter(|pgid| *pgid > 0) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0)
+            && let Ok(pid) = pid.trim().parse::<libc::pid_t>()
+            && pid > 0
+        {
             // SAFETY: positive group ID belongs to the test's command.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_dir_all(dir);
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
         }
     }
 }
 
-async fn assert_bash_yield(
-    result: &serde_json::Value,
-    left: &mut LeftRunning,
-    expected_wait: &str,
-) {
-    let note = result["still_running"].as_str().unwrap_or_default();
-    left.pgid = note
-        .split_once("process group ")
-        .and_then(|(_, rest)| rest.split_once(';'))
-        .and_then(|(pgid, _)| pgid.parse().ok());
-    left.dir = note
-        .split_once("goes to '")
-        .and_then(|(_, rest)| rest.split_once("/output'"))
-        .map(|(dir, _)| PathBuf::from(dir));
+async fn bash_result_after_timeout(dir: &Path, input: Value, wait: Duration) -> Value {
+    let bash = builtin_tool("bash");
+    let ctx = tool_ctx(dir, &CancellationToken::new());
+    let call = bash.execute(&ctx, input);
+    tokio::pin!(call);
+    let ready = dir.join("ready");
+    tokio::select! {
+        result = &mut call => panic!("returned before ready: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("command started");
+        } => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(wait).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("command timed out")
+        .unwrap()
+}
 
-    assert_eq!(result["exit_code"], serde_json::Value::Null);
-    assert!(result.get("timed_out").is_none(), "{result}");
-    let model_text = tool_result_text(result);
-    let status = format!("[still running: {note}]");
-    assert_eq!(model_text.lines().last(), Some(status.as_str()));
-    let output = model_text.strip_suffix(&status).unwrap();
-    assert!("first\n".starts_with(output), "{output:?}");
-    assert!(note.contains(&format!("waited {expected_wait}")), "{note}");
-    assert!(note.contains("was not stopped"), "{note}");
-    let pgid = left.pgid.unwrap_or_else(|| panic!("no pgid in {note}"));
-    let dir = left
-        .dir
-        .clone()
-        .unwrap_or_else(|| panic!("no output dir in {note}"));
-    let (out, exit) = (dir.join("output"), dir.join("exit_code"));
-    assert!(note.contains(&format!("`tail -n 20 '{}'`", out.display())));
-    assert!(note.contains(&format!("`cat '{}'`", exit.display())));
-    assert!(note.contains(&format!("`kill -- -{pgid}`")));
-    // SAFETY: signal 0 only probes group existence.
-    assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0, "group was stopped");
-
-    std::fs::write(&left.go, "").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !exit.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("exit code written");
-    left.pgid = None;
-    assert_eq!(std::fs::read_to_string(&exit).unwrap(), "7\n");
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "first\nsecond\n");
+fn assert_bash_timeout(result: &Value, waited: &str, budget_capped: bool) {
+    assert_eq!(result["exit_code"], Value::Null);
+    assert!(result.get("still_running").is_none(), "{result}");
+    assert_eq!(result["metadata"]["timedOut"], true);
+    let note = result["timed_out"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("timed out after {waited}")),
+        "{note}"
+    );
+    assert!(note.contains("killed its process group"), "{note}");
+    if budget_capped {
+        assert!(
+            note.contains("the run's time budget capped the timeout"),
+            "{note}"
+        );
+    } else {
+        assert!(
+            note.contains("larger explicit `timeout` in seconds"),
+            "{note}"
+        );
+    }
     assert_eq!(
-        std::fs::read_to_string(left.go.with_file_name("pgid"))
-            .unwrap()
-            .trim(),
-        pgid.to_string()
+        tool_result_text(result),
+        format!("first\nsecond\n[stopped: {note}]")
     );
 }
 
@@ -2222,8 +2206,8 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     }
 }
 
-async fn bash_background_and_timeout_yield() {
-    // 1. Plain `&` job outlives shell and timeout=0 is rejected as input error.
+async fn bash_background_and_timeout_validation() {
+    // A plain `&` job outlives its shell, and timeout=0 is rejected as an input error.
     let fx = fixture(
         "bash-job",
         FakeProvider::scripted_turns(vec![
@@ -2285,18 +2269,58 @@ async fn bash_background_and_timeout_yield() {
     assert_eq!(results[0]["exit_code"], 3);
     assert_eq!(tool_result_text(results[0]), "started\n[exit code: 3]");
     assert_eq!(tool_errors(&log).len(), 1);
-    // 2. Explicit timeout yields a running process group (using paused clock to avoid 1 s wait).
-    let dir = super::support::TestDir::new("kernel-tool");
-    let mut left = LeftRunning::new(dir.path());
-    let bash = builtin_tool("bash");
-    let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-    tokio::time::pause();
-    let result = bash
-        .execute(&ctx, json!({"command": BASH_YIELD_COMMAND, "timeout": 1}))
-        .await
-        .unwrap();
-    tokio::time::resume();
-    assert_bash_yield(&result, &mut left, "1s (the `timeout` this call passed)").await;
+}
+
+async fn bash_timeout_kills_group_and_returns_partial_output() {
+    let schema = builtin_tool("bash").schema();
+    assert!(
+        schema.input_schema["properties"]["timeout"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("default 120")
+    );
+    #[cfg(target_os = "linux")]
+    let command = format!("readlink /proc/$$/fd/1 > capture-path; {BASH_TIMEOUT_COMMAND}");
+    #[cfg(not(target_os = "linux"))]
+    let command = BASH_TIMEOUT_COMMAND;
+    for (requested, waited) in [(None, 120), (Some(150), 150)] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let group = BashGroupFile(dir.path().join("pgid"));
+        let mut input = json!({"command": command});
+        if let Some(seconds) = requested {
+            input["timeout"] = json!(seconds);
+        }
+        let result =
+            bash_result_after_timeout(dir.path(), input, Duration::from_secs(waited)).await;
+        assert_bash_timeout(&result, &format!("{waited}s"), false);
+        assert!(result["metadata"].get("outputPath").is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let path = std::fs::read_to_string(dir.path().join("capture-path")).unwrap();
+            assert!(!Path::new(path.trim()).parent().unwrap().exists());
+        }
+        let pgid: libc::pid_t = std::fs::read_to_string(&group.0)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 probes the reaped group leader.
+        assert_eq!(unsafe { libc::kill(pgid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let pid = std::fs::read_to_string(dir.path().join("child")).unwrap();
+        let child = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = std::str::from_utf8(&child.stdout).unwrap().trim();
+        assert!(
+            state.is_empty() || state.starts_with('Z'),
+            "child still alive: {state}"
+        );
+    }
 }
 
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
@@ -2365,52 +2389,23 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
 }
 
 async fn bash_wait_cap_respects_run_budget() {
-    let bash = builtin_tool("bash");
-    for (budget, requested, waited, reason) in [
-        (
-            20u64,
-            None,
-            "4s",
-            "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget",
-        ),
-        (
-            20,
-            Some(15u64),
-            "8s",
-            "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it",
-        ),
-        (
-            900,
-            None,
-            "180s",
-            "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget",
-        ),
-        (
-            900,
-            Some(600),
-            "360s",
-            "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it",
-        ),
-        (
-            1800,
-            None,
-            "300s",
-            "the default; pass `timeout` in seconds to request a longer wait",
-        ),
-        (1800, Some(600), "600s", "the `timeout` this call passed"),
+    for (budget, requested, waited, capped) in [
+        (20, None, 4, true),
+        (20, Some(15), 8, true),
+        (900, None, 120, false),
+        (900, Some(600), 360, true),
+        (1800, Some(600), 600, false),
     ] {
         let dir = super::support::TestDir::new("kernel-tool");
-        let mut left = LeftRunning::new(dir.path());
-        let ctx = tool_ctx(dir.path(), &CancellationToken::new());
-        let mut input = json!({"command": BASH_YIELD_COMMAND});
+        let _group = BashGroupFile(dir.path().join("pgid"));
+        let mut input = json!({"command": BASH_TIMEOUT_COMMAND});
         if let Some(seconds) = requested {
             input["timeout"] = json!(seconds);
         }
         let _deadline = deadline::install_scoped(Duration::from_secs(budget));
-        tokio::time::pause();
-        let result = bash.execute(&ctx, input).await.unwrap();
-        tokio::time::resume();
-        assert_bash_yield(&result, &mut left, &format!("{waited} ({reason})")).await;
+        let result =
+            bash_result_after_timeout(dir.path(), input, Duration::from_secs(waited)).await;
+        assert_bash_timeout(&result, &format!("{waited}s"), capped);
     }
 }
 
@@ -2639,7 +2634,7 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
         let dir = super::support::TestDir::new("kernel-tool");
         std::fs::create_dir(dir.path().join("service")).unwrap();
         let daemon = PidFile(dir.path().join("daemon.pid"));
-        let mut group = LeftRunning::new(dir.path());
+        let _group = BashGroupFile(dir.path().join("pgid"));
         let deadline = deadline::install_scoped(Duration::from_secs(900));
         let bash = builtin_tool("bash");
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
@@ -2651,9 +2646,6 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
             ),
         )
         .await;
-        group.pgid = std::fs::read_to_string(dir.path().join("pgid"))
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok());
         let result = result
             .unwrap_or_else(|_| panic!("Bash waited for the redirected command: {command}"))
             .unwrap();
@@ -2683,34 +2675,18 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
 }
 
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
-    use hya_backend::core_kernel::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
+    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     // Budgeted case runs in-process on its own ScopedDeadline.
     {
-        let dir = super::support::TestDir::new("kernel-tool");
         let deadline = deadline::install_scoped(Duration::from_secs(180));
         let cancel = CancellationToken::new();
-        let exit = dir.path().join("exit_code");
-        let run = |command, wait| {
-            BudgetGroup::run(
-                command,
-                deadline::current(),
-                &cancel,
-                sleep(wait),
-                false,
-                exit.clone(),
-            )
-        };
-        let sleeper = || {
-            let mut cmd = Command::new("sleep");
-            cmd.arg("60");
-            cmd
-        };
-        let Ok(GroupOutcome::Yielded(pgid)) = run(sleeper(), Duration::ZERO).await else {
-            panic!("expected yielded group");
-        };
-        let mut foreground = std::pin::pin!(run(sleeper(), Duration::from_secs(60)));
+        let run =
+            |command, wait| BudgetGroup::run(command, deadline::current(), &cancel, sleep(wait));
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("60");
+        let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));
         assert!(futures::poll!(&mut foreground).is_pending());
         let mut first_drain = Box::pin(deadline.shutdown_background_jobs());
         assert!(futures::poll!(&mut first_drain).is_pending());
@@ -2722,13 +2698,6 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
         tokio::time::timeout(Duration::from_secs(5), deadline.shutdown_background_jobs())
             .await
             .expect("shutdown completed");
-        assert_eq!(std::fs::read_to_string(&exit).unwrap(), "137\n");
-        // SAFETY: signal 0 probes group existence.
-        assert_eq!(unsafe { libc::killpg(pgid as libc::pid_t, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
         assert!(matches!(foreground.await, Err(ToolError::Cancelled)));
     }
 
@@ -2752,26 +2721,17 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
 
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
-    use hya_backend::core_kernel::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
+    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     if std::env::var_os("HYA_BASH_UNBUDGETED_SHUTDOWN").is_none() {
         return;
     }
-    let dir = super::support::TestDir::new("kernel-tool");
     let cancel = CancellationToken::new();
-    let exit = dir.path().join("exit_code");
-    let run =
-        |command, wait| BudgetGroup::run(command, None, &cancel, sleep(wait), false, exit.clone());
-    let sleeper = || {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("60");
-        cmd
-    };
-    let Ok(GroupOutcome::Yielded(pgid)) = run(sleeper(), Duration::ZERO).await else {
-        panic!("expected yielded group");
-    };
-    let mut foreground = std::pin::pin!(run(sleeper(), Duration::from_secs(60)));
+    let run = |command, wait| BudgetGroup::run(command, None, &cancel, sleep(wait));
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("60");
+    let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));
     assert!(futures::poll!(&mut foreground).is_pending());
     let mut first_drain = Box::pin(deadline::shutdown_background_jobs());
     assert!(futures::poll!(&mut first_drain).is_pending());
@@ -2783,65 +2743,35 @@ async fn bash_unbudgeted_shutdown_child() {
     tokio::time::timeout(Duration::from_secs(5), deadline::shutdown_background_jobs())
         .await
         .expect("shutdown completed");
-    assert_eq!(std::fs::read_to_string(&exit).unwrap(), "137\n");
-    // SAFETY: signal 0 probes group existence.
-    assert_eq!(unsafe { libc::killpg(pgid as libc::pid_t, 0) }, -1);
     assert!(matches!(foreground.await, Err(ToolError::Cancelled)));
 }
 
-async fn bash_output_limits_and_large_yield() {
+async fn bash_output_limits_and_large_timeout() {
     let bash = builtin_tool("bash");
-    for (size, yields) in [(30_000usize, false), (50_000, false), (50_000, true)] {
+    for (size, times_out) in [(30_000usize, false), (50_000, false), (50_000, true)] {
         let dir = super::support::TestDir::new("kernel-tool");
-        let mut left = LeftRunning::new(dir.path());
+        let _group = BashGroupFile(dir.path().join("pgid"));
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
         let padding = size - "first\nlast\n".len();
         let mut command = format!(
             r#"printf 'first\n'; head -c {padding} /dev/zero | tr '\000' x; printf 'last\n' >&2"#
         );
-        if yields {
-            command.push_str("; echo $$ > ready; while [ ! -e go ]; do sleep 0.01; done");
+        if times_out {
+            command.push_str("; echo $$ > pgid; touch ready; exec sleep 600");
         }
-        let call = bash.execute(&ctx, json!({"command": command, "timeout": 300}));
-        tokio::pin!(call);
-        let result = if yields {
-            let ready = dir.path().join("ready");
-            tokio::select! {
-                result = &mut call => panic!("returned before ready: {result:?}"),
-                () = async {
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            if let Ok(pid) = std::fs::read_to_string(&ready)
-                                && let Ok(pid) = pid.trim().parse()
-                            {
-                                left.pgid = Some(pid);
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    })
-                    .await
-                    .expect("ready signal");
-                } => {}
-            }
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(300)).await;
-            let res = call.await.unwrap();
-            tokio::time::resume();
-            res
+        let input = json!({"command": command, "timeout": 300});
+        let result = if times_out {
+            bash_result_after_timeout(dir.path(), input, Duration::from_secs(300)).await
         } else {
-            tokio::time::timeout(Duration::from_secs(10), call)
+            tokio::time::timeout(Duration::from_secs(10), bash.execute(&ctx, input))
                 .await
                 .expect("command ended")
                 .unwrap()
         };
 
         let model_text = tool_result_text(&result);
-        let status = if yields {
-            format!(
-                "[still running: {}]",
-                result["still_running"].as_str().unwrap()
-            )
+        let status = if times_out {
+            format!("[stopped: {}]", result["timed_out"].as_str().unwrap())
         } else {
             "[exit code: 0]".to_string()
         };
@@ -2859,21 +2789,19 @@ async fn bash_output_limits_and_large_yield() {
         let (_, rest) = marker.split_once(" bytes are in '").unwrap();
         let (path, _) = rest.split_once("'.").unwrap();
         let path = PathBuf::from(path);
-        left.dir = path.parent().map(Path::to_path_buf);
+        assert_eq!(
+            path.parent(),
+            Some(dir.path().join(".hya/tool-output").as_path())
+        );
 
         assert!(marker.starts_with("[… 20000 bytes omitted here. All 50000 bytes"));
         assert_eq!(output.len(), 30_000 + marker.len() + 2);
         assert!(output.starts_with(&expected[..10_000]));
         assert!(output.ends_with(&expected[size - 20_000..]));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-        if yields {
-            assert_eq!(result["exit_code"], serde_json::Value::Null);
-            assert!(
-                result["still_running"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&format!("goes to '{}'.", path.display()))
-            );
+        if times_out {
+            assert_eq!(result["exit_code"], Value::Null);
+            assert_eq!(result["metadata"]["timedOut"], true);
         } else {
             assert_eq!(result["exit_code"], 0);
         }
@@ -5023,7 +4951,8 @@ async fn kernel_suite_4() {
     large_image_result_stays_below_rewrite_pressure().await;
     a3_cancel_is_an_observation().await;
     bash_syntax_exit_codes_and_pythonunbuffered().await;
-    bash_background_and_timeout_yield().await;
+    bash_background_and_timeout_validation().await;
+    bash_timeout_kills_group_and_returns_partial_output().await;
     bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown().await;
 }
 
@@ -5038,7 +4967,7 @@ async fn kernel_suite_5() {
 
 #[tokio::test]
 async fn kernel_suite_6() {
-    bash_output_limits_and_large_yield().await;
+    bash_output_limits_and_large_timeout().await;
     a4_a5_model_rewrite_and_nothing_to_remove().await;
     goal_checkpoint_asked_once_and_stays_out_after_rewrite().await;
     auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context().await;
