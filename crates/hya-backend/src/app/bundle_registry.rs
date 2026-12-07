@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const NATIVE_ABI_MAJOR: i64 = 3;
 const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
     (
@@ -46,6 +46,11 @@ const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
         5,
         "listing cache",
         include_str!("../../bundle_migrations/0005_listing_cache.sql"),
+    ),
+    (
+        6,
+        "profile disabled",
+        include_str!("../../bundle_migrations/0006_profile_disabled.sql"),
     ),
 ];
 
@@ -513,9 +518,17 @@ impl BundleRegistry {
             .idle_timeout(None)
             .connect_with(opts)
             .await?;
-        if let Err(e) = Self::migrate(&pool).await {
-            pool.close().await;
-            return Err(e);
+        match Self::migrate(&pool).await {
+            Ok(Some(m)) => eprintln!(
+                "hya: bundle enable/disable now applies per profile; kept {} disabled in profiles {}",
+                m.bundles.join(", "),
+                m.profiles.join(", ")
+            ),
+            Ok(None) => {}
+            Err(e) => {
+                pool.close().await;
+                return Err(e);
+            }
         }
         let native_cache_dir = resolve_native_cache_dir(path);
         let db_filename: String =
@@ -582,27 +595,36 @@ impl BundleRegistry {
             .await?,
         )
     }
-    pub async fn disabled_bundle_ids(&self) -> Result<BTreeSet<String>, BundleRegistryError> {
-        sqlx::query("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(|r| r.try_get("bundle_id").map_err(Into::into))
-            .collect()
+    /// The bundles disabled in configuration profile `profile`.
+    pub async fn disabled_bundle_ids(
+        &self,
+        profile: &str,
+    ) -> Result<BTreeSet<String>, BundleRegistryError> {
+        sqlx::query(
+            "SELECT bundle_id FROM bundle_profile_disabled WHERE profile = ? ORDER BY bundle_id",
+        )
+        .bind(profile)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| r.try_get("bundle_id").map_err(Into::into))
+        .collect()
     }
     pub async fn set_bundle_enabled(
         &self,
+        profile: &str,
         id: &str,
         enabled: bool,
     ) -> Result<u64, BundleRegistryError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let cur = Self::generation_in(&mut tx).await?;
         let sql = if enabled {
-            "DELETE FROM bundle_disabled WHERE bundle_id = ?"
+            "DELETE FROM bundle_profile_disabled WHERE profile = ? AND bundle_id = ?"
         } else {
-            "INSERT OR IGNORE INTO bundle_disabled(bundle_id) VALUES (?)"
+            "INSERT OR IGNORE INTO bundle_profile_disabled(profile, bundle_id) VALUES (?, ?)"
         };
         let g = if sqlx::query(sql)
+            .bind(profile)
             .bind(id)
             .execute(&mut *tx)
             .await?
@@ -1785,31 +1807,77 @@ impl BundleRegistry {
         )
     }
 
-    async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), BundleRegistryError> {
+    /// Runs pending migrations; reports the global disables that migration 6 copied to every
+    /// profile, which happens in exactly one process.
+    async fn migrate(
+        pool: &sqlx::SqlitePool,
+    ) -> Result<Option<ProfileDisableMigration>, BundleRegistryError> {
         if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(pool)
             .await?
             == SCHEMA_VERSION
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut copied = None;
         if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?
             != SCHEMA_VERSION
         {
+            let legacy: Vec<String> = if sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'bundle_disabled'",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+                != 0
+            {
+                sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
+                    .fetch_all(&mut *tx)
+                    .await?
+            } else {
+                Vec::new()
+            };
             crate::store::embedded_migrator(BUNDLE_MIGRATIONS)
                 .await?
                 .run_direct(&mut *tx)
                 .await?;
+            if !legacy.is_empty() {
+                let cfg = crate::app::config::active_config_path();
+                let mut profiles = vec!["default".to_owned()];
+                profiles.extend(
+                    crate::app::config::profile_names(&cfg)
+                        .map_err(|e| data_err(format!("{e:#}")))?
+                        .into_iter()
+                        .filter(|n| n != "default"),
+                );
+                for p in &profiles {
+                    for id in &legacy {
+                        sqlx::query("INSERT OR IGNORE INTO bundle_profile_disabled(profile, bundle_id) VALUES (?, ?)")
+                            .bind(p)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+                copied = Some(ProfileDisableMigration {
+                    bundles: legacy,
+                    profiles,
+                });
+            }
             sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(copied)
     }
+}
+
+struct ProfileDisableMigration {
+    bundles: Vec<String>,
+    profiles: Vec<String>,
 }
 
 fn data_err(m: impl Into<String>) -> BundleRegistryError {
@@ -2745,7 +2813,7 @@ async fn delete_bundle_rows(
         .execute(&mut **tx)
         .await?
         .rows_affected();
-    sqlx::query("DELETE FROM bundle_disabled WHERE bundle_id = ?")
+    sqlx::query("DELETE FROM bundle_profile_disabled WHERE bundle_id = ?")
         .bind(id)
         .execute(&mut **tx)
         .await?;
@@ -3644,10 +3712,15 @@ mod tests {
                 .await?,
             Some(b"pb".to_vec())
         );
-        reg.set_bundle_enabled("test/native", false).await?;
-        assert!(reg.disabled_bundle_ids().await?.contains("test/native"));
+        reg.set_bundle_enabled("default", "test/native", false)
+            .await?;
+        assert!(
+            reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/native")
+        );
         reg.uninstall("test/native").await?;
-        assert!(reg.disabled_bundle_ids().await?.is_empty());
+        assert!(reg.disabled_bundle_ids("default").await?.is_empty());
         Ok(())
     }
 

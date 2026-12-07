@@ -90,6 +90,8 @@ pub struct InstalledBundleRefresh {
     host_runtime: Option<Arc<crate::app::host_runtime::AppHostRuntime>>,
     providers: OnceLock<Weak<ProviderManager>>,
     builtin_selection: BuiltinBundleSelection,
+    /// The configuration profile whose bundle enable state this runtime follows.
+    profile: String,
 }
 
 #[cfg(unix)]
@@ -180,17 +182,20 @@ pub(crate) fn bundle_registry_path() -> PathBuf {
         .join("bundles/registry.sqlite3")
 }
 
+/// The bundles this process loads: its own profile's enable state in the user registry.
 pub(crate) async fn resolve_active_bundles(
     selection: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<ActiveBundles> {
-    resolve_active_bundles_at(selection, pure, &bundle_registry_path()).await
+    let profile = crate::app::config::state_profile()?;
+    resolve_active_bundles_at(selection, pure, &bundle_registry_path(), &profile).await
 }
 
 pub(crate) async fn resolve_active_bundles_at(
     selection: &BuiltinBundleSelection,
     pure: bool,
     path: &Path,
+    profile: &str,
 ) -> anyhow::Result<ActiveBundles> {
     let identity = if pure || selection.is_bare() || !path.is_file() {
         None
@@ -202,7 +207,7 @@ pub(crate) async fn resolve_active_bundles_at(
         Some(identity) => {
             let (registry, disabled, loaded) = async {
                 let registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
-                let disabled = registry.disabled_bundle_ids().await?;
+                let disabled = registry.disabled_bundle_ids(profile).await?;
                 let loaded = installed_catalogs(&registry, path, identity.clone()).await?;
                 Ok::<_, BundleRegistryError>((registry, disabled, loaded))
             }
@@ -511,6 +516,7 @@ impl InstalledBundleRefresh {
             pending_deferred_services: std::sync::Mutex::new(Vec::new()),
             sources: Arc::new(SourceCache::default()),
             builtin_selection: BuiltinBundleSelection::full(),
+            profile: "default".into(),
             base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
                 revision: 0,
                 installed: Vec::new(),
@@ -563,6 +569,10 @@ impl InstalledBundleRefresh {
     }
     pub(crate) fn with_builtin_selection(mut self, selection: BuiltinBundleSelection) -> Self {
         self.builtin_selection = selection;
+        self
+    }
+    pub(crate) fn with_profile(mut self, profile: String) -> Self {
+        self.profile = profile;
         self
     }
     pub fn with_config_file(mut self, config_file: PathBuf) -> Self {
@@ -669,7 +679,10 @@ impl InstalledBundleRefresh {
                     let l = installed_catalogs(r, &self.registry_path, id.clone())
                         .await
                         .map_err(CoreError::bundle)?;
-                    let d = r.disabled_bundle_ids().await.map_err(CoreError::bundle)?;
+                    let d = r
+                        .disabled_bundle_ids(&self.profile)
+                        .await
+                        .map_err(CoreError::bundle)?;
                     (Some(l), d)
                 }
                 None => (None, BTreeSet::new()),

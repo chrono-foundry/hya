@@ -633,11 +633,12 @@ pub(crate) async fn cmd_serve(
                 }
             }));
         }
+        let profile = crate::app::config::state_profile()?;
         let mut rt = engine.assemble(|st| {
             st.with_allowed_hosts(hosts.clone())
                 .with_relay_host(rh.clone())
-                .with_bundle_control(crate::bundle_tooling::admin::BundleManager::with_selection(
-                    sel,
+                .with_bundle_control(crate::bundle_tooling::admin::BundleManager::new(
+                    sel, profile,
                 ))
         })?;
         if yolo {

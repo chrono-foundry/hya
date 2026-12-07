@@ -319,7 +319,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     seed_incompatible(&registry_path, "test/first").await;
     seed_incompatible(&registry_path, "test/second").await;
     registry
-        .set_bundle_enabled("test/second", false)
+        .set_bundle_enabled("default", "test/second", false)
         .await
         .unwrap();
     let before = registry.snapshot().await.unwrap();
@@ -444,7 +444,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     );
     assert!(
         registry
-            .disabled_bundle_ids()
+            .disabled_bundle_ids("default")
             .await
             .unwrap()
             .contains("test/second")

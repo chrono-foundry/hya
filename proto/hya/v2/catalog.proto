@@ -75,8 +75,9 @@ service Catalog {
   // hya.http: POST /v2/bundles:uninstall
   rpc UninstallBundle(UninstallBundleRequest) returns (BundleChange);
 
-  // Enable or disable a bundle by id in every scope (`hya bundle
-  // enable|disable`), then refresh. A disabled bundle publishes nothing:
+  // Enable or disable a bundle by id in every scope for the serving
+  // backend's configuration profile (`hya bundle enable|disable`), then
+  // refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
   // no agents, skills, tools, MCP servers, workflows, APIs, permission
   // modes, or TUI extension.
   //
@@ -399,7 +400,7 @@ message BundleSummary {
   // `active`, `shadowed` (a same-id bundle of a higher scope wins: project
   // over user over first-party), `disabled`, or `unreadable`.
   string state = 6;
-  // False after `SetBundleEnabled(false)`.
+  // False after `SetBundleEnabled(false)` in this backend's profile.
   bool enabled = 7;
   // `UninstallBundle` can remove it (not first-party).
   bool removable = 8;

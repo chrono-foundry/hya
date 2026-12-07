@@ -243,6 +243,81 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
     Ok(())
 }
 
+fn bundle_state(root: &Path, profile: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let out = bundle_cmd(root)
+        .args(["--profile", profile, "bundle", "list", "--json"])
+        .output()?;
+    assert_success("list json", &out);
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let row = rows
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["name"] == BUNDLE_ID))
+        .ok_or("bundle row")?;
+    Ok(row["state"].as_str().ok_or("state")?.to_owned())
+}
+
+#[tokio::test]
+async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile() -> TestResult {
+    use sqlx::{Connection as _, SqliteConnection};
+    let scratch = Scratch::new("hya-bundle-profile-disable")?;
+    let root = &scratch.0;
+    let profiles = root.join("config/hya/profiles");
+    fs::create_dir_all(&profiles)?;
+    fs::write(profiles.join("review.toml"), "")?;
+    let pkg = write_fixture(root)?;
+    ok(
+        "install",
+        root,
+        &["install", "-y", pkg.to_str().ok_or("pkg")?],
+    )?;
+
+    let out = ok(
+        "disable review",
+        root,
+        &["disable", "--profile", "review", BUNDLE_ID],
+    )?;
+    assert!(out.contains("in profile review"), "{out}");
+    assert_eq!(bundle_state(root, "review")?, "disabled");
+    assert_eq!(bundle_state(root, "default")?, "active");
+    ok(
+        "enable review",
+        root,
+        &["enable", "--profile", "review", BUNDLE_ID],
+    )?;
+
+    // A registry from before per-profile disables: its one global disable reaches every
+    // existing profile, with a notice printed once.
+    let reg = root.join("hya/bundles/registry.sqlite3");
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", reg.display())).await?;
+    for sql in [
+        "DROP TABLE bundle_profile_disabled",
+        "CREATE TABLE bundle_disabled (bundle_id TEXT PRIMARY KEY NOT NULL)",
+        "INSERT INTO bundle_disabled VALUES ('hya/valid-public')",
+        "DELETE FROM _sqlx_migrations WHERE version = 6",
+        "PRAGMA user_version = 5",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await?;
+    }
+    conn.close().await?;
+    let first = run(root, &["list"])?;
+    assert_success("migrate", &first);
+    let notice = String::from_utf8(first.stderr)?;
+    assert!(
+        notice.contains("now applies per profile") && notice.contains("default, review"),
+        "{notice}"
+    );
+    let again = run(root, &["list"])?;
+    assert!(!String::from_utf8(again.stderr)?.contains("per profile"));
+    assert_eq!(bundle_state(root, "default")?, "disabled");
+    assert_eq!(bundle_state(root, "review")?, "disabled");
+
+    // `bundle install --profile` names a registry distribution profile, not a configuration one.
+    let dist = run(root, &["install", "--profile", "missing-dist", "-y"])?;
+    assert!(!dist.status.success());
+    assert!(!String::from_utf8(dist.stderr)?.contains("hya profile create"));
+    Ok(())
+}
+
 #[test]
 fn bundle_install_and_remove_confirmation_prompt_wiring() -> TestResult {
     let scratch = Scratch::new("hya-bundle-confirm")?;

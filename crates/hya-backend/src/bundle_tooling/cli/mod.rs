@@ -749,8 +749,12 @@ async fn run_inner(
     }
 }
 async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::Result<()> {
-    bundle_admin::set_enabled(id, en).await?;
-    println!("{} {id}", if en { "enabled" } else { "disabled" });
+    let profile = crate::app::config::state_profile()?;
+    bundle_admin::set_enabled(&profile, id, en).await?;
+    println!(
+        "{} {id} in profile {profile}",
+        if en { "enabled" } else { "disabled" }
+    );
     refresh_daemon(db, Some(id), fb).await
 }
 async fn post_refresh(url: &str, dir: &str) -> anyhow::Result<hya_api::v2::RefreshBundlesResponse> {
@@ -789,6 +793,32 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
     }
     Ok(())
 }
+/// User-scope install, upgrade and remove change the registry that every profile reads, so
+/// refresh the other profiles' running servers too; their outcome only warns.
+async fn refresh_other_profiles(db: &str, fb: &FindBackend) -> anyhow::Result<()> {
+    for (profile, other) in crate::profile_dbs()? {
+        if other == db {
+            continue;
+        }
+        let Some(found) = fb(&other).await else {
+            continue;
+        };
+        match post_refresh(&found.url, "").await {
+            Ok(r) => {
+                report_refresh_errors_for(Some(&BTreeSet::new()), &r.errors)?;
+                println!(
+                    "refreshed profile {profile} (pid {}): generation={}",
+                    found.pid, r.generation
+                );
+            }
+            Err(e) => eprintln!(
+                "warning: cannot refresh profile {profile} (pid {}): {e:#}",
+                found.pid
+            ),
+        }
+    }
+    Ok(())
+}
 async fn installed_record_if_exists(
     id: &str,
 ) -> anyhow::Result<Option<(LoadedBundleRegistryRecord, bool)>> {
@@ -799,7 +829,9 @@ async fn installed_record_if_exists(
         reg.snapshot_with_catalogs()
             .await
             .map_err(bundle_admin::store_error)?,
-        !reg.disabled_bundle_ids().await?.contains(id),
+        !reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
+            .await?
+            .contains(id),
     );
     if let Some(row) = snap.unreadable.iter().find(|r| r.bundle_id == id) {
         bail!(

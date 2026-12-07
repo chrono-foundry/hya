@@ -47,9 +47,11 @@ pub(crate) enum Removed {
     User { generation: u64 },
     Project { path: PathBuf },
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct BundleManager {
-    builtin_selection: Option<BuiltinBundleSelection>,
+    builtin_selection: BuiltinBundleSelection,
+    /// The configuration profile whose enable state this server reads and writes.
+    profile: String,
 }
 
 fn err(code: &'static str, msg: impl std::fmt::Display) -> BundleControlError {
@@ -491,15 +493,20 @@ pub(crate) async fn remove(
         reg.uninstall(id).await.map_err(store_error)?;
     Ok(Removed::User { generation })
 }
-pub(crate) async fn set_enabled(id: &str, enabled: bool) -> Result<(), BundleControlError> {
+pub(crate) async fn set_enabled(
+    profile: &str,
+    id: &str,
+    enabled: bool,
+) -> Result<(), BundleControlError> {
     open_registry()
         .await?
-        .set_bundle_enabled(id, enabled)
+        .set_bundle_enabled(profile, id, enabled)
         .await
         .map_err(store_error)?;
     Ok(())
 }
 pub(crate) async fn listings(
+    profile: &str,
     project_dir: Option<&Path>,
     sel: Option<&BuiltinBundleSelection>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
@@ -515,7 +522,7 @@ pub(crate) async fn listings(
         Some(r) => {
             let (cats, unread) = r.listing_catalogs().await.map_err(store_error)?;
             (
-                r.disabled_bundle_ids().await.map_err(store_error)?,
+                r.disabled_bundle_ids(profile).await.map_err(store_error)?,
                 cats,
                 unread,
             )
@@ -600,16 +607,17 @@ pub(crate) async fn listings(
 }
 
 impl BundleManager {
-    pub(crate) fn with_selection(sel: BuiltinBundleSelection) -> Self {
+    pub(crate) fn new(builtin_selection: BuiltinBundleSelection, profile: String) -> Self {
         Self {
-            builtin_selection: Some(sel),
+            builtin_selection,
+            profile,
         }
     }
     pub(crate) async fn list(
         &self,
         dir: Option<&Path>,
     ) -> Result<Vec<BundleListing>, BundleControlError> {
-        listings(dir, self.builtin_selection.as_ref()).await
+        listings(&self.profile, dir, Some(&self.builtin_selection)).await
     }
     pub(crate) async fn install(
         &self,
@@ -651,7 +659,7 @@ impl BundleManager {
         remove(id, dir).await.map(|_| ())
     }
     pub(crate) async fn set_enabled(&self, id: &str, en: bool) -> Result<(), BundleControlError> {
-        set_enabled(id, en).await
+        set_enabled(&self.profile, id, en).await
     }
 }
 

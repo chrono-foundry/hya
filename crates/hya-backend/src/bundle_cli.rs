@@ -151,6 +151,15 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 } else {
                     2
                 };
+            // `hya bundle install|mirror --profile` names a registry distribution profile.
+            let local = act.last().is_some_and(|c| {
+                c.get_arguments()
+                    .any(|a| !a.is_global_set() && a.get_long() == k.strip_prefix("--"))
+            });
+            if local {
+                i += step;
+                continue;
+            }
             match k {
                 "--config" => s.config = eq.map(Into::into).or_else(|| nxt.map(Into::into)),
                 "--profile" => {
@@ -240,10 +249,9 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
             if let Some(p) = &cli.config {
                 crate::app::config::set_cli_config_path(std::path::absolute(p)?);
             }
-            if let Some(p) = &cli.profile
-                && scan_global_flags(argv, &Cli::command()).profile.is_some()
-            {
-                crate::app::config::set_cli_profile(p.clone());
+            // The scan, not `cli.profile`: clap copies a subcommand's own `--profile` into it.
+            if let Some(p) = scan_global_flags(argv, &Cli::command()).profile {
+                crate::app::config::set_cli_profile(p);
             }
             Ok(Ok(cli))
         }

@@ -305,7 +305,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle install --claude <SOURCE> [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 | `hya bundle upgrade [<BUNDLE_ID> \| --all] [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. |
 | `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Uninstall a bundle. |
-| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle without removing it. |
+| `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. |
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML configs in the running daemon. |
 | `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). |
 | `hya bundle info [--scope ...] [--registry <NAME_OR_URL>] [--json] <TARGET>` | Show manifest details and `trust_tier` for an installed bundle, `.hyabundle` archive, or remote ID. |

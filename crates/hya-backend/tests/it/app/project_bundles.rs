@@ -469,7 +469,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
         .await
         .unwrap();
     registry
-        .set_bundle_enabled("acme/proj-proc", false)
+        .set_bundle_enabled("default", "acme/proj-proc", false)
         .await
         .unwrap();
 
@@ -494,7 +494,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
 
     // Re-enable -> starts once; installed bundle process is shared across scopes.
     registry
-        .set_bundle_enabled("acme/proj-proc", true)
+        .set_bundle_enabled("default", "acme/proj-proc", true)
         .await
         .unwrap();
     let a = h.bind(&scope_a).await;
@@ -530,7 +530,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     let pid2 = tool_pid(&a2, "proj-proc__echo");
     drop(a2);
     registry
-        .set_bundle_enabled("acme/proj-proc", false)
+        .set_bundle_enabled("default", "acme/proj-proc", false)
         .await
         .unwrap();
     assert!(

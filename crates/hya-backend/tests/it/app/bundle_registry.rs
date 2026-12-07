@@ -303,17 +303,23 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
     assert!(registry.snapshot().await.unwrap().bundles.is_empty());
 
     // Disabling is idempotent and advances generation only on state change.
-    assert!(registry.disabled_bundle_ids().await.unwrap().is_empty());
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", false)
+            .set_bundle_enabled("default", "hya/example", false)
             .await
             .unwrap(),
         3
     );
     assert_eq!(
         registry
-            .disabled_bundle_ids()
+            .disabled_bundle_ids("default")
             .await
             .unwrap()
             .into_iter()
@@ -322,19 +328,48 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
     );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", false)
+            .set_bundle_enabled("default", "hya/example", false)
             .await
             .unwrap(),
         3
     );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", true)
+            .set_bundle_enabled("default", "hya/example", true)
             .await
             .unwrap(),
         4
     );
-    assert!(registry.disabled_bundle_ids().await.unwrap().is_empty());
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Each profile keeps its own set; any change advances the shared generation.
+    assert_eq!(
+        registry
+            .set_bundle_enabled("review", "hya/example", false)
+            .await
+            .unwrap(),
+        5
+    );
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        registry
+            .disabled_bundle_ids("review")
+            .await
+            .unwrap()
+            .contains("hya/example")
+    );
 }
 
 #[tokio::test]
@@ -414,7 +449,7 @@ async fn writer_busy_and_concurrent_registry_opens() {
 /// the `_sqlx_migrations` rows the former `sqlx::migrate!("./bundle_migrations")` wrote.
 #[tokio::test]
 async fn migration_rows_match_the_sqlx_macro_checksums() {
-    const MACRO_ROWS: [(i64, &str, &str); 5] = [
+    const MACRO_ROWS: [(i64, &str, &str); 6] = [
         (
             1,
             "init",
@@ -439,6 +474,11 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
             5,
             "listing cache",
             "40152df29ca38ea1b5172c33109aa61f93735ba18a0e52beb20d5c8992badc3010242ae04da50da5075521abf435091c",
+        ),
+        (
+            6,
+            "profile disabled",
+            "d3aef0e66b2212ac10e132fd86a1309c496a9be6e022169a1d8a4d5e9d77985421cd1d5cb0a9e440a11d28fb5d949fce",
         ),
     ];
     let path = temp_db();

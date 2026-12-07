@@ -118,12 +118,15 @@ hya bundle install --scope project ./acme-review-pack-1.0.0.hyabundle -y
 # Inspect, toggle, upgrade, and remove installed bundles
 hya bundle list
 hya bundle enable acme/weather
-hya bundle disable hya/network
+hya bundle disable hya/network                    # in the active profile only
+hya bundle disable --profile auto hya/network     # in the auto profile only
 hya bundle upgrade --all -y
 hya bundle remove acme/weather -y
 ```
 
 Installing, upgrading, enabling, or disabling a bundle hot-reloads into a running local daemon automatically (or run `hya bundle refresh` / `/reload-bundles` after editing project-scoped bundle files on disk).
+
+Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove refreshes the running server of every profile. When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and hya prints which ones once.
 
 ### Importing Claude Code plugins (`--claude`)
 

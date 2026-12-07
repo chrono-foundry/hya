@@ -1078,7 +1078,7 @@ pub struct BundleSummary {
     #[prost(string, tag = "6")]
     #[serde(rename = "state", skip_serializing_if = "String::is_empty")]
     pub state: ::prost::alloc::string::String,
-    /// False after `SetBundleEnabled(false)`.
+    /// False after `SetBundleEnabled(false)` in this backend's profile.
     #[prost(bool, tag = "7")]
     #[serde(rename = "enabled", skip_serializing_if = "crate::protojson::is_default")]
     pub enabled: bool,
@@ -2095,8 +2095,9 @@ pub mod catalog_client {
                 .insert(GrpcMethod::new("hya.v2.Catalog", "UninstallBundle"));
             self.inner.unary(req, path, codec).await
         }
-        /// Enable or disable a bundle by id in every scope (`hya bundle
-        /// enable|disable`), then refresh. A disabled bundle publishes nothing:
+        /// Enable or disable a bundle by id in every scope for the serving
+        /// backend's configuration profile (`hya bundle enable|disable`), then
+        /// refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
         /// no agents, skills, tools, MCP servers, workflows, APIs, permission
         /// modes, or TUI extension.
         ///
