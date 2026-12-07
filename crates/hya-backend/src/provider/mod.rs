@@ -150,6 +150,7 @@ pub struct CompactedWindow {
 pub struct RouteCredential {
     pub token: SecretString,
     pub account_id: Option<String>,
+    pub oauth_type: Option<String>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestHeader {
@@ -248,7 +249,14 @@ impl RouteCredential {
         Self {
             token: SecretString::new(token.into()),
             account_id,
+            oauth_type: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_oauth_type(mut self, oauth_type: Option<String>) -> Self {
+        self.oauth_type = oauth_type;
+        self
     }
 
     #[must_use]

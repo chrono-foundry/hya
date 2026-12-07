@@ -13,7 +13,10 @@ use crate::plugin::messages::{
     ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
     FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
     PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ProviderKindInfo,
-    ProviderModelsParams, ProviderModelsResult, ProviderStreamStartParams, ToolCallReply, ToolInfo,
+    ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
+    ProviderOAuthRefreshParams, ProviderOAuthResult, ProviderOAuthRevokeParams,
+    ProviderOAuthRevokeResult, ProviderOAuthStartParams, ProviderOAuthStartResult,
+    ProviderStreamStartParams, ToolCallReply, ToolInfo,
 };
 use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
@@ -277,6 +280,42 @@ impl PluginConn {
         timeout: Duration,
     ) -> Result<ProviderModelsResult, PluginError> {
         self.with_client(|c| async move { c.call_provider_models(params, timeout).await })
+            .await
+    }
+
+    pub async fn call_provider_oauth_start(
+        &self,
+        params: ProviderOAuthStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthStartResult, PluginError> {
+        self.with_client(|c| async move { c.call_provider_oauth_start(params, timeout).await })
+            .await
+    }
+
+    pub async fn call_provider_oauth_exchange(
+        &self,
+        params: ProviderOAuthExchangeParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthResult, PluginError> {
+        self.with_client(|c| async move { c.call_provider_oauth_exchange(params, timeout).await })
+            .await
+    }
+
+    pub async fn call_provider_oauth_refresh(
+        &self,
+        params: ProviderOAuthRefreshParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthResult, PluginError> {
+        self.with_client(|c| async move { c.call_provider_oauth_refresh(params, timeout).await })
+            .await
+    }
+
+    pub async fn call_provider_oauth_revoke(
+        &self,
+        params: ProviderOAuthRevokeParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
+        self.with_client(|c| async move { c.call_provider_oauth_revoke(params, timeout).await })
             .await
     }
 

@@ -469,9 +469,10 @@ impl ProviderCred {
         }
     }
     fn route(&self) -> Option<RouteCredential> {
-        self.token
-            .as_deref()
-            .map(|t| RouteCredential::new(t, self.account_id.clone()))
+        self.token.as_deref().map(|t| {
+            RouteCredential::new(t, self.account_id.clone())
+                .with_oauth_type(self.oauth_type.clone())
+        })
     }
 }
 
@@ -1150,6 +1151,7 @@ impl LiveAuth {
                     credential: Some(RouteCredential {
                         token: tok,
                         account_id: co.and_then(|o| o.account_id.clone()),
+                        oauth_type: co.map(|o| o.oauth_type.clone()),
                     }),
                     session_headers: self.own_proto
                         || co.is_some_and(|o| o.oauth_type == self.proto),
@@ -1433,6 +1435,7 @@ async fn discover(
                     c.access_token(),
                     c.oauth().and_then(|o| o.account_id.clone()),
                 )
+                .with_oauth_type(c.oauth().map(|o| o.oauth_type.clone()))
             }),
             Err(e) => {
                 return mk(
@@ -2276,6 +2279,7 @@ pub(crate) fn resolve_probe_target(
                         cred.access_token().to_owned(),
                         cred.oauth().and_then(|o| o.account_id.clone()),
                     )
+                    .with_oauth_type(cred.oauth().map(|o| o.oauth_type.clone()))
                 });
                 let mut headers = provider_headers;
                 headers.extend(entry.headers().clone());

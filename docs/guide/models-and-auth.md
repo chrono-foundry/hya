@@ -36,17 +36,18 @@ printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
 
 ## Sign in with a subscription (Claude, ChatGPT, or Grok)
 
-If you have a **Claude Pro / Max / Team / Enterprise** subscription, sign in once with the Claude Code CLI (`claude auth login`) and enable `[providers.anthropic]` in `models.toml` without configuring an API key (or set `kind = "claude-sdk"`). The `hya/provider-anthropic` bundle uses `@anthropic-ai/claude-agent-sdk` for subscription auth while Hya continues to own all tools, permissions, hooks, and event history:
+If you have a **Claude Pro / Max / Team / Enterprise** subscription, you can sign in directly from Hya via OAuth (`claude-plan`)—which stores and automatically refreshes your OAuth tokens in `auth.json` and passes them to `@anthropic-ai/claude-agent-sdk`—or reuse an existing Claude Code CLI login (`claude auth login`):
 
 ```sh
-# 1. Authenticate Claude Code CLI once
-claude auth login
+# Sign in directly via Hya OAuth (opens browser with loopback callback; add --no-browser to paste code#state)
+hya auth login anthropic --oauth claude-plan
 
-# 2. Refresh Hya's model catalog (discovers subscription models without an API key)
+# Or reuse an existing Claude Code CLI login without saving a key in Hya
+claude auth login
 hya model list --refresh
 ```
 
-If you have a ChatGPT subscription or xAI Grok Build, you can sign in through your browser instead of managing API keys:
+If you have a ChatGPT subscription or xAI Grok Build, you can also sign in through your browser instead of managing API keys:
 
 ```sh
 # ChatGPT Plus / Pro / Team (ensure the official OAuth bundle is installed)
@@ -60,7 +61,7 @@ hya auth login grok --oauth grok-build
 hya auth list
 ```
 
-Add `--browser` to open the login URL automatically. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
+Add `--browser` to open the login URL automatically (or `--no-browser` for headless manual code copy-paste where supported). If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
 
 ## Multiple accounts per provider
 

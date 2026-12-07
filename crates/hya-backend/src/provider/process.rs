@@ -2,21 +2,27 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::stream;
 use hya_native_v3_wire::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
-    ProviderModelsResult, ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind,
-    ReasoningReplayWire,
+    ProviderModelsResult, ProviderOAuthErrorKindWire, ProviderOAuthErrorWire,
+    ProviderOAuthExchangeParams, ProviderOAuthInfo, ProviderOAuthRefreshParams,
+    ProviderOAuthResult, ProviderOAuthRevokeParams, ProviderOAuthStartParams,
+    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
 };
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::http::{
@@ -26,12 +32,14 @@ use crate::provider::http::{
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
     AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
-    EventStream, ModelCatalogSource, ModelCompat, ModelCost, Protocol, Provider,
-    ProviderAccountCandidate, ProviderDiscoveryOutcome, ProviderError, ProviderModel,
-    ReasoningEffort, ReasoningReplayPolicy, RouteCredential,
+    EventStream, ModelCatalogSource, ModelCompat, ModelCost, OAuthCredential, OAuthError,
+    OAuthHttpClient, OAuthLoginRequest, Protocol, Provider, ProviderAccountCandidate,
+    ProviderAuthFlow, ProviderDiscoveryOutcome, ProviderError, ProviderModel, ReasoningEffort,
+    ReasoningReplayPolicy, RouteCredential,
 };
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const OAUTH_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STREAM_START_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -101,6 +109,17 @@ impl ProcessProviderKind {
         Arc::new(ProcessFacts(Arc::clone(self)))
     }
 
+    #[must_use]
+    pub fn auth_flow(&self) -> Option<Arc<dyn ProviderAuthFlow>> {
+        self.info.oauth.clone().map(|info| {
+            Arc::new(ProcessProviderAuthFlow {
+                conn: Arc::clone(&self.conn),
+                _owner: self._owner.clone(),
+                info,
+            }) as Arc<dyn ProviderAuthFlow>
+        })
+    }
+
     pub(crate) async fn call_models(
         &self,
         provider_id: &str,
@@ -118,6 +137,7 @@ impl ProcessProviderKind {
                 ProviderCredentialWire {
                     token: c.token().to_owned(),
                     account_id: c.account_id,
+                    oauth_type: c.oauth_type,
                 }
             }),
             headers: headers.clone(),
@@ -152,6 +172,413 @@ impl ProcessProviderKind {
             Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
         classify_discovery_result(res)
+    }
+}
+
+struct ProcessProviderAuthFlow {
+    conn: Arc<PluginConn>,
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    info: ProviderOAuthInfo,
+}
+
+impl ProcessProviderAuthFlow {
+    fn map_plugin_err(err: PluginError) -> OAuthError {
+        match err {
+            PluginError::Timeout { .. } => OAuthError::Timeout(err.to_string()),
+            other => OAuthError::Protocol(other.to_string()),
+        }
+    }
+
+    fn map_oauth_result(&self, res: ProviderOAuthResult) -> Result<OAuthCredential, OAuthError> {
+        if let Some(err) = res.error {
+            return Err(self.map_wire_error(err));
+        }
+        let cred = res
+            .credential
+            .ok_or_else(|| OAuthError::Protocol("process OAuth returned no credential".into()))?;
+        if cred.oauth_type != self.info.oauth_type {
+            return Err(OAuthError::Protocol(format!(
+                "process OAuth returned unexpected oauth_type `{}` (expected `{}`)",
+                cred.oauth_type, self.info.oauth_type
+            )));
+        }
+        if cred.access_token.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth returned an empty access_token".into(),
+            ));
+        }
+        Ok(OAuthCredential {
+            oauth_type: cred.oauth_type,
+            client_id: cred.client_id,
+            access_token: cred.access_token,
+            refresh_token: cred.refresh_token,
+            expires_at: cred.expires_at,
+            account_id: cred.account_id,
+            id_token: cred.id_token,
+        })
+    }
+
+    fn map_wire_error(&self, err: ProviderOAuthErrorWire) -> OAuthError {
+        let msg = if err.message.trim().is_empty() {
+            "OAuth request failed".to_owned()
+        } else {
+            err.message
+        };
+        match err.kind {
+            ProviderOAuthErrorKindWire::NeedsLogin => {
+                OAuthError::needs_login("", &self.info.oauth_type, msg)
+            }
+            ProviderOAuthErrorKindWire::Entitlement => OAuthError::Entitlement {
+                provider: String::new(),
+                detail: msg,
+            },
+            ProviderOAuthErrorKindWire::Network => OAuthError::Network(msg),
+            ProviderOAuthErrorKindWire::Protocol => OAuthError::Protocol(msg),
+            ProviderOAuthErrorKindWire::Timeout => OAuthError::Timeout(msg),
+        }
+    }
+
+    fn validate_authorize_url(&self, raw: &str) -> Result<reqwest::Url, OAuthError> {
+        let url = reqwest::Url::parse(raw)
+            .map_err(|_| OAuthError::Protocol("invalid OAuth authorize URL".into()))?;
+        let origin = url.origin().ascii_serialization();
+        if url.scheme() != "https"
+            || !self.info.authorize_origins.contains(&origin)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(OAuthError::Protocol("unsafe OAuth authorize URL".into()));
+        }
+        Ok(url)
+    }
+
+    async fn run_login(&self, req: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
+        let use_loopback = if req.loopback {
+            true
+        } else if self.info.supports_loopback && self.info.supports_manual_code {
+            req.browser != Some(false)
+        } else {
+            self.info.supports_loopback
+        };
+
+        let loopback_path = self.info.loopback_path.as_deref().unwrap_or("/callback");
+        let (listener, redirect_uri) = if use_loopback {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            (
+                Some(listener),
+                Some(format!("http://localhost:{port}{loopback_path}")),
+            )
+        } else {
+            (None, None)
+        };
+
+        let start = self
+            .conn
+            .call_provider_oauth_start(
+                ProviderOAuthStartParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    loopback: use_loopback,
+                    redirect_uri,
+                    client_id: req.client_id,
+                    login_hint: req.login_hint,
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+
+        if start.flow_id.trim().is_empty() || start.state.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth start returned empty flow_id or state".into(),
+            ));
+        }
+        let authorize_url = self.validate_authorize_url(&start.authorize_url)?;
+        eprintln!("Open {authorize_url}");
+        if req.browser.unwrap_or(start.loopback) {
+            let cmd = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let s = authorize_url.as_str().to_owned();
+            tokio::spawn(async move {
+                let _ = tokio::process::Command::new(cmd)
+                    .arg(s)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            });
+        }
+
+        let (code, state) = if start.loopback {
+            let l = listener
+                .ok_or_else(|| OAuthError::Protocol("unexpected OAuth loopback callback".into()))?;
+            accept_loopback_callback(l, loopback_path, &start.state).await?
+        } else {
+            let prompt = start
+                .manual_code_prompt
+                .as_deref()
+                .unwrap_or("Paste authorization code: ");
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+            let raw = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                Ok::<String, std::io::Error>(line)
+            })
+            .await
+            .map_err(|e| {
+                OAuthError::Protocol(format!("failed reading authorization code: {e}"))
+            })??;
+            parse_manual_oauth_code(&raw, &start.state)?
+        };
+
+        let exchanged = self
+            .conn
+            .call_provider_oauth_exchange(
+                ProviderOAuthExchangeParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    flow_id: start.flow_id,
+                    code,
+                    state: Some(state),
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+        self.map_oauth_result(exchanged)
+    }
+}
+
+async fn accept_loopback_callback(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut bytes = Vec::new();
+        let read = timeout(
+            Duration::from_secs(5),
+            BufReader::new(&mut stream)
+                .take(8192)
+                .read_until(b'\n', &mut bytes),
+        )
+        .await;
+        let line = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| matches!(read, Ok(Ok(_))) && bytes.ends_with(b"\n"));
+        let target = line
+            .and_then(|l| l.strip_prefix("GET "))
+            .and_then(|l| l.split_once(' '))
+            .map(|(t, _)| t);
+        let prefix = format!("{expected_path}?");
+        let url = target
+            .filter(|t| t.starts_with(&prefix))
+            .and_then(|t| reqwest::Url::parse(&format!("http://localhost{t}")).ok());
+        let mut params: BTreeMap<String, String> = url
+            .as_ref()
+            .map(|u| u.query_pairs().into_owned().collect())
+            .unwrap_or_default();
+        let state = params.remove("state");
+        let valid_state = state.as_deref() == Some(expected_state);
+        if valid_state && let Some(err) = params.remove("error") {
+            let desc = params.remove("error_description");
+            let body = "Authorization was denied. You can close this tab and return to Hya.";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let detail = match desc {
+                Some(d) if !d.is_empty() => format!("{err}: {d}"),
+                _ => err,
+            };
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {detail}"
+            )));
+        }
+        let code = if valid_state {
+            params.remove("code").filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let (status, body) = if code.is_some() {
+            (
+                "200 OK",
+                "OAuth callback received. You can close this tab and return to Hya.",
+            )
+        } else {
+            ("400 Bad Request", "Invalid OAuth callback.")
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        if let Some(code) = code {
+            return Ok((code, expected_state.to_owned()));
+        }
+    }
+}
+
+fn parse_manual_oauth_code(
+    raw: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OAuthError::Protocol(
+            "authorization code must not be empty".into(),
+        ));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = reqwest::Url::parse(trimmed)
+            .map_err(|_| OAuthError::Protocol("invalid callback URL".into()))?;
+        let mut params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        if let Some(err) = params.remove("error") {
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {err}"
+            )));
+        }
+        let code = params
+            .remove("code")
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| OAuthError::Protocol("callback URL missing `code` parameter".into()))?;
+        let state = params
+            .remove("state")
+            .unwrap_or_else(|| expected_state.to_owned());
+        if state != expected_state {
+            return Err(OAuthError::Protocol("OAuth state mismatch".into()));
+        }
+        return Ok((code, state));
+    }
+    if let Some((code, state)) = trimmed.split_once('#') {
+        let code = code.trim();
+        let state = state.trim();
+        if code.is_empty() {
+            return Err(OAuthError::Protocol(
+                "authorization code must not be empty".into(),
+            ));
+        }
+        if !state.is_empty() && state != expected_state {
+            return Err(OAuthError::Protocol("OAuth state mismatch".into()));
+        }
+        return Ok((code.to_owned(), expected_state.to_owned()));
+    }
+    Ok((trimmed.to_owned(), expected_state.to_owned()))
+}
+
+impl ProviderAuthFlow for ProcessProviderAuthFlow {
+    fn oauth_type(&self) -> &str {
+        &self.info.oauth_type
+    }
+
+    fn default_base_url(&self) -> &str {
+        &self.info.default_base_url
+    }
+
+    fn default_model(&self) -> &str {
+        &self.info.default_model
+    }
+
+    fn supports_loopback(&self) -> bool {
+        self.info.supports_loopback
+    }
+
+    fn supports_revoke(&self) -> bool {
+        self.info.supports_revoke
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        cred: &'a OAuthCredential,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<(), OAuthError>> {
+        Box::pin(async move {
+            if !self.info.supports_revoke || cred.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth revocation is unsupported".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_revoke(
+                    ProviderOAuthRevokeParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: cred.refresh_token.clone(),
+                        client_id: cred.client_id.clone(),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            if let Some(err) = res.error {
+                return Err(self.map_wire_error(err));
+            }
+            if !res.ok {
+                return Err(OAuthError::Protocol("OAuth revocation failed".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn login<'a>(
+        &'a self,
+        request: OAuthLoginRequest,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            timeout(request.timeout, self.run_login(request))
+                .await
+                .map_err(|_| OAuthError::Timeout("process OAuth login".into()))?
+        })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            if credential.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth credential type does not match the flow".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_refresh(
+                    ProviderOAuthRefreshParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: credential.refresh_token.clone(),
+                        client_id: credential.client_id.clone(),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            let mut refreshed = self.map_oauth_result(res)?;
+            if refreshed.refresh_token.is_empty() {
+                refreshed
+                    .refresh_token
+                    .clone_from(&credential.refresh_token);
+            }
+            if refreshed.account_id.is_none() {
+                refreshed.account_id.clone_from(&credential.account_id);
+            }
+            if refreshed.client_id.is_none() {
+                refreshed.client_id.clone_from(&credential.client_id);
+            }
+            if refreshed.id_token.is_none() {
+                refreshed.id_token.clone_from(&credential.id_token);
+            }
+            Ok(refreshed)
+        })
     }
 }
 
@@ -603,6 +1030,7 @@ impl ProcessProvider {
                 .map(|c| ProviderCredentialWire {
                     token: c.token().to_owned(),
                     account_id: c.account_id.clone(),
+                    oauth_type: c.oauth_type.clone(),
                 });
             let params = ProviderStreamStartParams {
                 stream_id: Uuid::new_v4().to_string(),
@@ -2016,5 +2444,266 @@ assets:
             run("auth_required_only").await,
             ProviderDiscoveryOutcome::AuthRequired
         ));
+    }
+
+    #[test]
+    fn parse_manual_oauth_code_handles_raw_hash_and_url() {
+        use super::parse_manual_oauth_code;
+
+        assert_eq!(
+            parse_manual_oauth_code("abc123", "st-1").unwrap(),
+            ("abc123".into(), "st-1".into())
+        );
+        assert_eq!(
+            parse_manual_oauth_code("abc123#st-1\n", "st-1").unwrap(),
+            ("abc123".into(), "st-1".into())
+        );
+        assert_eq!(
+            parse_manual_oauth_code(
+                "http://localhost:53692/callback?code=urlcode&state=st-1",
+                "st-1"
+            )
+            .unwrap(),
+            ("urlcode".into(), "st-1".into())
+        );
+        assert!(parse_manual_oauth_code("abc123#wrong", "st-1").is_err());
+        assert!(
+            parse_manual_oauth_code(
+                "http://localhost:53692/callback?error=access_denied&state=st-1",
+                "st-1"
+            )
+            .is_err()
+        );
+        assert!(parse_manual_oauth_code("   ", "st-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn process_provider_oauth_registration_loopback_login_refresh_and_credential_forwarding()
+    {
+        use std::sync::Arc;
+
+        use crate::app::installed_bundle_refresh::ActiveBundles;
+        use crate::app::provider_kinds::load_from_active;
+        use crate::provider::{OAuthError, OAuthHttpClient, OAuthLoginRequest};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let redirect_file = tmp.path().join("redirect.txt");
+        let server_py = format!(
+            r#"import json, sys
+REDIRECT_FILE = {redirect_file:?}
+
+def reply(rid, result=None, error=None):
+    frame = {{"jsonrpc": "2.0", "id": rid}}
+    if error is not None:
+        frame["error"] = error
+    else:
+        frame["result"] = result
+    sys.stdout.write(json.dumps(frame) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        reply(rid, {{
+            "protocol_version": 1,
+            "plugin": {{"id": "mock-oauth-prov", "version": "0.1.0", "kind": "bun"}},
+            "hooks": [],
+            "tools": [],
+            "providers": [{{
+                "kind": "mock-oauth-anthropic",
+                "aliases": [],
+                "description": "Mock OAuth process provider",
+                "min_output_tokens": 1,
+                "prompt_cache": True,
+                "tool_images": True,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True,
+                "oauth": {{
+                    "oauth_type": "mock-claude-plan",
+                    "default_base_url": "https://api.anthropic.com/v1",
+                    "default_model": "claude-sonnet-4-6",
+                    "supports_loopback": True,
+                    "supports_manual_code": True,
+                    "supports_revoke": False,
+                    "loopback_path": "/callback",
+                    "authorize_origins": ["https://claude.ai"]
+                }}
+            }}]
+        }})
+    elif method == "provider/oauth_start":
+        assert params["oauth_type"] == "mock-claude-plan"
+        assert params["loopback"] is True
+        redirect_uri = params["redirect_uri"]
+        with open(REDIRECT_FILE, "w") as f:
+            f.write(redirect_uri + "\nstate-xyz\n")
+        reply(rid, {{
+            "flow_id": "flow-1",
+            "authorize_url": "https://claude.ai/oauth/authorize?state=state-xyz",
+            "state": "state-xyz",
+            "loopback": True
+        }})
+    elif method == "provider/oauth_exchange":
+        assert params["flow_id"] == "flow-1"
+        assert params["code"] == "cb-code-99"
+        assert params["state"] == "state-xyz"
+        reply(rid, {{
+            "credential": {{
+                "oauth_type": "mock-claude-plan",
+                "client_id": "cid-1",
+                "access_token": "sk-ant-oat01-initial",
+                "refresh_token": "sk-ant-ort01-initial",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "account_id": "acct-42"
+            }}
+        }})
+    elif method == "provider/oauth_refresh":
+        if params["refresh_token"] == "sk-ant-ort01-revoked":
+            reply(rid, {{
+                "error": {{"kind": "needs_login", "message": "invalid_grant"}}
+            }})
+        else:
+            assert params["refresh_token"] == "sk-ant-ort01-initial"
+            reply(rid, {{
+                "credential": {{
+                    "oauth_type": "mock-claude-plan",
+                    "client_id": "cid-1",
+                    "access_token": "sk-ant-oat01-refreshed",
+                    "refresh_token": "sk-ant-ort01-rotated",
+                    "expires_at": "2099-01-02T00:00:00Z"
+                }}
+            }})
+    elif method == "provider/models":
+        cred = params.get("credential") or {{}}
+        assert cred.get("token") == "sk-ant-oat01-refreshed"
+        assert cred.get("oauth_type") == "mock-claude-plan"
+        reply(rid, {{
+            "auth": "credentialed",
+            "models": [{{"id": "claude-sonnet-4-6"}}],
+            "error": None
+        }})
+    elif method == "shutdown":
+        reply(rid, {{}})
+        break
+"#,
+            redirect_file = redirect_file.display().to_string(),
+        );
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-oauth-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/mock-oauth-anthropic
+  version: 0.1.0
+  publisher: test
+namespace: mock-oauth-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", server_py.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+        assert!(kinds.supports_oauth("mock-oauth-anthropic"));
+        let oauth_kind = kinds.oauth_kind("mock-claude-plan").unwrap();
+        assert_eq!(oauth_kind.flow.oauth_type(), "mock-claude-plan");
+        assert!(oauth_kind.flow.supports_loopback());
+        assert!(!oauth_kind.flow.supports_revoke());
+
+        let redirect_file_bg = redirect_file.clone();
+        let callback_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(content) = std::fs::read_to_string(&redirect_file_bg) {
+                    let mut lines = content.lines();
+                    if let (Some(uri), Some(state)) = (lines.next(), lines.next()) {
+                        let url = format!("{uri}?code=cb-code-99&state={state}");
+                        let resp = reqwest::get(&url).await.unwrap();
+                        assert_eq!(resp.status(), 200);
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for loopback redirect URI");
+        });
+
+        let http = Arc::new(crate::provider::ReqwestOAuthHttpClient::new().unwrap());
+        let cred = oauth_kind
+            .flow
+            .login(
+                OAuthLoginRequest {
+                    client_id: None,
+                    login_hint: None,
+                    id_token_hint: None,
+                    loopback: true,
+                    browser: Some(false),
+                    timeout: Duration::from_secs(15),
+                },
+                Arc::clone(&http) as Arc<dyn OAuthHttpClient>,
+            )
+            .await
+            .unwrap();
+        callback_task.await.unwrap();
+        assert_eq!(cred.access_token, "sk-ant-oat01-initial");
+        assert_eq!(cred.refresh_token, "sk-ant-ort01-initial");
+        assert_eq!(cred.account_id.as_deref(), Some("acct-42"));
+
+        let refreshed = oauth_kind
+            .flow
+            .refresh(&cred, Arc::clone(&http) as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.access_token, "sk-ant-oat01-refreshed");
+        assert_eq!(refreshed.refresh_token, "sk-ant-ort01-rotated");
+        // Preserves account_id when omitted in refresh reply.
+        assert_eq!(refreshed.account_id.as_deref(), Some("acct-42"));
+
+        let pk = kinds.process_provider("mock-oauth-anthropic").unwrap();
+        let disc = pk
+            .discover(
+                "anthropic",
+                Some("mock-oauth-anthropic"),
+                "https://api.anthropic.com/v1",
+                Some(
+                    RouteCredential::new(refreshed.access_token.clone(), refreshed.account_id)
+                        .with_oauth_type(Some("mock-claude-plan".into())),
+                ),
+                &BTreeMap::new(),
+            )
+            .await;
+        assert!(matches!(disc, ProviderDiscoveryOutcome::Discovered { .. }));
+
+        let mut revoked = cred.clone();
+        revoked.refresh_token = "sk-ant-ort01-revoked".into();
+        let err = oauth_kind
+            .flow
+            .refresh(&revoked, http as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OAuthError::NeedsLogin { .. }));
     }
 }

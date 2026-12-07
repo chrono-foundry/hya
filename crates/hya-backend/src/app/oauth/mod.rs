@@ -240,10 +240,10 @@ pub(crate) async fn login(
     let config_path = opts
         .config_path
         .unwrap_or_else(config::expected_config_path);
-    let rc = Some(crate::provider::RouteCredential::new(
-        cred.access_token.clone(),
-        cred.account_id.clone(),
-    ));
+    let rc = Some(
+        crate::provider::RouteCredential::new(cred.access_token.clone(), cred.account_id.clone())
+            .with_oauth_type(Some(cred.oauth_type.clone())),
+    );
     let (models, models_from_catalog) = match config::discover_raw(
         kinds,
         "oauth-preview",
@@ -301,19 +301,22 @@ pub(crate) async fn logout_with_http(
 ) -> std::io::Result<Option<&'static str>> {
     let mut warning = None;
     if let Some(cred) = account.credential().oauth() {
-        let ok = if let Some(flow) = kinds
-            .and_then(|k| k.auth_flow(&cred.oauth_type))
-            .filter(|f| f.supports_revoke())
+        let flow = kinds.and_then(|k| k.auth_flow(&cred.oauth_type));
+        let supports_revoke = flow.is_some_and(|f| f.supports_revoke());
+        let ok = if supports_revoke
+            && let Some(flow) = flow
             && let Ok(http) = http()
         {
             flow.revoke(cred, http).await.is_ok()
         } else {
             false
         };
-        if !ok {
-            warning = Some(
-                "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings.",
-            );
+        if !ok && (supports_revoke || cred.oauth_type == "chatgpt-plan") {
+            warning = Some(if cred.oauth_type == "chatgpt-plan" {
+                "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings."
+            } else {
+                "remote revocation was not confirmed. You can disconnect the app in your provider's account settings."
+            });
         }
     }
     account.finish(forget)?;

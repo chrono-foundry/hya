@@ -802,6 +802,7 @@ impl HttpProvider {
             (!token.expose_secret().is_empty()).then(|| RouteCredential {
                 token,
                 account_id: self.credential.as_ref().and_then(|c| c.account_id.clone()),
+                oauth_type: self.credential.as_ref().and_then(|c| c.oauth_type.clone()),
             })
         } else {
             self.credential.clone()

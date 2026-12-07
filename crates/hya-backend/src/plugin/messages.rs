@@ -24,6 +24,10 @@ pub const METHOD_PROVIDER_STREAM_START: &str = "provider/stream_start";
 pub const METHOD_PROVIDER_STREAM_EVENT: &str = "provider/stream_event";
 pub const METHOD_PROVIDER_STREAM_END: &str = "provider/stream_end";
 pub const METHOD_PROVIDER_STREAM_CANCEL: &str = "provider/stream_cancel";
+pub const METHOD_PROVIDER_OAUTH_START: &str = "provider/oauth_start";
+pub const METHOD_PROVIDER_OAUTH_EXCHANGE: &str = "provider/oauth_exchange";
+pub const METHOD_PROVIDER_OAUTH_REFRESH: &str = "provider/oauth_refresh";
+pub const METHOD_PROVIDER_OAUTH_REVOKE: &str = "provider/oauth_revoke";
 pub const HOOK_METHOD_PREFIX: &str = "hook/";
 pub const MAX_SKILL_ID_BYTES: usize = 256;
 pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
@@ -293,6 +297,79 @@ impl PluginContributionSet {
                         "provider",
                         &p.kind,
                         format!("invalid reasoning variant label `{label}`"),
+                    ));
+                }
+            }
+            if let Some(oauth) = &p.oauth {
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.oauth_type",
+                    &oauth.oauth_type,
+                    MAX_SKILL_ID_BYTES,
+                )?;
+                if oauth.oauth_type.trim() != oauth.oauth_type {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.oauth_type must not have leading or trailing whitespace".into(),
+                    ));
+                }
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.default_base_url",
+                    &oauth.default_base_url,
+                    2048,
+                )?;
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.default_model",
+                    &oauth.default_model,
+                    MAX_SKILL_ID_BYTES,
+                )?;
+                if !oauth.supports_loopback && !oauth.supports_manual_code {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth must support loopback or manual code login".into(),
+                    ));
+                }
+                if oauth.authorize_origins.is_empty() {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.authorize_origins must not be empty".into(),
+                    ));
+                }
+                for origin in &oauth.authorize_origins {
+                    let parsed = reqwest::Url::parse(origin).map_err(|_| {
+                        inv(
+                            "provider",
+                            &p.kind,
+                            format!("invalid oauth.authorize_origins entry `{origin}`"),
+                        )
+                    })?;
+                    if parsed.scheme() != "https"
+                        || parsed.origin().ascii_serialization() != *origin
+                    {
+                        return Err(inv(
+                            "provider",
+                            &p.kind,
+                            format!(
+                                "oauth.authorize_origins entry `{origin}` must be an https origin"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(path) = &oauth.loopback_path
+                    && (!path.starts_with('/') || path.contains('?') || path.contains('#'))
+                {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.loopback_path must be a URL path starting with `/`".into(),
                     ));
                 }
             }
@@ -766,6 +843,24 @@ pub enum ReasoningReplayWire {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProviderOAuthInfo {
+    pub oauth_type: String,
+    pub default_base_url: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub supports_loopback: bool,
+    #[serde(default)]
+    pub supports_manual_code: bool,
+    #[serde(default)]
+    pub supports_revoke: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorize_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderKindInfo {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -783,6 +878,8 @@ pub struct ProviderKindInfo {
     pub reasoning_variant_labels: Vec<String>,
     #[serde(default)]
     pub supports_subscription_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<ProviderOAuthInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,6 +887,8 @@ pub struct ProviderCredentialWire {
     pub token: String,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -945,4 +1044,114 @@ pub struct ProviderStreamEndParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStreamCancelParams {
     pub stream_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthStartParams {
+    pub oauth_type: String,
+    #[serde(default)]
+    pub loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthStartResult {
+    pub flow_id: String,
+    pub authorize_url: String,
+    pub state: String,
+    #[serde(default)]
+    pub loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_code_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthExchangeParams {
+    pub oauth_type: String,
+    pub flow_id: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRefreshParams {
+    pub oauth_type: String,
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRevokeParams {
+    pub oauth_type: String,
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderOAuthErrorKindWire {
+    NeedsLogin,
+    Entitlement,
+    Network,
+    Protocol,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthErrorWire {
+    pub kind: ProviderOAuthErrorKindWire,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthCredentialWire {
+    pub oauth_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthCredentialWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthCredentialWire")
+            .field("oauth_type", &self.oauth_type)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthResult {
+    #[serde(default)]
+    pub credential: Option<ProviderOAuthCredentialWire>,
+    #[serde(default)]
+    pub error: Option<ProviderOAuthErrorWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRevokeResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<ProviderOAuthErrorWire>,
 }
