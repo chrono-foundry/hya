@@ -796,13 +796,15 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
 /// User-scope install, upgrade and remove change the registry that every profile reads, so
 /// refresh the other profiles' running servers too; their outcome only warns.
 async fn refresh_other_profiles(db: &str, fb: &FindBackend) -> anyhow::Result<()> {
+    // Compare servers, not paths: `--db` may name a profile's database by another path.
+    let here = fb(db).await.map(|b| b.url);
     for (profile, other) in crate::profile_dbs()? {
-        if other == db {
-            continue;
-        }
         let Some(found) = fb(&other).await else {
             continue;
         };
+        if here.as_deref() == Some(found.url.as_str()) {
+            continue;
+        }
         match post_refresh(&found.url, "").await {
             Ok(r) => {
                 report_refresh_errors_for(Some(&BTreeSet::new()), &r.errors)?;

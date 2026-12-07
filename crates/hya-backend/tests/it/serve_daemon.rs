@@ -397,6 +397,34 @@ fn each_profile_has_its_own_daemon_and_server_list_shows_them() -> TestResult {
             ("auto".to_owned(), i64::from(pid_of(&auto)?))
         ]
     );
+    // The bundle registry is shared, so user-scope install and remove refresh every
+    // profile's server: the active one proves activation, the others are refreshed.
+    let pkg = scratch.0.join("demo.hyabundle");
+    std::fs::write(
+        &pkg,
+        include_bytes!("../fixtures/bundle/packages/valid_public_bundle_copy.7z"),
+    )?;
+    let install = hya(
+        Some("auto"),
+        &["bundle", "install", "-y", &pkg.to_string_lossy()],
+    )?;
+    assert_success("install", &install);
+    let out = String::from_utf8(install.stdout)?;
+    assert!(
+        out.contains(&format!(
+            "refreshed profile default (pid {})",
+            pid_of(&base)?
+        )) && !out.contains("refreshed profile auto"),
+        "{out}"
+    );
+    let remove = hya(None, &["bundle", "remove", "-y", "hya/valid-public"])?;
+    assert_success("remove", &remove);
+    let out = String::from_utf8(remove.stdout)?;
+    assert!(
+        out.contains(&format!("refreshed profile auto (pid {})", pid_of(&auto)?))
+            && !out.contains("refreshed profile default"),
+        "{out}"
+    );
     for profile in [None, Some("auto")] {
         assert_success("stop", &hya(profile, &["server", "stop"])?);
     }
