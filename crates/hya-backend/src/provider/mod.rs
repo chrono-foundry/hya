@@ -57,6 +57,8 @@ pub enum ProviderError {
     UnknownModel(String),
     #[error("incompatible route: {0}")]
     Incompatible(String),
+    #[error("encode: {0}")]
+    Encode(String),
     #[error("decode: {0}")]
     Decode(String),
     #[error("auth expired for provider '{provider}': {hint}")]

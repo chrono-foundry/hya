@@ -83,6 +83,39 @@ macro_rules! __v3_offer_dispatch {
 }
 pub(super) use __v3_offer_dispatch as offer_dispatch;
 
+/// Maximum encoded control message size for large provider codec RPCs
+/// (`Protocol.Encode`, `Protocol.CompactRequest`, and their replies).
+pub(super) const PROVIDER_PROTOCOL_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn format_rpc_target(interface_id: u32, method_id: u32, method_name: Option<&str>) -> String {
+    let iface = hya_native_v3_wire::dispatch::INTERFACES
+        .iter()
+        .find_map(|&(name, id)| (id == interface_id).then_some(name))
+        .unwrap_or("unknown");
+    match method_name {
+        Some(m) => format!("{iface}.{m} (interface {interface_id}, method {method_id})"),
+        None => format!("{iface} (interface {interface_id}, method {method_id})"),
+    }
+}
+
+fn envelope_overflow_error(
+    phase: &str,
+    interface_id: u32,
+    method_id: u32,
+    method_name: Option<&str>,
+    encoded_bytes: usize,
+    limit_bytes: usize,
+) -> CallError {
+    let target = format_rpc_target(interface_id, method_id, method_name);
+    CallError {
+        code: STATUS_RESOURCE_EXHAUSTED,
+        message: format!(
+            "native RPC {phase} envelope for {target} exceeded limit: {encoded_bytes} bytes > {limit_bytes} bytes"
+        ),
+        detail: Vec::new(),
+    }
+}
+
 pub(super) fn offer_host_rpc<F, Fut>(
     mut rpc: HostRpc,
     iface: Option<(&'static str, u32, u32)>,
@@ -109,7 +142,14 @@ where
                 };
             }
             if cap_msg && packet.message.len() > HOST_MESSAGE_BYTES {
-                return Reply::new(STATUS_RESOURCE_EXHAUSTED, Vec::new());
+                return Reply::from(Err(envelope_overflow_error(
+                    "request",
+                    call.options.interface_id,
+                    call.options.method_id,
+                    None,
+                    packet.message.len(),
+                    HOST_MESSAGE_BYTES,
+                )));
             }
             handler(call, packet).await
         })
@@ -593,10 +633,33 @@ impl Peer {
         client: &V3Client,
         encoding: u32,
         method: Method<I, O>,
+        req: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        context_token: u64,
+        stage: Option<StageBinding<I>>,
+    ) -> Result<Call, CallError> {
+        Self::start_raw_bounded(
+            client,
+            encoding,
+            method,
+            req,
+            session,
+            context_token,
+            stage,
+            HOST_MESSAGE_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_raw_bounded<I: WireMessage, O>(
+        client: &V3Client,
+        encoding: u32,
+        method: Method<I, O>,
         mut req: Packet<I, Attachment>,
         session: Option<SessionId>,
         context_token: u64,
         stage: Option<StageBinding<I>>,
+        max_bytes: usize,
     ) -> Result<Call, CallError> {
         let opts = CallOptions {
             interface_id: method.id.interface,
@@ -606,22 +669,44 @@ impl Peer {
             budget_ns: 0,
             context_token,
         };
-        let encode = |p: Packet<I, Attachment>| {
-            let enc = p.encode(encoding).map_err(|e| e.code)?;
-            if enc.message.len() > HOST_MESSAGE_BYTES {
-                return Err(STATUS_RESOURCE_EXHAUSTED);
+        let encode = |p: Packet<I, Attachment>| -> Result<Payload, CallError> {
+            let enc = p.encode(encoding)?;
+            if enc.message.len() > max_bytes {
+                return Err(envelope_overflow_error(
+                    "request",
+                    method.id.interface,
+                    method.id.method,
+                    Some(method.name()),
+                    enc.message.len(),
+                    max_bytes,
+                ));
             }
             Ok(enc)
         };
         match (session, stage) {
-            (Some(s), Some((st, set))) => client.invoke_with_staging_token(s, opts, st, |tok| {
-                set(&mut req.message, tok);
-                encode(req)
-            }),
-            (Some(s), None) => client.invoke_for_session(s, opts, encode(req)?, None),
-            (None, _) => client.invoke(opts, encode(req)?, None),
+            (Some(s), Some((st, set))) => {
+                let mut encode_err = None;
+                client
+                    .invoke_with_staging_token(s, opts, st, |tok| {
+                        set(&mut req.message, tok);
+                        match encode(req) {
+                            Ok(enc) => Ok(enc),
+                            Err(err) => {
+                                let code = err.code;
+                                encode_err = Some(err);
+                                Err(code)
+                            }
+                        }
+                    })
+                    .map_err(|code| encode_err.unwrap_or_else(|| CallError::from(code)))
+            }
+            (Some(s), None) => client
+                .invoke_for_session(s, opts, encode(req)?, None)
+                .map_err(CallError::from),
+            (None, _) => client
+                .invoke(opts, encode(req)?, None)
+                .map_err(CallError::from),
         }
-        .map_err(CallError::from)
     }
 
     async fn start_async<I: WireMessage, O>(
@@ -631,8 +716,21 @@ impl Peer {
         session: Option<SessionId>,
         ctx: u64,
     ) -> Result<(Call, V3Client, u32), HostError> {
+        self.start_async_bounded(method, req, session, ctx, HOST_MESSAGE_BYTES)
+            .await
+    }
+
+    async fn start_async_bounded<I: WireMessage, O>(
+        &self,
+        method: Method<I, O>,
+        req: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        ctx: u64,
+        max_bytes: usize,
+    ) -> Result<(Call, V3Client, u32), HostError> {
         let (c, e) = self.resolve(true).await?;
-        let call = Self::start_raw(&c, e, method, req, session, ctx, None).map_err(rpc_error)?;
+        let call = Self::start_raw_bounded(&c, e, method, req, session, ctx, None, max_bytes)
+            .map_err(rpc_error)?;
         Ok((call, c, e))
     }
 
@@ -665,25 +763,50 @@ impl Peer {
         r
     }
 
-    fn decode_reply_raw<O: WireMessage>(
+    fn decode_reply_raw<I, O: WireMessage>(
         encoding: u32,
+        method: Method<I, O>,
         reply: Reply,
     ) -> Result<Packet<O, Attachment>, CallError> {
+        Self::decode_reply_raw_bounded(encoding, method, reply, HOST_MESSAGE_BYTES)
+    }
+
+    fn decode_reply_raw_bounded<I, O: WireMessage>(
+        encoding: u32,
+        method: Method<I, O>,
+        reply: Reply,
+        max_bytes: usize,
+    ) -> Result<Packet<O, Attachment>, CallError> {
         let enc = Result::<Encoded<Attachment>, CallError>::from(reply)?;
-        if enc.message.len() > HOST_MESSAGE_BYTES {
-            return Err(STATUS_RESOURCE_EXHAUSTED.into());
+        if enc.message.len() > max_bytes {
+            return Err(envelope_overflow_error(
+                "reply",
+                method.id.interface,
+                method.id.method,
+                Some(method.name()),
+                enc.message.len(),
+                max_bytes,
+            ));
         }
         enc.decode(encoding)
     }
 
-    async fn finish_with<O: WireMessage>(
+    async fn finish_with<I, O: WireMessage>(
         &self,
         c: &V3Client,
         enc: u32,
+        method: Method<I, O>,
         call: Call,
         cancel: Option<&CancellationToken>,
+        max_bytes: usize,
     ) -> Result<Packet<O, Attachment>, HostError> {
-        Self::decode_reply_raw(enc, Self::wait_with(c, call, cancel).await).map_err(rpc_error)
+        Self::decode_reply_raw_bounded(
+            enc,
+            method,
+            Self::wait_with(c, call, cancel).await,
+            max_bytes,
+        )
+        .map_err(rpc_error)
     }
 
     async fn call<I: WireMessage, O: WireMessage>(
@@ -693,8 +816,23 @@ impl Peer {
         session: Option<SessionId>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
-        let (call, c, e) = self.start_async(method, req, session, 0).await?;
-        self.finish_with(&c, e, call, cancel).await
+        self.call_bounded(method, req, session, cancel, HOST_MESSAGE_BYTES)
+            .await
+    }
+
+    async fn call_bounded<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        req: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        cancel: Option<&CancellationToken>,
+        max_bytes: usize,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let (call, c, e) = self
+            .start_async_bounded(method, req, session, 0, max_bytes)
+            .await?;
+        self.finish_with(&c, e, method, call, cancel, max_bytes)
+            .await
     }
 
     pub(super) async fn call_ctx<I: WireMessage, O: WireMessage>(
@@ -706,7 +844,8 @@ impl Peer {
         let (call, c, e) = self
             .start_async(method, Packet::new(req), None, ctx)
             .await?;
-        self.finish_with(&c, e, call, None).await
+        self.finish_with(&c, e, method, call, None, HOST_MESSAGE_BYTES)
+            .await
     }
 
     async fn call_lifecycle<I: WireMessage, O: WireMessage>(
@@ -716,7 +855,8 @@ impl Peer {
     ) -> Result<Packet<O, Attachment>, HostError> {
         let (c, e) = self.resolve(false).await?;
         let call = Self::start_raw(&c, e, method, req, None, 0, None).map_err(rpc_error)?;
-        self.finish_with(&c, e, call, None).await
+        self.finish_with(&c, e, method, call, None, HOST_MESSAGE_BYTES)
+            .await
     }
 
     async fn call_optional<I: WireMessage, O: WireMessage>(
@@ -730,7 +870,7 @@ impl Peer {
         if reply.code == STATUS_UNIMPLEMENTED {
             Ok(None)
         } else {
-            Self::decode_reply_raw(e, reply)
+            Self::decode_reply_raw(e, method, reply)
                 .map_err(rpc_error)
                 .map(Some)
         }
@@ -746,7 +886,7 @@ impl Peer {
     ) -> Result<Packet<O, Attachment>, HostError> {
         let (c, e) = self.resolve(true).await?;
         let call = Self::start_raw(&c, e, method, pkt, session, 0, stage).map_err(map_err)?;
-        Self::decode_reply_raw(e, Self::wait_with(&c, call, None).await).map_err(map_err)
+        Self::decode_reply_raw(e, method, Self::wait_with(&c, call, None).await).map_err(map_err)
     }
 }
 
@@ -759,7 +899,16 @@ fn scope_token() -> u64 {
 }
 
 fn rpc_error(e: CallError) -> HostError {
-    let m = e.to_string();
+    let m = if e.message.is_empty() {
+        match e.code {
+            STATUS_RESOURCE_EXHAUSTED => {
+                format!("native status {} (resource exhausted)", e.code)
+            }
+            code => format!("native status {code}"),
+        }
+    } else {
+        e.to_string()
+    };
     match e.code {
         STATUS_NOT_FOUND => HostError::NotFound(m),
         STATUS_INVALID_ARGUMENT => HostError::InvalidInput(m),

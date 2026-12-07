@@ -41,11 +41,12 @@ use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
 mod shared;
 pub(crate) use shared::cause as wire_finish_cause;
 use shared::*;
-pub(super) use shared::{attachment, body};
 pub use shared::{
-    decode_message as decode_v3_message, encode_message as encode_v3_message,
-    model as wire_model_ref,
+    PACKET_INLINE_TEXT_BUDGET, decode_message as decode_v3_message,
+    encode_message as encode_v3_message,
+    encode_message_with_budget as encode_v3_message_with_budget, model as wire_model_ref,
 };
+pub(super) use shared::{attachment, body};
 
 /// Maximum encoded control message or counted frame, excluding attachments.
 pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;

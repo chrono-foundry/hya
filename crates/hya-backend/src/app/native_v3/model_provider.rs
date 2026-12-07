@@ -10,7 +10,9 @@ use crate::provider::{
         Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
     },
 };
-use crate::tool_loader::{Attachment, Conduit, decode_v3_event, encode_v3_message};
+use crate::tool_loader::{
+    Attachment, Conduit, PACKET_INLINE_TEXT_BUDGET, decode_v3_event, encode_v3_message_with_budget,
+};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
@@ -24,7 +26,7 @@ use hya_native_v3_wire::{
     wire::{self as w, provider as p},
 };
 
-use super::{LazyLoaded, Peer, box_async, rpc_error, scope_token};
+use super::{LazyLoaded, PROVIDER_PROTOCOL_MESSAGE_BYTES, Peer, box_async, rpc_error, scope_token};
 use crate::app::provider_kinds::NativeKind;
 
 pub(super) use oauth::Flows;
@@ -103,8 +105,14 @@ pub(super) fn replay_policy(code: i32) -> anyhow::Result<ReasoningReplayPolicy> 
     })
 }
 
+const SYSTEM_INLINE_TEXT_BYTES: usize = 4096;
+
 fn wire_err(e: impl std::fmt::Display) -> ProviderError {
     ProviderError::Decode(e.to_string())
+}
+
+fn encode_err(e: impl std::fmt::Display) -> ProviderError {
+    ProviderError::Encode(e.to_string())
 }
 
 struct Codec {
@@ -140,7 +148,7 @@ impl Protocol for Facts {
         Err(CatalogFailure::Schema)
     }
     fn encode(&self, _: &CompletionRequest) -> Result<serde_json::Value, ProviderError> {
-        Err(wire_err("native v3 provider requires the host codec"))
+        Err(encode_err("native v3 provider requires the host codec"))
     }
     fn decoder(
         &self,
@@ -192,30 +200,48 @@ fn wire_input(handle: u64, i: &EncodeInput<'_>, auth: p::RequestAuthority) -> p:
     }
 }
 
+fn attach_bytes_with<M>(
+    pkt: &mut Packet<M, Attachment>,
+    media: u32,
+    data: Vec<u8>,
+    map_err: fn(hya_native_v3_wire::rpc::CallError) -> ProviderError,
+) -> Result<w::AttachmentRef, ProviderError> {
+    pkt.attach(Attachment::Bytes { media, data })
+        .map_err(map_err)
+}
 fn attach_bytes<M>(
     pkt: &mut Packet<M, Attachment>,
     media: u32,
     data: Vec<u8>,
 ) -> Result<w::AttachmentRef, ProviderError> {
-    pkt.attach(Attachment::Bytes { media, data })
-        .map_err(wire_err)
+    attach_bytes_with(pkt, media, data, wire_err)
 }
 fn attach_serde<M>(
     pkt: &mut Packet<M, Attachment>,
     body: &impl serde::Serialize,
 ) -> Result<w::AttachmentRef, ProviderError> {
-    attach_bytes(pkt, MEDIA_JSON, serde_json::to_vec(body)?)
+    attach_bytes_with(pkt, MEDIA_JSON, serde_json::to_vec(body)?, encode_err)
 }
 fn text_or_att<M>(
     pkt: &mut Packet<M, Attachment>,
     v: Option<&str>,
+    inline_budget: &mut usize,
 ) -> Result<(Option<String>, Option<w::AttachmentRef>), ProviderError> {
     match v {
-        Some(s) if s.len() > 4096 => Ok((
+        Some(s) if s.len() > SYSTEM_INLINE_TEXT_BYTES || s.len() > *inline_budget => Ok((
             None,
-            Some(attach_bytes(pkt, MEDIA_TEXT, s.as_bytes().to_vec())?),
+            Some(attach_bytes_with(
+                pkt,
+                MEDIA_TEXT,
+                s.as_bytes().to_vec(),
+                encode_err,
+            )?),
         )),
-        s => Ok((s.map(str::to_owned), None)),
+        Some(s) => {
+            *inline_budget -= s.len();
+            Ok((Some(s.to_owned()), None))
+        }
+        None => Ok((None, None)),
     }
 }
 
@@ -226,7 +252,7 @@ fn encoded<M>(
     prev: &[Bytes],
 ) -> Result<Encoded, ProviderError> {
     use p::body_slice::Source;
-    let req = req.ok_or_else(|| wire_err("native codec omitted the encoded request"))?;
+    let req = req.ok_or_else(|| encode_err("native codec omitted the encoded request"))?;
     let data: Vec<_> = reply
         .attachments
         .into_iter()
@@ -238,15 +264,15 @@ fn encoded<M>(
     let body = |r: w::AttachmentRef| {
         let (media, bytes) = data
             .get(r.index as usize)
-            .ok_or_else(|| wire_err("unknown encoded body attachment"))?;
+            .ok_or_else(|| encode_err("unknown encoded body attachment"))?;
         if *media != MEDIA_JSON {
-            return Err(wire_err("encoded body must use JSON media"));
+            return Err(encode_err("encoded body must use JSON media"));
         }
         Ok::<_, ProviderError>(bytes.clone())
     };
     let slices = match (req.json_body, req.body_slices.is_empty()) {
         (Some(r), true) => vec![body(r)?],
-        (Some(_), false) => return Err(wire_err("multiple encoded body representations")),
+        (Some(_), false) => return Err(encode_err("multiple encoded body representations")),
         (None, _) => req
             .body_slices
             .into_iter()
@@ -255,8 +281,8 @@ fn encoded<M>(
                 Some(Source::PreviousIndex(i)) => prev
                     .get(i as usize)
                     .cloned()
-                    .ok_or_else(|| wire_err("unknown previous body slice")),
-                None => Err(wire_err("missing body slice source")),
+                    .ok_or_else(|| encode_err("unknown previous body slice")),
+                None => Err(encode_err("missing body slice source")),
             })
             .collect::<Result<_, _>>()?,
     };
@@ -265,7 +291,7 @@ fn encoded<M>(
         .into_iter()
         .map(|h| {
             if Some(h.auth_token) != bearer {
-                return Err(wire_err("codec returned an out-of-scope auth token"));
+                return Err(encode_err("codec returned an out-of-scope auth token"));
             }
             Ok((h.name, h.prefix))
         })
@@ -326,10 +352,11 @@ impl HostEncoder for Encoder {
                 input: Some(wire_input(self.protocol, &i, auth)),
                 encoder: (self.cache.handle != 0).then_some(self.cache.handle), ..Default::default()
             });
+            let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
             let compat = attach_serde(&mut pkt, i.compat)?;
             if let Some(w) = pkt.message.input.as_mut() { w.compatibility = Some(compat); }
             if self.cache.handle == 0 || self.cache.system.as_deref() != i.system {
-                let (instructions, body) = text_or_att(&mut pkt, i.system)?;
+                let (instructions, body) = text_or_att(&mut pkt, i.system, &mut inline_budget)?;
                 pkt.message.segments.push(p::EncodeSegment { kind: p::SegmentKind::System as i32, revision: 0, content: Some(p::encode_segment::Content::System(p::SystemSegment { instructions, body })) });
             }
             if self.cache.handle == 0 || i.tool_revision.is_none() || self.cache.tools != i.tool_revision {
@@ -348,12 +375,12 @@ impl HostEncoder for Encoder {
                 pkt.message.invalidate.push(p::SegmentInvalidation { kind: p::SegmentKind::History as i32, from_revision: unchanged as u64 });
             }
             for (off, msg) in i.messages[unchanged..].iter().enumerate() {
-                let m = encode_v3_message(&mut pkt, msg).map_err(wire_err)?;
+                let m = encode_v3_message_with_budget(&mut pkt, msg, &mut inline_budget).map_err(encode_err)?;
                 pkt.message.segments.push(p::EncodeSegment { kind: p::SegmentKind::History as i32, revision: (unchanged + off) as u64, content: Some(p::encode_segment::Content::Messages(p::MessageSegment { messages: vec![m] })) });
             }
-            let mut reply = match self.peer.call(protocol::ENCODE, pkt, i.session, None).await { Ok(r) => r, Err(e) => { self.release(); return Err(wire_err(e)); } };
+            let mut reply = match self.peer.call_bounded(protocol::ENCODE, pkt, i.session, None, PROVIDER_PROTOCOL_MESSAGE_BYTES).await { Ok(r) => r, Err(e) => { self.release(); return Err(encode_err(e)); } };
             if reply.message.encoder == 0 || (self.cache.handle != 0 && self.cache.handle != reply.message.encoder) {
-                self.release(); return Err(wire_err("native codec returned an invalid encoder handle"));
+                self.release(); return Err(encode_err("native codec returned an invalid encoder handle"));
             }
             self.cache.handle = reply.message.encoder;
             let req = reply.message.request.take();
@@ -408,9 +435,10 @@ impl HostProtocol for Codec {
             let auth = authority(i.authority);
             let bearer = auth.bearer_token;
             let mut pkt = Packet::new(p::CompactEncodeRequest { input: Some(wire_input(self.handle, &i, auth)), ..Default::default() });
-            (pkt.message.system, pkt.message.system_body) = text_or_att(&mut pkt, i.system)?;
-            for m in i.messages { let em = encode_v3_message(&mut pkt, m).map_err(wire_err)?; pkt.message.messages.push(em); }
-            let mut reply = self.peer.call(protocol::COMPACT_REQUEST, pkt, i.session, None).await.map_err(wire_err)?;
+            let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
+            (pkt.message.system, pkt.message.system_body) = text_or_att(&mut pkt, i.system, &mut inline_budget)?;
+            for m in i.messages { let em = encode_v3_message_with_budget(&mut pkt, m, &mut inline_budget).map_err(encode_err)?; pkt.message.messages.push(em); }
+            let mut reply = self.peer.call_bounded(protocol::COMPACT_REQUEST, pkt, i.session, None, PROVIDER_PROTOCOL_MESSAGE_BYTES).await.map_err(encode_err)?;
             let req = reply.message.request.take();
             encoded(reply, req, bearer, &[]).map(Some)
         }
@@ -430,7 +458,7 @@ impl HostProtocol for Codec {
                 handle: self.handle, base_url: base_url.into(),
                 endpoint: endpoint.map(str::to_owned), cursor: cursor.map(str::to_owned), authority: Some(auth),
             });
-            let mut reply = self.peer.call(protocol::CATALOG_REQUEST, pkt, None, None).await.map_err(wire_err)?;
+            let mut reply = self.peer.call(protocol::CATALOG_REQUEST, pkt, None, None).await.map_err(encode_err)?;
             let req = reply.message.request.take();
             encoded(reply, req, bearer, &[])
         }
@@ -545,7 +573,7 @@ impl HostDecoder for Decoder {
                     reply = running.wait_ref() => {
                         self.pending = None;
                         drain(events, &mut consumed)?;
-                        let expected = Peer::decode_reply_raw::<p::DecodeReadResponse>(enc, reply).map_err(|e| wire_err(rpc_error(e)))?.message.records_emitted;
+                        let expected = Peer::decode_reply_raw(enc, protocol::DECODE_READ, reply).map_err(|e| wire_err(rpc_error(e)))?.message.records_emitted;
                         if expected != events.len() as u64 - prev_len { return Err(wire_err("decoder reported a mismatched record count")); }
                         return Ok(());
                     }

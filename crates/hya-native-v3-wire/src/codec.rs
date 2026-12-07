@@ -13,6 +13,8 @@ use serde_json::Value;
 type Request<M> = Packet<M, Attachment>;
 type Result<T> = std::result::Result<T, CallError>;
 const INLINE_TEXT_BYTES: usize = 1024;
+/// Default cumulative inline text budget across a single encoded packet.
+pub const PACKET_INLINE_TEXT_BUDGET: usize = 16 * 1024;
 
 /// Attachment storage the codec reads and fills.
 pub trait CodecAttachment: Sized {
@@ -258,8 +260,10 @@ fn decode_text(atts: &[Attachment], inline: &str, r: &Option<w::AttachmentRef>) 
 fn borrowed_text(
     atts: &mut Vec<Attachment>,
     v: &str,
+    inline_budget: &mut usize,
 ) -> Result<(String, Option<w::AttachmentRef>)> {
-    if v.len() <= INLINE_TEXT_BYTES {
+    if v.len() <= INLINE_TEXT_BYTES && v.len() <= *inline_budget {
+        *inline_budget -= v.len();
         Ok((v.to_owned(), None))
     } else {
         Ok((
@@ -386,11 +390,15 @@ fn decode_part(atts: &[Attachment], part: &w::MessagePart, empty_err: bool) -> R
     })
 }
 
-fn encode_part(atts: &mut Vec<Attachment>, part: &p::Part) -> Result<w::MessagePart> {
+fn encode_part(
+    atts: &mut Vec<Attachment>,
+    part: &p::Part,
+    inline_budget: &mut usize,
+) -> Result<w::MessagePart> {
     use w::message_part::Content;
     let (id, content) = match part {
         p::Part::Text { id, text } => {
-            let (i, a) = borrowed_text(atts, text)?;
+            let (i, a) = borrowed_text(atts, text, inline_budget)?;
             (id, a.map_or(Content::Text(i), Content::TextBody))
         }
         p::Part::Reasoning {
@@ -398,7 +406,7 @@ fn encode_part(atts: &mut Vec<Attachment>, part: &p::Part) -> Result<w::MessageP
             text,
             provider_data,
         } => {
-            let (text, text_body) = borrowed_text(atts, text)?;
+            let (text, text_body) = borrowed_text(atts, text, inline_budget)?;
             (
                 id,
                 Content::Reasoning(w::ReasoningPart {
@@ -470,7 +478,11 @@ fn decode_head(v: &w::Message) -> Result<MsgHead> {
     })
 }
 
-fn encode_message_atts(atts: &mut Vec<Attachment>, value: &p::Message) -> Result<w::Message> {
+fn encode_message_atts(
+    atts: &mut Vec<Attachment>,
+    value: &p::Message,
+    inline_budget: &mut usize,
+) -> Result<w::Message> {
     let mut wire = w::Message {
         message_id: value.id().to_string(),
         ..Default::default()
@@ -478,7 +490,7 @@ fn encode_message_atts(atts: &mut Vec<Attachment>, value: &p::Message) -> Result
     let parts = match value {
         p::Message::System { content, .. } => {
             wire.role = w::MessageRole::System as i32;
-            let (inline, att) = borrowed_text(atts, content)?;
+            let (inline, att) = borrowed_text(atts, content, inline_budget)?;
             (wire.system_content, wire.system_body) = (att.is_none().then_some(inline), att);
             return Ok(wire);
         }
@@ -517,14 +529,25 @@ fn encode_message_atts(atts: &mut Vec<Attachment>, value: &p::Message) -> Result
     };
     wire.parts = parts
         .iter()
-        .map(|pt| encode_part(atts, pt))
+        .map(|pt| encode_part(atts, pt, inline_budget))
         .collect::<Result<_>>()?;
     Ok(wire)
 }
 
+/// Encode a normalized message, spilling bodies beyond the per-part limit or
+/// remaining packet inline text budget into call attachments.
+pub fn encode_message_with_budget<M>(
+    pkt: &mut Request<M>,
+    value: &p::Message,
+    inline_budget: &mut usize,
+) -> Result<w::Message> {
+    encode_message_atts(&mut pkt.attachments, value, inline_budget)
+}
+
 /// Encode a normalized message, putting large bodies in call attachments.
 pub fn encode_message<M>(pkt: &mut Request<M>, value: &p::Message) -> Result<w::Message> {
-    encode_message_atts(&mut pkt.attachments, value)
+    let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
+    encode_message_atts(&mut pkt.attachments, value, &mut inline_budget)
 }
 
 fn decode_message_atts(atts: &[Attachment], v: &w::Message) -> Result<p::Message> {

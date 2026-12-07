@@ -418,3 +418,93 @@ fn codec_event_and_message_round_trips() {
     assert!(!pkt.attachments.is_empty());
     assert_eq!(decode_message(&pkt, &wmsg).unwrap(), big_msg);
 }
+
+#[cfg(feature = "bundle-runtime")]
+#[test]
+fn codec_packet_inline_budget_spills_short_parts_and_round_trips() {
+    use hya_native_v3_wire::bundle_runtime::AttachmentData;
+    use hya_native_v3_wire::conversion::{
+        PACKET_INLINE_TEXT_BUDGET, decode_message, encode_message, encode_message_with_budget,
+    };
+    use hya_native_v3_wire::ffi::ENCODING_PROTOBUF;
+    use hya_native_v3_wire::rpc::Packet;
+    use hya_native_v3_wire::wire::provider::MessageSegment;
+
+    let mut messages = Vec::new();
+    for i in 0..80 {
+        let payload = format!("turn-{i:03}-{}", "a".repeat(930));
+        assert!(payload.len() <= 1024);
+        if i % 2 == 0 {
+            messages.push(Message::User {
+                id: MessageId::new(),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text: payload,
+                }],
+            });
+        } else {
+            messages.push(Message::Assistant {
+                id: MessageId::new(),
+                agent: "build".into(),
+                model: "openai/gpt-5".into(),
+                parts: vec![
+                    Part::Reasoning {
+                        id: PartId::new(),
+                        text: format!("think-{i:03}-{}", "r".repeat(920)),
+                        provider_data: None,
+                    },
+                    Part::Text {
+                        id: PartId::new(),
+                        text: payload,
+                    },
+                ],
+                last_step_start: Some(0),
+                last_round: None,
+                finish: Some(FinishReason::Stop),
+                tokens: None,
+            });
+        }
+    }
+
+    let mut pkt: Packet<MessageSegment, AttachmentData> = Packet::new(MessageSegment::default());
+    let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
+    for msg in &messages {
+        let wire = encode_message_with_budget(&mut pkt, msg, &mut inline_budget).unwrap();
+        pkt.message.messages.push(wire);
+    }
+
+    // Sub-1-KiB parts beyond PACKET_INLINE_TEXT_BUDGET must spill to attachments so the
+    // protobuf control message stays compact.
+    assert!(
+        pkt.attachments.len() >= 100,
+        "expected excess sub-1-KiB parts to spill to attachments, got {}",
+        pkt.attachments.len()
+    );
+    for (orig, wire) in messages.iter().zip(&pkt.message.messages) {
+        assert_eq!(&decode_message(&pkt, wire).unwrap(), orig);
+    }
+    let encoded = pkt.encode(ENCODING_PROTOBUF).unwrap();
+    assert!(
+        encoded.message.len() < 48 * 1024,
+        "expected spilled protobuf envelope well under 64 KiB, got {} bytes",
+        encoded.message.len()
+    );
+
+    // Single message with many sub-1-KiB parts also respects the default budget.
+    let multi_part = Message::User {
+        id: MessageId::new(),
+        parts: (0..30)
+            .map(|i| Part::Text {
+                id: PartId::new(),
+                text: format!("part-{i:02}-{}", "b".repeat(930)),
+            })
+            .collect(),
+    };
+    let mut single_pkt: Packet<(), AttachmentData> = Packet::new(());
+    let wire_single = encode_message(&mut single_pkt, &multi_part).unwrap();
+    assert!(single_pkt.attachments.len() >= 10);
+    assert_eq!(
+        decode_message(&single_pkt, &wire_single).unwrap(),
+        multi_part
+    );
+}

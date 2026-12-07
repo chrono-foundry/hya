@@ -42,8 +42,9 @@ pub use generation::{ShutdownReport, V3Client};
 #[cfg(unix)]
 pub use host_services::decode_v3_message;
 pub use host_services::{
-    HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES, decode_v3_event,
-    encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
+    HOST_MESSAGE_BYTES, PACKET_INLINE_TEXT_BUDGET, PreparedApi, PreparedApiReply,
+    RUNTIME_HOST_INTERFACES, decode_v3_event, encode_v3_message, encode_v3_message_with_budget,
+    runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
 };
 #[cfg(unix)]
 pub(crate) use host_services::{event_kind as v3_event_kind, wire_finish_cause};

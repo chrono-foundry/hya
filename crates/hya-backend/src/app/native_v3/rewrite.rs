@@ -13,7 +13,8 @@ use crate::tool::{
     rewrite::{RewriteCtx, Rewriter},
 };
 use crate::tool_loader::{
-    Attachment, HostRpc, Incoming, Payload, Reply, decode_v3_event, encode_v3_message,
+    Attachment, HostRpc, Incoming, PACKET_INLINE_TEXT_BUDGET, Payload, Reply, decode_v3_event,
+    encode_v3_message_with_budget,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
@@ -293,8 +294,9 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
                 next_cursor: if stop < end { (stop as u64).to_le_bytes().to_vec() } else { Vec::new() },
                 ..Default::default()
             });
+            let mut inline_budget = PACKET_INLINE_TEXT_BUDGET;
             for m in &msgs[offset..stop] {
-                let msg = if id_only { w::Message { message_id: m.id().to_string(), ..Default::default() } } else { encode_v3_message(&mut pkt, m)? };
+                let msg = if id_only { w::Message { message_id: m.id().to_string(), ..Default::default() } } else { encode_v3_message_with_budget(&mut pkt, m, &mut inline_budget)? };
                 pkt.message.messages.push(msg);
             }
             Ok(pkt)
