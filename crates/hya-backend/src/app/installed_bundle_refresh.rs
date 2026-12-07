@@ -372,12 +372,28 @@ async fn compose_with_options(
         let source = match cache.get(&key) {
             Some(s) => s,
             None => {
-                #[cfg(unix)]
-                let preload = cache
-                    .lock()
-                    .startup_provider_kinds
-                    .as_ref()
-                    .and_then(|k| k.preloaded(bundle, official));
+                let (preload_native, preload_process) = {
+                    let s = cache.lock();
+                    (
+                        {
+                            #[cfg(unix)]
+                            {
+                                s.startup_provider_kinds
+                                    .as_ref()
+                                    .and_then(|k| k.preloaded(bundle, official))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                ()
+                            }
+                        },
+                        s.startup_provider_kinds
+                            .as_ref()
+                            .and_then(|k| k.preloaded_process(bundle, config.digest(), official)),
+                    )
+                };
+                #[cfg(not(unix))]
+                let _ = preload_native;
                 let parts = BundleRuntimeParts {
                     process,
                     schemas,
@@ -387,7 +403,8 @@ async fn compose_with_options(
                     host_runtime,
                     official,
                     #[cfg(unix)]
-                    preload,
+                    preload: preload_native,
+                    preload_process,
                     #[cfg(unix)]
                     defer_cached_services,
                 };
@@ -739,13 +756,19 @@ impl InstalledBundleRefresh {
                 .filter_map(|k| Some((k.0.clone(), c.entries[k].0.native.clone()?)))
                 .collect()
         };
-        #[cfg(unix)]
+        let previous_providers: BTreeMap<String, Arc<BundleKinds>> = {
+            let c = self.sources.lock();
+            c.base
+                .iter()
+                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.providers.clone()?)))
+                .collect()
+        };
         let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
             .iter()
             .filter_map(|c| {
                 let id = &c.bundles()[0].identity().id;
                 let ok = !disabled.contains(id) && self.builtin_selection.is_enabled(id);
-                ok.then(|| previous_native.get(id)?.providers.clone())
+                ok.then(|| previous_providers.get(id).cloned())
                     .flatten()
                     .map(|p| (id.clone(), p))
             })
@@ -804,53 +827,49 @@ impl InstalledBundleRefresh {
             match (active, comp) {
                 (None, _) => resolved.push(Slot::Skip(cat)),
                 (Some(id), Some(Ok(c))) => {
-                    #[cfg(unix)]
+                    let provs = c.sources.values().find_map(|s| s.providers.as_ref());
+                    let valid = if let Some(next) = provs
+                        && !provider_candidates
+                            .get(&id)
+                            .is_some_and(|o| Arc::ptr_eq(o, next))
                     {
-                        let provs = c
-                            .sources
-                            .values()
-                            .find_map(|s| s.native.as_ref()?.providers.as_ref());
-                        let valid = if let Some(next) = provs
-                            && !provider_candidates
-                                .get(&id)
-                                .is_some_and(|o| Arc::ptr_eq(o, next))
-                        {
-                            let mut upd = provider_candidates.clone();
-                            upd.insert(id.clone(), Arc::clone(next));
-                            ProviderKinds::from_bundles(upd.clone())
-                                .map(|_| Some(upd))
-                                .map_err(|e| CoreError::Invalid(e.to_string()))
-                        } else {
-                            Ok(None)
-                        };
-                        match valid {
-                            Ok(upd) => {
-                                let to_start = c
-                                    .sources
-                                    .values()
-                                    .filter_map(|s| {
-                                        let n = s.native.as_ref()?;
-                                        let is_new = !previous_native
-                                            .get(&id)
-                                            .is_some_and(|o| Arc::ptr_eq(o, n));
-                                        (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
-                                    })
-                                    .collect();
-                                if let Some(u) = upd {
-                                    provider_candidates = u;
-                                } else if provs.is_none() {
-                                    provider_candidates.remove(&id);
-                                }
-                                resolved.push(Slot::Ok(cat, id, c, to_start));
+                        let mut upd = provider_candidates.clone();
+                        upd.insert(id.clone(), Arc::clone(next));
+                        ProviderKinds::from_bundles(upd.clone())
+                            .map(|_| Some(upd))
+                            .map_err(|e| CoreError::Invalid(e.to_string()))
+                    } else {
+                        Ok(None)
+                    };
+                    match valid {
+                        Ok(upd) => {
+                            #[cfg(unix)]
+                            let to_start = c
+                                .sources
+                                .values()
+                                .filter_map(|s| {
+                                    let n = s.native.as_ref()?;
+                                    let is_new = !previous_native
+                                        .get(&id)
+                                        .is_some_and(|o| Arc::ptr_eq(o, n));
+                                    (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
+                                })
+                                .collect();
+                            if let Some(u) = upd {
+                                provider_candidates = u;
+                            } else if provs.is_none() {
+                                provider_candidates.remove(&id);
                             }
-                            Err(e) => {
-                                errors.push((id.clone(), e.to_string()));
-                                resolved.push(Slot::Fail(id));
-                            }
+                            #[cfg(unix)]
+                            resolved.push(Slot::Ok(cat, id, c, to_start));
+                            #[cfg(not(unix))]
+                            resolved.push(Slot::Ok(cat, id, c));
+                        }
+                        Err(e) => {
+                            errors.push((id.clone(), e.to_string()));
+                            resolved.push(Slot::Fail(id));
                         }
                     }
-                    #[cfg(not(unix))]
-                    resolved.push(Slot::Ok(cat, id, c));
                 }
                 (Some(id), Some(Err(e))) => {
                     errors.push((id.clone(), e.to_string()));
@@ -980,16 +999,11 @@ impl InstalledBundleRefresh {
         let providers = self.providers.get().and_then(Weak::upgrade);
         let provider_pub = match &providers {
             Some(providers) => {
-                #[cfg(unix)]
                 let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
                     .sources
                     .iter()
-                    .filter_map(|((id, ..), s)| {
-                        Some((id.clone(), s.native.as_ref()?.providers.clone()?))
-                    })
+                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
                     .collect();
-                #[cfg(not(unix))]
-                let bundles = BTreeMap::new();
                 providers.prepare_bundle_publication(bundles).await?
             }
             None => None,

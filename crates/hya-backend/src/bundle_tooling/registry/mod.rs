@@ -1589,10 +1589,10 @@ pub(crate) async fn stage_native_replacement(
     let (registry, manifest) = find_bundle(clients, &inst.bundle_id).await?;
     let (version, artifact) = select_for_install(&manifest, None, opts.target, from_src)?;
     ensure!(
-        version.runtime_kind == "native"
+        matches!(version.runtime_kind.as_str(), "native" | "js")
             && manifest.publisher == inst.publisher
             && version.version.parse::<Version>()? >= inst.version.parse()?,
-        "no native ABI replacement >= {} from {}",
+        "no compatible replacement >= {} from {}",
         inst.version,
         inst.publisher
     );
@@ -1618,7 +1618,12 @@ pub(crate) async fn stage_native_replacement(
         b.check_bundle_identity(repl)?;
     }
     std::fs::write(path, bytes)?;
-    crate::tool_loader::check_bundle_v3_compatibility(repl)?;
+    if repl
+        .runtime()
+        .is_some_and(|r| r.kind == PreparedRuntimeKind::Native)
+    {
+        crate::tool_loader::check_bundle_v3_compatibility(repl)?;
+    }
     check_prereqs(
         &repl.identity().id,
         &repl.identity().version,
@@ -2625,5 +2630,151 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn stage_native_replacement_allows_native_to_js_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let src_dir = root.join("src-js-provider");
+        std::fs::create_dir_all(src_dir.join("dist")).unwrap();
+        std::fs::write(
+            src_dir.join("bundle.yaml"),
+            br#"kind: Bundle
+schema_version: 2
+identity:
+  id: acme/provider-demo
+  version: "0.3.0"
+  publisher: acme
+runtime:
+  kind: js
+  mode: process
+  entry: dist/main.mjs
+  command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']
+  capabilities: [providers]
+"#,
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("dist/main.mjs"), b"export {};\n").unwrap();
+
+        let archive_path = root.join("v2/artifacts/acme--provider-demo-any.hyabundle");
+        std::fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+        let archive_bytes = crate::bundle_tooling::write_public_package(
+            &crate::bundle::BundleSource::read_directory(&src_dir).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&archive_path, &archive_bytes).unwrap();
+        let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+
+        std::fs::create_dir_all(root.join(".well-known")).unwrap();
+        std::fs::write(
+            root.join(".well-known/hya-registry-v2.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": 2,
+                "name": "local-test",
+                "index_url": "v2/index.json",
+                "bundle_url_template": "v2/bundles/{publisher}/{name}.json"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("v2/bundles/acme")).unwrap();
+        std::fs::write(
+            root.join("v2/index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "profiles": [],
+                "bundles": [{
+                    "id": "acme/provider-demo",
+                    "summary": "Demo provider",
+                    "runtime_kind": "js",
+                    "trust_tier": "local",
+                    "capabilities": ["providers"],
+                    "latest_version": "0.3.0",
+                    "tags": [],
+                    "supported_targets": ["any"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("v2/bundles/acme/provider-demo.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "id": "acme/provider-demo",
+                "publisher": "acme",
+                "trust_tier": "local",
+                "versions": [
+                    {
+                        "version": "0.2.0",
+                        "requires": [],
+                        "runtime_kind": "native",
+                        "artifacts": [{
+                            "abi_major": 2,
+                            "target": crate::version::TARGET,
+                            "filename": "old.hyabundle",
+                            "download_url": "v2/artifacts/old.hyabundle",
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "size_bytes": 1
+                        }]
+                    },
+                    {
+                        "version": "0.3.0",
+                        "requires": [],
+                        "runtime_kind": "js",
+                        "artifacts": [{
+                            "target": "any",
+                            "filename": "acme--provider-demo-any.hyabundle",
+                            "download_url": "v2/artifacts/acme--provider-demo-any.hyabundle",
+                            "sha256": archive_sha,
+                            "size_bytes": archive_bytes.len()
+                        }]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let client = RegistryClient::new(RegistryEntry {
+            name: "local-test".into(),
+            url: Url::from_directory_path(root).unwrap().into(),
+        })
+        .unwrap();
+        let installed = BundleRegistryRecord::test_record(
+            "acme/provider-demo",
+            "0.2.0",
+            "acme",
+            TrustTier::Local,
+        );
+        let target = ArtifactTarget::current().unwrap();
+        let opts = source_build::BuildOptions {
+            target: &target,
+            rustc: crate::version::RUSTC,
+            yes: true,
+            auto_toolchain: false,
+            abi_sdk_override: None,
+        };
+        let staged_archive = root.join("staged.hyabundle");
+        let (candidate, _) =
+            stage_native_replacement(&[client], &installed, &opts, false, &staged_archive)
+                .await
+                .unwrap();
+        assert!(staged_archive.is_file());
+        let decoded = crate::bundle::PreparedCatalog::decode(
+            &candidate.prepared_bytes,
+            &candidate.prepared_digest,
+        )
+        .unwrap();
+        assert_eq!(decoded.bundles()[0].identity().id, "acme/provider-demo");
+        assert_eq!(decoded.bundles()[0].identity().version, "0.3.0");
+        let rt = decoded.bundles()[0].runtime().unwrap();
+        assert_eq!(rt.kind, PreparedRuntimeKind::Js);
+        assert_eq!(
+            rt.capabilities,
+            vec![crate::bundle::PreparedNativeCapability::Providers]
+        );
     }
 }

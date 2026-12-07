@@ -147,7 +147,7 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/core-skills` | Static | Built-in `agent-bundle-authoring` and `secure-self-update` skills. |
 | `hya/core-commands` | Static | Built-in `/init` and `/review` slash command templates. |
 | `hya/basic-tui-components` | Static + TUI v2 | Projects, Sessions, Todos, Context, and Jobs TUI panels. |
-| `hya/provider-anthropic` | Native ABI v3 | Anthropic Messages API provider codec (`anthropic`). |
+| `hya/provider-anthropic` | JS (process) | Portable TypeScript Anthropic provider (`anthropic`, `claude-sdk`, `anthropic-sdk`): Claude Agent SDK subscription transport plus direct Anthropic Messages API & compatible gateways. |
 | `hya/provider-openai` | Native ABI v3 | OpenAI Chat Completions & Responses provider codec (`openai`). |
 | `hya/provider-google` | Native ABI v3 | Google Gemini API provider codec (`google`). |
 | `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |

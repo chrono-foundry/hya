@@ -17,7 +17,7 @@ mod bundle_cli;
 pub(crate) mod bundle_config;
 /// SQLite registry and install types for user bundles.
 pub mod bundle_registry;
-mod bundle_runtime;
+pub(crate) mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub(crate) mod code_mode;
 /// `config.toml` load, first-run bootstrap, and Compat import.
@@ -26,7 +26,7 @@ mod file_changes;
 mod headless;
 mod headless_run;
 mod host_runtime;
-mod installed_bundle_refresh;
+pub(crate) mod installed_bundle_refresh;
 /// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
 #[cfg(unix)]

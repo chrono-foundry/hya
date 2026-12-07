@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 
 use crate::plugin::child_io::{io_tasks, lock};
 use crate::plugin::client::{
-    ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient,
+    ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
 use crate::plugin::error::PluginError;
 use crate::plugin::messages::{
     ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
     FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
-    PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ToolCallReply, ToolInfo,
+    PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ProviderKindInfo,
+    ProviderModelsParams, ProviderModelsResult, ProviderStreamStartParams, ToolCallReply, ToolInfo,
 };
 use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
@@ -121,6 +122,7 @@ impl PluginConn {
         pub fn id(&self) -> &str { &self.id }
         pub fn canonical_declaration(&self) -> &[u8] { &self.canonical_declaration }
         pub fn contributions(&self) -> &PluginContributionSet { &self.contributions }
+        pub fn providers(&self) -> &[ProviderKindInfo] { &self.contributions.providers }
         pub fn loss_token(&self) -> Option<CancellationToken> { self.activation_loss.clone() }
         pub fn is_activation(&self) -> bool { self.spec.is_activation() }
         pub fn has_hook(&self, hook: HookName) -> bool { self.hooks.contains(&HookId::Core(hook)) }
@@ -267,6 +269,33 @@ impl PluginConn {
                 .await
         })
         .await
+    }
+
+    pub async fn call_provider_models(
+        &self,
+        params: ProviderModelsParams,
+        timeout: Duration,
+    ) -> Result<ProviderModelsResult, PluginError> {
+        self.with_client(|c| async move { c.call_provider_models(params, timeout).await })
+            .await
+    }
+
+    pub async fn start_provider_stream(
+        &self,
+        params: ProviderStreamStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderStreamHandle, PluginError> {
+        self.with_client(|c| async move { c.start_provider_stream(params, timeout).await })
+            .await
+    }
+
+    pub async fn cancel_provider_stream(&self, stream_id: &str) -> Result<(), PluginError> {
+        let client = self
+            .lock_live()
+            .as_ref()
+            .map(|l| l.client.clone())
+            .ok_or(PluginError::Closed)?;
+        client.cancel_provider_stream(stream_id).await
     }
 
     async fn request_api(&self, req: ApiRequestParams) -> Result<ApiRequestResult, PluginError> {
@@ -567,7 +596,7 @@ fn canonical_initialize(init: &InitializeResult) -> Result<Vec<u8>, PluginError>
     let mut val =
         canonical_json(&serde_json::to_value(init).map_err(|e| PluginError::Json(e.to_string()))?);
     if let Value::Object(ref mut o) = val {
-        for k in ["hooks", "tools", "skills", "apis"] {
+        for k in ["hooks", "tools", "skills", "apis", "providers"] {
             if let Some(Value::Array(arr)) = o.get_mut(k) {
                 arr.sort_by_cached_key(Value::to_string);
             }
@@ -598,6 +627,8 @@ impl PluginHost {
         pub fn len(&self) -> usize { self.plugins.len() }
         pub fn is_healthy(&self) -> bool { self.plugins.iter().all(|c| !c.stopped.load(Ordering::Relaxed) && c.activation_loss.as_ref().is_none_or(|t| !t.is_cancelled())) }
         pub fn declared_apis(&self) -> Vec<ApiInfo> { self.plugins.iter().flat_map(|c| c.contributions.apis.iter().cloned()).collect() }
+        pub fn declared_providers(&self) -> Vec<ProviderKindInfo> { self.plugins.iter().flat_map(|c| c.contributions.providers.iter().cloned()).collect() }
+        pub fn providers(&self) -> Vec<(Arc<PluginConn>, ProviderKindInfo)> { self.plugins.iter().flat_map(|c| c.contributions.providers.iter().cloned().map(|p| (Arc::clone(c), p))).collect() }
         pub fn contributions(&self) -> Vec<(&str, &PluginContributionSet)> { self.plugins.iter().map(|c| (c.id.as_str(), &c.contributions)).collect() }
         pub fn tools(&self) -> Vec<Arc<dyn Tool>> { self.plugins.iter().flat_map(PluginConn::tools).collect() }
         pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> { self.plugins.clone() }
@@ -1022,6 +1053,7 @@ for line in sys.stdin:
                 ],
                 skills: Vec::new(),
                 apis: Vec::new(),
+                providers: Vec::new(),
             },
         }
     }

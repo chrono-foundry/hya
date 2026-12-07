@@ -5,29 +5,169 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{SessionId, ToolCallId};
+use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId, ToolCallId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::plugin::child_io::codec::MAX_LINE_BYTES;
+use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
 use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
 use crate::plugin::error::PluginError;
 use crate::plugin::messages::{
-    ActivationMetadata, ApiRequestParams, ApiRequestResult, HostCapabilityParams, HostInfo,
-    InitializeParams, InitializeResult, METHOD_API_REQUEST, METHOD_HOST_CAPABILITY,
-    METHOD_INITIALIZE, METHOD_SHUTDOWN, METHOD_TOOL_CALL, PROTOCOL_VERSION, ToolCallParams,
-    ToolCallReply,
+    ActivationMetadata, ApiRequestParams, ApiRequestResult, FULL_HISTORY_FRAME_BYTES,
+    HostCapabilityParams, HostInfo, InitializeParams, InitializeResult, METHOD_API_REQUEST,
+    METHOD_HOST_CAPABILITY, METHOD_INITIALIZE, METHOD_PROVIDER_MODELS,
+    METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END, METHOD_PROVIDER_STREAM_EVENT,
+    METHOD_PROVIDER_STREAM_START, METHOD_SHUTDOWN, METHOD_TOOL_CALL, PROTOCOL_VERSION,
+    PROVIDER_NOTIFICATION_FRAME_BYTES, PROVIDER_REQUEST_FRAME_BYTES, ProviderModelsParams,
+    ProviderModelsResult, ProviderStreamCancelParams, ProviderStreamEndParams,
+    ProviderStreamEventParams, ProviderStreamStartParams, ProviderStreamStartResult,
+    ProviderWireError, ToolCallParams, ToolCallReply,
 };
-use crate::plugin::protocol::{Frame, JsonRpcError, JsonRpcRequest, JsonRpcResponse, codes};
+use crate::plugin::protocol::{
+    Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
+};
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Capabilities = Arc<StdMutex<HashMap<String, RegisteredCapability>>>;
+// Bound both bursts of small deltas and queued wire bytes. One extra channel
+// slot is reserved for termination so the transport reader never waits on a stream.
+const STREAM_BATCH_LIMIT: usize = 256;
+const STREAM_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+type QueuedFrame = (ProviderStreamFrame, Option<OwnedSemaphorePermit>);
+struct ActiveStream {
+    session: SessionId,
+    message: MessageId,
+    tx: mpsc::Sender<QueuedFrame>,
+    bytes: Arc<Semaphore>,
+}
+
+impl ActiveStream {
+    fn enqueue(&self, events: Vec<Event>, size: u32) -> Result<(), &'static str> {
+        for event in &events {
+            let (session, message) = match event {
+                Event::TextStart {
+                    session, message, ..
+                }
+                | Event::TextDelta {
+                    session, message, ..
+                }
+                | Event::TextEnd {
+                    session, message, ..
+                }
+                | Event::ReasoningStart {
+                    session, message, ..
+                }
+                | Event::ReasoningDelta {
+                    session, message, ..
+                }
+                | Event::ReasoningEnd {
+                    session, message, ..
+                }
+                | Event::ToolInputStart {
+                    session, message, ..
+                }
+                | Event::ToolInputDelta {
+                    session, message, ..
+                }
+                | Event::ToolCallRequested {
+                    session, message, ..
+                }
+                | Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    ..
+                } => (session, message),
+                _ => return Err("invalid provider output event"),
+            };
+            if (*session, *message) != (self.session, self.message) {
+                return Err("provider output session or message mismatch");
+            }
+        }
+        let overflow = "provider stream buffer overflow";
+        if self.tx.capacity() <= 1 {
+            return Err(overflow);
+        }
+        let permit = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| overflow)?;
+        self.tx
+            .try_send((ProviderStreamFrame::Events(events), Some(permit)))
+            .map_err(|_| overflow)
+    }
+
+    fn finish(self, frame: ProviderStreamFrame) {
+        let _ = self.tx.try_send((frame, None));
+    }
+}
+
+type ProviderStreams = Arc<StdMutex<Option<HashMap<String, ActiveStream>>>>;
+
+#[derive(Debug, Clone)]
+pub enum ProviderStreamFrame {
+    Events(Vec<Event>),
+    End(Option<ProviderWireError>),
+    Closed(String),
+}
+
+pub struct ProviderStreamHandle {
+    stream_id: String,
+    client: PluginClient,
+    rx: mpsc::Receiver<QueuedFrame>,
+}
+
+impl ProviderStreamHandle {
+    #[must_use]
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    pub async fn recv(&mut self) -> Option<ProviderStreamFrame> {
+        self.rx.recv().await.map(|(frame, _)| frame)
+    }
+}
+
+impl Drop for ProviderStreamHandle {
+    fn drop(&mut self) {
+        let active = lock(&self.client.provider_streams)
+            .as_mut()
+            .and_then(|streams| {
+                if self.rx.is_closed() {
+                    None
+                } else {
+                    streams.remove(&self.stream_id)
+                }
+            });
+        if active.is_some() && !self.client.is_closed() {
+            let params = json!({ "stream_id": self.stream_id });
+            match self
+                .client
+                .io
+                .try_notify(METHOD_PROVIDER_STREAM_CANCEL, params.clone())
+            {
+                Ok(()) | Err(FrameError::Closed) => {}
+                Err(FrameError::ReplyQueueFull) => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let client = self.client.clone();
+                        handle.spawn(async move {
+                            let _ = client.notify(METHOD_PROVIDER_STREAM_CANCEL, params).await;
+                        });
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
 
 #[async_trait]
 pub trait HostCapabilityHandler: Send + Sync {
@@ -55,6 +195,7 @@ impl Drop for CapabilityLease {
 pub struct PluginClient {
     io: Arc<StdioTransport<PluginError>>,
     capabilities: Capabilities,
+    provider_streams: ProviderStreams,
 }
 
 pub struct ChildGuard {
@@ -145,37 +286,97 @@ impl PluginClient {
     ) -> Self {
         let capabilities: Capabilities = Arc::default();
         let caps = capabilities.clone();
-        let io = StdioTransport::new(r, w, move |bytes, pri, closer| {
-            let line = std::str::from_utf8(bytes).map_err(|e| PluginError::Json(e.to_string()))?;
-            if line.is_empty() {
-                return if strict {
-                    Err(PluginError::Json("blank child stdout".into()))
-                } else {
-                    Ok(None)
+        let provider_streams: ProviderStreams = Arc::new(StdMutex::new(Some(HashMap::new())));
+        let streams = provider_streams.clone();
+        let close_streams = provider_streams.clone();
+        let io = StdioTransport::new_with_on_close(
+            r,
+            w,
+            move |bytes, pri, closer| {
+                let line =
+                    std::str::from_utf8(bytes).map_err(|e| PluginError::Json(e.to_string()))?;
+                if line.is_empty() {
+                    return if strict {
+                        Err(PluginError::Json("blank child stdout".into()))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                let req = match Frame::parse(line).map_err(PluginError::Json)? {
+                    Frame::Response(r) => {
+                        closer.complete(r, true);
+                        return Ok(None);
+                    }
+                    Frame::Notification(n) if n.method == METHOD_PROVIDER_STREAM_EVENT => {
+                        let stream_id = n.params["stream_id"]
+                            .as_str()
+                            .ok_or_else(|| PluginError::Json("missing provider stream_id".into()))?
+                            .to_owned();
+                        let params = serde_json::from_value::<ProviderStreamEventParams>(n.params);
+                        let mut guard = lock(&streams);
+                        if let Some(map) = guard.as_mut()
+                            && let Some(stream) = map.get(&stream_id)
+                            && let Err(reason) = params
+                                .map_err(|_| "invalid provider output event batch")
+                                .and_then(|p| stream.enqueue(p.events, bytes.len() as u32))
+                            && let Some(stream) = map.remove(&stream_id)
+                        {
+                            stream.finish(ProviderStreamFrame::End(Some(ProviderWireError {
+                                kind: crate::plugin::messages::ProviderWireErrorKind::Decode,
+                                message: reason.into(),
+                                status: None,
+                                retry_after_ms: None,
+                            })));
+                            let cancel = JsonRpcNotification::new(
+                                METHOD_PROVIDER_STREAM_CANCEL,
+                                json!({"stream_id": stream_id}),
+                            );
+                            let writer = pri.clone();
+                            return Ok(Some(Box::pin(async move {
+                                let _ = writer.reply(&cancel).await;
+                            })));
+                        }
+                        return Ok(None);
+                    }
+                    Frame::Notification(n) if n.method == METHOD_PROVIDER_STREAM_END => {
+                        let params: ProviderStreamEndParams = serde_json::from_value(n.params)
+                            .map_err(|e| PluginError::Json(e.to_string()))?;
+                        let tx = lock(&streams)
+                            .as_mut()
+                            .and_then(|m| m.remove(&params.stream_id));
+                        if let Some(tx) = tx {
+                            tx.finish(ProviderStreamFrame::End(params.error));
+                        }
+                        return Ok(None);
+                    }
+                    Frame::Notification(_) => {
+                        return Err(PluginError::Json("unexpected child notification".into()));
+                    }
+                    Frame::Request(r) if r.method == METHOD_HOST_CAPABILITY => r,
+                    Frame::Request(_) => {
+                        return Err(PluginError::Json("unexpected child request".into()));
+                    }
                 };
-            }
-            let req = match Frame::parse(line).map_err(PluginError::Json)? {
-                Frame::Response(r) => {
-                    closer.complete(r, true);
-                    return Ok(None);
+                let (pri, caps, closer) = (pri.clone(), caps.clone(), closer.clone());
+                Ok(Some(Box::pin(async move {
+                    let resp = dispatch_host_capability(req, &caps, &closer.token).await;
+                    if let Err(e) = pri.reply(&resp).await {
+                        closer.close(e.into());
+                    }
+                })))
+            },
+            move |err| {
+                let reason = err.to_string();
+                for (_, tx) in lock(&close_streams).take().into_iter().flatten() {
+                    tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
-                Frame::Notification(_) => {
-                    return Err(PluginError::Json("unexpected child notification".into()));
-                }
-                Frame::Request(r) if r.method == METHOD_HOST_CAPABILITY => r,
-                Frame::Request(_) => {
-                    return Err(PluginError::Json("unexpected child request".into()));
-                }
-            };
-            let (pri, caps, closer) = (pri.clone(), caps.clone(), closer.clone());
-            Ok(Some(Box::pin(async move {
-                let resp = dispatch_host_capability(req, &caps, &closer.token).await;
-                if let Err(e) = pri.reply(&resp).await {
-                    closer.close(e.into());
-                }
-            })))
-        });
-        Self { io, capabilities }
+            },
+        );
+        Self {
+            io,
+            capabilities,
+            provider_streams,
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -314,6 +515,94 @@ impl PluginClient {
 
     pub async fn notify(&self, m: &str, p: Value) -> Result<(), PluginError> {
         self.io.notify(m, p).await
+    }
+
+    pub async fn call_provider_models(
+        &self,
+        params: ProviderModelsParams,
+        timeout: Duration,
+    ) -> Result<ProviderModelsResult, PluginError> {
+        let val = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_MODELS,
+                to_json(params)?,
+                timeout,
+                MAX_LINE_BYTES,
+                FULL_HISTORY_FRAME_BYTES,
+                false,
+            )
+            .await?;
+        from_json(val)
+    }
+
+    pub async fn start_provider_stream(
+        &self,
+        params: ProviderStreamStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderStreamHandle, PluginError> {
+        self.io
+            .raise_notification_limit(PROVIDER_NOTIFICATION_FRAME_BYTES);
+        let stream_id = params.stream_id.clone();
+        let body = to_json(&params)?;
+        let (tx, rx) = mpsc::channel(STREAM_BATCH_LIMIT + 1);
+        {
+            let mut guard = lock(&self.provider_streams);
+            let Some(streams) = guard.as_mut() else {
+                return Err(PluginError::Closed);
+            };
+            if streams.contains_key(&stream_id) {
+                return Err(PluginError::Json(format!(
+                    "duplicate provider stream id `{stream_id}`"
+                )));
+            }
+            streams.insert(
+                stream_id.clone(),
+                ActiveStream {
+                    session: params.session,
+                    message: params.message,
+                    tx,
+                    bytes: Arc::new(Semaphore::new(STREAM_BYTE_LIMIT)),
+                },
+            );
+        }
+        let handle = ProviderStreamHandle {
+            stream_id,
+            client: self.clone(),
+            rx,
+        };
+        let reply = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_STREAM_START,
+                body,
+                timeout,
+                PROVIDER_REQUEST_FRAME_BYTES,
+                MAX_LINE_BYTES,
+                false,
+            )
+            .await
+            .and_then(from_json::<ProviderStreamStartResult>);
+        if reply?.ok {
+            Ok(handle)
+        } else {
+            Err(PluginError::Json(
+                "provider/stream_start returned ok=false".into(),
+            ))
+        }
+    }
+
+    pub async fn cancel_provider_stream(&self, stream_id: &str) -> Result<(), PluginError> {
+        if let Some(streams) = lock(&self.provider_streams).as_mut() {
+            streams.remove(stream_id);
+        }
+        self.notify(
+            METHOD_PROVIDER_STREAM_CANCEL,
+            to_json(ProviderStreamCancelParams {
+                stream_id: stream_id.to_owned(),
+            })?,
+        )
+        .await
     }
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -1133,5 +1422,355 @@ for line in sys.stdin:
         saturated_client_admits_controls_and_validated_reverse_rpc().await;
         bundle_timeout_revokes_capability_and_preserves_in_flight_sibling().await;
         tool_waves_receive_priority_replies_with_a_full_request_lane().await;
+    }
+
+    use super::ProviderStreamFrame;
+    use crate::plugin::messages::ProviderStreamStartParams;
+    use hya_native_v3_wire::domain::{Event, MessageId, PartId, SessionId};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    fn make_start(stream_id: &str) -> ProviderStreamStartParams {
+        ProviderStreamStartParams {
+            stream_id: stream_id.into(),
+            kind: "mock".into(),
+            provider_id: "mock".into(),
+            base_url: "https://example.invalid/v1".into(),
+            credential: None,
+            session: SessionId::new(),
+            message: MessageId::new(),
+            model: "mock-1".into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+            output_limit: None,
+            reasoning_effort: None,
+            images: true,
+            prompt_cache: false,
+            headers: BTreeMap::new(),
+            compat: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cancels_start_before_ack() {
+        for abort in [true, false] {
+            let (reader, mut peer) = duplex(8192);
+            let (writer, peer_reader) = duplex(8192);
+            let client = PluginClient::new(reader, writer);
+            let mut lines = BufReader::new(peer_reader).lines();
+            let task = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .start_provider_stream(
+                            make_start("pending"),
+                            if abort {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_millis(50)
+                            },
+                        )
+                        .await
+                }
+            });
+            let start: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(start["method"], "provider/stream_start");
+            if abort {
+                task.abort();
+                assert!(task.await.err().unwrap().is_cancelled());
+            } else {
+                assert!(matches!(
+                    task.await.unwrap(),
+                    Err(PluginError::Timeout { .. })
+                ));
+            }
+            let cancel: serde_json::Value = serde_json::from_str(
+                &tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cancel["method"], "provider/stream_cancel");
+            assert_eq!(cancel["params"]["stream_id"], "pending");
+            assert!(
+                super::lock(&client.provider_streams)
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+            peer.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_entire_batch_and_isolates_failed_stream() {
+        for mode in ["variant", "session", "message", "overflow"] {
+            let (reader, mut peer) = duplex(65536);
+            let (writer, peer_reader) = duplex(65536);
+            let client = PluginClient::new(reader, writer);
+            let mut lines = BufReader::new(peer_reader).lines();
+            let start = make_start("failed");
+            let event = json!({"type":"text_end", "part":PartId::new(), "session":start.session, "message":start.message});
+            let requests = async {
+                tokio::join!(
+                    client.start_provider_stream(start, Duration::from_secs(2)),
+                    client.start_provider_stream(make_start("sibling"), Duration::from_secs(2))
+                )
+            };
+            let ack = async {
+                for _ in 0..2 {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let ack = json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}});
+                    peer.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+                }
+            };
+            let ((failed, sibling), ()) = tokio::join!(requests, ack);
+            let (mut failed, mut sibling) = (failed.unwrap(), sibling.unwrap());
+            let mut bad = event.clone();
+            match mode {
+                "variant" => bad = json!({"type":"session_unarchived", "session":event["session"]}),
+                "session" => bad["session"] = json!(SessionId::new()),
+                "message" => bad["message"] = json!(MessageId::new()),
+                _ => {}
+            }
+            let count = if mode == "overflow" {
+                super::STREAM_BATCH_LIMIT + 1
+            } else {
+                1
+            };
+            let batch = json!({"jsonrpc":"2.0","method":"provider/stream_event","params":{"stream_id":"failed","events":[event, bad]}});
+            for _ in 0..count {
+                peer.write_all(format!("{batch}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let end = json!({"jsonrpc":"2.0","method":"provider/stream_end","params":{"stream_id":"sibling","error":null}});
+            peer.write_all(format!("{end}\n").as_bytes()).await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), sibling.recv())
+                    .await
+                    .unwrap(),
+                Some(ProviderStreamFrame::End(None))
+            ));
+            let cancel: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cancel["method"], "provider/stream_cancel");
+            assert_eq!(cancel["params"]["stream_id"], "failed");
+            for _ in 1..count {
+                assert!(matches!(
+                    failed.recv().await,
+                    Some(ProviderStreamFrame::Events(_))
+                ));
+            }
+            assert!(
+                matches!(failed.recv().await, Some(ProviderStreamFrame::End(Some(e))) if e.message.contains(match mode {"overflow" => "overflow", "variant" => "invalid", _ => "mismatch"}))
+            );
+            assert!(failed.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_stream_multiplexing_cancel_large_frame_and_close() {
+        use crate::plugin::messages::{
+            METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END,
+            METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START, ProviderWireError,
+            ProviderWireErrorKind,
+        };
+
+        // 1. Concurrent multiplexing + >1 MiB notification frame + structured RPC error data.
+        let (client_write, server_read) = duplex(64 * 1024);
+        let (mut server_write, client_read) = duplex(64 * 1024);
+        let client = PluginClient::new_with_protocol(client_read, client_write, true);
+        let mut lines = BufReader::new(server_read).lines();
+
+        let s1_params = make_start("s1");
+        let s2_params = make_start("s2");
+        let (s1_sess, s1_msg, s1_part) = (s1_params.session, s1_params.message, PartId::new());
+        let (s2_sess, s2_msg, s2_part) = (s2_params.session, s2_params.message, PartId::new());
+
+        let big_delta = "x".repeat(1_300_000);
+        let big_delta_clone = big_delta.clone();
+        let server = tokio::spawn(async move {
+            let mut started = Vec::new();
+            for _ in 0..2 {
+                let req: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(req["method"], METHOD_PROVIDER_STREAM_START);
+                started.push((
+                    req["id"].as_u64().unwrap(),
+                    req["params"]["stream_id"].as_str().unwrap().to_owned(),
+                ));
+            }
+            for (id, _) in &started {
+                let rep = json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}});
+                server_write
+                    .write_all(format!("{rep}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let ev_s1_a = Event::TextDelta {
+                session: s1_sess,
+                message: s1_msg,
+                part: s1_part,
+                delta: big_delta_clone,
+            };
+            let ev_s2 = Event::TextDelta {
+                session: s2_sess,
+                message: s2_msg,
+                part: s2_part,
+                delta: "second".into(),
+            };
+            for notif in [
+                json!({"jsonrpc":"2.0","method":METHOD_PROVIDER_STREAM_EVENT,"params":{"stream_id":"s2","events":[ev_s2]}}),
+                json!({"jsonrpc":"2.0","method":METHOD_PROVIDER_STREAM_EVENT,"params":{"stream_id":"s1","events":[ev_s1_a]}}),
+                json!({"jsonrpc":"2.0","method":METHOD_PROVIDER_STREAM_END,"params":{"stream_id":"s1","error":null}}),
+                json!({"jsonrpc":"2.0","method":METHOD_PROVIDER_STREAM_END,"params":{"stream_id":"s2","error":{"kind":"http_status","status":429,"message":"slow down","retry_after_ms":250}}}),
+            ] {
+                server_write
+                    .write_all(format!("{notif}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            // 2. Test start_provider_stream RPC error with structured data.
+            let err_req: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let err_rep = json!({
+                "jsonrpc": "2.0",
+                "id": err_req["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "bad auth",
+                    "data": {"kind": "auth_expired", "message": "sign in again"}
+                }
+            });
+            server_write
+                .write_all(format!("{err_rep}\n").as_bytes())
+                .await
+                .unwrap();
+
+            let cancelled: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cancelled["params"]["stream_id"], "s-err");
+            // 3. Test drop-cancel notification.
+            let c_req: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(c_req["params"]["stream_id"], "s-cancel");
+            server_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc":"2.0","id":c_req["id"],"result":{"ok":true}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let cancel_notif: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(cancel_notif["method"], METHOD_PROVIDER_STREAM_CANCEL);
+            assert_eq!(cancel_notif["params"]["stream_id"], "s-cancel");
+            assert!(cancel_notif.get("id").is_none());
+
+            // 4. Test transport close fails all active streams.
+            for _ in 0..2 {
+                let req: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                server_write
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}})
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(server_write);
+        });
+
+        let (h1, h2) = tokio::join!(
+            client.start_provider_stream(s1_params, Duration::from_secs(5)),
+            client.start_provider_stream(s2_params, Duration::from_secs(5)),
+        );
+        let (mut h1, mut h2) = (h1.unwrap(), h2.unwrap());
+        match h1.recv().await.unwrap() {
+            ProviderStreamFrame::Events(evs) => {
+                assert_eq!(evs.len(), 1);
+                match &evs[0] {
+                    Event::TextDelta { delta, .. } => assert_eq!(delta.len(), big_delta.len()),
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(matches!(
+            h1.recv().await,
+            Some(ProviderStreamFrame::End(None))
+        ));
+
+        match h2.recv().await.unwrap() {
+            ProviderStreamFrame::Events(evs) => {
+                assert!(matches!(&evs[0], Event::TextDelta { delta, .. } if delta == "second"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        match h2.recv().await.unwrap() {
+            ProviderStreamFrame::End(Some(ProviderWireError {
+                kind: ProviderWireErrorKind::HttpStatus,
+                status: Some(429),
+                retry_after_ms: Some(250),
+                ..
+            })) => {}
+            other => panic!("unexpected end frame: {other:?}"),
+        }
+
+        let err = client
+            .start_provider_stream(make_start("s-err"), Duration::from_secs(5))
+            .await
+            .err()
+            .unwrap();
+        match err {
+            PluginError::Rpc {
+                data: Some(data), ..
+            } => {
+                let wire: ProviderWireError = serde_json::from_value(data).unwrap();
+                assert_eq!(wire.kind, ProviderWireErrorKind::AuthExpired);
+                assert_eq!(wire.message, "sign in again");
+            }
+            other => panic!("expected Rpc with data, got {other:?}"),
+        }
+
+        let cancel_handle = client
+            .start_provider_stream(make_start("s-cancel"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        drop(cancel_handle);
+
+        let mut close_a = client
+            .start_provider_stream(make_start("s-close-a"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut close_b = client
+            .start_provider_stream(make_start("s-close-b"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(matches!(
+            close_a.recv().await,
+            Some(ProviderStreamFrame::Closed(_))
+        ));
+        assert!(matches!(
+            close_b.recv().await,
+            Some(ProviderStreamFrame::Closed(_))
+        ));
+        client.shutdown().await;
     }
 }

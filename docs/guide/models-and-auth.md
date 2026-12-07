@@ -29,12 +29,22 @@ printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
 
 | Protocol (`kind`) | When to pick it | Typical `base_url` |
 | --- | --- | --- |
-| `anthropic` | Anthropic Claude API (and compatible gateways) | `https://api.anthropic.com/v1` |
+| `anthropic` | Anthropic Claude API, Claude subscription (via Claude Code CLI), and compatible gateways | `https://api.anthropic.com/v1` |
 | `openai-response` | OpenAI Responses API (`gpt-5`, reasoning & native compaction) | `https://api.openai.com/v1` |
 | `openai` | OpenAI Chat Completions (OpenRouter, Ollama, vLLM, LM Studio, DeepSeek) | `https://openrouter.ai/api/v1` or `http://127.0.0.1:11434/v1` |
 | `google` | Google Gemini API | `https://generativelanguage.googleapis.com/v1beta` |
 
-## Sign in with a subscription (OAuth)
+## Sign in with a subscription (Claude, ChatGPT, or Grok)
+
+If you have a **Claude Pro / Max / Team / Enterprise** subscription, sign in once with the Claude Code CLI (`claude auth login`) and enable `[providers.anthropic]` in `models.toml` without configuring an API key (or set `kind = "claude-sdk"`). The `hya/provider-anthropic` bundle uses `@anthropic-ai/claude-agent-sdk` for subscription auth while Hya continues to own all tools, permissions, hooks, and event history:
+
+```sh
+# 1. Authenticate Claude Code CLI once
+claude auth login
+
+# 2. Refresh Hya's model catalog (discovers subscription models without an API key)
+hya model list --refresh
+```
 
 If you have a ChatGPT subscription or xAI Grok Build, you can sign in through your browser instead of managing API keys:
 
