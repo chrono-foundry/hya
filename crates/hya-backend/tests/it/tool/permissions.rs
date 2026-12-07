@@ -1,5 +1,6 @@
-//! Permission plane, `allow` model, semantic identity, `ExternalDirectory`
-//! scoping, and multi-root Project boundary enforcement (ADR-0026).
+//! Permission plane rule order, the five built-in modes, semantic identity,
+//! `ExternalDirectory` grant scoping, and multi-root Project boundary
+//! enforcement (ADR-0026).
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -9,16 +10,17 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use hya_backend::tool::{
-    Action, AskRequest, Decision, GrantScope, Invocation, InvocationPolicy, Mode, PermissionError,
-    PermissionInterceptor, PermissionModel, PermissionPlane, PermissionRules, ProjectScope,
-    RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
+    Action, AskRequest, Decision, GrantScope, Invocation, Mode, PermissionError,
+    PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
+    ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::tool::common::{TempDirGuard, allow, ctx_with, deny, tempdir};
+use crate::common::policy;
+use crate::tool::common::{TempDirGuard, ctx_with, tempdir};
 
 const DIR_A: &str = "/outside/a/*";
 const DIR_B: &str = "/outside/b/*";
@@ -29,6 +31,26 @@ fn path(pattern: &str) -> Resource {
 
 fn project(id: &str) -> GrantScope {
     GrantScope::Project(id.to_string())
+}
+
+fn spec_policy(spec: PermissionRuleSpec) -> PermissionPolicy {
+    PermissionPolicy::compile(spec).unwrap()
+}
+
+/// A session plane compiled the way the engine compiles one, so saved and
+/// scoped grants on `base` take part in decisions.
+fn session_plane(base: &PermissionPlane, scope: GrantScope) -> PermissionPlane {
+    let view = base
+        .for_session(SessionId::new())
+        .with_grant_scope(scope)
+        .with_permission_workdir(PathBuf::from("/work"))
+        .compile_for_session(
+            &[PathBuf::from("/work")],
+            &[],
+            |m| (0, m, None),
+            |p| Some(p.to_path_buf()),
+        );
+    view().1
 }
 
 async fn assert_external(
@@ -59,31 +81,18 @@ async fn assert_external(
 }
 
 #[tokio::test]
-async fn rules_last_match_child_deny_and_ask_lifecycle() {
-    let rules = PermissionRules::new(vec![
-        allow(Action::Read, "/**"),
-        deny(Action::Read, "/etc/*"),
-    ]);
+async fn deny_wins_over_allow_and_ask_lifecycle() {
+    let rules = policy(&["Read(/**)"], &["Read(/etc/*)"]);
     assert_eq!(
-        rules.evaluate(Action::Read, &path("/etc/passwd")),
+        rules.evaluate_resource(&Action::Read, &path("/etc/passwd"), None),
         Mode::Deny
     );
-    assert_eq!(rules.evaluate(Action::Read, &path("/tmp/a")), Mode::Allow);
     assert_eq!(
-        PermissionRules::default().evaluate(Action::Bash, &Resource::Command("ls".into())),
-        Mode::Ask
+        rules.evaluate_resource(&Action::Read, &path("/tmp/a"), None),
+        Mode::Allow
     );
 
-    let child = PermissionRules::new(vec![allow(Action::Read, "/**")])
-        .derive_child(vec![deny(Action::Read, "/etc/*")]);
-    assert_eq!(
-        child.evaluate(Action::Read, &path("/etc/shadow")),
-        Mode::Deny
-    );
-    assert_eq!(child.evaluate(Action::Read, &path("/home/x")), Mode::Allow);
-
-    let (deny_plane, _rx) =
-        PermissionPlane::new(PermissionRules::new(vec![deny(Action::Bash, "*")]));
+    let (deny_plane, _rx) = PermissionPlane::new(policy(&[], &["Bash"]));
     assert!(
         deny_plane
             .assert(Action::Bash, Resource::Command("rm -rf /".into()))
@@ -91,7 +100,7 @@ async fn rules_last_match_child_deny_and_ask_lifecycle() {
             .is_err()
     );
 
-    let (plane, mut rx) = PermissionPlane::new(PermissionRules::default());
+    let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
     for (decision, expect_ok) in [
         (Some(Decision::AllowOnce), true),
         (Some(Decision::Reject { feedback: None }), false),
@@ -120,64 +129,94 @@ async fn rules_last_match_child_deny_and_ask_lifecycle() {
 }
 
 #[tokio::test]
-async fn allow_model_skips_prompts_and_honors_snapshot_deny() {
-    let policy = InvocationPolicy::default().with_model(PermissionModel::Allow);
-    let (plane, mut rx) = PermissionPlane::new_with_policy(
-        PermissionRules::new(vec![
-            allow(Action::Read, "*"),
-            allow(Action::Glob, "*"),
-            allow(Action::Grep, "*"),
-            deny(Action::Edit, "/etc/*"),
-        ]),
-        policy,
-    );
+async fn each_builtin_mode_resolves_unmatched_actions() {
+    for (model, bash) in [
+        (PermissionModel::Default, Mode::Ask),
+        (PermissionModel::AcceptEdits, Mode::Ask),
+        (PermissionModel::Plan, Mode::Ask),
+        (PermissionModel::DontAsk, Mode::Deny),
+        (PermissionModel::Bypass, Mode::Allow),
+    ] {
+        let (plane, _rx) = PermissionPlane::new(PermissionPolicy::with_mode(model));
+        assert_eq!(plane.invocation_model(), model);
+        assert_eq!(
+            plane
+                .evaluate_invocation(&Invocation::command("bash", "make"))
+                .mode,
+            bash,
+            "{model:?}"
+        );
+        assert_eq!(
+            plane
+                .evaluate_invocation(&Invocation::tool("read", Mode::Allow))
+                .mode,
+            Mode::Allow,
+            "{model:?}"
+        );
+        let edit = plane
+            .evaluate_invocation(&Invocation::tool("write", Mode::Ask))
+            .mode;
+        let expected_edit = match model {
+            PermissionModel::AcceptEdits => Mode::Allow,
+            _ => bash,
+        };
+        assert_eq!(edit, expected_edit, "{model:?}");
+    }
+}
 
-    let auth_write = plane
-        .authorize(&Invocation::tool("write", Mode::Ask))
-        .await
-        .unwrap();
-    auth_write
-        .assert(Action::Edit, path("foo.rs"))
-        .await
-        .unwrap();
-    let denied = auth_write
-        .assert(Action::Edit, path("/etc/passwd"))
-        .await
-        .unwrap_err();
-    assert!(matches!(denied, PermissionError::Denied { .. }));
+#[tokio::test]
+async fn bypass_skips_prompts_and_honors_deny_unless_ignored() {
+    for (ignore_deny, etc) in [(false, false), (true, true)] {
+        let (plane, mut rx) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
+            default_mode: PermissionModel::Bypass,
+            bypass_ignores_deny: ignore_deny,
+            deny: vec!["Edit(/etc/*)".into()],
+            ..Default::default()
+        }));
 
-    let auth_bash = plane
-        .authorize(&Invocation::command("bash", "echo hi"))
-        .await
-        .unwrap();
-    auth_bash
-        .assert(Action::Bash, Resource::Command("echo hi".into()))
-        .await
-        .unwrap();
-    auth_bash
-        .assert(Action::ExternalDirectory, path("/tmp/*"))
-        .await
-        .unwrap();
+        let auth_write = plane
+            .authorize(&Invocation::tool("write", Mode::Ask))
+            .await
+            .unwrap();
+        auth_write
+            .assert(Action::Edit, path("foo.rs"))
+            .await
+            .unwrap();
+        let etc_write = auth_write.assert(Action::Edit, path("/etc/passwd")).await;
+        assert_eq!(etc_write.is_ok(), etc, "ignore_deny={ignore_deny}");
 
-    let auth_mcp = plane
-        .authorize(&Invocation::mcp("mcp__codegraph__explore"))
-        .await
-        .unwrap();
-    auth_mcp
-        .assert(
-            Action::Mcp,
-            Resource::Command("mcp__codegraph__explore".into()),
-        )
-        .await
-        .unwrap();
+        let auth_bash = plane
+            .authorize(&Invocation::command("bash", "echo hi"))
+            .await
+            .unwrap();
+        auth_bash
+            .assert(Action::Bash, Resource::Command("echo hi".into()))
+            .await
+            .unwrap();
+        auth_bash
+            .assert(Action::ExternalDirectory, path("/tmp/*"))
+            .await
+            .unwrap();
 
-    // Direct assert without prior authorize also skips ask under model=allow.
-    plane.assert(Action::Edit, path("x.rs")).await.unwrap();
-    plane
-        .assert(Action::Bash, Resource::Command("echo".into()))
-        .await
-        .unwrap();
-    assert!(rx.try_recv().is_err(), "model=allow must never prompt");
+        let auth_mcp = plane
+            .authorize(&Invocation::mcp("mcp__codegraph__explore"))
+            .await
+            .unwrap();
+        auth_mcp
+            .assert(
+                Action::Mcp,
+                Resource::Command("mcp__codegraph__explore".into()),
+            )
+            .await
+            .unwrap();
+
+        plane.assert(Action::Edit, path("x.rs")).await.unwrap();
+        plane
+            .assert(Action::Bash, Resource::Command("echo".into()))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "bypass must never prompt");
+    }
 }
 
 struct StubInterceptor(Option<[u8; 32]>);
@@ -199,12 +238,14 @@ impl PermissionInterceptor for StubInterceptor {
 
 #[test]
 fn permission_semantic_identity_tracks_policy_and_interceptors() {
-    let build = |model, read_pat| {
-        let rules = PermissionRules::new(vec![
-            allow(Action::Read, read_pat),
-            Rule::new(Action::Bash, "git status", Mode::Ask),
-        ]);
-        PermissionPlane::new_with_policy(rules, InvocationPolicy::default().with_model(model)).0
+    let build = |model, read_pat: &str| {
+        PermissionPlane::new(spec_policy(PermissionRuleSpec {
+            allow: vec![format!("Read({read_pat})")],
+            ask: vec!["Bash(git status)".into()],
+            ..Default::default()
+        }))
+        .0
+        .with_invocation_model(model)
     };
 
     let base = build(PermissionModel::Default, "/workspace/**");
@@ -219,7 +260,7 @@ fn permission_semantic_identity_tracks_policy_and_interceptors() {
         Some(id)
     );
     assert_ne!(
-        build(PermissionModel::Allow, "/workspace/**").semantic_identity_v1(),
+        build(PermissionModel::Bypass, "/workspace/**").semantic_identity_v1(),
         Some(id)
     );
 
@@ -265,103 +306,43 @@ impl PermissionInterceptor for RecordingApprover {
 }
 
 #[tokio::test]
-async fn external_directory_project_session_and_unscoped_remember_scoping() {
-    let (plane, mut rx) = PermissionPlane::new(PermissionRules::default());
+async fn asks_report_project_session_or_unscoped_remember_scope() {
+    let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
     let a = plane
         .for_session(SessionId::new())
         .with_grant_scope(project("prj_a"));
-    let a_sibling = plane
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-    let b = plane
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_b"));
-
-    // AllowAlways remembers exact directory scoped to project A.
-    let remember = assert_external(&a, &mut rx, DIR_A, Decision::AllowAlways).await;
     assert_eq!(
-        remember,
-        Some(RememberScope::Scoped {
+        assert_external(&a, &mut rx, DIR_A, Decision::AllowAlways).await,
+        Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: Some(project("prj_a")),
         })
     );
-    assert_eq!(
-        assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
-    assert_eq!(
-        assert_external(&a_sibling, &mut rx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
+    // The interaction plane persists `AllowAlways`; the plane itself asks again.
     assert!(
-        assert_external(&a, &mut rx, "/outside/a/nested/*", Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-    assert!(
-        assert_external(&a, &mut rx, DIR_B, Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-    assert!(
-        assert_external(&b, &mut rx, DIR_A, Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-    assert!(
-        assert_external(&plane, &mut rx, DIR_A, Decision::AllowOnce)
+        assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce)
             .await
             .is_some()
     );
 
-    // Session without project remembers for that session only.
     let temp_id = SessionId::new();
     let temp = plane.for_session(temp_id);
     assert_eq!(temp.grant_scope(), Some(GrantScope::Session(temp_id)));
     assert_eq!(
         assert_external(&temp, &mut rx, DIR_A, Decision::AllowAlways).await,
-        Some(RememberScope::Scoped {
+        Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: Some(GrantScope::Session(temp_id)),
         })
     );
     assert_eq!(
-        assert_external(&temp, &mut rx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
-    let other_temp = plane.for_session(SessionId::new());
-    assert!(
-        assert_external(&other_temp, &mut rx, DIR_A, Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-
-    // Unscoped plane remembers plane-wide for that exact directory only.
-    let (unscoped, mut urx) = PermissionPlane::new(PermissionRules::default());
-    assert_eq!(
-        assert_external(&unscoped, &mut urx, DIR_A, Decision::AllowAlways).await,
-        Some(RememberScope::Scoped {
+        assert_external(&plane, &mut rx, DIR_A, Decision::AllowAlways).await,
+        Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: None,
         })
     );
-    assert_eq!(
-        assert_external(&unscoped, &mut urx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
-    assert!(
-        assert_external(
-            &unscoped,
-            &mut urx,
-            "/outside/a/nested/*",
-            Decision::AllowOnce
-        )
-        .await
-        .is_some()
-    );
 
-    // Other actions keep action-wide LegacyAction remember scope.
     let task = {
         let a = a.clone();
         tokio::spawn(async move {
@@ -370,42 +351,46 @@ async fn external_directory_project_session_and_unscoped_remember_scoping() {
         })
     };
     let req = rx.recv().await.unwrap();
-    assert_eq!(req.remember, RememberScope::LegacyAction);
+    assert_eq!(
+        req.remember,
+        RememberScope {
+            pattern: "https://x".into(),
+            scope: Some(project("prj_a")),
+        }
+    );
     req.reply.send(Decision::AllowOnce).unwrap();
     task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn external_directory_saved_rules_yolo_call_grant_and_approver() {
-    let (plane, mut rx) = PermissionPlane::new(PermissionRules::default());
-    let a = plane
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-    let b = plane
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_b"));
+async fn saved_and_scoped_external_directory_grants_match_exact_directories() {
+    let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
 
-    // Global saved `*` applies to every project until revoked.
+    // A global saved `*` applies to every project until revoked.
     plane.grant_saved(Action::ExternalDirectory, "*").await;
-    assert_eq!(
-        assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
-    assert_eq!(
-        assert_external(&b, &mut rx, DIR_B, Decision::AllowOnce).await,
-        None
-    );
+    for (scope, dir) in [("prj_a", DIR_A), ("prj_b", DIR_B)] {
+        let s = session_plane(&plane, project(scope));
+        assert_eq!(
+            assert_external(&s, &mut rx, dir, Decision::AllowOnce).await,
+            None
+        );
+    }
     plane.revoke_saved(Action::ExternalDirectory, "*").await;
+    let a = session_plane(&plane, project("prj_a"));
     assert!(
         assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce)
             .await
             .is_some()
     );
 
-    // Scoped saved rules restore and revoke per project.
+    // Scoped grants apply to their project only.
     plane
         .grant_scoped(project("prj_a"), Action::ExternalDirectory, DIR_A)
         .await;
+    let (a, b) = (
+        session_plane(&plane, project("prj_a")),
+        session_plane(&plane, project("prj_b")),
+    );
     assert_eq!(
         assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce).await,
         None
@@ -415,188 +400,92 @@ async fn external_directory_saved_rules_yolo_call_grant_and_approver() {
             .await
             .is_some()
     );
+    // A directory grant never covers subdirectories or a literal `*` sibling.
+    for other in ["/outside/a/nested/*", "/outside/*", "/outside/a*/*", DIR_B] {
+        assert!(
+            assert_external(&a, &mut rx, other, Decision::AllowOnce)
+                .await
+                .is_some(),
+            "{other}"
+        );
+    }
     plane
         .revoke_scoped(&project("prj_a"), Action::ExternalDirectory, DIR_A)
         .await;
+    let a = session_plane(&plane, project("prj_a"));
     assert!(
         assert_external(&a, &mut rx, DIR_A, Decision::AllowOnce)
             .await
             .is_some()
     );
 
-    // Yolo (Danger) bypasses ExternalDirectory.
-    let yolo = plane
-        .with_invocation_model(PermissionModel::Danger)
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-    assert_eq!(
-        assert_external(&yolo, &mut rx, DIR_A, Decision::AllowOnce).await,
-        None
-    );
-
-    // A call grant for `read` does not satisfy ExternalDirectory.
-    let policy = InvocationPolicy::default().with_model(PermissionModel::Default);
-    let (p2, mut rx2) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
-    let auth = p2
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"))
-        .authorize(&Invocation::tool("read", Mode::Allow))
-        .await
-        .unwrap();
-    assert!(
-        assert_external(&auth, &mut rx2, DIR_A, Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-
-    // Approver interceptor's AllowAlways stays scoped to project A.
-    let (p3, mut rx3) = PermissionPlane::new(PermissionRules::default());
-    let approver = Arc::new(RecordingApprover {
-        seen: Mutex::default(),
-        decision: Decision::AllowAlways,
-    });
-    let a3 = p3
-        .clone()
-        .append_interceptor(approver.clone())
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-    a3.assert(Action::ExternalDirectory, path(DIR_A))
-        .await
-        .unwrap();
-    assert_eq!(
-        approver.seen.lock().unwrap().as_slice(),
-        &[(Action::ExternalDirectory, path(DIR_A))]
-    );
-    assert!(rx3.try_recv().is_err());
-    let b3 = p3
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_b"));
-    assert!(
-        assert_external(&b3, &mut rx3, DIR_A, Decision::AllowOnce)
-            .await
-            .is_some()
-    );
-}
-
-#[tokio::test]
-async fn external_directory_exact_matching_literal_star_legacy_and_configured_globs() {
-    let (plane, mut rx) = PermissionPlane::new(PermissionRules::default());
-    let session = plane
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-
-    // Home directory grant covers only that directory, never subdirectories or parents.
-    assert!(
-        assert_external(&session, &mut rx, "/home/u/*", Decision::AllowAlways)
-            .await
-            .is_some()
-    );
-    assert_eq!(
-        assert_external(&session, &mut rx, "/home/u/*", Decision::AllowOnce).await,
-        None
-    );
-    for deeper in ["/home/u/.ssh/*", "/home/u/.config/gh/*", "/home/*", "/*"] {
-        assert!(
-            assert_external(&session, &mut rx, deeper, Decision::AllowOnce)
-                .await
-                .is_some(),
-            "{deeper}"
-        );
-    }
-
-    // Literal `*` in a directory name does not widen the grant.
-    assert!(
-        assert_external(&session, &mut rx, "/outside/a*/*", Decision::AllowAlways)
-            .await
-            .is_some()
-    );
-    assert_eq!(
-        assert_external(&session, &mut rx, "/outside/a*/*", Decision::AllowOnce).await,
-        None
-    );
-    for other in ["/outside/abc/*", "/outside/a/*", "/outside/a*/sub/*"] {
-        assert!(
-            assert_external(&session, &mut rx, other, Decision::AllowOnce)
-                .await
-                .is_some(),
-            "{other}"
-        );
-    }
-
-    // Legacy `<dir>/*`, bare `<dir>`, and global non-`*` rows grant only that directory.
+    // Bare `<dir>` and `<dir>/*` rows grant only that directory.
     plane
         .grant_scoped(project("prj_a"), Action::ExternalDirectory, "/outside/bare")
         .await;
     plane
         .grant_saved(Action::ExternalDirectory, "/outside/legacy/*")
         .await;
-    assert_eq!(
-        assert_external(&session, &mut rx, "/outside/bare/*", Decision::AllowOnce).await,
-        None
-    );
-    assert_eq!(
-        assert_external(&session, &mut rx, "/outside/legacy/*", Decision::AllowOnce).await,
-        None
-    );
-    assert!(
-        assert_external(
-            &session,
-            &mut rx,
-            "/outside/bare/sub/*",
-            Decision::AllowOnce
-        )
-        .await
-        .is_some()
-    );
-    assert!(
-        assert_external(
-            &session,
-            &mut rx,
-            "/outside/legacy/sub/*",
-            Decision::AllowOnce
-        )
-        .await
-        .is_some()
-    );
-
-    // Scoped `*` allows every directory.
-    let (p_star, mut rx_star) = PermissionPlane::new(PermissionRules::default());
-    p_star
-        .grant_scoped(project("prj_a"), Action::ExternalDirectory, "*")
-        .await;
-    let a_star = p_star
-        .for_session(SessionId::new())
-        .with_grant_scope(project("prj_a"));
-    for any in [DIR_A, "/outside/a/nested/*", "/*"] {
+    let a = session_plane(&plane, project("prj_a"));
+    for (dir, asks) in [
+        ("/outside/bare/*", false),
+        ("/outside/legacy/*", false),
+        ("/outside/bare/sub/*", true),
+        ("/outside/legacy/sub/*", true),
+    ] {
         assert_eq!(
-            assert_external(&a_star, &mut rx_star, any, Decision::AllowOnce).await,
-            None
+            assert_external(&a, &mut rx, dir, Decision::AllowOnce)
+                .await
+                .is_some(),
+            asks,
+            "{dir}"
         );
     }
+}
 
-    // Configured snapshot rules retain glob semantics.
-    let (p_cfg, mut rx_cfg) = PermissionPlane::new(PermissionRules::new(vec![allow(
-        Action::ExternalDirectory,
-        "/outside/a/*",
-    )]));
-    let s_cfg = p_cfg
+#[tokio::test]
+async fn external_directory_bypass_call_grant_and_approver() {
+    let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
+
+    let bypass = plane
+        .with_invocation_model(PermissionModel::Bypass)
         .for_session(SessionId::new())
         .with_grant_scope(project("prj_a"));
     assert_eq!(
-        assert_external(
-            &s_cfg,
-            &mut rx_cfg,
-            "/outside/a/nested/*",
-            Decision::AllowOnce
-        )
-        .await,
+        assert_external(&bypass, &mut rx, DIR_A, Decision::AllowOnce).await,
         None
     );
+
+    // A call grant for `read` does not satisfy ExternalDirectory.
+    let auth = plane
+        .for_session(SessionId::new())
+        .with_grant_scope(project("prj_a"))
+        .authorize(&Invocation::tool("read", Mode::Allow))
+        .await
+        .unwrap();
     assert!(
-        assert_external(&s_cfg, &mut rx_cfg, DIR_B, Decision::AllowOnce)
+        assert_external(&auth, &mut rx, DIR_A, Decision::AllowOnce)
             .await
             .is_some()
     );
+
+    // An approver interceptor answers instead of the user.
+    let approver = Arc::new(RecordingApprover {
+        seen: Mutex::default(),
+        decision: Decision::AllowOnce,
+    });
+    plane
+        .clone()
+        .append_interceptor(approver.clone())
+        .for_session(SessionId::new())
+        .assert(Action::ExternalDirectory, path(DIR_A))
+        .await
+        .unwrap();
+    assert_eq!(
+        approver.seen.lock().unwrap().as_slice(),
+        &[(Action::ExternalDirectory, path(DIR_A))]
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 struct RootsLayout {
@@ -676,7 +565,7 @@ async fn run_in_roots(
     path: &Path,
     model: Option<PermissionModel>,
 ) -> (Result<Value, ToolError>, Vec<(Action, String)>) {
-    let (permission, mut rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, mut rx) = PermissionPlane::new(PermissionPolicy::default());
     let permission = match model {
         Some(m) => permission.with_invocation_model(m),
         None => permission,
@@ -693,7 +582,7 @@ async fn run_in_roots(
             let _ = ask.reply.send(Decision::Reject { feedback: None });
         }
     });
-    let mut ctx = ctx_with(vec![], layout.one.clone());
+    let mut ctx = ctx_with(PermissionPolicy::default(), layout.one.clone());
     ctx.permission = permission;
     ctx.roots = vec![layout.one.clone(), layout.two.clone()];
     let input = json!({ "path": path.to_string_lossy() });
@@ -710,7 +599,7 @@ async fn run_in_roots(
 }
 
 #[tokio::test]
-async fn project_roots_enforce_second_root_outside_symlink_and_yolo() {
+async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
     let layout = roots_layout();
     let outside_dir = format!("{}/*", layout.outside.to_string_lossy());
     let outside_parent = format!("{}/*", layout.outside.parent().unwrap().to_string_lossy());
@@ -752,15 +641,15 @@ async fn project_roots_enforce_second_root_outside_symlink_and_yolo() {
             );
         }
 
-        // Yolo mode runs outside without asking.
-        let (yolo, asks) = run_in_roots(
+        // Bypass runs outside without asking.
+        let (bypass, asks) = run_in_roots(
             &layout,
             target,
             &at(&layout.outside),
-            Some(PermissionModel::Danger),
+            Some(PermissionModel::Bypass),
         )
         .await;
-        assert!(yolo.is_ok(), "{target:?} yolo: {yolo:?}");
-        assert!(asks.is_empty(), "{target:?} yolo");
+        assert!(bypass.is_ok(), "{target:?} bypass: {bypass:?}");
+        assert!(asks.is_empty(), "{target:?} bypass");
     }
 }

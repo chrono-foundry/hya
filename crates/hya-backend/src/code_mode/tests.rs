@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::tool::{
     NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, PermissionPlane,
-    PermissionRules, ToolOperation,
+    PermissionPolicy, ToolOperation,
 };
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
@@ -143,7 +143,7 @@ impl Fixture {
         });
         let mut ctx = ToolCtx::new(
             cfg,
-            PermissionPlane::new(PermissionRules::default()).0,
+            PermissionPlane::new(PermissionPolicy::default()).0,
             CancellationToken::new(),
         );
         let host = Arc::new(host);

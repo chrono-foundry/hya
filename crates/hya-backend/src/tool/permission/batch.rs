@@ -13,7 +13,7 @@ use std::{
 };
 
 use hya_native_v3_wire::domain::{PermissionRequestId, ToolCallId};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 pub use crate::tool::effects::EffectClass;
@@ -107,7 +107,6 @@ struct Check {
     key: Option<ApprovalGroupKey>,
     grant: Option<GrantId>,
     rules: SmallVec<[(String, Arc<str>); 1]>,
-    remember: Option<RememberScope>,
 }
 struct ResolvedSubject {
     subjects: Vec<Subject>,
@@ -117,7 +116,6 @@ struct ResolvedSubject {
     read_only: bool,
     file_edit: bool,
     own_call: bool,
-    resource_check: bool,
 }
 #[derive(Default)]
 struct SavedGrants {
@@ -136,7 +134,6 @@ pub(crate) struct CompiledPermissionSnapshot {
     scope: Arc<ProjectScope>,
     pub(crate) external_dirs: Arc<[PathBuf]>,
     saved: Arc<SavedGrants>,
-    resource_rules: Arc<PermissionRules>,
 }
 struct SessionPolicy {
     source: PermissionPlane,
@@ -252,7 +249,6 @@ impl ResolvedSubject {
             read_only: matches!(a, Action::Read | Action::Grep | Action::Glob),
             file_edit: *a == Action::Edit || a.as_str() == "write",
             own_call: false,
-            resource_check: true,
         }
     }
     fn canonical_directory(r: Resource, dir: &Path) -> Self {
@@ -273,7 +269,6 @@ impl ResolvedSubject {
             action,
             resource,
             own_call: false,
-            resource_check: false,
         }
     }
 }
@@ -366,12 +361,6 @@ impl CompiledPermissionSnapshot {
         if fb == Mode::Allow || self.saved.allows(s, &mut matched) {
             return Mode::Allow;
         }
-        if s.resource_check
-            && let Some(r) = self.resource_rules.matching_grant(&s.action, &s.resource)
-        {
-            report_rule("resource", r, &mut matched);
-            return Mode::Allow;
-        }
         for c in &s.subjects {
             if let Target::Directory {
                 canonical: Some(p), ..
@@ -437,7 +426,6 @@ impl CompiledPermissionSnapshot {
     ) -> Mode {
         let s = self.resolve(|res| {
             let mut s = ResolvedSubject::resource(a, r, wd, res);
-            s.resource_check = false;
             if let Some(inv) = inv {
                 s.subjects
                     .extend(resolved_invocation_subjects(inv, wd, res));
@@ -472,7 +460,6 @@ impl CompiledPermissionSnapshot {
             key,
             grant: None,
             rules,
-            remember: None,
         });
     }
     fn decide_invocation(
@@ -617,9 +604,7 @@ impl BatchSnapshot for CompiledPermissionSnapshot {
         ))
     }
     fn denies_grep_subtree(&self, dir: &Path, wd: &Path) -> bool {
-        if self.mode == PermissionModel::Danger
-            || (self.mode == PermissionModel::Bypass && self.bypass_ignores_deny)
-        {
+        if self.mode == PermissionModel::Bypass && self.bypass_ignores_deny {
             return false;
         }
         self.policy
@@ -735,18 +720,6 @@ impl CallApproval {
                     .intercept(plane.session, c.action.clone(), &c.resource)
                     .await
             {
-                if d == Decision::AllowAlways
-                    && let Some(rem) = &c.remember
-                {
-                    plane
-                        .apply_decision(
-                            c.action.clone(),
-                            c.resource.clone(),
-                            rem.clone(),
-                            d.clone(),
-                        )
-                        .await?;
-                }
                 accept(
                     c,
                     if d == Decision::AllowAlways {
@@ -773,10 +746,10 @@ impl CallApproval {
                     call_id: plane.call_id,
                     action: c.action.clone(),
                     resource: c.resource.clone(),
-                    remember: c.remember.clone().unwrap_or_else(|| RememberScope::Scoped {
+                    remember: RememberScope {
                         pattern: c.resource.pattern(),
                         scope: plane.grant_scope(),
-                    }),
+                    },
                     reply,
                 },
             });
@@ -844,9 +817,7 @@ impl CallApproval {
             .map(|c| (c.action, c.resource))
             .collect();
         let mut p = plane.authorized();
-        if p.current_policy().is_some() {
-            p.invoked_operation = inv.operation();
-        }
+        p.invoked_operation = inv.operation();
         Ok(Some(p.follow_session_checks(generation, current, approved)))
     }
 }
@@ -925,10 +896,7 @@ fn accept(c: &Check, d: Decision, consent: &mut CallConsent) -> Result<(), Permi
 impl SessionPolicy {
     fn snapshot(&self, scan: bool) -> Arc<CompiledPermissionSnapshot> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let source = self
-            .source
-            .current_policy()
-            .unwrap_or_else(|| unreachable!("compiled session has a configured policy"));
+        let source = self.source.current_policy();
         let ((rev, mode, _), saved) = (
             (self.mode)(source.default_mode()),
             read_grants(&self.source, st.as_ref().map(|c| &c.2.saved)),
@@ -975,7 +943,6 @@ impl SessionPolicy {
             scope: Arc::clone(&self.scope),
             external_dirs,
             saved,
-            resource_rules: Arc::clone(&self.source.snapshot),
         });
         *st = Some((source, rev, Arc::clone(&snap)));
         snap
@@ -1032,30 +999,12 @@ pub(crate) fn live_resource_rule(
     current: &PolicyView,
     generation: u64,
     resources: &[(Action, Resource)],
-    legacy_grant: bool,
     a: &Action,
     r: &Resource,
     wd: Option<&Path>,
 ) -> Option<Mode> {
     let (cur_gen, plane) = current();
-    let Some(policy) = plane.current_policy() else {
-        let m = plane.eval_legacy(
-            a,
-            r,
-            cur_gen == generation && legacy_grant && *a != Action::ExternalDirectory,
-        );
-        if m != Mode::Ask {
-            return Some(m);
-        }
-        let g = read_grants(&plane, None);
-        return Some(
-            if g.global.grants(a.clone(), r) || g.scoped.grants(a.clone(), r) {
-                Mode::Allow
-            } else {
-                Mode::Ask
-            },
-        );
-    };
+    let policy = plane.current_policy();
     let res = policy.resource_rule(plane.active_model(&policy), a, r, wd);
     if res == Some(Mode::Ask)
         && cur_gen == generation
@@ -1077,58 +1026,16 @@ pub(crate) fn live_combined_resource(
     wd: Option<&Path>,
 ) -> Mode {
     let (_, plane) = current();
-    if let Some(p) = plane.current_policy() {
-        return p.combined_resource(plane.active_model(&p), a, r, inv, wd);
-    }
-    let m = plane.eval_legacy(a, r, false);
-    if m != Mode::Ask {
-        return m;
-    }
-    let g = read_grants(&plane, None);
-    if let Some(inv) = inv
-        && plane.invocation_policy.is_some()
-    {
-        let d = plane.evaluate_invocation(inv);
-        if d.mode != Mode::Ask {
-            return d.mode;
-        }
-        if g.exact.contains(&d.subject) {
-            return Mode::Allow;
-        }
-    }
-    if g.global.grants(a.clone(), r) {
-        Mode::Allow
-    } else {
-        Mode::Deny
-    }
+    let p = plane.current_policy();
+    p.combined_resource(plane.active_model(&p), a, r, inv, wd)
 }
 
 impl PermissionPlane {
     #[doc(hidden)]
-    pub async fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
-        let (plane, grants) = (
-            self.clone(),
-            if self.current_policy().is_none() {
-                let gl = self.persistent.lock().await.clone();
-                let sc = match self.grant_scope() {
-                    Some(s) => self.scoped.lock().await.get(&s).cloned(),
-                    None => None,
-                };
-                Some((gl, sc))
-            } else {
-                None
-            },
-        );
+    pub fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
+        let plane = self.clone();
         move |res| {
-            if let Some(p) = plane.current_policy() {
-                return plane.resource_mode_with_policy(&p, &Action::Grep, res, false);
-            }
-            let ok = plane.call_grant
-                || grants.as_ref().is_some_and(|(g, s)| {
-                    g.grants(Action::Grep, res)
-                        || s.as_ref().is_some_and(|r| r.grants(Action::Grep, res))
-                });
-            plane.eval_legacy(&Action::Grep, res, ok)
+            plane.resource_mode_with_policy(&plane.current_policy(), &Action::Grep, res, false)
         }
     }
     pub fn compile_batch_with_scan(
@@ -1197,30 +1104,6 @@ impl PermissionPlane {
         })
     }
     #[doc(hidden)]
-    pub fn track_legacy_grants(
-        &self,
-        inputs: impl Fn() -> (u64, Vec<PathBuf>, Self) + Send + Sync + 'static,
-    ) -> PolicyView {
-        let (source, state) = (self.clone(), Mutex::new(None));
-        Arc::new(move || {
-            let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let ((rev, dirs, plane), saved) = (
-                inputs(),
-                read_grants(&source, st.as_ref().map(|(_, _, _, s)| s)),
-            );
-            if let Some((or, od, g, og)) = &*st
-                && *or == rev
-                && *od == dirs
-                && Arc::ptr_eq(og, &saved)
-            {
-                return (*g, plane);
-            }
-            let g = next_generation();
-            *st = Some((rev, dirs, g, saved));
-            (g, plane)
-        })
-    }
-    #[doc(hidden)]
     pub fn follow_session_approval(mut self, generation: u64, current: PolicyView) -> Self {
         let res = self
             .approved_resource
@@ -1236,43 +1119,12 @@ impl PermissionPlane {
         current: PolicyView,
         resources: SmallVec<[(Action, Resource); 2]>,
     ) -> Self {
-        self.policy = Some(Arc::new(std::sync::RwLock::new(Arc::new(
-            PolicyBackend::Live {
-                current,
-                generation,
-                resources,
-                legacy_call_grant: self.call_grant && self.policy.is_none(),
-            },
-        ))));
+        self.policy = Arc::new(std::sync::RwLock::new(Arc::new(PolicyBackend::Live {
+            current,
+            generation,
+            resources,
+        })));
         self
-    }
-    pub async fn legacy_call_approval(&self, call: &BatchInvocation<'_>) -> CallApproval {
-        let Some(policy) = &self.invocation_policy else {
-            return CallApproval(SmallVec::new());
-        };
-        let d = policy.evaluate(call.invocation);
-        let (action, resource) = d.subject.permission();
-        let rem = d.mode == Mode::Ask && self.native_grants.lock().await.contains(&d.subject);
-        let mode = if d.mode == Mode::Ask && (rem || self.approves_own(&action)) {
-            Mode::Allow
-        } else {
-            d.mode
-        };
-        let key = (mode == Mode::Ask).then(|| {
-            let mut k = ApprovalGroupKey::exact(&action, &resource);
-            k.effect = call_effect(call.tool, call.permission);
-            k
-        });
-        CallApproval(smallvec![Check {
-            key,
-            action,
-            resource,
-            mode,
-            resolved_path: None,
-            grant: None,
-            rules: SmallVec::new(),
-            remember: Some(RememberScope::Exact(d.subject)),
-        }])
     }
     pub fn send_grouped_ask(&self, ask: GroupedAsk) {
         ask.direct.store(true, Ordering::Relaxed);

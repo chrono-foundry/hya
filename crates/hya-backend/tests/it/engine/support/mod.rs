@@ -17,7 +17,7 @@ use hya_backend::engine::{
 use hya_backend::provider::{Provider, ProviderRouter};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{
-    PermissionPlane, PermissionRules, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
+    PermissionPlane, PermissionPolicy, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
@@ -243,12 +243,12 @@ pub async fn fixture_engine(
 /// Compact `SessionEngine` with in-memory SQLite, builtin tools, and zero retry backoff.
 pub async fn engine_with_provider(
     provider: Arc<dyn Provider>,
-    rules: PermissionRules,
+    policy: PermissionPolicy,
 ) -> SessionEngine {
     engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider)),
         builtin_test_runtime(),
-        rules,
+        policy,
     )
     .await
 }
@@ -257,10 +257,10 @@ pub async fn engine_with_provider(
 pub async fn engine_with_router_and_runtime(
     router: Arc<ProviderRouter>,
     runtime: Arc<RuntimeRegistry>,
-    rules: PermissionRules,
+    policy: PermissionPolicy,
 ) -> SessionEngine {
     let store = SessionStore::connect_memory().await.expect("memory store");
-    let (permission, _rx) = PermissionPlane::new(rules);
+    let (permission, _rx) = PermissionPlane::new(policy);
     fixture_engine(store, router, runtime, permission, EventBus::default())
         .await
         .with_round_retry_waits(&ZERO_RETRY_WAITS)

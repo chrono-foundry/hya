@@ -12,13 +12,13 @@ use hya_backend::tool::handle::{
     SchemeWriteTool,
 };
 use hya_backend::tool::{
-    Action, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError,
-    ToolResultPolicy,
+    SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolResultPolicy,
 };
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 
-use crate::tool::common::{TempDirGuard, allow, ctx_with, tempdir};
+use crate::tool::common::{TempDirGuard, ctx_with, tempdir};
+use hya_backend::tool::PermissionPolicy;
 
 #[test]
 fn handle_ref_parses_schemes_projections_and_rejects_paths_and_malformed() {
@@ -265,7 +265,7 @@ fn handle_router_resolves_spills_projections_local_skills_and_write_targets() {
 fn context_handles_resolve_artifacts_and_local_payloads() {
     let dir = tempdir("handle-rw");
     let _guard = TempDirGuard::new(&dir);
-    let ctx = ctx_with(vec![], dir.clone());
+    let ctx = ctx_with(PermissionPolicy::default(), dir.clone());
     let handle = format!(
         "artifact://{}",
         ctx.artifacts
@@ -416,7 +416,7 @@ async fn scheme_registry_and_read_write_dispatch() {
 
     let dir = tempdir("scheme-dispatch");
     let _guard = TempDirGuard::new(&dir);
-    let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
+    let ctx = ctx_with(PermissionPolicy::default(), dir);
 
     assert_eq!(
         read.execute(&ctx, json!({ "path": "db://x/y?head=2" }))

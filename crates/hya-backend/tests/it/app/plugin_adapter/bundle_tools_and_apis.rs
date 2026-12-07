@@ -17,7 +17,7 @@ use hya_backend::plugin::config::{PluginSpec, ProcessLaunch};
 use hya_backend::plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
 use hya_backend::plugin::protocol::codes;
 use hya_backend::plugin::{PluginHost, PluginStatus};
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolError};
+use hya_backend::tool::{PermissionPlane, ToolError};
 use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 
@@ -182,11 +182,8 @@ async fn bundle_tool_and_api_capabilities_enforced_over_lease() {
     let session = SessionId::new();
     let session_json = serde_json::to_value(session).unwrap();
     let mut ctx = ctx_with(session, "/tmp/bundle-apis");
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-        Action::Read,
-        "/private/blocked",
-        Mode::Deny,
-    )]));
+    let (permission, _rx) =
+        PermissionPlane::new(crate::common::policy(&[], &["Read(/private/blocked)"]));
     ctx.permission = permission.for_session(session);
     let tool = &bundle_host.tools()[0];
     assert_eq!(tool.name(), "probe");
@@ -442,11 +439,8 @@ async fn private_activation_reports_loss_without_respawning() {
     let loss = plugin.loss_token().unwrap();
     let alpha = plugin.tool("alpha", "selected-alpha").unwrap();
     let mut ctx = ctx_with(SessionId::new(), ".");
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-        Action::Tool,
-        "selected-alpha",
-        Mode::Allow,
-    )]));
+    let (permission, _rx) =
+        PermissionPlane::new(crate::common::policy(&["Tool(selected-alpha)"], &[]));
     ctx.permission = permission;
     let output = alpha.execute(&ctx, json!({})).await.unwrap();
     assert_eq!(output["metadata"]["activation_id"], "private");

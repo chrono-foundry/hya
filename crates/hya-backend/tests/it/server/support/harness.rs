@@ -22,7 +22,7 @@ use hya_backend::provider::{
 use hya_backend::server::{AppState, AppStateBuilder, Server, build};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::permission::AskRequest;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
@@ -205,9 +205,9 @@ impl hya_backend::engine::NativeHook for DirectShellStandIn {
 pub fn engine_on<P: Provider + 'static>(
     store: SessionStore,
     provider: P,
-    rules: PermissionRules,
+    policy: PermissionPolicy,
 ) -> (Arc<SessionEngine>, mpsc::UnboundedReceiver<AskRequest>) {
-    let (perm, asks) = PermissionPlane::new(rules);
+    let (perm, asks) = PermissionPlane::new(policy);
     let engine = Arc::new(
         SessionEngine::new(
             store,
@@ -227,7 +227,7 @@ pub fn state_of(engine: Arc<SessionEngine>, workdir: impl Into<PathBuf>) -> AppS
 
 pub async fn state_with_rules<P: Provider + 'static>(
     provider: P,
-    rules: PermissionRules,
+    policy: PermissionPolicy,
     workdir: PathBuf,
 ) -> (
     AppStateBuilder,
@@ -235,12 +235,12 @@ pub async fn state_with_rules<P: Provider + 'static>(
     Arc<SessionEngine>,
 ) {
     let store = SessionStore::connect_memory().await.unwrap();
-    let (engine, asks) = engine_on(store, provider, rules);
+    let (engine, asks) = engine_on(store, provider, policy);
     (state_of(Arc::clone(&engine), workdir), asks, engine)
 }
 
 pub async fn state_with_provider<P: Provider + 'static>(provider: P) -> AppStateBuilder {
-    state_with_rules(provider, PermissionRules::default(), std::env::temp_dir())
+    state_with_rules(provider, PermissionPolicy::default(), std::env::temp_dir())
         .await
         .0
 }

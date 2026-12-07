@@ -137,7 +137,7 @@ impl HeadlessRt {
                     flags.runtime.bundles.as_deref(),
                 )?;
                 let kinds = std::sync::Arc::new(crate::app::provider_kinds::ProviderKinds::core());
-                let mut rt = crate::app::offline_runtime(flags.model, false, kinds)
+                let mut rt = crate::app::offline_runtime(flags.model, kinds)
                     .with_active_permissions()?
                     .with_flags(flags.runtime);
                 rt.settings.set_builtin_bundles(sel);

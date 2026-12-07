@@ -19,7 +19,7 @@ use hya_backend::engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, Se
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules, ToolRegistry};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
 
@@ -44,7 +44,7 @@ async fn serve_backend() -> String {
         tools.snapshot(),
         Arc::new(catalog),
     ));
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         providers,

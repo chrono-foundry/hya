@@ -673,7 +673,7 @@ fn collect_skill_files(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::{Mode, PermissionPlane, PermissionRules, Rule};
+    use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy};
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -712,12 +712,7 @@ mod tests {
     async fn read_write_edit_bash_and_rewrite_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let plane = PermissionPlane::new(PermissionRules::new(vec![
-            Rule::new(Action::Read, "*", Mode::Allow),
-            Rule::new(Action::Edit, "*", Mode::Allow),
-            Rule::new(Action::Bash, "*", Mode::Allow),
-        ]))
-        .0;
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
         let w = StdTool::Write
             .execute(

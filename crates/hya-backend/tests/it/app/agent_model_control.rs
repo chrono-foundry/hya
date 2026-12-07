@@ -10,7 +10,7 @@ use hya_backend::app::{AgentModelControlError, AgentModelIdentity, PersistentAge
 use hya_backend::engine::{EventBus, SessionEngine};
 use hya_backend::provider::{DevProvider, ProviderRouter};
 use hya_backend::store::{AgentModelPreference, SessionStore};
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 
 #[tokio::test]
@@ -34,7 +34,7 @@ async fn control_loads_validates_persists_and_publishes_preferences() {
 
     let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     let router = Arc::new(ProviderRouter::new().with(Arc::new(DevProvider::new())));
-    let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
         router,
@@ -127,7 +127,7 @@ async fn failed_owner_fenced_mutation_keeps_the_published_snapshot() {
         .expect("claim runtime owner");
     let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     let router = Arc::new(ProviderRouter::new().with(Arc::new(DevProvider::new())));
-    let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
         router,
@@ -167,7 +167,7 @@ async fn control_accepts_models_of_routes_the_engine_published_after_startup() {
     let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     // Startup has no model routes; a provider is added live later.
     let startup = Arc::new(ProviderRouter::new());
-    let (permission, _asks) = PermissionPlane::new(PermissionRules::new(Vec::new()));
+    let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store,
         startup,

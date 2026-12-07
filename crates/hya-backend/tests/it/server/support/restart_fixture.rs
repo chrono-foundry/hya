@@ -9,7 +9,7 @@ use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
 };
@@ -54,7 +54,7 @@ pub(super) fn next_engine(
     provider: Arc<WaitingProvider>,
     owner: OwnerRunId,
 ) -> SessionEngine {
-    let (permission, _) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _) = PermissionPlane::new(PermissionPolicy::default());
     SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new().with(provider)),

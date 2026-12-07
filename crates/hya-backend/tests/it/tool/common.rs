@@ -6,16 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolCtx};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
 use tokio_util::sync::CancellationToken;
-
-pub fn allow(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Allow)
-}
-
-pub fn deny(action: Action, pat: &str) -> Rule {
-    Rule::new(action, pat, Mode::Deny)
-}
 
 pub fn tempdir(tag: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +35,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-pub fn ctx_with(rules: Vec<Rule>, workdir: PathBuf) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(rules));
+pub fn ctx_with(policy: PermissionPolicy, workdir: PathBuf) -> ToolCtx {
+    let (permission, _rx) = PermissionPlane::new(policy);
     ToolCtx::new(workdir, permission, CancellationToken::new())
 }

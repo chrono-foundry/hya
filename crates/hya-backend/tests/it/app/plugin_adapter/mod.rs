@@ -17,7 +17,7 @@ use hya_backend::plugin::messages::{
     ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, PluginKindWire,
     SessionLifecycleParams, WireResource,
 };
-use hya_backend::tool::{Action, InteractionPlane, PermissionPlane, PermissionRules, ToolCtx};
+use hya_backend::tool::{Action, InteractionPlane, PermissionPlane, PermissionPolicy, ToolCtx};
 use hya_native_v3_wire::domain::{ModelRef, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -56,7 +56,7 @@ pub(super) fn wire_request(model: &str) -> hya_backend::provider::CompletionRequ
 }
 
 pub(super) fn ctx_with(session: SessionId, workdir: &str) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let (interaction, _irx) = InteractionPlane::new();
     let mut ctx = ToolCtx::new(
         PathBuf::from(workdir),

@@ -21,7 +21,7 @@ use hya_backend::provider::{
     ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
@@ -184,7 +184,7 @@ async fn retry_fixture(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::builtin_test_runtime(),
-        PermissionPlane::new(PermissionRules::default()).0,
+        PermissionPlane::new(PermissionPolicy::default()).0,
         EventBus::default(),
     );
     if zero_waits {
@@ -284,7 +284,7 @@ async fn full_mode_request_replays_to_recorded_view() {
     let provider = Arc::new(FakeProvider::scripted_turns(vec![vec![FakeStep::Text(
         "done".into(),
     )]]));
-    let engine = support::engine_with_provider(provider.clone(), PermissionRules::default()).await;
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
     let mut agent = support::agent_spec("build", "fake", "/tmp");
     agent.system_prompt = "full replay system prompt".into();
     let session = support::create_root_session(&engine, "build", "fake", &agent.workdir).await;
@@ -704,7 +704,7 @@ async fn fallback_fixture(
     let mut engine = support::engine_with_router_and_runtime(
         Arc::new(router),
         support::builtin_test_runtime(),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
+        crate::common::policy(&["Read"], &[]),
     )
     .await;
     if let Some(fallbacks) = fallbacks {
@@ -1403,7 +1403,7 @@ async fn model_probe_sends_minimal_request_and_surfaces_errors() {
             requests: Arc::clone(&requests),
             fail: false,
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let reply = engine
@@ -1432,7 +1432,7 @@ async fn model_probe_sends_minimal_request_and_surfaces_errors() {
             requests: Arc::new(Mutex::new(Vec::new())),
             fail: true,
         }),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     assert!(matches!(
