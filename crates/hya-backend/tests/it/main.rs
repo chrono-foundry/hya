@@ -22,6 +22,7 @@ mod http_retry_body;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
+mod migrate_cli;
 mod permissions_cli;
 mod plugin;
 mod profiles;

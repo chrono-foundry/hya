@@ -12,6 +12,7 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 
 - **[Interactive Mode](guide/interactive.md)** — Working in the Terminal TUI and Browser WebUI, `@file` mentions, `!shell` commands, `/diff`, `/undo`, and session branches.
 - **[Models & Authentication](guide/models-and-auth.md)** — Connecting Anthropic, OpenAI, Gemini, Grok, OpenRouter, or local servers with API keys, OAuth, and model roles.
+- **[Migrating from Claude Code, Codex & Pi](guide/migrating-to-hya.md)** — Importing providers, credentials, MCP servers, commands, skills, and instruction files with `hya migrate`.
 - **[Projects & Permissions](guide/projects-and-permissions.md)** — Multi-root projects, repository checkout trust, permission modes, and `permissions.toml` rules.
 - **[Context & Memory](guide/context-and-memory.md)** — Teaching Hya project conventions with `AGENTS.md` and how automatic 80% context compaction works.
 - **[Skills, Commands & MCP](guide/skills-commands-and-mcp.md)** — Using `SKILL.md` playbooks, custom `/commands`, Model Context Protocol servers, and Code Mode.

@@ -32,8 +32,8 @@ mod provider;
 
 pub use permissions_file::*;
 pub(crate) use provider::{
-    DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, probe_provider,
-    rebuild_providers, refresh_pending_catalogs, resolve_secret, store_discovery,
+    DiscoverMode, DiscoveryResult, ProviderRebuild, discover_raw, preset as provider_preset,
+    probe_provider, rebuild_providers, refresh_pending_catalogs, resolve_secret, store_discovery,
     unavailable_bundles as unavailable_provider_bundles, unknown_kind, validate_base_url,
 };
 pub use provider::{
@@ -442,6 +442,9 @@ pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()
             "hya: created default config at {}\nhya: edit the starter config to add a provider",
             path.display()
         );
+        if let Some(hint) = crate::migrate::first_run_migration_hint_from_env() {
+            eprintln!("hya: {hint}");
+        }
     }
     Ok(())
 }
@@ -829,7 +832,7 @@ fn set_builtin(
     Ok(())
 }
 
-fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
+pub(crate) fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
     const PERM: &[&str] = &[
         "permission",
         "permissions",
@@ -1339,13 +1342,12 @@ pub(crate) fn active_models_path() -> anyhow::Result<PathBuf> {
     ))
 }
 
-fn edit_models<R>(
-    cfg: &Path,
+pub(crate) fn edit_models_at<R>(
+    path: &Path,
     f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
 ) -> Result<R, ConfigEditError> {
-    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
-    let _lock = lock_for(&path)?;
-    let raw = read_opt(&path)?.unwrap_or_else(|| provider::DEFAULT_MODELS_TOML.to_owned());
+    let _lock = lock_for(path)?;
+    let raw = read_opt(path)?.unwrap_or_else(|| provider::DEFAULT_MODELS_TOML.to_owned());
     provider::parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
     let mut doc: DocumentMut = raw.parse().map_err(anyhow::Error::from)?;
     let (dirty, out) = f(&mut doc)?;
@@ -1354,9 +1356,17 @@ fn edit_models<R>(
         provider::parse_models(&s)
             .and_then(|f| provider::resolve_providers_filtered(&f, None, None, false))
             .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
-        save_doc(&path, &s)?;
+        save_doc(path, &s)?;
     }
     Ok(out)
+}
+
+fn edit_models<R>(
+    cfg: &Path,
+    f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
+) -> Result<R, ConfigEditError> {
+    let path = models_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
+    edit_models_at(&path, f)
 }
 
 pub(crate) fn upsert_oauth_provider(

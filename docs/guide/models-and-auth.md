@@ -4,6 +4,8 @@ Hya works with Anthropic, OpenAI, Google Gemini, xAI Grok, OpenRouter, and any l
 
 Before you add any credentials, Hya starts on its built-in **`hya/offline`** echo model so you can explore the interface right away without an internet connection.
 
+Already using **Claude Code**, **Codex**, or **Pi**? Run `hya migrate --dry-run` to preview importing your existing providers, API keys, MCP servers, commands, and skills—see [Migrating from Claude Code, Codex & Pi](migrating-to-hya.md).
+
 ## Fastest setup: `/key` or `hya provider add`
 
 Inside `hya`, run **`/key`**:

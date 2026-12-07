@@ -145,6 +145,14 @@ cli_structs! {
         #[arg(long)] from_source: bool, #[arg(long, requires = "from_source")] auto_toolchain: bool,
         #[arg(short = 'y', long, requires = "from_source")] yes: bool,
     }
+    MigrateArgs [Args, Clone, Debug, Default, PartialEq, Eq] {
+        #[arg(long, value_enum, value_name = "SOURCE", value_delimiter = ',')] from: Vec<MigrateSource>,
+        #[arg(long = "dry-run")] dry_run: bool,
+        #[arg(long)] force: bool,
+        #[arg(long, value_name = "DIR")] dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = MigrateScope::All, value_name = "SCOPE")] scope: MigrateScope,
+        #[arg(long)] json: bool,
+    }
 }
 
 cli_enums! {
@@ -179,6 +187,8 @@ cli_enums! {
     PermissionsCommand [Subcommand] { Show { #[arg(long)] dir: Option<PathBuf>, #[arg(long)] json: bool, #[arg(long, value_name = "ID")] session: Option<SessionId>, #[arg(long, requires = "session", value_name = "URL")] backend: Option<String> }, List(JsonFlag), Add { bucket: Bucket, rule: String, #[arg(long)] project: Option<PathBuf> }, Revoke { id_or_rule: String, #[arg(long)] project: Option<PathBuf> } }
     ProfileCommand [Subcommand] { List, Show { name: String }, Create { name: String } }
     AbiCommand [Debug, Subcommand] { Info(JsonFlag) }
+    MigrateSource [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Pi, Codex, Claude }
+    MigrateScope [ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq] { #[default] All, User, Project }
     CompletionShell [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Bash, Zsh, Fish, Powershell }
     #[allow(clippy::large_enum_variant)]
     Command [Subcommand] {
@@ -189,6 +199,7 @@ cli_enums! {
         Model { #[command(subcommand)] command: ModelCommand }, Session { #[command(subcommand)] command: SessionCommand },
         Agent { #[command(subcommand)] command: AgentCommand }, Bundle { #[command(subcommand)] command: BundleCommand },
         Abi { #[command(subcommand)] command: AbiCommand },
+        Migrate(MigrateArgs),
         Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag), Update(ReleaseInstallArgs),
         #[command(hide = true)] UpdatePreflight { socket: PathBuf, #[command(flatten)] args: ReleaseInstallArgs },
         Completions { #[arg(value_enum)] shell: CompletionShell },
@@ -245,6 +256,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Bundle { command: B::Info { .. } } => "hya bundle info": NONE, Command::Bundle { command: B::Schema { .. } } => "hya bundle schema": NONE,
         Command::Bundle { command: B::Pack { .. } } => "hya bundle pack": NONE, Command::Bundle { command: B::Verify { .. } } => "hya bundle verify": NONE,
         Command::Doctor(_) => "hya doctor": BUNDLES_AND_DB, Command::Update(_) => "hya update": DB_ONLY,
+        Command::Migrate(_) => "hya migrate": NONE,
         Command::Completions { .. } => "hya completions": BUNDLES_ONLY,
     }
 }
@@ -475,5 +487,20 @@ mod tests {
             panic!()
         };
         assert!(resolve_attach_target(&bad).is_err());
+        let Command::Migrate(m) = p(
+            "hya migrate --from pi --from codex --dry-run --force --scope user --dir /tmp/p --json",
+        )
+        .command
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(m.from, vec![MigrateSource::Pi, MigrateSource::Codex]);
+        assert!(m.dry_run && m.force && m.json);
+        assert_eq!(m.scope, MigrateScope::User);
+        assert_eq!(m.dir, Some(PathBuf::from("/tmp/p")));
+        assert!(
+            validate_flag_caps(&p("hya --db /tmp/x migrate"), "hya migrate", FlagCaps::NONE)
+                .is_err()
+        );
     }
 }
