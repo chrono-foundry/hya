@@ -273,7 +273,7 @@ wait_timeout_ms = 15000
 
 ### Standalone profiles (`profiles/*.toml`)
 
-Profiles live in `~/.config/hya/profiles/<name>.toml` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). They accept every `config.toml` key **except** `schema_version` and `profile`, plus `description` and `extends` (up to 8 inheritance levels, cycle-checked). `default` is selected automatically and its file is optional.
+Profiles live in `~/.config/hya/profiles/<name>.toml` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). They accept every `config.toml` key **except** `schema_version` and `profile`, plus `description` and `extends` (up to 8 inheritance levels, cycle-checked). `default` is selected automatically and its file is optional. Create a profile with `hya profile create <name>`. Each profile keeps its session database, server, and TUI state in its own state directory (`<state>/profiles/<name>/`; `default` uses `<state>` itself); a Project's `profile` key selects only the config overlay, not the state directory.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/profile.json

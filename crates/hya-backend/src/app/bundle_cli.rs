@@ -51,7 +51,7 @@ pub(crate) async fn cli_contributions_for(
         .await
         .context("open bundle registry")?;
     let (disabled, all) = (
-        reg.disabled_bundle_ids()
+        reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
             .await
             .context("read disabled bundle ids")?,
         reg.verified_cli_entries()

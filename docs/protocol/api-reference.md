@@ -242,8 +242,9 @@ scope. First-party bundles cannot be removed.
 
 ### `Catalog.SetBundleEnabled`
 
-Enable or disable a bundle by id in every scope (`hya bundle
-enable|disable`), then refresh. A disabled bundle publishes nothing:
+Enable or disable a bundle by id in every scope for the serving
+backend's configuration profile (`hya bundle enable|disable`), then
+refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
 no agents, skills, tools, MCP servers, workflows, APIs, permission
 modes, or TUI extension.
 
@@ -1333,7 +1334,7 @@ One bundle as installed or shipped.
 | `scope` (4) | `string` | `user` (installed registry), `project` (`<directory>/.hya/bundles`), or `first_party` (shipped with hya). |
 | `kind` (5) | `string` | Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`. |
 | `state` (6) | `string` | `active`, `shadowed` (a same-id bundle of a higher scope wins: project over user over first-party), `disabled`, or `unreadable`. |
-| `enabled` (7) | `bool` | False after `SetBundleEnabled(false)`. |
+| `enabled` (7) | `bool` | False after `SetBundleEnabled(false)` in this backend's profile. |
 | `removable` (8) | `bool` | `UninstallBundle` can remove it (not first-party). |
 | `description` (9) | `string` | Manifest description, if any. |
 | `prepared_digest` (10) | `string` | Prepared bundle digest; empty when unreadable. |

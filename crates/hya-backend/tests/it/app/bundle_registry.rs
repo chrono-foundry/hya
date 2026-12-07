@@ -303,17 +303,23 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
     assert!(registry.snapshot().await.unwrap().bundles.is_empty());
 
     // Disabling is idempotent and advances generation only on state change.
-    assert!(registry.disabled_bundle_ids().await.unwrap().is_empty());
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", false)
+            .set_bundle_enabled("default", "hya/example", false)
             .await
             .unwrap(),
         3
     );
     assert_eq!(
         registry
-            .disabled_bundle_ids()
+            .disabled_bundle_ids("default")
             .await
             .unwrap()
             .into_iter()
@@ -322,19 +328,48 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
     );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", false)
+            .set_bundle_enabled("default", "hya/example", false)
             .await
             .unwrap(),
         3
     );
     assert_eq!(
         registry
-            .set_bundle_enabled("hya/example", true)
+            .set_bundle_enabled("default", "hya/example", true)
             .await
             .unwrap(),
         4
     );
-    assert!(registry.disabled_bundle_ids().await.unwrap().is_empty());
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Each profile keeps its own set; any change advances the shared generation.
+    assert_eq!(
+        registry
+            .set_bundle_enabled("review", "hya/example", false)
+            .await
+            .unwrap(),
+        5
+    );
+    assert!(
+        registry
+            .disabled_bundle_ids("default")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        registry
+            .disabled_bundle_ids("review")
+            .await
+            .unwrap()
+            .contains("hya/example")
+    );
 }
 
 #[tokio::test]

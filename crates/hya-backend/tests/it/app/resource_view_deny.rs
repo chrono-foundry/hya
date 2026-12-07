@@ -61,7 +61,7 @@ async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
     )
     .await;
     registry
-        .set_bundle_enabled("acme/linter", false)
+        .set_bundle_enabled("default", "acme/linter", false)
         .await
         .unwrap();
     install(

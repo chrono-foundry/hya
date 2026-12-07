@@ -789,7 +789,8 @@ async fn build_session_engine_inner(
             .with_host_runtime(app_host_runtime.clone())
             .with_startup_provider_kinds(startup_provider_kinds.clone())
             .with_preloaded_registry(preloaded_bundles)
-            .with_defer_cached_services(options.defer_cached_services),
+            .with_defer_cached_services(options.defer_cached_services)
+            .with_profile(crate::app::config::state_profile()?),
     );
     let catalog_refresh = Arc::new(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))

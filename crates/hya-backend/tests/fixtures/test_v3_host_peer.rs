@@ -49,6 +49,8 @@ struct Observer {
     conduit_ids: Mutex<HashSet<u64>>,
     records: Mutex<Vec<Vec<u8>>>,
     changed: tokio::sync::Notify,
+    governor_granted: AtomicBool,
+    service_calls: Mutex<HashMap<u64, (u64, u64)>>,
 }
 
 #[derive(Default)]
@@ -274,6 +276,14 @@ async fn serve(
         }
         (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_NEGOTIATE) => {
             if let Ok(negotiate) = req.take_packet().decode::<hs::NegotiateRequest>(encoding) {
+                observer.governor_granted.store(
+                    negotiate
+                        .message
+                        .granted
+                        .iter()
+                        .any(|g| g.interface_id == stream_governor::ID),
+                    Ordering::Relaxed,
+                );
                 let mut ids = observer.conduit_ids.lock().unwrap();
                 for grant in negotiate.message.conduits {
                     if let Some(conduit) = grant.conduit {
@@ -418,6 +428,16 @@ async fn serve(
         (service::ID, dispatch::SERVICE_START) => {
             let request = req.take_packet().decode::<b::ExportRef>(encoding).unwrap();
             assert_eq!(request.message.handle, GOVERNOR_SERVICE);
+            observer
+                .service_calls
+                .lock()
+                .unwrap()
+                .entry(request.message.handle)
+                .or_default()
+                .0 += 1;
+            if !observer.governor_granted.load(Ordering::Relaxed) {
+                return Response::ok(Vec::new());
+            }
             let tiers = [1, 2, 3]
                 .into_iter()
                 .enumerate()
@@ -439,7 +459,19 @@ async fn serve(
             .and_then(|packet| packet.encode(encoding))
             .into()
         }
-        (service::ID, dispatch::SERVICE_STOP) => Response::ok(Vec::new()),
+        (service::ID, dispatch::SERVICE_STOP) => {
+            let request = req
+                .take_packet()
+                .decode::<b::StopRequest>(encoding)
+                .unwrap();
+            let mut calls = observer.service_calls.lock().unwrap();
+            let (starts, stops) = calls.entry(request.message.handle).or_default();
+            *stops += 1;
+            if *stops > (*starts).max(1) {
+                return Response::status(STATUS_FAILED_PRECONDITION);
+            }
+            Response::ok(Vec::new())
+        }
         (service::ID, dispatch::SERVICE_HEALTH) => {
             Packet::<_, AttachmentData>::new(b::HealthResponse {
                 healthy: true,
@@ -497,6 +529,20 @@ async fn serve(
                     .unwrap(),
             );
             reply.encode(encoding).into()
+        }
+        (703, 15) => {
+            let request = req.take_packet().decode::<b::ExportRef>(encoding).unwrap();
+            let calls = observer.service_calls.lock().unwrap();
+            let (starts, stops) = calls
+                .get(&request.message.handle)
+                .copied()
+                .unwrap_or_default();
+            Packet::<_, AttachmentData>::new(b::AwaitReadinessRequest {
+                handle: starts,
+                readiness_handle: stops,
+            })
+            .encode(encoding)
+            .into()
         }
         (703, method) => {
             let session = req

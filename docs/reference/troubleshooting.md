@@ -32,6 +32,7 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **Data** | `auth.json` | Saved API keys and OAuth tokens (`0600` file mode inside a `0700` directory). |
 | **Data** | `auth-registrations.json` | Issued OAuth client registrations preserved across `hya auth logout` (removed by `--forget`). |
 | **Data** | `bundles/{registry.sqlite3,archives/,native/}` | Installed user bundles, verified `.hyabundle` archives (keep `archives/` with `registry.sqlite3` when backing up), and extracted native libraries. |
+| **State** | `profiles/<name>/` | Everything below, for a non-default configuration profile (`hya --profile <name>`); `default` uses the state directory itself. |
 | **State** | `sessions.db` | SQLite WAL event log and registered Projects (`--db` overrides this path). |
 | **State** | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery metadata, single-writer OS lock, and daemon log (follow `--db`). |
 | **State** | `sessions.db.relay-identity.json` | Relay room identity and pre-shared key (`0600`; follows `--db`). |
@@ -66,7 +67,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | `HYA_PROFILE` | `config.toml` `profile` or `default` | Active standalone profile name (overridden by `--profile`). |
 | `HYA_MODELS_CONFIG` | Sibling `models.toml` | Override `models.toml` path. |
 | `HYA_PERMISSIONS_CONFIG` | Sibling `permissions.toml` | Override `permissions.toml` path. |
-| `HYA_TUI_TOML` / `HYA_TUI_STATE` | `<config>/tui.toml` / `<state>/tui-state.json` | Explicit paths for declarative `tui.toml` and interactive `tui-state.json`. |
+| `HYA_TUI_TOML` / `HYA_TUI_STATE` | `<config>/tui.toml` / `<profile state>/tui-state.json` | Explicit paths for declarative `tui.toml` and interactive `tui-state.json`. |
 | `HYA_MODEL` | `config.toml` `default_model` | Default `provider/model` when `--model` is omitted. |
 | `HYA_BUILTIN_BUNDLES` | `config.toml` `[bundles.builtin]` | Bundle selection spec (same syntax as `--bundles`; overridden by `--bare` / `--bundles`). |
 | `HYA_RELAY_LINK` | — | Secret `hya://...` link consumed by `hya attach` and `hya relay bridge` (scrubbed from child processes). |
@@ -104,7 +105,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | **`backend 0.x != tui 0.y · hya server restart`** | `hya` was updated while an older daemon was still running. Run `hya server restart` — open TUI sessions reconnect automatically. |
 | **`Backend stopped · /reconnect starts it again`** | The daemon was stopped in another terminal. Run `/reconnect` in the TUI or `hya server start`. |
 | **`Bun is required` or `the TUI is not installed`** | You copied `~/.local/bin/hya` without `~/.local/lib/hya`, or ran `./target/debug/hya` without frontend dependencies. Re-run `hya update --force` (or `bun install --frozen-lockfile` inside `packages/hya-tui` and `packages/hya-tui-web` for source builds). |
-| **Need daemon or TUI crash logs** | Run `hya doctor`, inspect the daemon log with `hya server logs -n 50` (`-f` to follow), or check `~/.local/state/hya/hya.log` for TUI/WebUI launcher errors. |
+| **Need daemon or TUI crash logs** | Run `hya doctor`, inspect the daemon log with `hya server logs -n 50` (`-f` to follow), or check `~/.local/state/hya/hya.log` (`~/.local/state/hya/profiles/<name>/hya.log` under `--profile <name>`) for TUI/WebUI launcher errors. |
 
 ### Model, auth & permission issues
 

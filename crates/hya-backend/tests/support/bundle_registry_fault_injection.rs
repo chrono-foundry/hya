@@ -111,7 +111,7 @@ async fn bundle_registry_set_bundle_enabled_prevents_busy_snapshot() {
     });
 
     case.policy.take_trace();
-    let outcome = reg.set_bundle_enabled("acme/demo", false).await;
+    let outcome = reg.set_bundle_enabled("default", "acme/demo", false).await;
     let hook_unfired = case.policy.clear_shm_read_hook();
     let trace = case.policy.take_trace();
     drop(racer.await);
@@ -139,7 +139,7 @@ async fn bundle_registry_set_bundle_enabled_prevents_busy_snapshot() {
         "expected BEGIN IMMEDIATE to acquire WAL_WRITE_LOCK: {trace:?}"
     );
     assert!(
-        reg.disabled_bundle_ids()
+        reg.disabled_bundle_ids("default")
             .await
             .unwrap()
             .contains("acme/demo")

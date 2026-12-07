@@ -9,12 +9,13 @@ Hya decouples its execution engine from the terminal window in front of you:
 
 ## 1. Managing the local persistent daemon (`hya server`)
 
-When you run `hya` in a terminal, it automatically starts (or reuses) a detached background daemon tied to `~/.local/state/hya/sessions.db`. Quitting the TUI leaves the daemon running so background subagents finish cleanly and your next launch attaches immediately.
+When you run `hya` in a terminal, it automatically starts (or reuses) a detached background daemon tied to the active profile's database: `~/.local/state/hya/sessions.db` for the `default` profile and `~/.local/state/hya/profiles/<name>/sessions.db` for `hya --profile <name>` (see [One server per profile](profiles-and-bundles.md#one-server-and-session-history-per-profile)). Quitting the TUI leaves the daemon running so background subagents finish cleanly and your next launch attaches immediately.
 
 Use `hya server` to inspect, control, or restart that daemon:
 
 ```sh
 hya server status               # Show URL, PID, version, database path, and relay state
+hya server list                 # Show the running daemon of every configuration profile
 hya server start                # Start the detached daemon in the background (--json for scripts)
 hya server logs -n 200 -f       # Tail the daemon log (<db>.server.log)
 hya server restart              # Drain active turns, restart cleanly, and reconnect open TUIs

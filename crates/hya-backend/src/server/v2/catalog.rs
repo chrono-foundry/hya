@@ -220,6 +220,8 @@ pub(super) async fn bundle_verb(
         serde_json::from_value(v)
             .map_err(|e| V2Error::invalid_argument(format!("invalid request body: {e}")))
     }
+    // Installed bundles are shared by every profile; enable state is not.
+    let mut shared_change = false;
     let (bundle_id, dir) = match verb.as_str() {
         "refresh" => {
             let req: pb::RefreshBundlesRequest = parse(body)?;
@@ -236,26 +238,23 @@ pub(super) async fn bundle_verb(
                     req.path
                 )));
             }
+            let target = change_target(&req.directory, req.project)?;
             let id = bundles_mgr(&st)?
-                .install(
-                    &path,
-                    change_target(&req.directory, req.project)?.as_deref(),
-                    req.overwrite,
-                )
+                .install(&path, target.as_deref(), req.overwrite)
                 .await
                 .map_err(bundle_err)?;
+            shared_change = target.is_none();
             (id, req.directory)
         }
         "uninstall" => {
             let req: pb::UninstallBundleRequest = parse(body)?;
             catalog_scope(&st, &req.directory).await?;
+            let target = change_target(&req.directory, req.project)?;
             bundles_mgr(&st)?
-                .uninstall(
-                    &req.bundle_id,
-                    change_target(&req.directory, req.project)?.as_deref(),
-                )
+                .uninstall(&req.bundle_id, target.as_deref())
                 .await
                 .map_err(bundle_err)?;
+            shared_change = target.is_none();
             (req.bundle_id, req.directory)
         }
         "set-enabled" => {
@@ -269,10 +268,14 @@ pub(super) async fn bundle_verb(
         }
         other => return Err(V2Error::not_found(format!("no bundle method `{other}`"))),
     };
+    if shared_change {
+        bundles_mgr(&st)?.refresh_other_profiles();
+    }
     st.engine.invalidate_catalog_inputs();
+    let refresh = refresh_scope(&st, &dir, None).await?;
     Ok(Json(pb::BundleChange {
         bundle_id,
-        refresh: Some(refresh_scope(&st, &dir, None).await?),
+        refresh: Some(refresh),
     })
     .into_response())
 }
