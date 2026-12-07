@@ -18,6 +18,7 @@ use crate::{daemon, relay};
 const WEB_READY: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(8);
 const RELOAD_EXIT: i32 = 75;
+const EXIT_FILE_ENV: &str = "HYA_TUI_EXIT_FILE";
 
 pub(crate) fn should_launch(stdin_tty: bool, stdout_tty: bool) -> bool {
     stdin_tty && stdout_tty
@@ -105,6 +106,259 @@ pub(crate) enum Resume {
     Session(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachResumeTarget {
+    Http(String),
+    Stdin,
+    Omitted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttachResumeSpec {
+    pub(crate) target: AttachResumeTarget,
+    pub(crate) transport: Option<String>,
+    pub(crate) ca: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResumeLaunchSpec {
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) profile: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) yolo: bool,
+    pub(crate) bare: bool,
+    pub(crate) bundles: Option<String>,
+    pub(crate) pure: bool,
+    pub(crate) db: Option<String>,
+    pub(crate) attach: Option<AttachResumeSpec>,
+}
+
+impl ResumeLaunchSpec {
+    pub(crate) fn from_bare_cli(cli: &crate::cli_args::Cli) -> Self {
+        let non_empty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            config: cli
+                .config
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned(),
+            profile: non_empty(&cli.profile),
+            model: non_empty(&cli.model),
+            effort: non_empty(&cli.effort),
+            yolo: cli.yolo,
+            bare: cli.bare,
+            bundles: non_empty(&cli.bundles),
+            pure: cli.pure,
+            db: non_empty(&cli.db),
+            attach: None,
+        }
+    }
+
+    pub(crate) fn from_attach_cli(
+        cli: &crate::cli_args::Cli,
+        args: &crate::cli_args::AttachArgs,
+        target: &crate::cli_args::AttachTarget,
+    ) -> Self {
+        let non_empty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let (resume_target, is_relay) = match target {
+            crate::cli_args::AttachTarget::Http(u) if is_safe_attach_url(u) => {
+                (AttachResumeTarget::Http(u.clone()), false)
+            }
+            crate::cli_args::AttachTarget::Http(_) => (AttachResumeTarget::Omitted, false),
+            crate::cli_args::AttachTarget::Relay {
+                source: relay::LinkSource::Stdin,
+                ..
+            } => (AttachResumeTarget::Stdin, true),
+            crate::cli_args::AttachTarget::Relay { .. } => (AttachResumeTarget::Omitted, true),
+        };
+        Self {
+            config: cli
+                .config
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .cloned(),
+            profile: non_empty(&cli.profile),
+            model: non_empty(&cli.model),
+            effort: non_empty(&cli.effort),
+            yolo: false,
+            bare: false,
+            bundles: None,
+            pure: false,
+            db: None,
+            attach: Some(AttachResumeSpec {
+                target: resume_target,
+                transport: is_relay.then(|| non_empty(&args.transport)).flatten(),
+                ca: is_relay
+                    .then(|| {
+                        args.ca
+                            .as_ref()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .cloned()
+                    })
+                    .flatten(),
+            }),
+        }
+    }
+
+    pub(crate) fn format_command(&self, session_id: &str) -> String {
+        let mut parts = vec!["hya".to_owned()];
+        if let Some(config) = &self.config {
+            parts.push("--config".to_owned());
+            parts.push(shell_quote(&config.to_string_lossy()));
+        }
+        if let Some(profile) = self.profile.as_deref().filter(|s| !s.is_empty()) {
+            parts.push("--profile".to_owned());
+            parts.push(shell_quote(profile));
+        }
+        if let Some(model) = self.model.as_deref().filter(|s| !s.is_empty()) {
+            parts.push("--model".to_owned());
+            parts.push(shell_quote(model));
+        }
+        if let Some(effort) = self.effort.as_deref().filter(|s| !s.is_empty()) {
+            parts.push("--effort".to_owned());
+            parts.push(shell_quote(effort));
+        }
+        if let Some(attach) = &self.attach {
+            parts.push("attach".to_owned());
+            match &attach.target {
+                AttachResumeTarget::Http(url) if is_safe_attach_url(url) => {
+                    parts.push(shell_quote(url));
+                }
+                AttachResumeTarget::Stdin => parts.push("-".to_owned()),
+                AttachResumeTarget::Http(_) | AttachResumeTarget::Omitted => {}
+            }
+            if let Some(transport) = attach.transport.as_deref().filter(|s| !s.is_empty()) {
+                parts.push("--transport".to_owned());
+                parts.push(shell_quote(transport));
+            }
+            if let Some(ca) = &attach.ca {
+                parts.push("--ca".to_owned());
+                parts.push(shell_quote(&ca.to_string_lossy()));
+            }
+        } else {
+            if self.yolo {
+                parts.push("--yolo".to_owned());
+            }
+            if self.bare {
+                parts.push("--bare".to_owned());
+            }
+            if let Some(bundles) = self.bundles.as_deref().filter(|s| !s.is_empty()) {
+                parts.push("--bundles".to_owned());
+                parts.push(shell_quote(bundles));
+            }
+            if self.pure {
+                parts.push("--pure".to_owned());
+            }
+            if let Some(db) = self.db.as_deref().filter(|s| !s.is_empty()) {
+                parts.push("--db".to_owned());
+                parts.push(shell_quote(db));
+            }
+        }
+        parts.push("--resume".to_owned());
+        parts.push(shell_quote(session_id));
+        parts.join(" ")
+    }
+
+    pub(crate) fn format_hint(&self, session_id: &str) -> String {
+        format!(
+            "Resume this session with:\n{}\n",
+            self.format_command(session_id)
+        )
+    }
+}
+
+pub(crate) fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+                )
+        })
+    {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub(crate) fn is_safe_attach_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https")
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExitMetadata {
+    session_id: Option<String>,
+    resumable: bool,
+    exit_mode: String,
+}
+
+fn parse_exit_metadata(txt: &str) -> Option<ExitMetadata> {
+    let v: serde_json::Value = serde_json::from_slice(txt.as_bytes()).ok()?;
+    let resumable = v.get("resumable")?.as_bool()?;
+    let exit_mode = v.get("exit_mode")?.as_str()?.to_owned();
+    let session_id = match v.get("session_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    Some(ExitMetadata {
+        session_id,
+        resumable,
+        exit_mode,
+    })
+}
+
+fn format_exit_resume_hint(spec: &ResumeLaunchSpec, meta: &ExitMetadata) -> Option<String> {
+    if !meta.resumable || !matches!(meta.exit_mode.as_str(), "archive" | "background") {
+        return None;
+    }
+    let sid = meta.session_id.as_deref()?.trim();
+    if sid.is_empty() || sid.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = sid.to_ascii_lowercase();
+    if lower.contains("hya://") || lower.contains("hya+insecure://") {
+        return None;
+    }
+    Some(spec.format_hint(sid))
+}
+
+struct CleanupFile<'a>(&'a Path);
+impl Drop for CleanupFile<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 pub(crate) struct LaunchRequest {
     pub(crate) port: u16,
     pub(crate) db: String,
@@ -117,6 +371,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) connect: Option<crate::relay_net::link::RelayLink>,
     pub(crate) connect_relay_ca: Option<PathBuf>,
     pub(crate) allow_hosts: Vec<String>,
+    pub(crate) resume_launch: ResumeLaunchSpec,
 }
 
 struct LaunchCtx {
@@ -447,8 +702,15 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     eprintln!("hya: frontends stopped ({outcome:?})");
     term.restore();
     match outcome {
-        Ok(code) => {
+        Ok((code, exit_meta)) => {
+            if code == 0
+                && let Some(meta) = exit_meta
+                && let Some(hint) = format_exit_resume_hint(&req.resume_launch, &meta)
+            {
+                let _ = std::io::stdout().write_all(hint.as_bytes());
+            }
             let _ = std::io::stdout().flush();
+            drop(launch_dir);
             std::process::exit(code);
         }
         Err(e) => {
@@ -572,15 +834,21 @@ async fn run_tui(
     profile: Option<&str>,
     signals: &mut crate::headless::HangupSignals,
     tmp: &Path,
-) -> Result<i32> {
+) -> Result<(i32, Option<ExitMetadata>)> {
     ensure!(
         argv.len() >= 3,
         "TUI command needs Bun, --config flag, and an entry script"
     );
-    let (prefix, rf) = (argv[..3].to_vec(), tmp.join("reload.json"));
+    let (prefix, rf, ef) = (
+        argv[..3].to_vec(),
+        tmp.join("reload.json"),
+        tmp.join("exit.json"),
+    );
+    let _cleanup_exit = CleanupFile(&ef);
     let (mut cur, mut rstate, mut reloaded) = (argv.to_vec(), None::<String>, false);
     crate::app::startup_trace::mark("tui_supervisor_entry", None);
     loop {
+        let _ = std::fs::remove_file(&ef);
         let (prog, args) = cur.split_first().context("empty TUI command")?;
         let [stdin, stdout, stderr] = term.stdio()?;
         let mut cmd = Command::new(prog);
@@ -604,6 +872,7 @@ async fn run_tui(
         }
         sc.env("HYA_TUI_SUPERVISED", "1")
             .env("HYA_TUI_RELOAD_FILE", &rf)
+            .env(EXIT_FILE_ENV, &ef)
             .env("HYA_TUI_SUPERVISOR", std::process::id().to_string());
         match &rstate {
             Some(s) => sc.env("HYA_TUI_RELOAD", s),
@@ -619,13 +888,14 @@ async fn run_tui(
             .spawn()?;
         let code = tokio::select! {
             biased;
-            sig = signals.recv_sig() => { eprintln!("hya: signal {sig}; stopping the TUI"); stop_child(&mut ch, "TUI").await; return Ok(128 + sig); }
+            sig = signals.recv_sig() => { eprintln!("hya: signal {sig}; stopping the TUI"); stop_child(&mut ch, "TUI").await; return Ok((128 + sig, None)); }
             st = ch.wait() => st.map(exit_code)?,
         };
         if code == RELOAD_EXIT
             && let Ok(txt) = std::fs::read_to_string(&rf)
         {
             let _ = std::fs::remove_file(&rf);
+            let _ = std::fs::remove_file(&ef);
             if let Some((na, dr)) = parse_reload(&txt) {
                 eprintln!("hya: reloading TUI ({} args)", na.len());
                 cur = prefix
@@ -641,7 +911,14 @@ async fn run_tui(
                 continue;
             }
         }
-        return Ok(code);
+        let exit_meta = if code == 0 {
+            std::fs::read_to_string(&ef)
+                .ok()
+                .and_then(|txt| parse_exit_metadata(&txt))
+        } else {
+            None
+        };
+        return Ok((code, exit_meta));
     }
 }
 
@@ -714,5 +991,255 @@ impl Terminal {
             Stdio::from(self.0[1].try_clone()?),
             Stdio::from(self.0[2].try_clone()?),
         ])
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::cli_args::{Cli, Command, FlagCaps, resolve_attach_target, validate_flag_caps};
+    use clap::Parser as _;
+
+    fn parse_cli(argv: &[&str]) -> Cli {
+        Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+    }
+
+    #[test]
+    fn shell_quote_keeps_safe_tokens_and_escapes_metacharacters() {
+        for safe in [
+            "hysec_01JXYZ",
+            "/home/user/.config/hya/config.toml",
+            "openai/gpt-5.4",
+            "@coder",
+            "full,-network",
+            "http://127.0.0.1:8080",
+        ] {
+            assert_eq!(shell_quote(safe), safe);
+        }
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(
+            shell_quote("/tmp/my hya/config.toml"),
+            "'/tmp/my hya/config.toml'"
+        );
+        assert_eq!(
+            shell_quote("/tmp/it's/sessions.db"),
+            "'/tmp/it'\\''s/sessions.db'"
+        );
+        assert_eq!(shell_quote("openai/gpt-5#high"), "'openai/gpt-5#high'");
+        assert_eq!(shell_quote("http://[::1]:8080"), "'http://[::1]:8080'");
+        assert_eq!(shell_quote("$(whoami);rm -rf /"), "'$(whoami);rm -rf /'");
+    }
+
+    #[test]
+    fn bare_launch_reconstructs_flags_omits_ephemeral_options_and_quotes_values() {
+        let plain = ResumeLaunchSpec::from_bare_cli(&parse_cli(&["hya"]));
+        assert_eq!(plain.format_command("hysec_01J"), "hya --resume hysec_01J");
+        assert_eq!(
+            plain.format_hint("hysec_01J"),
+            "Resume this session with:\nhya --resume hysec_01J\n"
+        );
+
+        let full = ResumeLaunchSpec::from_bare_cli(&parse_cli(&[
+            "hya",
+            "--config",
+            "/tmp/my config/hya.toml",
+            "--profile",
+            "work",
+            "-m",
+            "anthropic/claude-sonnet",
+            "--effort",
+            "high",
+            "--yolo",
+            "--bundles",
+            "full,-network",
+            "--pure",
+            "--db",
+            "/tmp/a'b/sessions.db",
+            "-c",
+            "--web-port",
+            "4000",
+            "--allow-host",
+            "hya.lan",
+        ]));
+        let cmd = full.format_command("hysec_01J");
+        assert_eq!(
+            cmd,
+            "hya --config '/tmp/my config/hya.toml' --profile work --model anthropic/claude-sonnet --effort high --yolo --bundles full,-network --pure --db '/tmp/a'\\''b/sessions.db' --resume hysec_01J"
+        );
+        assert!(!cmd.contains("--continue"));
+        assert!(!cmd.contains("-c "));
+        assert!(!cmd.contains("--web-port"));
+        assert!(!cmd.contains("--allow-host"));
+        assert!(!cmd.contains("--dangerously-skip-permissions"));
+
+        let bare_and_resume = ResumeLaunchSpec::from_bare_cli(&parse_cli(&[
+            "hya",
+            "--bare",
+            "--yolo",
+            "-r",
+            "old_session",
+        ]));
+        let bare_cmd = bare_and_resume.format_command("new_session");
+        assert_eq!(bare_cmd, "hya --yolo --bare --resume new_session");
+        let reparsed = Cli::try_parse_from(bare_cmd.split_whitespace()).unwrap();
+        assert!(validate_flag_caps(&reparsed, "hya", FlagCaps::FULL_RUNTIME).is_ok());
+        assert_eq!(reparsed.resume.as_deref(), Some("new_session"));
+    }
+
+    #[test]
+    fn attach_reconstructs_safe_urls_and_never_echoes_relay_or_url_secrets() {
+        let cli_http = parse_cli(&[
+            "hya",
+            "--profile",
+            "work",
+            "-m",
+            "openai/gpt-5",
+            "attach",
+            "http://127.0.0.1:8080/",
+            "--web-port",
+            "4100",
+            "-c",
+        ]);
+        let Command::Attach(args_http) = cli_http.command.as_ref().unwrap() else {
+            panic!("expected attach");
+        };
+        let target_http = resolve_attach_target(args_http).unwrap();
+        let spec_http = ResumeLaunchSpec::from_attach_cli(&cli_http, args_http, &target_http);
+        let http_cmd = spec_http.format_command("hysec_http");
+        assert_eq!(
+            http_cmd,
+            "hya --profile work --model openai/gpt-5 attach http://127.0.0.1:8080 --resume hysec_http"
+        );
+        let reparsed = Cli::try_parse_from(http_cmd.split_whitespace()).unwrap();
+        assert!(crate::cli_args::reject_bare_only_flags(&reparsed).is_ok());
+        assert!(validate_flag_caps(&reparsed, "hya attach", FlagCaps::ATTACH).is_ok());
+
+        for secret_target in [
+            "hya://relay.example.com:8766/room123#supersecretpsk",
+            "hya+insecure://127.0.0.1:8766/room123#supersecretpsk",
+            "http://user:supersecret@127.0.0.1:8080",
+            "http://bearertoken@127.0.0.1:8080",
+            "https://hya.example.com:8443?token=supersecret",
+            "https://hya.example.com:8443#supersecret",
+        ] {
+            let cli_secret = parse_cli(&["hya", "attach", secret_target]);
+            let Command::Attach(args_secret) = cli_secret.command.as_ref().unwrap() else {
+                panic!("expected attach");
+            };
+            let target_secret = resolve_attach_target(args_secret).unwrap();
+            let spec_secret =
+                ResumeLaunchSpec::from_attach_cli(&cli_secret, args_secret, &target_secret);
+            let cmd = spec_secret.format_command("hysec_sec");
+            assert_eq!(cmd, "hya attach --resume hysec_sec", "for {secret_target}");
+            assert!(!cmd.contains("supersecret"));
+            assert!(!cmd.contains("bearertoken"));
+            assert!(!cmd.contains("hya://"));
+            assert!(!cmd.contains("hya+insecure://"));
+        }
+
+        let cli_relay_opts = parse_cli(&[
+            "hya",
+            "attach",
+            "hya://relay.example.com:8766/room123#pskvalue",
+            "--transport",
+            "ws",
+            "--ca",
+            "/tmp/my ca/root.pem",
+        ]);
+        let Command::Attach(args_relay_opts) = cli_relay_opts.command.as_ref().unwrap() else {
+            panic!("expected attach");
+        };
+        let target_relay_opts = resolve_attach_target(args_relay_opts).unwrap();
+        let spec_relay_opts =
+            ResumeLaunchSpec::from_attach_cli(&cli_relay_opts, args_relay_opts, &target_relay_opts);
+        let relay_cmd = spec_relay_opts.format_command("hysec_relay");
+        assert_eq!(
+            relay_cmd,
+            "hya attach --transport ws --ca '/tmp/my ca/root.pem' --resume hysec_relay"
+        );
+        assert!(!relay_cmd.contains("pskvalue"));
+        assert!(!relay_cmd.contains("room123"));
+
+        let cli_stdin = parse_cli(&["hya", "attach", "-", "--transport", "grpc"]);
+        let Command::Attach(args_stdin) = cli_stdin.command.as_ref().unwrap() else {
+            panic!("expected attach");
+        };
+        let target_stdin = resolve_attach_target(args_stdin).unwrap();
+        let spec_stdin = ResumeLaunchSpec::from_attach_cli(&cli_stdin, args_stdin, &target_stdin);
+        assert_eq!(
+            spec_stdin.format_command("hysec_in"),
+            "hya attach - --transport grpc --resume hysec_in"
+        );
+    }
+
+    #[test]
+    fn exit_metadata_parsing_and_hint_gating() {
+        let spec = ResumeLaunchSpec {
+            yolo: true,
+            ..Default::default()
+        };
+
+        let archive = parse_exit_metadata(
+            r#"{"session_id":"hysec_01J","resumable":true,"exit_mode":"archive"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format_exit_resume_hint(&spec, &archive).as_deref(),
+            Some("Resume this session with:\nhya --yolo --resume hysec_01J\n")
+        );
+
+        let bg = parse_exit_metadata(
+            r#"{"session_id":"hysec_02J","resumable":true,"exit_mode":"background"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format_exit_resume_hint(&spec, &bg).as_deref(),
+            Some("Resume this session with:\nhya --yolo --resume hysec_02J\n")
+        );
+
+        let non_resumable = parse_exit_metadata(
+            r#"{"session_id":"hysec_03J","resumable":false,"exit_mode":"archive"}"#,
+        )
+        .unwrap();
+        assert_eq!(format_exit_resume_hint(&spec, &non_resumable), None);
+
+        let sig = parse_exit_metadata(
+            r#"{"session_id":"hysec_04J","resumable":true,"exit_mode":"signal"}"#,
+        )
+        .unwrap();
+        assert_eq!(format_exit_resume_hint(&spec, &sig), None);
+
+        let missing_id =
+            parse_exit_metadata(r#"{"session_id":null,"resumable":true,"exit_mode":"archive"}"#)
+                .unwrap();
+        assert_eq!(format_exit_resume_hint(&spec, &missing_id), None);
+
+        let ctrl_id = parse_exit_metadata(
+            r#"{"session_id":"bad\nid","resumable":true,"exit_mode":"archive"}"#,
+        )
+        .unwrap();
+        assert_eq!(format_exit_resume_hint(&spec, &ctrl_id), None);
+
+        let relay_id = parse_exit_metadata(
+            r#"{"session_id":"hya://x/r#secret","resumable":true,"exit_mode":"archive"}"#,
+        )
+        .unwrap();
+        assert_eq!(format_exit_resume_hint(&spec, &relay_id), None);
+
+        assert_eq!(parse_exit_metadata("not json"), None);
+        assert_eq!(parse_exit_metadata(r#"{"resumable":"yes"}"#), None);
+        assert_eq!(parse_exit_metadata(""), None);
+
+        // Missing file returns None and CleanupFile removes existing temp exit files.
+        let dir = tempfile::tempdir().unwrap();
+        let exit_path = dir.path().join("exit.json");
+        assert!(std::fs::read_to_string(&exit_path).is_err());
+        std::fs::write(&exit_path, "{}").unwrap();
+        assert!(exit_path.exists());
+        {
+            let _guard = CleanupFile(&exit_path);
+        }
+        assert!(!exit_path.exists());
     }
 }

@@ -3,7 +3,7 @@ import { basename, dirname } from "node:path"
 import { createCliRenderer, type CliRenderer, type MouseEvent, type Selection } from "@opentui/core"
 import { render, useRenderer, useSelectionHandler, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createRoot, on, Show } from "solid-js"
-import { startBridge, takeServerToken, type Options, type WebInfo, BackendError, connectOrStart, findRunningServer, probeHealth, resolveDaemonTarget, resolveHyaBinary, type Connection } from "../cli"
+import { formatStandaloneResumeHint, startBridge, takeServerToken, type Options, type WebInfo, BackendError, connectOrStart, findRunningServer, probeHealth, resolveDaemonTarget, resolveHyaBinary, type Connection } from "../cli"
 import { HyaClient } from "../client"
 import { paintSelection } from "../components/Transcript"
 import { CommandPane, PaneWorkspace, Picker } from "../components/Workspace"
@@ -15,7 +15,7 @@ import { ExtensionOverlay } from "../extensions/Host"
 import { extensionCacheRoot } from "../extensions/install"
 import { extensionManager } from "../extensions/manager"
 import type { GrpcHyaClient } from "../grpc_client"
-import { reloadArguments, reloadExitCode, requestReload, startupMark, type ReloadState, type Supervision } from "../reload"
+import { reloadArguments, reloadExitCode, requestReload, startupMark, takeExitFile, writeExitMetadata, type ExitMetadata, type ReloadState, type Supervision } from "../reload"
 import { paneLeaves } from "../state/panes"
 import { createAppStore, shownServer, webNotice, type BackendInfo } from "../state/store"
 import { colors, setTerminalThemeMode, terminalModeFromEnv } from "../theme"
@@ -49,7 +49,19 @@ export function App() {
   return <box width="100%" height="100%" flexDirection="row" backgroundColor={colors.bg} onMouseDrag={paint}><CommandPane /><box width="100%" height="100%" flexGrow={1}><PaneWorkspace /></box><Show when={Boolean(store.state.activeView)}><ActiveViewOverlay /></Show><Show when={Boolean(store.state.picker)}><Picker /></Show><Show when={Boolean(store.state.extensionOverlay)}><ExtensionOverlay /></Show></box>
 }
 
-export interface Launch { argv: string[]; supervision?: Supervision; reloaded?: ReloadState }
+export interface Launch { argv: string[]; supervision?: Supervision; exitFile?: string; reloaded?: ReloadState }
+export function finalizeExitHint(args: { code: number; mode: ExitMode; meta?: ExitMetadata; exitFile?: string; options: Pick<Options, "server" | "db" | "remote" | "serverLabel">; env?: Record<string, string | undefined>; writeStdout?: (text: string) => void }): void {
+  if (args.code !== 0 || (args.mode !== "archive" && args.mode !== "background")) return
+  const meta: ExitMetadata = args.meta ?? { resumable: false, exit_mode: args.mode }
+  if (args.exitFile) {
+    try { writeExitMetadata(args.exitFile, meta) } catch {}
+    return
+  }
+  if (meta.resumable && meta.session_id && !/[\x00-\x1f\x7f]/.test(meta.session_id)) {
+    const write = args.writeStdout ?? ((s: string) => { process.stdout.write(s) })
+    write(formatStandaloneResumeHint(args.options, meta.session_id, args.env))
+  }
+}
 export const reloadedNotice = "TUI reloaded (hya server restart)"
 export const promptHistoryStateDir = (env: Record<string, string | undefined> = process.env) => hyaProfileStateDir(env)
 const exitSignals = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const, sameUrl = (a: string, b: string) => a.replace(/\/+$/, "") === b.replace(/\/+$/, "")
@@ -72,9 +84,9 @@ const takeVerifiedMeta = (env: Record<string, string | undefined>) => { const ve
 
 export async function run(options: Options, launch: Launch = { argv: [] }): Promise<void> {
   startupMark("tui_modules_loaded")
-  const envToken = takeServerToken(), verifiedMeta = takeVerifiedMeta(process.env), watchAbort = new AbortController(), store = createAppStore(), title = new TitleWriter((s) => { process.stdout.write(s) })
+  const envToken = takeServerToken(), verifiedMeta = takeVerifiedMeta(process.env), exitFile = launch.exitFile ?? takeExitFile(process.env), watchAbort = new AbortController(), store = createAppStore(), title = new TitleWriter((s) => { process.stdout.write(s) })
   let serverToken = options.server ? envToken : undefined, renderer: CliRenderer | undefined, pendingFocusAttach: ((r: CliRenderer) => void) | undefined, controller: Controller | undefined, grpcClient: GrpcHyaClient | undefined, stopping = false
-  const shutdown = async (code: number, mode: ExitMode, message?: string) => { if (stopping) return; stopping = true; watchAbort.abort(); try { if (renderer && !renderer.isDestroyed) renderer.destroy() } catch {}; title.stop(); if (message) process.stderr.write(`hya-tui: ${message}\n`); await extensionManager.stopAll().catch(() => undefined); await controller?.close(mode).catch(() => undefined); grpcClient?.close(); process.exit(code) }
+  const shutdown = async (code: number, mode: ExitMode, message?: string) => { if (stopping) return; stopping = true; watchAbort.abort(); try { if (renderer && !renderer.isDestroyed) renderer.destroy() } catch {}; title.stop(); if (message) process.stderr.write(`hya-tui: ${message}\n`); await extensionManager.stopAll().catch(() => undefined); const exitMeta = await controller?.close(mode).catch(() => undefined); grpcClient?.close(); finalizeExitHint({ code, mode, meta: exitMeta, exitFile, options, env: process.env }); process.exit(code) }
   for (const [sig, code] of Object.entries(exitSignals)) process.on(sig, () => void shutdown(code, "signal"))
   const sup = launch.supervision; if (sup) setInterval(() => { if (process.ppid !== sup.parent) void shutdown(exitSignals.SIGHUP, "signal") }, 1000).unref()
   const target = resolveDaemonTarget(options, process.env), prefsPath = preferencesPath(process.env); let db = target.db

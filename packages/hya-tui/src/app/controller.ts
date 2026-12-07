@@ -11,6 +11,7 @@ import { builtinPresetNames, defaultPreset, initTuiConfig, loadTuiConfig, preset
 import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
+import type { ExitMetadata } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
 import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
@@ -28,10 +29,70 @@ export function createDebounce(fn: () => void, opts: { wait: number; maxWait?: n
 
 export type ExitMode = "archive" | "background" | "signal"
 export type LeaveOutcome = "unused" | "archived" | "kept"
+export interface ExitResolution { outcome: LeaveOutcome; sessionId?: string; resumable: boolean }
+function resolveCachedRoot(session: SessionInfo, sessions: readonly SessionInfo[]): SessionInfo {
+  const byId = new Map(sessions.map((r) => [r.id, r])), seen = new Set<string>()
+  let cur = session
+  for (let hop = 0; hop < 32; hop++) {
+    if (!cur.parent || cur.parent === cur.id || seen.has(cur.id)) return cur
+    seen.add(cur.id)
+    const next = byId.get(cur.parent)
+    if (!next) return cur
+    cur = next
+  }
+  return cur
+}
 export function createSessionKeeper({ client }: { client: { getSession(id: string): Promise<SessionInfo>; archiveSession(id: string): Promise<void> } }) {
   const fresh = new Set<string>()
-  async function rootOf(first: SessionInfo): Promise<string> { let cur = first; for (let hop = 0; hop < 32; hop++) { if (!cur.parent || cur.parent === cur.id) return cur.id; cur = await client.getSession(cur.parent) }; return cur.id }
-  return { rootOf, created: (id: string) => { fresh.add(id) }, used: (id: string) => { fresh.delete(id) }, isFresh: (id: string) => fresh.has(id), async leave(id: string, mode: ExitMode): Promise<LeaveOutcome> { if (fresh.has(id)) return "unused"; if (mode !== "archive") return "kept"; try { const s = await client.getSession(id); if (s.ephemeral) return "unused"; await client.archiveSession(await rootOf(s)); return "archived" } catch { return "kept" } } }
+  const isResumableRoot = (root: SessionInfo) => !root.parent && !root.ephemeral && !fresh.has(root.id) && root.kind !== "SESSION_KIND_TEMPORARY"
+  async function rootSessionOf(first: SessionInfo): Promise<SessionInfo> {
+    const seen = new Set<string>()
+    let cur = first
+    for (let hop = 0; hop < 32; hop++) {
+      if (!cur.parent || cur.parent === cur.id || seen.has(cur.id)) return cur
+      seen.add(cur.id)
+      cur = await client.getSession(cur.parent)
+    }
+    return cur
+  }
+  async function rootOf(first: SessionInfo): Promise<string> { return (await rootSessionOf(first)).id }
+  async function resolveExit(id: string, mode: ExitMode, fallback?: { session: SessionInfo; sessions: readonly SessionInfo[] }): Promise<ExitResolution> {
+    if (mode === "signal") return { outcome: "kept", resumable: false }
+    if (fresh.has(id)) return { outcome: "unused", sessionId: id, resumable: false }
+    try {
+      const s = await client.getSession(id)
+      const root = await rootSessionOf(s)
+      const resumable = isResumableRoot(root)
+      if (s.ephemeral) return { outcome: "unused", sessionId: root.id, resumable: false }
+      if (mode === "archive") {
+        try { await client.archiveSession(root.id); return { outcome: "archived", sessionId: root.id, resumable } }
+        catch { return { outcome: "kept", sessionId: root.id, resumable } }
+      }
+      return { outcome: "kept", sessionId: root.id, resumable }
+    } catch {
+      if (!fallback) return { outcome: "kept", resumable: false }
+      const root = resolveCachedRoot(fallback.session, fallback.sessions)
+      return { outcome: "kept", sessionId: root.id, resumable: isResumableRoot(root) }
+    }
+  }
+  return {
+    rootSessionOf,
+    rootOf,
+    created: (id: string) => { fresh.add(id) },
+    used: (id: string) => { fresh.delete(id) },
+    isFresh: (id: string) => fresh.has(id),
+    resolveExit,
+    async leave(id: string, mode: ExitMode): Promise<LeaveOutcome> {
+      if (fresh.has(id)) return "unused"
+      if (mode !== "archive") return "kept"
+      try {
+        const s = await client.getSession(id)
+        if (s.ephemeral) return "unused"
+        await client.archiveSession(await rootOf(s))
+        return "archived"
+      } catch { return "kept" }
+    },
+  }
 }
 
 export interface SessionView { store: AppStore; loadOlderMessages(): Promise<void>; release(): void }
@@ -909,7 +970,28 @@ export function createController({ client, store, directory, remote: startedRemo
     secretPaste: (t: string) => { if (!store.state.secretEntry) return; secret.append(t); store.set("secretEntry", { ...store.state.secretEntry, length: secret.length }) },
     closeSecretEntry: () => { closeSecretEntry(); status("Not connected · /connect-remote cancelled") },
     refreshAll: () => void refresh().then(refreshMessages).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)),
-    async close(mode: ExitMode = "signal") { const sid = store.state.selected?.id; if (sid && mode === "archive" && !keeper.isFresh(sid)) await Promise.race([keeper.leave(sid, mode).catch(() => undefined), Bun.sleep(2_000)]); await backend.stopBridge(); dispose() },
+    async close(mode: ExitMode = "signal"): Promise<ExitMetadata | undefined> {
+      const selected = store.state.selected
+      let exitMeta: ExitMetadata | undefined
+      if (mode === "archive" || mode === "background") {
+        if (!selected || trust.exiting) {
+          exitMeta = { resumable: false, exit_mode: mode }
+        } else {
+          const res = await Promise.race([
+            keeper.resolveExit(selected.id, mode, { session: selected, sessions: store.state.sessions }).catch(() => undefined),
+            Bun.sleep(2_000).then(() => undefined),
+          ])
+          const resolved = res ?? (() => {
+            const root = resolveCachedRoot(selected, store.state.sessions)
+            return { sessionId: root.id, resumable: !root.parent && !root.ephemeral && !keeper.isFresh(root.id) && root.kind !== "SESSION_KIND_TEMPORARY" }
+          })()
+          exitMeta = { ...(resolved.sessionId ? { session_id: resolved.sessionId } : {}), resumable: !backend.viaBridge() && resolved.resumable, exit_mode: mode }
+        }
+      }
+      await backend.stopBridge()
+      dispose()
+      return exitMeta
+    },
   }
 }
 export type Controller = ReturnType<typeof createController>
