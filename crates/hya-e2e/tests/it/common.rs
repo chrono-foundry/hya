@@ -263,7 +263,7 @@ impl Default for E2eEnvBuilder {
             yolo: true,
             agent: "hya-bare".into(),
             binary: None,
-            permission_model: "allow".into(),
+            permission_model: "bypass".into(),
             code_mode: None,
             mcp: Vec::new(),
             project_files: Vec::new(),
@@ -387,7 +387,7 @@ impl E2eEnvBuilder {
             std::fs::write(p, body)?;
         }
         let cfg_dir = env.backend.xdg_config_home().join("hya");
-        if self.permission_model != "allow" {
+        if self.permission_model != "bypass" {
             let canon = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
             std::fs::write(
                 cfg_dir.join("permissions.toml"),
