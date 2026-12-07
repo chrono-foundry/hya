@@ -4,7 +4,7 @@
 //! - time-budget opening & single `FINAL` header, grace cutoff, open-todo non-continuation,
 //! - announcement continuation, ignored-notice cap, DSML leak & spurious `<summary>` recovery,
 //! - single-turn kernel Rewrite step folding (`T2.53`),
-//! - yielded bash process-group reaping (full + `--bare`) and large-output spill path,
+//! - Bash timeout and process-group cleanup (full + `--bare`) and large-output spill path,
 //! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -50,12 +50,12 @@ fn route_strings(env: &HeadlessEnv, marker: &str) -> Vec<String> {
 }
 
 /// T2.40–T2.44, T2.46–T2.48, T2.53 — headless continuation, time-budget/grace,
-/// DSML & spurious `<summary>` recovery, step folding, yielded bash reaping, and auto-title suppression.
+/// DSML & spurious `<summary>` recovery, step folding, Bash timeout cleanup, and auto-title suppression.
 #[tokio::test]
 async fn exec_headless_golden_paths() -> Result<(), Box<dyn std::error::Error>> {
     exec_continuation_budget_grace_recovery_and_step_fold().await;
     #[cfg(unix)]
-    exec_yielded_bash_join_and_spilled_output().await?;
+    exec_bash_timeout_and_spilled_output().await?;
     exec_suppresses_auto_title_on_root_session().await;
     Ok(())
 }
@@ -253,101 +253,80 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
 }
 
 #[cfg(unix)]
-async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Full mode: spilled 60k output preserves full path AND yielded bash is reaped before exit.
-    {
-        let env = E2eEnvBuilder::new()
-            .route(
+async fn exec_bash_timeout_and_spilled_output() -> Result<(), Box<dyn std::error::Error>> {
+    // Full mode also verifies that the entire 60k spill is available on disk.
+    let timed_call = || {
+        tool_step(
+            "bash",
+            json!({"command": "echo $$ > sleep.pid; echo started; exec sleep 60", "timeout": 1}),
+        )
+    };
+    for bare in [false, true] {
+        let builder = E2eEnvBuilder::new();
+        let builder = if bare {
+            builder.scripts(vec![timed_call(), text_step("Done."), text_step("Done.")])
+        } else {
+            builder.route(
                 ROOT,
                 vec![
                     bash(r"head -c 60000 /dev/zero | tr '\0' x"),
-                    tool_step("bash", json!({"command": "exec sleep 60", "timeout": 1})),
+                    timed_call(),
                     text_step("Done."),
                 ],
             )
-            .build_headless()
-            .await?;
-        let output = run_exec(&env, "yield-full.db", &["--time-budget", "180"], "run bash").await;
+        };
+        let env = builder.build_headless().await?;
+        let mut flags = vec!["--time-budget", "180"];
+        if bare {
+            flags.push("--bare");
+        }
+        let output = run_exec(&env, "bash-timeout.db", &flags, "run bash").await;
         let events: Vec<hya_native_v3_wire::domain::Envelope> =
             std::str::from_utf8(&output.stdout)?
                 .lines()
                 .map(serde_json::from_str)
                 .collect::<Result<_, _>>()?;
-        let metas: Vec<_> = events
+        let results: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
-                    Some(&output["metadata"])
-                }
+                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => Some(output),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            metas.len(),
-            2,
-            "expected spilled + yielded bash tool results"
-        );
+        let [timed_out] = (if bare {
+            results.as_slice()
+        } else {
+            let [spill, rest @ ..] = results.as_slice() else {
+                panic!("missing spilled bash result");
+            };
+            assert_eq!(spill["metadata"]["exit"], 0);
+            let spilled = std::path::Path::new(
+                spill["metadata"]["outputPath"]
+                    .as_str()
+                    .ok_or("outputPath")?,
+            );
+            assert_eq!(
+                spilled.parent(),
+                Some(env.backend.project().join(".hya/tool-output").as_path())
+            );
+            assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
+            rest
+        }) else {
+            panic!("expected one timeout result (bare={bare}): {results:?}");
+        };
 
-        assert_eq!(metas[0]["exit"], 0);
-        let spilled = std::path::Path::new(metas[0]["outputPath"].as_str().ok_or("outputPath")?);
-        assert_eq!(
-            spilled.parent(),
-            Some(env.backend.project().join(".hya/tool-output").as_path())
-        );
-        assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
-
-        assert_eq!(metas[1]["stillRunning"], true);
-        let pgid = i32::try_from(metas[1]["pgid"].as_u64().ok_or("pgid")?)?;
-        assert_eq!(unsafe { libc::kill(pgid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-        let exit_path = std::path::Path::new(metas[1]["exitPath"].as_str().ok_or("exitPath")?);
-        assert_eq!(std::fs::read_to_string(exit_path)?, "137\n");
-        std::fs::remove_dir_all(exit_path.parent().ok_or("job dir")?)?;
-    }
-
-    // 2. Bare mode: yielded bash is also reaped before exit.
-    {
-        let env = E2eEnvBuilder::new()
-            .scripts(vec![
-                tool_step(
-                    "bash",
-                    json!({"command": "echo $$ > sleep.pid; exec sleep 60", "timeout": 1}),
-                ),
-                text_step("Done."),
-                text_step("Done."),
-            ])
-            .build_headless()
-            .await?;
-        let output = run_exec(
-            &env,
-            "yield-bare.db",
-            &["--bare", "--time-budget", "180"],
-            "run bare bash",
-        )
-        .await;
-        let events: Vec<hya_native_v3_wire::domain::Envelope> =
-            std::str::from_utf8(&output.stdout)?
-                .lines()
-                .map(serde_json::from_str)
-                .collect::<Result<_, _>>()?;
-        let note = events
-            .iter()
-            .find_map(|e| match &e.event {
-                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
-                    output["still_running"].as_str()
-                }
-                _ => None,
-            })
-            .ok_or("missing bare still_running result")?;
-        let exit_path = std::path::Path::new(
-            note.split('\'')
-                .find(|s| s.ends_with("/exit_code"))
-                .ok_or("missing exit path")?,
-        );
-        assert_eq!(std::fs::read_to_string(exit_path)?, "137\n");
+        assert!(timed_out.get("still_running").is_none());
+        assert_eq!(timed_out["exit_code"], serde_json::Value::Null);
+        if !bare {
+            assert_eq!(timed_out["metadata"]["timedOut"], true);
+        }
+        let note = timed_out["timed_out"]
+            .as_str()
+            .ok_or("missing timeout note")?;
+        assert!(note.contains("timed out after 1s"));
+        assert!(note.contains("killed its process group"));
+        assert!(note.contains("larger explicit `timeout` in seconds"));
+        assert_eq!(timed_out["output"], format!("started\n[stopped: {note}]"));
         let pid = env
             .read_project_file("sleep.pid")?
             .trim()
@@ -357,7 +336,6 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        std::fs::remove_dir_all(exit_path.parent().ok_or("job dir")?)?;
     }
 
     Ok(())
