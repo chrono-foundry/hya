@@ -1058,7 +1058,17 @@ impl InstalledBundleRefresh {
         #[cfg(unix)]
         {
             drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
-            futures::future::join_all(retired_native.iter().map(|n| n.stop_services())).await;
+            // Detached: the retired generations already left the base, so a dropped request
+            // future must not skip stopping them.
+            let stops = tokio::spawn(async move {
+                futures::future::join_all(retired_native.iter().map(|n| n.stop_services())).await;
+            });
+            // The task is only cancelled when the runtime shuts down; a panic stays a panic.
+            if let Err(e) = stops.await
+                && e.is_panic()
+            {
+                std::panic::resume_unwind(e.into_panic());
+            }
         }
         if errors.is_empty() {
             Ok(true)
