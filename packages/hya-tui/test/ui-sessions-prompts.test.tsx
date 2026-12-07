@@ -178,4 +178,23 @@ describe("session keeper", () => {
     await app.controller.close("archive")
     expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
   })
+
+  test("marks the session the command ran in, even after switching away while it was pending", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }],
+      onRequest: async (method, path) => { if (held || method !== "POST" || !path.endsWith("/turns")) return undefined; held = true; await gate; return undefined },
+    } })
+    const a = app.store.state.selected!.id
+    await runCmd(app, "/init")
+    await app.waitFor(() => held, "command turn requested")
+    await runCmd(app, "/new")
+    await app.waitFor(() => app!.store.state.selected?.id !== a, "switched to a new session")
+    release()
+    await app.waitFor(() => app!.store.state.turnId !== undefined, "command turn created")
+    await runCmd(app, `/open ${a}`)
+    await app.waitFor(() => app!.store.state.selected?.id === a, "back in the command's session")
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${a}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
 })

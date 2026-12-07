@@ -805,7 +805,7 @@ export function createController({ client, store, directory, remote: startedRemo
   async function reviewPending() { const p = store.state.interactions.find((i) => i.session && !treeSessionIds(store.state.selected?.id ?? "", store.state.sessions).has(i.session)); if (!p?.session) { status("No pending request in another session"); return }; await resumer.resume(await keeper.rootOf(await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(p.session)}`))) }
   function savePreferencesPatch(patch: Partial<TuiPreferences>) { if (!preferencesPath) return; const next = "paneLayout" in patch && !store.state.structure.sidebar.enabled ? (({ paneLayout: _c, ...rest }) => rest)(patch) : patch; if (Object.keys(next).length) savePreferences(preferencesPath, next) }
   const actions: AppActions = {
-    reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,
+    reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, sessionUsed: (id: string) => keeper.used(id), openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,
     newTemporarySession: (a, m) => newSession(a, m, { temporary: true }), openProviders: () => views.open("providers"), openDiff: () => views.open("diff"), openMcp: () => views.open("mcp"),
     openBundles: () => views.open("bundles"), openRules: () => views.open("rules"), openAgents: () => views.open("agents"), openSkills: (f) => views.open("skills", f), openProjectOverlay,
     projectTrust: (a) => trust.command(activeProject(store.state)?.roots[0] ?? client.directory, a), copyText: (t) => terminal?.copy(t) ?? false,
@@ -843,8 +843,7 @@ export function createController({ client, store, directory, remote: startedRemo
     const text = value.trim(); if (!text || trust.exiting || store.state.picker?.description) return
     try {
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { status(relayLinkRefusedStatus); return }
-      // A backend command or skill runs a turn, so /exit must archive its session like one a prompt used.
-      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await registry.dispatch(text, { store, client, actions }); if (!registry.get(tok) && store.state.selected) keeper.used(store.state.selected.id); return }
+      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await registry.dispatch(text, { store, client, actions }); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) { status(readOnlyStatus); return }
