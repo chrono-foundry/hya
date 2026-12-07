@@ -9,7 +9,9 @@ const eagerDlopen = "      const library = bun.dlopen(path, normalizeBunDefiniti
 const lazyDlopen = `const handles=[],callbacks=new Set,symbolsObj={};let closed=false;for(const name of Object.keys(symbols)){const def=symbols[name];Object.defineProperty(symbolsObj,name,{configurable:true,enumerable:true,get(){if(closed)throw new Error(LIBRARY_CLOSED);const h=bun.dlopen(path,{[name]:normalizeBunDefinition(def)});handles.push(h);const fn=h.symbols[name];Object.defineProperty(symbolsObj,name,{value:fn,enumerable:true,writable:false,configurable:true});return fn;}});}return{symbols:symbolsObj,createCallback(cb,def){if(closed)throw new Error(LIBRARY_CLOSED);return createManagedCallback(new bun.JSCallback(cb,normalizeBunDefinition(def)),callbacks);},close(){if(closed)return;closed=true;try{for(const h of handles)h.close();handles.length=0;}finally{for(const c of[...callbacks])c.close();}}};`
 const syncNative = `(()=>{const a=getNativeAssetDescriptor(getCurrentNodeAssetTarget()),c=resolveAssetRootPath(a.key);if(c!==undefined)return c;const p=require("node:path"),l=p.join(__dirname,"../node_modules",a.packageName,a.fileName);return existsSync3(l)?l:p.join(p.dirname(require.resolve(a.packageName+"/package.json")),a.fileName);})()`
 const external = ["@grpc/grpc-js", "@grpc/proto-loader", "@opentui/core/parser.worker", "web-tree-sitter", ...["darwin-x64", "darwin-arm64", "linux-x64", "linux-x64-musl", "linux-arm64", "linux-arm64-musl", "win32-x64", "win32-arm64"].map((t) => `@opentui/core-${t}`)]
-const patchRoot = (b: Parameters<BunPlugin["setup"]>[0]) => b.onLoad({ filter: /[/\\]src[/\\]packageRoot\.ts$/ }, async ({ path }) => ({ contents: (await readFile(path, "utf8")).replace(/import\.meta\.dir/g, "__dirname"), loader: "ts" }))
+// cjs bundles inline __dirname and import.meta.dir as build-machine paths, so take the root from the entry
+// at run time: src/main.ts (or a dist/*.js run directly) sits one level below it.
+const patchRoot = (b: Parameters<BunPlugin["setup"]>[0]) => b.onLoad({ filter: /[/\\]src[/\\]packageRoot\.ts$/ }, () => ({ contents: 'import { dirname, resolve } from "node:path"\nexport const isBundled = true\nexport const packageRoot = resolve(dirname(Bun.main), "..")\n', loader: "ts" }))
 const stripProto = (src: string) => src.split("\n").map((l) => { let q = false, e = false; for (let i = 0; i < l.length; i++) { const c = l[i]; if (e) { e = false; continue } if (c === "\\") { e = q; continue } if (c === '"') { q = !q; continue } if (!q && c === "/" && l[i + 1] === "/") return l.slice(0, i).trim() } return l.trim() }).filter(Boolean).join("\n") + "\n"
 
 let patchedDlopen = false
@@ -47,6 +49,8 @@ const builds = await Promise.all([
   Bun.build({ ...common, entrypoints: [join(root, "src/grpc_client.ts")], naming: { entry: "grpc_client.js" }, plugins: [grpcPlugin] }),
 ])
 builds.forEach((res, i) => { if (!res.success) throw new AggregateError(res.logs, `TUI ${["entry", "run", "grpc"][i]} build failed`) })
+const srcDir = JSON.stringify(join(root, "src")).slice(0, -1) // any string literal under src/
+for (const o of builds.flatMap((r) => r.outputs)) if (o.kind === "entry-point" && (await o.text()).includes(srcDir)) throw new Error(`${o.path} embeds the build path ${srcDir}; installed copies would resolve files there`)
 if (!patchedDlopen) throw new Error("Expected eager bun.dlopen snippet not found in @opentui/core")
 const pending = join(outdir, `app.js.${process.pid}.tmp`)
 try {
