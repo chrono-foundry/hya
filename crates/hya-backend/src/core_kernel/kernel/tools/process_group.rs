@@ -4,7 +4,6 @@ use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +29,6 @@ pub async fn track_capture_job<T>(jobs: TaskTracker, f: impl Future<Output = T>)
 pub enum GroupOutcome {
     Finished(ExitStatus),
     Stopped,
-    Yielded(u32),
 }
 pub struct BudgetGroup(Child, u32, bool);
 impl Drop for BudgetGroup {
@@ -50,8 +48,6 @@ impl BudgetGroup {
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
         timer: tokio::time::Sleep,
-        stop_on_timeout: bool,
-        exit: PathBuf,
     ) -> Result<GroupOutcome, ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {
@@ -62,7 +58,6 @@ impl BudgetGroup {
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
         let mut g = Self(child, pgid, true);
-        let end = dl.map(|d| tokio::time::Instant::now() + d.remaining());
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
@@ -71,14 +66,13 @@ impl BudgetGroup {
             .ok();
         let cap = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
-            let (_cap, _reg, (mut res, _trk)) =
-                (cap, reg, host.map_or((None, None), |(r, t)| (r, Some(t))));
+            let (_cap, _reg, _host) = (cap, reg, host);
             let fg: Result<Option<ExitStatus>, ToolError> = tokio::select! {
                 biased;
-                () = gcancel.cancelled() => { let _ = g.stop().await; Err(ToolError::Cancelled) }
+                () = gcancel.cancelled() => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
                 () = shutdown.cancelled() => match peek_exit(pgid) {
                     Ok(Some(s)) => Ok(Some(s)),
-                    Ok(None) => { let _ = g.stop().await; Err(ToolError::Cancelled) }
+                    Ok(None) => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
                     Err(e) => Err(e.into()),
                 },
                 s = wait_leader(pgid) => s.map(Some).map_err(Into::into),
@@ -91,56 +85,21 @@ impl BudgetGroup {
                         let _ = g.0.wait().await;
                         g.detach();
                     } else {
-                        let _ = g.stop().await;
+                        let _ = g.stop(true).await;
                     }
                 }
-                Ok(None) if stop_on_timeout => {
+                Ok(None) => {
                     let r = g
-                        .stop()
+                        .stop(false)
                         .await
                         .map(|()| GroupOutcome::Stopped)
                         .map_err(Into::into);
                     let _ = reply.send(r);
                 }
-                Ok(None) => {
-                    drop(res.take());
-                    let _ = reply.send(Ok(GroupOutcome::Yielded(pgid)));
-                    let st = tokio::select! {
-                        biased;
-                        () = gcancel.cancelled() => None,
-                        () = shutdown.cancelled() => None,
-                        () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => None,
-                        s = async {
-                            let s = g.0.wait().await?;
-                            while signal_group(pgid, 0)? && tokio::task::spawn_blocking(move || group_live(pgid)).await.map_err(io::Error::other)? {
-                                tokio::time::sleep(POLL).await;
-                            }
-                            Ok::<_, io::Error>(s)
-                        } => s.ok(),
-                    };
-                    let code = match st {
-                        Some(s) => {
-                            g.detach();
-                            s.code().or_else(|| s.signal().map(|n| 128 + n))
-                        }
-                        None => {
-                            let _ = g.stop().await;
-                            Some(128 + libc::SIGKILL)
-                        }
-                    };
-                    let tmp = exit.with_extension("tmp");
-                    if tokio::fs::write(&tmp, format!("{}\n", serde_json::json!(code)))
-                        .await
-                        .is_ok()
-                    {
-                        let _ = tokio::fs::rename(tmp, exit).await;
-                    }
-                }
                 Err(e) => {
                     let _ = reply.send(Err(e));
                 }
             }
-            drop(res);
         });
         let outcome = result.await.map_err(io::Error::other)?;
         if cancel.is_cancelled() {
@@ -150,26 +109,29 @@ impl BudgetGroup {
         outcome
     }
 
-    async fn stop(&mut self) -> io::Result<()> {
+    async fn stop(&mut self, graceful: bool) -> io::Result<()> {
         let pgid = self.1;
-        if signal_group(pgid, libc::SIGTERM)? {
+        if graceful && signal_group(pgid, libc::SIGTERM)? {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            tokio::task::spawn_blocking(move || {
-                let until = Instant::now() + Duration::from_secs(2);
-                while signal_group(pgid, libc::SIGKILL)? && group_live(pgid) {
-                    if Instant::now() >= until {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "Bash process group still present after SIGKILL",
-                        ));
-                    }
-                    std::thread::sleep(POLL);
-                }
-                Ok::<_, io::Error>(())
-            })
-            .await
-            .map_err(io::Error::other)??;
         }
+        signal_group(pgid, libc::SIGKILL)?;
+        tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while group_live(pgid) {
+                if Instant::now() >= until {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Bash process group still present after SIGKILL",
+                    ));
+                }
+                // Catch children forked concurrently with the first signal.
+                signal_group(pgid, libc::SIGKILL)?;
+                std::thread::sleep(POLL);
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)??;
         self.0.wait().await?;
         self.detach();
         Ok(())
@@ -291,7 +253,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn budget_group_handles_finished_yielded_and_cancelled_descendants() {
+    async fn budget_group_handles_exit_and_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut cmd = Command::new("sh");
@@ -307,8 +269,6 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 tokio::time::sleep(Duration::from_secs(5)),
-                false,
-                root.join("exit1"),
             ),
         )
         .await
@@ -318,33 +278,34 @@ mod tests {
         jobs.wait().await;
         assert!(weak.upgrade().is_none());
 
-        let mut cmd2 = Command::new("sh");
-        cmd2.current_dir(root).args(["-c", "sleep 30"]);
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(root)
+            .args(["-c", "sleep 60 & echo $$ > pgid; wait"]);
         let cancel = CancellationToken::new();
-        let jobs2 = TaskTracker::new();
-        let res2 = Arc::new(());
-        let weak2 = Arc::downgrade(&res2);
-        let out2 = with_shell_job_context(
-            jobs2.clone(),
-            Some(res2),
-            BudgetGroup::run(
-                cmd2,
-                None,
-                &cancel,
-                tokio::time::sleep(Duration::from_millis(50)),
-                false,
-                root.join("exit2"),
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(out2, GroupOutcome::Yielded(_)));
-        assert!(weak2.upgrade().is_none());
-        cancel.cancel();
-        jobs2.close();
-        tokio::time::timeout(Duration::from_secs(5), jobs2.wait())
+        let timeout = Duration::from_secs(30);
+        let group = BudgetGroup::run(cmd, None, &cancel, tokio::time::sleep(timeout));
+        let started = async {
+            let pid_file = root.join("pgid");
+            let pgid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pgid) = pid.trim().parse()
+                    {
+                        break pgid;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+            })
             .await
             .unwrap();
-        assert!(root.join("exit2").exists());
+            tokio::time::pause();
+            tokio::time::advance(timeout).await;
+            tokio::time::resume();
+            pgid
+        };
+        let (outcome, pgid) = tokio::join!(group, started);
+        assert!(matches!(outcome.unwrap(), GroupOutcome::Stopped));
+        assert!(!group_live(pgid));
+        assert!(peek_exit(pgid).is_err(), "leader was not reaped");
     }
 }

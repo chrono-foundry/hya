@@ -14,14 +14,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::common::policy;
 use futures::future::BoxFuture;
 use hya_backend::core_kernel::kernel;
 use hya_backend::tool::handle::SchemeRegistryError;
 use hya_backend::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_backend::tool::{
-    Action, Decision, Mode, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
-    PermissionRules, Rule, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx,
-    ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
+    Action, Decision, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
+    SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolPermission,
+    ToolRegistry, ToolResultPolicy,
 };
 use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
 use serde_json::{Value, json};
@@ -37,25 +38,20 @@ fn builtin(name: &str) -> Arc<dyn Tool> {
 fn ctx_with(
     workdir: &Path,
     roots: Vec<PathBuf>,
-    rules: Vec<Rule>,
+    policy: PermissionPolicy,
 ) -> (
     ToolCtx,
     tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
 ) {
-    let (permission, asks) = PermissionPlane::new(PermissionRules::new(rules));
+    let (permission, asks) = PermissionPlane::new(policy);
     let mut ctx = ToolCtx::new(workdir.to_path_buf(), permission, CancellationToken::new());
     ctx.session = Some(SessionId::new());
     ctx.roots = roots;
     (ctx, asks)
 }
 
-fn allow_all_rules() -> Vec<Rule> {
-    vec![
-        Rule::new(Action::Read, "*", Mode::Allow),
-        Rule::new(Action::Edit, "*", Mode::Allow),
-        Rule::new(Action::Bash, "*", Mode::Allow),
-        Rule::new(Action::Grep, "*", Mode::Allow),
-    ]
+fn allow_all_rules() -> PermissionPolicy {
+    crate::common::bypass()
 }
 
 // ---------------------------------------------------------------------------
@@ -303,11 +299,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     );
 
     // 3. Action::Grep permission denied.
-    let (deny_ctx, _asks) = ctx_with(
-        root,
-        vec![root.to_path_buf()],
-        vec![Rule::new(Action::Grep, "*", Mode::Deny)],
-    );
+    let (deny_ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], policy(&[], &["Read"]));
     let err = grep
         .execute(&deny_ctx, json!({"pattern": "needle"}))
         .await
@@ -327,10 +319,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     let (scope_deny_ctx, _asks) = ctx_with(
         root,
         vec![root.to_path_buf()],
-        vec![
-            Rule::new(Action::Grep, "*", Mode::Allow),
-            Rule::new(Action::ExternalDirectory, "*", Mode::Deny),
-        ],
+        policy(&["Read"], &["ExternalDir(/)"]),
     );
     let ext_err = grep
         .execute(
@@ -354,10 +343,7 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     let (multi_root_ctx, _asks) = ctx_with(
         root,
         vec![root.to_path_buf(), outside.path().to_path_buf()],
-        vec![
-            Rule::new(Action::Grep, "*", Mode::Allow),
-            Rule::new(Action::ExternalDirectory, "*", Mode::Deny),
-        ],
+        policy(&["Read"], &["ExternalDir(/)"]),
     );
     let ok = grep
         .execute(
@@ -389,7 +375,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     // A denied ignore file cannot influence which allowed files are searched.
     std::fs::write(root.join(".ignore"), "visible.txt\n").unwrap();
 
-    let (mut ctx, mut asks) = ctx_with(root, vec![], vec![]);
+    let (mut ctx, mut asks) = ctx_with(root, vec![], PermissionPolicy::default());
     ctx.permission = ctx
         .permission
         .with_policy(
@@ -422,7 +408,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     let grep = builtin("grep");
     let run_grep = |input| {
         let compiled = compiled.clone();
-        kernel::tools::with_grep_policy(move || Some(compiled().0), grep.execute(&ctx, input))
+        kernel::tools::with_grep_policy(move || compiled().0, grep.execute(&ctx, input))
     };
     let empty = run_grep(json!({"pattern": "secret-only"})).await.unwrap();
     assert_eq!(empty["total"], 0);
@@ -778,12 +764,7 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     let (deny_ext_ctx, _asks) = ctx_with(
         root,
         vec![root.to_path_buf()],
-        vec![
-            Rule::new(Action::Read, "*", Mode::Allow),
-            Rule::new(Action::Edit, "*", Mode::Allow),
-            Rule::new(Action::Bash, "*", Mode::Allow),
-            Rule::new(Action::ExternalDirectory, "*", Mode::Deny),
-        ],
+        policy(&["Read", "Edit", "Bash"], &["ExternalDir(/)"]),
     );
     let ext_file = outside.path().join("outside.txt");
     std::fs::write(&ext_file, "outside body\n").unwrap();
@@ -823,11 +804,7 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     assert_eq!(bash_ext["exit_code"], 0);
 
     // Explicit Action::Bash deny blocks bash.
-    let (deny_bash_ctx, _asks) = ctx_with(
-        root,
-        vec![root.to_path_buf()],
-        vec![Rule::new(Action::Bash, "*", Mode::Deny)],
-    );
+    let (deny_bash_ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], policy(&[], &["Bash"]));
     let bash_err = bash
         .execute(&deny_bash_ctx, json!({"command": "echo hi"}))
         .await
@@ -844,7 +821,11 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     let (ask_ctx, mut asks) = ctx_with(
         root,
         vec![root.to_path_buf()],
-        vec![Rule::new(Action::Edit, "*", Mode::Ask)],
+        PermissionPolicy::compile(PermissionRuleSpec {
+            ask: vec!["Edit".into()],
+            ..Default::default()
+        })
+        .unwrap(),
     );
     let write_handle = tokio::spawn({
         let write = Arc::clone(&write);

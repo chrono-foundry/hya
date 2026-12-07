@@ -18,7 +18,7 @@ use hya_backend::engine::{
 };
 use hya_backend::provider::ProviderRouter;
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules, ToolCtx};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 
@@ -38,7 +38,7 @@ fn temp_path(suffix: &str) -> PathBuf {
 fn process_tool_ctx(workdir: &std::path::Path) -> ToolCtx {
     let mut ctx = ToolCtx::new(
         workdir.to_path_buf(),
-        PermissionPlane::new(PermissionRules::default()).0,
+        PermissionPlane::new(PermissionPolicy::default()).0,
         tokio_util::sync::CancellationToken::new(),
     );
     ctx.session = Some(hya_native_v3_wire::domain::SessionId::new());
@@ -78,7 +78,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
         .await
         .unwrap();
     let refresh = Arc::new(hya_backend::app::InstalledBundleRefresh::new(registry_path));
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new()),

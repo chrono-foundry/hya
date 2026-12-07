@@ -48,6 +48,13 @@ hya exec --ephemeral --time-budget 300 "Run the test suite and report any flaky 
 
 `--time-budget` also turns on the deliverable gate. At the start of the run, hya records every absolute path in the prompt that does not exist yet, such as `/app/model.xml` in "save the tuned model as `/app/model.xml`". While any of those paths is still missing, the run does not end when the model finishes its turn: hya lists the missing paths and asks the model to create the ones the request asks for. If a listed path is not a deliverable (for example, an example path in the prompt), the model can say so in its final message, and the run ends after at most two more turns. Relative paths and one-segment paths such as `/health` (usually URL routes) are not tracked. Without `--time-budget`, the gate is off.
 
+The built-in `bash` tool kills a command's process group when its effective timeout expires
+and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited
+to one fifth of the total budget, and an explicit `timeout` is limited to two fifths. The
+time remaining in the run can shorten either limit further. See
+[Tools & Bundles](../reference/tools-and-bundles.md#core-hya-bare-tools--code-mode)
+for the tool's default and argument range.
+
 ### Streaming JSONL events (`--json`)
 
 Pass `--json` to `hya exec` to stream committed event envelopes as newline-delimited JSON (JSONL) on `stdout` instead of plain transcript text. In-process runs can add `--include-subagents` to include events from child and grandchild sessions in the same stream:

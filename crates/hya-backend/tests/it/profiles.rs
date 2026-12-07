@@ -39,6 +39,37 @@ fn profile_commands_use_selected_config_directory() -> TestResult {
     assert!(shown.contains("default -> review"), "{shown}");
     assert!(shown.contains("models.toml"), "{shown}");
     assert!(shown.contains("high"), "{shown}");
+    let create = |name: &str| {
+        run_bounded(
+            scratch
+                .hya()
+                .arg("--config")
+                .arg(&config)
+                .args(["profile", "create", name]),
+            Duration::from_secs(10),
+        )
+    };
+    let output = create("auto")?;
+    assert_success("profile create", &output);
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim(),
+        profiles.join("auto.toml").to_string_lossy()
+    );
+    let output = run_bounded(
+        scratch.hya().arg("--config").arg(&config).args([
+            "--profile",
+            "auto",
+            "profile",
+            "show",
+            "auto",
+        ]),
+        Duration::from_secs(10),
+    )?;
+    assert_success("profile show created", &output);
+    for bad in ["auto", "../x"] {
+        let output = create(bad)?;
+        assert!(!output.status.success(), "{bad} must be rejected");
+    }
     Ok(())
 }
 

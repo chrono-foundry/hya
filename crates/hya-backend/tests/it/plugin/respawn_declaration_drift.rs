@@ -9,7 +9,7 @@ use std::time::Duration;
 use hya_backend::plugin::PluginHost;
 use hya_backend::plugin::config::PluginSpec;
 use hya_backend::plugin::messages::{HostInfo, PluginKindWire};
-use hya_backend::tool::{InteractionPlane, PermissionPlane, PermissionRules, ToolCtx};
+use hya_backend::tool::{InteractionPlane, PermissionPlane, PermissionPolicy, ToolCtx};
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -59,7 +59,7 @@ for line in sys.stdin:
 
 fn ctx() -> ToolCtx {
     let session = SessionId::new();
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let (interaction, _irx) = InteractionPlane::new();
     let mut ctx = ToolCtx::new(
         PathBuf::from("."),

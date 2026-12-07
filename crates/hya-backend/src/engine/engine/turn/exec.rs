@@ -33,7 +33,7 @@ use super::super::tool_reservation::{
     normalize_epoch_path,
 };
 use super::super::turn_gate::TurnHold;
-use super::super::{AgentSpec, SessionEngine, authorize_invocation};
+use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{
@@ -58,9 +58,9 @@ use crate::tool::permission_batch::{
     ParkedApproval,
 };
 use crate::tool::{
-    Action, AgentDef, Invocation, NestedToolPlane, Notices, PermissionError, PermissionModel,
-    PermissionPlane, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation,
-    ToolResultPolicy, deadline, path as tpath, project_scope, tool_host as th,
+    Action, AgentDef, Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane,
+    ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation, ToolResultPolicy,
+    deadline, path as tpath, project_scope, tool_host as th,
 };
 
 #[derive(Clone)]
@@ -161,18 +161,12 @@ struct OwnedArtifact {
 struct BashArtifactGuard {
     bash: bool,
     artifact: Option<OwnedArtifact>,
-    yielded_path: Option<String>,
 }
 
 impl BashArtifactGuard {
     async fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
         let bash = matches!(tool, "bash" | "shell");
         let out = output.filter(|_| bash);
-        let yielded_path = out
-            .and_then(|v| v.get("metadata"))
-            .filter(|m| m["stillRunning"] == true)
-            .and_then(|m| m["outputPath"].as_str())
-            .map(str::to_owned);
         let output_path = out
             .and_then(|o| o["metadata"]["outputPath"].as_str())
             .map(str::to_owned);
@@ -186,11 +180,7 @@ impl BashArtifactGuard {
             }
             None => None,
         };
-        Self {
-            bash,
-            artifact,
-            yielded_path,
-        }
+        Self { bash, artifact }
     }
 
     fn retained_by(&self, o: &Value) -> bool {
@@ -200,13 +190,8 @@ impl BashArtifactGuard {
     }
 
     fn remove_unowned_path(&self, o: &mut Value) {
-        let kept = self.retained_by(o)
-            || self
-                .yielded_path
-                .as_deref()
-                .is_some_and(|p| o["metadata"]["outputPath"].as_str() == Some(p));
         if self.bash
-            && !kept
+            && !self.retained_by(o)
             && let Some(Value::Object(m)) = o.get_mut("metadata")
         {
             m.remove("outputPath");
@@ -924,32 +909,6 @@ impl StepEnv {
         let run = async {
             loop {
                 let (gen_id, plane, snap) = perm.step_view();
-                if snap.is_none() && (call.own_call || plane.invocation_model().is_none()) {
-                    let res = authorize_invocation(
-                        call.invocation,
-                        perm,
-                        ctx.message,
-                        call.call,
-                        call.own_call,
-                    )
-                    .await;
-                    let (dg, out) = match &res {
-                        Ok((_, c)) => (*c, AuditOutcome::Allowed),
-                        Err(_) => (gen_id, AuditOutcome::Denied),
-                    };
-                    let mut ev = AuditDecision::new(dg, None, None, out);
-                    if call.own_call {
-                        ev.source = PermissionSource::User;
-                    }
-                    *audit = Some(ev);
-                    return res.map(|(plane, gen_id)| AuthGrant {
-                        plane,
-                        gen_id,
-                        paths: None,
-                        grants: Vec::new(),
-                        parent_roots: None,
-                    });
-                }
                 let mut plane = plane.for_tool_call(ctx.message, call.call);
                 if call.own_call {
                     plane = plane.approving_own_call();
@@ -958,15 +917,12 @@ impl StepEnv {
                 let cached = match prepared.as_ref() {
                     Some(r) if gen_id == r.0 && r.2.current(w, fs_gen) => r,
                     _ => {
-                        let dec = if let Some(s) = &snap {
-                            s.decide_step(std::slice::from_ref(&call), wd)
-                                .into_iter()
-                                .next()
-                                .unwrap_or_else(|| unreachable!("one decision"))
-                                .1
-                        } else {
-                            plane.legacy_call_approval(&call).await
-                        };
+                        let dec = snap
+                            .decide_step(std::slice::from_ref(&call), wd)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| unreachable!("one decision"))
+                            .1;
                         prepared.insert((gen_id, dec.clone(), PathFence::new(&dec, wd, w, fs_gen)))
                     }
                 };
@@ -997,7 +953,7 @@ impl StepEnv {
                     }
                     *consent = accepted;
                 }
-                let model = plane.invocation_model().unwrap_or(PermissionModel::Default);
+                let model = plane.invocation_model();
                 if let Some(plane) = perm
                     .approve_step_call(
                         &mut dec,
@@ -1251,19 +1207,8 @@ impl TurnToolGate<'_> {
         };
         if !batch.is_empty() {
             let perm = ctx.perm(env.act_hooks.as_ref()).await?;
-            let (gen_id, plane, snap) = perm.step_view();
-            let decs = if let Some(s) = snap {
-                s.decide_step(&batch, wd)
-            } else if !ctx.own_call {
-                let mut v = Vec::with_capacity(batch.len());
-                for c in &batch {
-                    v.push((c.call, plane.legacy_call_approval(c).await));
-                }
-                v
-            } else {
-                Vec::new()
-            };
-            for (call, appr) in decs {
+            let (gen_id, _, snap) = perm.step_view();
+            for (call, appr) in snap.decide_step(&batch, wd) {
                 if let Some(Ok(p)) = prepared.get_mut(&call) {
                     let pf = PathFence::new(&appr, wd, &ctx.engine.workspace_watches, 0);
                     p.approval = Some((gen_id, appr, pf));

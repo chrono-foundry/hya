@@ -273,7 +273,7 @@ wait_timeout_ms = 15000
 
 ### Standalone profiles (`profiles/*.toml`)
 
-Profiles live in `~/.config/hya/profiles/<name>.toml` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). They accept every `config.toml` key **except** `schema_version` and `profile`, plus `description` and `extends` (up to 8 inheritance levels, cycle-checked). `default` is selected automatically and its file is optional.
+Profiles live in `~/.config/hya/profiles/<name>.toml` (see [Profiles & Bundles](../advanced/profiles-and-bundles.md)). They accept every `config.toml` key **except** `schema_version` and `profile`, plus `description` and `extends` (up to 8 inheritance levels, cycle-checked). `default` is selected automatically and its file is optional. Create a profile with `hya profile create <name>`. Each profile keeps its session database, server, and TUI state in its own state directory (`<state>/profiles/<name>/`; `default` uses `<state>` itself); a Project's `profile` key selects only the config overlay, not the state directory.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/profile.json
@@ -314,7 +314,7 @@ Loaded only from registered Project roots with saved `trust = "all"` (`trust = "
 - **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
-  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` / `allow` or sets `bypass_ignores_deny = true`.
+  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`.
   - Under `bundles.builtin`, Project files may only add known first-party IDs to `enable` (cannot change `profile` or set `disable`).
   - Under `plugins.<id>`, Project files may only set `enabled` and `config` for plugins already declared by the user or a Project plugin manifest.
 
@@ -414,6 +414,8 @@ prompt_cache = true
 cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 ```
 
+For protocols that support tool-result images, Hya forwards images from tools such as `read` on the next model request when `modalities.input` includes `image` or the model's image support is unknown. An explicit input list without `image`, such as `modalities.input = ["text"]`, disables this forwarding. A custom model can have unknown image support when `catalog.models_dev = false` and `modalities.input` is omitted.
+
 Local Ollama model pin:
 
 ```toml
@@ -433,7 +435,7 @@ models = ["qwen3-coder:30b"]
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | **Required (`1`)** | Permissions file schema version. |
-| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
+| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`; any other value is rejected. |
 | `bypass_ignores_deny` | `bool` | `false` | When `true`, `bypass` (`--yolo`) also skips explicit `deny` rules. |
 | `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"mcp__docs__*"`. |
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |

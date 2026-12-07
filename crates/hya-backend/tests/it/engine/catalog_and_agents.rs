@@ -54,8 +54,8 @@ use hya_backend::provider::{
 };
 use hya_backend::store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
 use hya_backend::tool::{
-    Action, AgentDef, Mode, PermissionPlane, PermissionRules, ResolvedTool, Rule,
-    SkillCatalogEntry, SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
+    SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
 };
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
@@ -239,12 +239,8 @@ fn binding_skills(b: &TurnBinding) -> BTreeSet<String> {
     b.skills().iter().map(|s| s.name.clone()).collect()
 }
 
-fn allow_all() -> PermissionRules {
-    PermissionRules::new(vec![
-        Rule::new(Action::Tool, "*", Mode::Allow),
-        Rule::new(Action::Bash, "**", Mode::Allow),
-        Rule::new(Action::Skill, "*", Mode::Allow),
-    ])
+fn allow_all() -> PermissionPolicy {
+    crate::common::policy(&["Tool", "Bash", "Skill"], &[])
 }
 
 async fn eng_with(cat: Arc<AgentCatalog>, provider: Arc<dyn Provider>) -> SessionEngine {
@@ -1177,7 +1173,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     let engine = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider.clone())),
         Arc::new(local_runtime(tools, cat)),
-        PermissionRules::new(vec![Rule::new(Action::Tool, "dynamic_marker", Mode::Allow)]),
+        crate::common::policy(&["Tool(dynamic_marker)"], &[]),
     )
     .await;
     let sess = create_root_session(&engine, "alias-agent", "fake", dir.path()).await;
@@ -1227,11 +1223,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     let mcp_eng = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(mcp_prov.clone())),
         mcp_rt,
-        PermissionRules::new(vec![Rule::new(
-            Action::Mcp,
-            "mcp__fixture__ping",
-            Mode::Allow,
-        )]),
+        crate::common::policy(&["mcp__fixture__ping"], &[]),
     )
     .await;
     let ms = create_root_session(&mcp_eng, "general", "fake", dir.path()).await;
@@ -1300,7 +1292,7 @@ async fn agent_effort_precedence_between_round_updates_and_corrupt_propagation()
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let roster_eng = SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new()),
@@ -1626,7 +1618,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
         .clone()
         .with_agent_model_configuration(AgentModelConfiguration::default())
         .with_session_agent_models(BTreeMap::new());
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     assert_eq!(
         baseline.semantic_fingerprint_v1(&perm),
         empty.semantic_fingerprint_v1(&perm)
@@ -3635,7 +3627,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
                 release_first: release.clone(),
             }))),
             test_runtime(Arc::new(tools)),
-            PermissionRules::new(vec![Rule::new(Action::Skill, "*", Mode::Allow)]),
+            crate::common::policy(&["Skill"], &[]),
         )
         .await,
     );

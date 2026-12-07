@@ -579,6 +579,11 @@ impl Lifecycle {
 }
 
 impl LoadedV3 {
+    #[cfg(test)]
+    pub(crate) fn shutdown_result(&self) -> watch::Receiver<Option<ShutdownReport>> {
+        self.lifecycle.result.subscribe()
+    }
+
     /// Obtain a client for this generation. Calls are refused after shutdown starts.
     pub fn client(&self) -> V3Client {
         self.lifecycle.client.clone()

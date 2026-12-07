@@ -20,6 +20,16 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
 | `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
+The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
+`timeout` explicitly in seconds (an integer from 1 to 86,400), for example
+`{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
+command's process group and returns the stdout and stderr captured so far with a timeout
+message. In tool results, `exit_code` is `null`, `timed_out` contains the explanation,
+and `metadata.timedOut` is `true`. Results above 30,000 bytes include an excerpt
+and a path to the full output.
+The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
+can shorten the effective timeout.
+
 ---
 
 ## Full-mode tools from official bundles

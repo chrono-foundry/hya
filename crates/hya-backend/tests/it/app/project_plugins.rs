@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_backend::app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
+use hya_backend::app::{agent_with_model, build_session_engine, offline_router};
 use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
 use hya_backend::engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
@@ -19,7 +19,7 @@ use hya_backend::plugin::config::PluginSpec;
 use hya_backend::plugin::messages::PluginKindWire;
 use hya_backend::provider::ProviderRouter;
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Decision, PermissionPlane, PermissionRules, Resource};
+use hya_backend::tool::{Action, Decision, PermissionPlane, PermissionPolicy, Resource};
 use hya_native_v3_wire::domain::{ProjectId, SessionId};
 
 fn temp_path(suffix: &str) -> PathBuf {
@@ -156,7 +156,7 @@ impl Harness {
                 .with_config_file(config),
         );
         let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
-        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
         let engine = Arc::new(
             SessionEngine::new(
                 SessionStore::connect_memory().await.unwrap(),
@@ -312,7 +312,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner(
             launch: Default::default(),
         }],
         (
-            InvocationPolicy::default(),
+            hya_backend::tool::PermissionModel::Default,
             hya_backend::app::config::EngineSettings::default(),
         ),
         Default::default(),

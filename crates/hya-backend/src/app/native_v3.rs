@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::bundle::{Bundle, PreparedNativeCapability as Cap};
@@ -981,9 +982,10 @@ impl Service {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
-    pub(crate) async fn start(&self) -> Result<(), HostError> {
+    pub(crate) async fn start(&self, retired: &AtomicBool) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
-        if *started {
+        // Retirement can happen after the generation checks its flag.
+        if *started || retired.load(Ordering::Acquire) {
             return Ok(());
         }
         let leases = self

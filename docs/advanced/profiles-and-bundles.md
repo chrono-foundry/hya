@@ -73,6 +73,29 @@ hya --profile review
 HYA_PROFILE=review hya exec "Review staged changes against main"
 ```
 
+### One server and session history per profile
+
+Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and connect to any of them with `hya --profile <name>`:
+
+| Profile | Session database, server discovery/lock/log, `tui-state.json`, `prompt-history/`, `hya.log` |
+| --- | --- |
+| `default` | The state directory itself (`~/.local/state/hya/`) |
+| any other `<name>` | `~/.local/state/hya/profiles/<name>/` |
+
+The state directory follows `HYA_HOME` and `XDG_STATE_HOME` as usual. The profile that selects the state is `--profile`, then `HYA_PROFILE`, then `profile` in `config.toml`; a non-default profile must exist as `profiles/<name>.toml`. A Project's `.hya/config.toml` `profile` key only chooses the config overlay of sessions in that Project and never moves state. An explicit `--db` still overrides the database path.
+
+```sh
+hya profile create auto                         # writes ~/.config/hya/profiles/auto.toml
+hya --profile auto server start                 # server on ~/.local/state/hya/profiles/auto/sessions.db
+hya --profile auto                              # the TUI finds and attaches to that server
+hya                                             # the default profile's server and sessions
+hya server list                                 # the running server of every profile
+```
+
+Sessions never mix: each server lists and resumes only the sessions in its own profile's database. `hya session list --all-profiles` reads all of them at once without starting a server. Sessions that a non-default profile created while every profile shared one database stay in the default profile's database.
+
+`hya server list`, `hya session list --all-profiles`, cross-profile bundle refresh, and `hya update` (without `--db`) enumerate `default` and every `profiles/*.toml` under the active config directory (`--config`, `HYA_CONFIG`, or the default config directory) together with their default databases; daemons running on a custom `--db` or profiles defined only under another `--config` are outside that set (pass `--db` to target a custom database directly). Bare `hya --profile <name>` attaches the TUI to that profile's local daemon; `hya attach` connects only to an explicit HTTP(S) server URL or `hya://` relay link (it does not discover local profile daemons by name, though its local TUI state follows the active profile).
+
 Precedence runs from lowest to highest: user `config.toml` → `extends` profile chain → trusted Project `.hya/config.toml` and `.hya/config.local.toml` → `HYA_PROFILE` / env vars → `--profile` and CLI flags.
 
 ---
@@ -97,12 +120,15 @@ hya bundle install --scope project ./acme-review-pack-1.0.0.hyabundle -y
 # Inspect, toggle, upgrade, and remove installed bundles
 hya bundle list
 hya bundle enable acme/weather
-hya bundle disable hya/network
+hya bundle disable hya/network                    # in the active profile only
+hya bundle disable --profile auto hya/network     # in the auto profile only
 hya bundle upgrade --all -y
 hya bundle remove acme/weather -y
 ```
 
 Installing, upgrading, enabling, or disabling a bundle hot-reloads into a running local daemon automatically (or run `hya bundle refresh` / `/reload-bundles` after editing project-scoped bundle files on disk).
+
+Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove, from the CLI or the API, refreshes the running default-database server of every profile in the active config directory (servers on a custom `--db` or profiles under another `--config` are outside that set). When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and the next `hya bundle` command that reads the installed bundles (such as `list`, `enable`, or `install`) prints which ones, once. Earlier hya releases keep opening the bundle registry, but they still see the old global disables.
 
 ### Importing Claude Code plugins (`--claude`)
 

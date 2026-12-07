@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::bundle_config::{
     BundleConfigLocation, argv_vars, expand_vars, resolve_process_command,
@@ -47,6 +49,7 @@ pub(crate) struct NativeGeneration {
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
+    retired: AtomicBool,
     drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,
     tools: crate::tool_loader::NativeTools,
 }
@@ -92,10 +95,13 @@ pub(crate) struct BundleRuntimeParts<'a> {
 #[cfg(unix)]
 impl NativeGeneration {
     pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let res = futures::future::join_all(
             self.services
                 .iter()
-                .map(|s| async move { (s.name(), s.start().await) }),
+                .map(|s| async move { (s.name(), s.start(&self.retired).await) }),
         )
         .await;
         if let Some((name, Err(e))) = res.into_iter().find(|(_, r)| r.is_err()) {
@@ -108,6 +114,22 @@ impl NativeGeneration {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn stop_services(&self) {
+        self.retire();
+        for s in &self.services {
+            if let Err(e) = s
+                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+                .await
+            {
+                tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
+            }
+        }
     }
 }
 
@@ -174,14 +196,7 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
         Box::pin(async move {
             #[cfg(unix)]
             if let Some(n) = &self.native {
-                for s in &n.services {
-                    if let Err(e) = s
-                        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
-                        .await
-                    {
-                        tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
-                    }
-                }
+                n.stop_services().await;
                 let report = n.loaded.shutdown().await;
                 if !report.service_errors.is_empty() {
                     tracing::warn!(
@@ -577,6 +592,7 @@ pub(crate) async fn prepare_source(
                 services,
                 reducer,
                 governor,
+                retired: AtomicBool::new(false),
                 drivers,
                 tools,
             });

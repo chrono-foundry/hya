@@ -22,7 +22,7 @@ use hya_backend::provider::{
     ReasoningReplayPolicy,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
@@ -90,15 +90,7 @@ async fn revert_fixture(dir: &Path, script: Vec<Vec<FakeStep>>) -> RevertFixture
         inner: FakeProvider::scripted_turns(script),
         users: Arc::clone(&users),
     });
-    let engine = support::engine_with_provider(
-        provider,
-        PermissionRules::new(vec![
-            Rule::new(Action::Edit, "**", Mode::Allow),
-            Rule::new(Action::Bash, "**", Mode::Allow),
-            Rule::new(Action::Read, "**", Mode::Allow),
-        ]),
-    )
-    .await;
+    let engine = support::engine_with_provider(provider, crate::common::bypass()).await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir).await;
     let mut agent = support::agent_spec("hya-main", "fake", dir);
     agent.system_prompt = "x".into();
@@ -782,11 +774,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     std::fs::write(&file, "before").unwrap();
     let db = db_dir.path().join("hya.db");
     let db_str = db.to_str().unwrap();
-    let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![
-        Rule::new(Action::Edit, "**", Mode::Allow),
-        Rule::new(Action::Bash, "**", Mode::Allow),
-        Rule::new(Action::Read, "**", Mode::Allow),
-    ]));
+    let (perm, _rx) = PermissionPlane::new(crate::common::bypass());
     let session = {
         let store = SessionStore::connect(db_str).await.unwrap();
         let engine = SessionEngine::new(
@@ -1001,7 +989,7 @@ async fn usage_fixture(
     let mut engine = support::engine_with_router_and_runtime(
         Arc::new(router),
         support::builtin_test_runtime(),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
+        crate::common::policy(&["Read"], &[]),
     )
     .await;
     if let Some(fallbacks) = fallbacks {
@@ -1235,7 +1223,7 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
             }),
             FakeStep::Finish(FinishReason::Stop),
         ])),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
@@ -1275,7 +1263,7 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
                 FakeStep::Text("plain answer".into()),
                 FakeStep::Finish(FinishReason::Stop),
             ])),
-            PermissionRules::default(),
+            PermissionPolicy::default(),
         )
         .await;
         let session = support::create_root_session(&engine, "hya-main", model, dir.path()).await;

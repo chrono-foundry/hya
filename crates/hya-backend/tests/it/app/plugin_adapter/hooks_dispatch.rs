@@ -665,7 +665,7 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
     use hya_backend::provider::ProviderRouter;
     use hya_backend::tool::{
-        PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+        PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
     use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
     use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
@@ -765,7 +765,7 @@ for line in sys.stdin:
                 .unwrap(),
             Arc::new(ProviderRouter::new().with(provider)),
             runtime,
-            PermissionPlane::new(PermissionRules::default()).0,
+            PermissionPlane::new(PermissionPolicy::default()).0,
             EventBus::default(),
         )
         .with_hook_chain(HookChain::new(vec![HookEntry::retaining(

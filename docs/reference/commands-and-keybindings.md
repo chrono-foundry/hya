@@ -11,11 +11,12 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `Enter` | Composer | Send prompt (or queue it while a turn is running) |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Composer | Insert a newline without sending |
 | `Shift+Tab` | Composer | Cycle permission modes (`default` → `accept_edits` → `plan` → `dont_ask` → `bypass` → bundle modes) |
-| `Up` / `Down` | Composer (first/last line) | Cycle through sent prompt history |
+| `Up` / `Down`, `Ctrl+P` / `Ctrl+N` | Composer (first/last wrapped row) | Recall earlier/later prompts from this directory's history, which persists across restarts. `Up` puts the cursor at the end, `Down` at the start. From a `!` draft only `!` commands are recalled. `Down` past the newest entry restores your draft with the cursor at its end. See [Prompt history](../guide/interactive.md#prompt-history) |
 | `@<text>` then `Tab` / `Enter` | Composer | Fuzzy-search project files and insert a `@path` reference |
 | `!<command>` then `Enter` | Composer | Run a shell command directly in the session without calling the model (`hya/direct-shell`) |
 | `/` | Empty composer | Open and focus the slash command bar |
 | `Ctrl+X` then `/` | Composer with draft | Open the command bar while keeping your current draft intact |
+| `Enter` | Command bar | Run the typed command. A highlighted suggestion is taken instead only when its name starts with what you typed or you picked it with `Up` / `Down` / `Shift+Tab`; a suggestion that needs an argument is completed, not run |
 | `Ctrl+V` | Composer | Paste text or an image from the system clipboard |
 | `?` | Empty composer | Open the searchable shortcut and command help overlay |
 | `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards) |
@@ -49,6 +50,8 @@ Active when a grouped permission prompt is visible and the composer is empty (se
 ---
 
 ## Slash commands
+
+A command's result or error (for example `Error: Unknown command /x`) appears as a line at the end of the chat transcript, and so does the outcome of a choice in a command's picker. A command that opens its own view keeps that view unless it fails. A result that arrives after you have switched to another session is not added to that session's transcript.
 
 ### Sessions & Projects
 

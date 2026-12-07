@@ -55,7 +55,6 @@ pub(crate) mod startup_trace;
 #[cfg(test)]
 mod test_env;
 
-pub use crate::tool::InvocationPolicy;
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };

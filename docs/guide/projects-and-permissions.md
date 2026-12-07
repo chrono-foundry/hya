@@ -45,6 +45,8 @@ Press **`Shift+Tab`** anytime to cycle modes inline, or run **`/permissions`** (
 | `dont_ask` | Read-only tools and actions matching an `allow` rule; automatically denies anything that would prompt. |
 | `bypass` | Skips approval prompts (asks once to confirm switching in; explicit `deny` rules still block by default). |
 
+Session modes and `permissions.toml` also accept these aliases: `manual` for `default`; `acceptEdits` and `auto_edits` for `accept_edits`; `dontAsk` for `dont_ask`; and `yolo`, `danger`, and `bypassPermissions` for `bypass`. Hya reports the canonical name and rejects any other mode. Bundles can add modes with IDs of the form `<bundle-id>/<mode-id>`.
+
 ## Answering grouped approvals & writing `permissions.toml` rules
 
 When Hya queues several calls that share the same pattern—such as reading three files outside the repo or running `git diff` across subpackages—it combines them into one **grouped approval** above your empty composer:

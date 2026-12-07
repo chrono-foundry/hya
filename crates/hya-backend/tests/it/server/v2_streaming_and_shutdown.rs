@@ -18,7 +18,7 @@ use hya_backend::provider::{
 };
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::tool::PermissionPlane;
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
@@ -701,11 +701,7 @@ async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unav
 }
 
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
-    let (perm, _) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-        Action::Read,
-        "*",
-        Mode::Allow,
-    )]));
+    let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),

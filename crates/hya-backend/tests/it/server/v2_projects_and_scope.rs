@@ -21,7 +21,7 @@ use hya_backend::engine::{
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
@@ -639,7 +639,7 @@ async fn nonexistent_cwd_state() -> AppState {
     let (engine, _) = engine_on(
         SessionStore::connect_memory().await.unwrap(),
         provider,
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     );
     state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
 }
@@ -983,7 +983,7 @@ async fn catalog_state() -> AppState {
         FakeStep::Text("ok".into()),
         FakeStep::Finish(FinishReason::Stop),
     ]]);
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),

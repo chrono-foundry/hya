@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, dirname, join } from "node:path"
 import { sandboxPolicies, type SandboxPolicy } from "../extensions/sandbox"
 import { validateCustomKeybindings, type CustomKeybindings } from "../keys"
-import { hyaConfigDir, hyaStateDir } from "../paths"
+import { hyaConfigDir, hyaProfileStateDir } from "../paths"
 import { extensionPanelKey, parsePaneLayout, type PaneLayout } from "../state/panes"
 import { autoThemeSetting, findTheme } from "../theme"
 
@@ -152,7 +152,7 @@ const validators: Record<keyof TuiPreferences, (v: unknown) => boolean> = {
   extensionEnabled: isBoolMap, extensionSandbox: (v) => sandboxPolicies.includes(v as SandboxPolicy), extensionTrusted: isBoolMap,
   seenNotices: (v) => Array.isArray(v) && v.every((x) => typeof x === "string"),
 }
-export const preferencesPath = (env: Record<string, string | undefined>) => env[preferencesEnv] || env.HYA_TUI_CONFIG || join(hyaStateDir(env) ?? ".local/state/hya", "tui-state.json")
+export const preferencesPath = (env: Record<string, string | undefined>) => env[preferencesEnv] || env.HYA_TUI_CONFIG || join(hyaProfileStateDir(env), "tui-state.json")
 function readRaw(path: string): Record<string, unknown> | undefined | null {
   let text: string; try { text = readFileSync(path, "utf8") } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null }
   try { const v: unknown = JSON.parse(text); return isTable(v) ? v : null } catch { return null }

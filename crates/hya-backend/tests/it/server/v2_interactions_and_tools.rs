@@ -22,9 +22,9 @@ use hya_backend::tool::interaction::{
     QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
 };
 use hya_backend::tool::permission::{
-    Action, AskRequest, Decision, Invocation, InvocationPolicy, Mode, RememberScope, Resource,
+    Action, AskRequest, Decision, GrantScope, Invocation, Mode, RememberScope, Resource,
 };
-use hya_backend::tool::{PermissionPlane, PermissionRules, Rule};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
@@ -57,7 +57,10 @@ fn bash_ask(
             call_id: call,
             action: Action::Bash,
             resource: Resource::Command(cmd.into()),
-            remember: RememberScope::LegacyAction,
+            remember: RememberScope {
+                pattern: cmd.into(),
+                scope: Some(GrantScope::Project("prj_test".into())),
+            },
             reply,
         },
         rx,
@@ -149,7 +152,7 @@ async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc
     let expected_perm = json!({
         "id": perm_id.to_string(), "session": session.to_string(),
         "type": "INTERACTION_TYPE_PERMISSION", "title": "bash printf hi > file",
-        "payload": { "action": "bash", "resource": "printf hi > file", "always": ["*"], "messageId": message.to_string(), "callId": call.to_string() },
+        "payload": { "action": "bash", "resource": "printf hi > file", "always": ["printf hi > file"], "messageId": message.to_string(), "callId": call.to_string() },
     });
     assert_eq!(ev["permissionRequested"]["interaction"], expected_perm);
     assert_eq!(
@@ -405,8 +408,8 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
 
     let modes = ok_get(&app, "/v2/permission-modes").await;
     assert_eq!(
-        (&modes["modes"][0]["id"], &modes["modes"][1]["id"]),
-        (&json!("manual"), &json!("yolo"))
+        (&modes["modes"][0]["id"], &modes["modes"][4]["id"]),
+        (&json!("default"), &json!("bypass"))
     );
 
     let root = create_session(&app, &dir).await;
@@ -417,7 +420,7 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     .await;
     let other = create_session(&app, &dir).await;
 
-    for invalid in ["danger", "acme/approver/careful", "careful"] {
+    for invalid in ["strict", "acme/approver/careful", "careful"] {
         assert_err(
             patch(
                 &app,
@@ -465,11 +468,11 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
             json!({"permissionMode": "yolo"})
         )
         .await["permissionMode"],
-        json!("yolo")
+        json!("bypass")
     );
     assert_eq!(
         ok_get(&app, &format!("/v2/sessions/{root}")).await["permissionMode"],
-        json!("yolo")
+        json!("bypass")
     );
     assert_eq!(
         (child_rx.await.unwrap(), root_rx.await.unwrap()),
@@ -488,7 +491,7 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["sessionUpdated"]["permissionMode"] == json!("yolo"))
+            .any(|e| e["sessionUpdated"]["permissionMode"] == json!("bypass"))
     );
 
     let (_, late_rx) = send_ask(&child, "printf late");
@@ -528,7 +531,7 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
 
 async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
     let dir = std::env::temp_dir();
-    let plane = PermissionPlane::new(PermissionRules::default())
+    let plane = PermissionPlane::new(PermissionPolicy::default())
         .0
         .with_policy(
             hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
@@ -596,8 +599,14 @@ async fn authorized_without_ask(
     plane: &PermissionPlane,
     asks: &mut mpsc::UnboundedReceiver<AskRequest>,
 ) -> bool {
+    // Saved grants take effect through the session snapshot the engine compiles.
+    let wd = std::env::temp_dir();
+    let plane = plane
+        .with_permission_workdir(wd.clone())
+        .compile_for_session(&[wd], &[], |m| (0, m, None), |p| Some(p.to_path_buf()))(
+    )
+    .1;
     let mut task = {
-        let plane = plane.clone();
         tokio::spawn(async move {
             plane
                 .authorize(&Invocation::tool("write", Mode::Ask))
@@ -634,8 +643,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     ] {
         store.save_permission(&row).await.unwrap();
     }
-    let policy = InvocationPolicy::default();
-    let (plane, mut asks) = PermissionPlane::new_with_policy(PermissionRules::default(), policy);
+    let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
@@ -725,12 +733,8 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]);
-    let (state, _, _) = state_with_rules(
-        provider,
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
-        dir.clone(),
-    )
-    .await;
+    let (state, _, _) =
+        state_with_rules(provider, crate::common::policy(&["Read"], &[]), dir.clone()).await;
     let state = state.build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
@@ -894,7 +898,11 @@ async fn permission_interactions_name_tool_and_correlate_call_id() {
     ]);
     let (state, asks, _) = state_with_rules(
         provider,
-        PermissionRules::new(vec![Rule::new(Action::Bash, "*", Mode::Ask)]),
+        PermissionPolicy::compile(PermissionRuleSpec {
+            ask: vec!["Bash".into()],
+            ..Default::default()
+        })
+        .unwrap(),
         dir.clone(),
     )
     .await;
@@ -955,7 +963,7 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
     let dir = support::tempdir("member-lifecycle");
     let (state, _, engine) = state_with_rules(
         FakeProvider::scripted(vec![]),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
         dir.clone(),
     )
     .await;
@@ -1252,7 +1260,7 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
                 requests: Arc::clone(&requests),
                 image_input: None,
             },
-            PermissionRules::default(),
+            PermissionPolicy::default(),
             dir.clone(),
         )
         .await
@@ -1352,7 +1360,7 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
                 requests: Arc::clone(&nv_requests),
                 image_input: Some(false),
             },
-            PermissionRules::default(),
+            PermissionPolicy::default(),
             dir.clone(),
         )
         .await
@@ -1373,7 +1381,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
             requests: Arc::clone(&requests),
             image_input: None,
         },
-        PermissionRules::default(),
+        PermissionPolicy::default(),
         dir.clone(),
     )
     .await
@@ -1495,11 +1503,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(tools),
-        PermissionPlane::new(PermissionRules::new(vec![
-            Rule::new(Action::Read, "/**", Mode::Allow),
-            Rule::new(Action::Tool, "nested_read", Mode::Allow),
-        ]))
-        .0,
+        PermissionPlane::new(crate::common::policy(&["Read", "Tool(nested_read)"], &[])).0,
         EventBus::default(),
     ));
     let app = router(state_of(engine, dir.clone()).build());

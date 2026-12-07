@@ -17,8 +17,8 @@ use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::store::SessionStore;
+use hya_backend::tool::PermissionPlane;
 use hya_backend::tool::deadline::{self, Stage};
-use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
@@ -304,12 +304,7 @@ async fn engine_turn(session: SessionId, max_context: u32, scripts: Vec<Script>)
         max_context,
     });
     let router = Arc::new(ProviderRouter::new().with(provider.clone()));
-    let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-        Action::Read,
-        "*",
-        Mode::Allow,
-    )]))
-    .0;
+    let permission = PermissionPlane::new(crate::common::policy(&["Read"], &[])).0;
     let agent = AgentSpec {
         name: AgentName::new(BARE_AGENT_ID),
         model: model.clone(),

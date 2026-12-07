@@ -100,8 +100,8 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). Combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits; jobs started with `&` can outlive the run (redirect their output to keep logs). A command still running at the wait limit yields `still_running` with output and exit-file paths and stays supervised until it exits or run shutdown stops it. Cancellation or the end-of-budget cap stops the process group during the call.",
-                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": "Seconds to wait for the command (default 300)."}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}}),
+                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The default timeout is 120 seconds. On timeout Bash kills the process group and returns captured stdout and stderr with a timeout message. Pass an explicit `timeout` in seconds for longer commands. The run's time budget can shorten the timeout. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits. Jobs started with `&` can outlive a successful call (redirect their output to keep logs).",
+                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Timeout in seconds (default {}). Bash kills the process group at this limit. Set a larger value for longer commands.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}}),
                 &["command"],
             ),
             Self::Grep => closed(
@@ -673,7 +673,7 @@ fn collect_skill_files(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::{Mode, PermissionPlane, PermissionRules, Rule};
+    use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy};
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -712,12 +712,7 @@ mod tests {
     async fn read_write_edit_bash_and_rewrite_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let plane = PermissionPlane::new(PermissionRules::new(vec![
-            Rule::new(Action::Read, "*", Mode::Allow),
-            Rule::new(Action::Edit, "*", Mode::Allow),
-            Rule::new(Action::Bash, "*", Mode::Allow),
-        ]))
-        .0;
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
         let w = StdTool::Write
             .execute(

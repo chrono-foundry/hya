@@ -556,6 +556,7 @@ pub(crate) async fn run_with_selection(
     sel: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<()> {
+    crate::app::bundle_registry::show_notices_here();
     run_inner(cmd, db, fb, Some(sel), pure).await
 }
 async fn run_inner(
@@ -749,8 +750,12 @@ async fn run_inner(
     }
 }
 async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::Result<()> {
-    bundle_admin::set_enabled(id, en).await?;
-    println!("{} {id}", if en { "enabled" } else { "disabled" });
+    let profile = crate::app::config::state_profile()?;
+    bundle_admin::set_enabled(&profile, id, en).await?;
+    println!(
+        "{} {id} in profile {profile}",
+        if en { "enabled" } else { "disabled" }
+    );
     refresh_daemon(db, Some(id), fb).await
 }
 async fn post_refresh(url: &str, dir: &str) -> anyhow::Result<hya_api::v2::RefreshBundlesResponse> {
@@ -789,6 +794,43 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
     }
     Ok(())
 }
+/// User-scope install, upgrade and remove change the registry that every profile reads, so
+/// refresh the other profiles' running servers too. The change itself already succeeded, so
+/// anything that goes wrong here only warns.
+pub(crate) async fn refresh_other_profiles(db: &str, fb: &FindBackend) {
+    let profiles = match crate::profile_dbs() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("warning: cannot list profiles to refresh their servers: {e:#}");
+            return;
+        }
+    };
+    // Compare servers, not paths: `--db` may name a profile's database by another path.
+    let here = fb(db).await.map(|b| b.url);
+    for (profile, other) in profiles {
+        let Some(found) = fb(&other).await else {
+            continue;
+        };
+        if here.as_deref() == Some(found.url.as_str()) {
+            continue;
+        }
+        match post_refresh(&found.url, "").await {
+            Ok(r) => {
+                for e in &r.errors {
+                    eprintln!("warning: profile {profile}: {}: {}", e.bundle_id, e.message);
+                }
+                println!(
+                    "refreshed profile {profile} (pid {}): generation={}",
+                    found.pid, r.generation
+                );
+            }
+            Err(e) => eprintln!(
+                "warning: cannot refresh profile {profile} (pid {}): {e:#}",
+                found.pid
+            ),
+        }
+    }
+}
 async fn installed_record_if_exists(
     id: &str,
 ) -> anyhow::Result<Option<(LoadedBundleRegistryRecord, bool)>> {
@@ -799,7 +841,9 @@ async fn installed_record_if_exists(
         reg.snapshot_with_catalogs()
             .await
             .map_err(bundle_admin::store_error)?,
-        !reg.disabled_bundle_ids().await?.contains(id),
+        !reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
+            .await?
+            .contains(id),
     );
     if let Some(row) = snap.unreadable.iter().find(|r| r.bundle_id == id) {
         bail!(

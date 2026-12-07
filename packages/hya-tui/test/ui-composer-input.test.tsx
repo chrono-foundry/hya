@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { promptHistoryStateDir } from "../src/app/run"
+import { promptHistoryPath } from "../src/composer/input"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
-afterEach(async () => { await app?.dispose(); app = undefined })
+const cleanup: string[] = []
+afterEach(async () => { await app?.dispose(); app = undefined; for (const d of cleanup.splice(0)) rmSync(d, { recursive: true, force: true }) })
 
 async function runCmd(rendered: RenderedApp, text: string) {
   rendered.controller.ui.command?.open(text)
@@ -115,5 +121,87 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.press("d", { ctrl: true })
     await app.waitFor(() => app!.store.state.status.includes("Close the tab"), "webTab notice")
     expect(app.quitCalls).toEqual([])
+  })
+
+  test("command pane Enter runs a prefix match or a picked entry, never an unpicked fuzzy match", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/rsm")
+    await app.waitForText("Unknown command /rsm")
+    expect(app.frame()).not.toContain("Enter resumes")
+    await runCmd(app, "/thinki")
+    await app.waitFor(() => app!.store.state.thinking, "/thinki runs /thinking")
+    app.controller.ui.command?.open("/rsm")
+    await app.render()
+    await app.press("ARROW_DOWN")
+    await app.press("RETURN")
+    await app.waitForText("Enter resumes")
+  })
+
+  test("command pane Enter neither completes a fuzzy match nor lets a catalog refresh move a pick", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/rnm")
+    await app.waitForText("Unknown command /rnm")
+    app.controller.ui.command?.open("/rsm")
+    await app.render()
+    await app.press("ARROW_DOWN")
+    app.store.set("backendCommands", [...app.store.state.backendCommands, { name: "rasmus", description: "added by a refresh", source: "command" }])
+    await app.press("RETURN")
+    await app.waitForText("Enter resumes")
+    expect(app.backend.calls.some((c) => c.path.includes("rasmus"))).toBe(false)
+  })
+
+  test("Up/Down and Ctrl+P/N recall prompt history across wrapped rows and restarts", async () => {
+    const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
+    const configDir = mkdtempSync(join(tmpdir(), "hya-tui-history-")); cleanup.push(configDir)
+    app = await renderApp({ seed, width: 60, configDir })
+    const input = () => app!.controller.ui.composerInput ?? { text: "", cursor: 0 }
+    const idle = () => app!.waitFor(() => !app!.store.state.running, "turn finished")
+    await app.submit("first prompt"); await idle()
+    await app.submit("second prompt"); await idle()
+    await app.type("draft")
+    await app.press("ARROW_UP"); expect(input()).toEqual({ text: "second prompt", cursor: 13 })
+    await app.press("p", { ctrl: true }); expect(input().text).toBe("first prompt")
+    await app.press("ARROW_DOWN"); expect(input()).toEqual({ text: "second prompt", cursor: 0 })
+    await app.press("n", { ctrl: true }); expect(input()).toEqual({ text: "draft", cursor: 5 })
+    await app.press("ESCAPE"); expect(input().text).toBe("")
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ESCAPE"); await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ESCAPE")
+    const long = "a long prompt that wraps onto a second row of the narrow composer input"
+    await app.type(long); await app.press("ARROW_UP"); expect(input().text).toBe(long)
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.dispose()
+    app = await renderApp({ seed, configDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("draft")
+    await app.press("ARROW_UP"); expect(input().text).toBe("second prompt")
+  })
+
+  test("default and non-default profiles keep prompt history isolated across TUI restarts for the same directory", async () => {
+    const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
+    const home = mkdtempSync(join(tmpdir(), "hya-tui-profile-history-")); cleanup.push(home)
+    const defaultEnv = { HYA_HOME: home }, autoEnv = { HYA_HOME: home, HYA_PROFILE: "auto" }
+    const defaultStateDir = promptHistoryStateDir(defaultEnv), autoStateDir = promptHistoryStateDir(autoEnv)
+    expect(dirname(promptHistoryPath(defaultStateDir, "/workspace"))).toBe(join(home, "state", "prompt-history"))
+    expect(dirname(promptHistoryPath(autoStateDir, "/workspace"))).toBe(join(home, "state", "profiles", "auto", "prompt-history"))
+
+    const input = () => app!.controller.ui.composerInput ?? { text: "", cursor: 0 }
+    const idle = () => app!.waitFor(() => !app!.store.state.running, "turn finished")
+
+    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir })
+    await app.submit("default profile prompt"); await idle()
+    await app.dispose()
+
+    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir })
+    await app.submit("auto profile prompt"); await idle()
+    await app.dispose()
+
+    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
+    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
+    await app.dispose()
+
+    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir }); await app.waitForText("No messages yet")
+    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
+    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
   })
 })

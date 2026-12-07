@@ -1078,7 +1078,7 @@ pub struct BundleSummary {
     #[prost(string, tag = "6")]
     #[serde(rename = "state", skip_serializing_if = "String::is_empty")]
     pub state: ::prost::alloc::string::String,
-    /// False after `SetBundleEnabled(false)`.
+    /// False after `SetBundleEnabled(false)` in this backend's profile.
     #[prost(bool, tag = "7")]
     #[serde(rename = "enabled", skip_serializing_if = "crate::protojson::is_default")]
     pub enabled: bool,
@@ -2095,8 +2095,9 @@ pub mod catalog_client {
                 .insert(GrpcMethod::new("hya.v2.Catalog", "UninstallBundle"));
             self.inner.unary(req, path, codec).await
         }
-        /// Enable or disable a bundle by id in every scope (`hya bundle
-        /// enable|disable`), then refresh. A disabled bundle publishes nothing:
+        /// Enable or disable a bundle by id in every scope for the serving
+        /// backend's configuration profile (`hya bundle enable|disable`), then
+        /// refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
         /// no agents, skills, tools, MCP servers, workflows, APIs, permission
         /// modes, or TUI extension.
         ///
@@ -7400,7 +7401,7 @@ pub struct SessionInfo {
     pub busy: bool,
     /// Effective permission mode of the session tree. See ListPermissionModes.
     /// The mode is recorded on the root session and inherited by its children.
-    /// Older sessions can report the compatibility IDs `manual` and `yolo`.
+    /// Labels recorded by older releases are reported by their canonical ID.
     #[prost(string, tag = "12")]
     #[serde(rename = "permissionMode", skip_serializing_if = "String::is_empty")]
     pub permission_mode: ::prost::alloc::string::String,
@@ -7683,10 +7684,12 @@ pub struct UpdateSessionRequest {
     #[serde(rename = "background", skip_serializing_if = "Option::is_none")]
     pub background: ::core::option::Option<bool>,
     /// New permission mode for the whole session tree. Accepts the IDs from
-    /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
-    /// Unknown or unavailable modes are rejected with `invalid_argument`.
-    /// Switching to `yolo` also allows (once) every pending permission ask of
-    /// the tree.
+    /// `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`,
+    /// `danger`, `bypassPermissions` (`bypass`); responses report the canonical
+    /// ID. Unknown or unavailable modes are rejected with `invalid_argument`.
+    /// Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the
+    /// tree's pending permission asks under the new mode; explicit `deny` rules
+    /// still apply unless `bypass_ignores_deny` is set.
     #[prost(string, optional, tag = "6")]
     #[serde(rename = "permissionMode", skip_serializing_if = "Option::is_none")]
     pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,

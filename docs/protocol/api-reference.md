@@ -242,8 +242,9 @@ scope. First-party bundles cannot be removed.
 
 ### `Catalog.SetBundleEnabled`
 
-Enable or disable a bundle by id in every scope (`hya bundle
-enable|disable`), then refresh. A disabled bundle publishes nothing:
+Enable or disable a bundle by id in every scope for the serving
+backend's configuration profile (`hya bundle enable|disable`), then
+refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
 no agents, skills, tools, MCP servers, workflows, APIs, permission
 modes, or TUI extension.
 
@@ -1333,7 +1334,7 @@ One bundle as installed or shipped.
 | `scope` (4) | `string` | `user` (installed registry), `project` (`<directory>/.hya/bundles`), or `first_party` (shipped with hya). |
 | `kind` (5) | `string` | Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`. |
 | `state` (6) | `string` | `active`, `shadowed` (a same-id bundle of a higher scope wins: project over user over first-party), `disabled`, or `unreadable`. |
-| `enabled` (7) | `bool` | False after `SetBundleEnabled(false)`. |
+| `enabled` (7) | `bool` | False after `SetBundleEnabled(false)` in this backend's profile. |
 | `removable` (8) | `bool` | `UninstallBundle` can remove it (not first-party). |
 | `description` (9) | `string` | Manifest description, if any. |
 | `prepared_digest` (10) | `string` | Prepared bundle digest; empty when unreadable. |
@@ -3088,7 +3089,7 @@ Projection summary of one session.
 | `time_updated` (9) | `google.protobuf.Timestamp` | When the session projection last changed. |
 | `last_seq` (10) | `uint64` | Highest event sequence number recorded for this session. |
 | `busy` (11) | `bool` | Whether a run currently owns the session's admission slot (derived from the process run registry, not the durable log). |
-| `permission_mode` (12) | `string` | Effective permission mode of the session tree. See ListPermissionModes. The mode is recorded on the root session and inherited by its children. Older sessions can report the compatibility IDs `manual` and `yolo`. |
+| `permission_mode` (12) | `string` | Effective permission mode of the session tree. See ListPermissionModes. The mode is recorded on the root session and inherited by its children. Labels recorded by older releases are reported by their canonical ID. |
 | `extensions` (13) | `google.protobuf.Struct` | Per-bundle extension state folded from `Event::Extension` events, keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`). |
 | `usage` (14) | `TokenUsage` | Billed usage of the session: every provider call made for it (turn rounds plus title/summarizer side calls), summed. Never decreases (compaction, revert, and deletion keep billed usage). Unset when none. |
 | `forked_from` (15) | `ForkSource` | Source of a forked session; unset for sessions that are not forks. |
@@ -3201,7 +3202,7 @@ components.
 | `model` (3) | `optional string` | New model reference string when set. |
 | `agent` (4) | `optional string` | New agent name when set. |
 | `background` (5) | `optional bool` | New background flag when set. |
-| `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the compatibility IDs `manual` and `yolo`. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `yolo` also allows (once) every pending permission ask of the tree. |
+| `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
 
 ### `DeleteSessionRequest`

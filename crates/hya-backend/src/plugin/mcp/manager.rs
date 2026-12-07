@@ -412,14 +412,16 @@ for line in sys.stdin:
     }
 
     fn ctx_allowing_mcp(resource: &str) -> crate::tool::ToolCtx {
-        let (permission, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::new(vec![
-                crate::tool::Rule::new(
+        let (permission, _rx) = crate::tool::PermissionPlane::new(
+            crate::tool::PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+                allow: vec![crate::tool::format_rule_for_grant(
                     crate::tool::Action::Mcp,
                     resource,
-                    crate::tool::Mode::Allow,
-                ),
-            ]));
+                )],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         crate::tool::ToolCtx::new(
             std::path::PathBuf::from("."),
             permission,

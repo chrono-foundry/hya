@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
 import { HttpError, type AgentModelState, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
@@ -662,8 +663,8 @@ export function transcriptViews(state: AppState): MessageView[] {
   const anchored = state.dividers.length ? new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : [])) : emptySet
   const history = hasHistoryMarker ? shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id })) : []
   const divs: readonly { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
-  const result = divs.length ? [...shown] : shown; let leading = 0
-  for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { const at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at >= 0) result.splice(at + 1, 0, dv); else result.push(dv) } }
+  const result = divs.length ? [...shown] : shown, after = new Map<unknown, string>(); let leading = 0
+  for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { let at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at < 0) { result.push(dv); continue }; while (after.get(result[at + 1]) === d.afterMessageId) at++; after.set(dv, d.afterMessageId!); result.splice(at + 1, 0, dv) } }
   return [...result, ...(session?.revert ? [{ ...dividerView({ id: revertIndicatorId, text: revertIndicator(session.revert) }), tone: "warning" as const }] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)]
 }
 export const toolExpanded = (s: Pick<AppState, "tools" | "toolToggles">, b: Extract<Block, { kind: "tool" }>, def = false) => s.toolToggles.get(b.id) ?? s.tools ?? (def || b.shell === true)
@@ -782,10 +783,13 @@ function reconcileMessages(prev: readonly MessageInfo[], next: MessageInfo[]): {
 const emptySet: ReadonlySet<string> = new Set()
 export type SessionMetaPatch = { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }
 
+type WriteSink = (k: keyof StateFields, v: unknown) => void
+const writeSinks = new AsyncLocalStorage<WriteSink>()
+
 export function createAppStore() {
   const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: (a, b) => (a === null || typeof a !== "object") && Object.is(a, b) })])) as unknown as Signals
   const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0)
-  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { writeSinks.getStore()?.(k, v); (signals[k][1] as (val: StateFields[K]) => void)(v) }
   const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
   const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
@@ -898,6 +902,8 @@ export function createAppStore() {
     setTools: (v: boolean) => batch(() => { set("tools", v); set("toolToggles", new Map()) }), toggleTool: (id: string, exp: boolean) => set("toolToggles", new Map(state.toolToggles).set(id, !exp)),
     rememberShell: (id: string, cmd: string) => { if (id) set("shellCommands", new Map(state.shellCommands).set(id, cmd)) }, rememberCommand: (id: string, text: string) => { if (id) set("commandDisplay", new Map(state.commandDisplay).set(id, text)) },
     setVcs: (v: VcsStatus | undefined) => { if ((v?.branch ?? "") !== state.gitBranch) set("gitBranch", v?.branch ?? ""); if (JSON.stringify(v) !== JSON.stringify(state.vcs)) set("vcs", v) },
+    // Calls onWrite for every field write made in run's async context (awaits and timers included), whoever else writes meanwhile.
+    observeWrites: <T,>(onWrite: WriteSink, run: () => T): T => writeSinks.run(onWrite, run),
     followTranscript: () => batch(() => { set("view", "chat"); set("followTick", state.followTick + 1) }),
     beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("turnId", ""); set("turnStartedAt", undefined) }),
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
