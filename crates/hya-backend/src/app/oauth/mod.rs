@@ -573,4 +573,44 @@ mod tests {
             "the global index must not own the cache"
         );
     }
+
+    #[tokio::test]
+    async fn oauth_posts_send_one_content_type() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", lis.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = lis.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "request ended before its headers");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                heads.push(String::from_utf8_lossy(&buf).to_ascii_lowercase());
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+            }
+            heads
+        });
+        let client = ReqwestOAuthHttpClient::new().unwrap();
+        client
+            .post_form(&url, &[("grant_type".into(), "refresh_token".into())])
+            .await
+            .unwrap();
+        client
+            .post_json(&url, &serde_json::json!({ "a": 1 }))
+            .await
+            .unwrap();
+        for head in server.await.unwrap() {
+            assert_eq!(head.matches("\r\ncontent-type:").count(), 1, "{head}");
+        }
+    }
 }
