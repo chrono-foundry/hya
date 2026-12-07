@@ -3,10 +3,14 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::app::InstalledBundleRefresh;
+use crate::app::bundle_config::BundleConfigResolver;
+use crate::app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
+use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
-    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry,
-    SessionEngine,
+    AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
+    RuntimeRegistry, SessionEngine,
 };
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
@@ -30,21 +34,24 @@ const ID: &str = "test/host-peer";
 
 fn prepared() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let path = std::env::current_exe()
-            .unwrap()
-            .ancestors()
-            .map(|p| {
-                p.join(format!(
-                    "examples/{}test_v3_host_peer{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ))
-            })
-            .find(|p| p.is_file())
-            .unwrap();
-        let library = std::fs::read(path).unwrap();
-        crate::bundle::prepare::prepare_package(BundleSource::new(
+    CATALOG.get_or_init(|| prepare_host_peer(1))
+}
+
+fn prepare_host_peer(revision: u8) -> PreparedCatalog {
+    let path = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|p| {
+            p.join(format!(
+                "examples/{}test_v3_host_peer{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+        .find(|p| p.is_file())
+        .unwrap();
+    let library = std::fs::read(path).unwrap();
+    crate::bundle::prepare::prepare_package(BundleSource::new(
             "test-host-peer",
             vec![
                 SourceFile::new(
@@ -82,8 +89,7 @@ agents:
                 SourceFile::new("approve.json", "{}"),
                 SourceFile::new(
                     "agents/build.md",
-                    b"---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools.\n"
-                        .as_slice(),
+                    format!("---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools. Fixture revision {revision}.\n"),
                 ),
                 SourceFile::new(
                     "agents/worker.md",
@@ -92,7 +98,6 @@ agents:
             ],
         ))
         .unwrap()
-    })
 }
 
 struct Fixture {
@@ -249,6 +254,93 @@ async fn hook_probe<O: WireMessage>(f: &Fixture, method: u32, session: String) -
     .await
     .unwrap()
     .message
+}
+
+async fn install_host_peer(registry: &BundleRegistry, catalog: &PreparedCatalog, revision: u8) {
+    registry
+        .install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            BundleInstallCandidate {
+                source_digest: [revision; 32],
+                prepared_digest: catalog.digest().to_owned(),
+                prepared_bytes: catalog.bytes().to_vec(),
+                installed_at: revision.into(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn service_calls(peer: &V3Client) -> (u64, u64) {
+    let counts: b::AwaitReadinessRequest =
+        relay(peer, 703, 15, Packet::new(b::ExportRef { handle: 47 }))
+            .await
+            .unwrap()
+            .message;
+    (counts.handle, counts.readiness_handle)
+}
+
+#[tokio::test]
+async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    let upgraded = prepare_host_peer(2);
+
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    for (current, next) in [(prepared(), Some(&upgraded)), (&upgraded, None)] {
+        let binding = runtime.bind_turn(f._dir.path()).unwrap();
+        let bundle = &current.bundles()[0];
+        let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+        let key = (
+            ID.to_owned(),
+            fingerprint(bundle, &config, false).unwrap(),
+            false,
+        );
+        let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        let loaded = native.loaded.get_if_loaded().unwrap();
+        let peer = loaded.client();
+        let mut shutdown = loaded.shutdown_result();
+        let loaded = Arc::downgrade(loaded);
+        assert_eq!(service_calls(&peer).await, (1, 0));
+
+        if let Some(next) = next {
+            // The fixture advertises a fixed bundle version. Replace its
+            // registry entry before refreshing so the runtime sees a digest change.
+            registry.uninstall(ID).await.unwrap();
+            install_host_peer(&registry, next, 2).await;
+        } else {
+            registry
+                .set_bundle_enabled("default", ID, false)
+                .await
+                .unwrap();
+        }
+        assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+        assert_eq!(service_calls(&peer).await, (1, 1));
+        native.start_services().await.unwrap();
+        drop(native);
+        assert!(loaded.upgrade().is_some());
+        assert_eq!(service_calls(&peer).await, (1, 1));
+
+        drop(binding);
+        assert!(loaded.upgrade().is_none());
+        let report =
+            tokio::time::timeout(Duration::from_secs(15), shutdown.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .unwrap();
+        // The fixture returns an error if teardown sends a second STOP.
+        assert!(report.as_ref().unwrap().service_errors.is_empty());
+    }
 }
 
 #[tokio::test]

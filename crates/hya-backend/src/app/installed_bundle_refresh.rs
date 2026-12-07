@@ -42,7 +42,7 @@ pub(crate) struct InstalledCatalogs {
     pub(crate) unreadable: Vec<UnreadableBundleRegistryRecord>,
 }
 pub(crate) type Unsatisfied = Vec<(String, String)>;
-pub(crate) type SourceKey = (String, [u8; 32]);
+pub(crate) type SourceKey = (String, [u8; 32], bool);
 static INSTALLED: std::sync::Mutex<BTreeMap<PathBuf, (FileIdentity, Arc<InstalledCatalogs>)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
@@ -359,7 +359,14 @@ async fn compose_with_options(
         let official = bundles.is_official(id);
         let fp =
             crate::app::bundle_runtime::fingerprint(bundle, &config, official).map_err(attr)?;
-        let key = (id.clone(), fp);
+        // Project scopes can keep a copy of an installed bundle after retirement.
+        // Their services never start, so keep those generations separate.
+        let project_services = proj_bundles.iter().any(|b| &b.identity().id == id)
+            && bundle.runtime().is_some_and(|r| {
+                r.capabilities
+                    .contains(&crate::bundle::PreparedNativeCapability::Services)
+            });
+        let key = (id.clone(), fp, project_services);
         let source = match cache.get(&key) {
             Some(s) => s,
             None => {
@@ -932,7 +939,7 @@ impl InstalledBundleRefresh {
             })
             .collect();
         let (enabled, unsat) = retain_satisfied(candidates);
-        sources.retain(|(id, _), _| enabled.iter().any(|c| c.bundles()[0].identity().id == *id));
+        sources.retain(|(id, ..), _| enabled.iter().any(|c| c.bundles()[0].identity().id == *id));
         errors.extend(unsat);
         let bundles =
             Arc::new(BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?);
@@ -941,6 +948,18 @@ impl InstalledBundleRefresh {
             sources,
             watched,
         };
+        #[cfg(unix)]
+        let retired_native: Vec<_> = previous_native
+            .values()
+            .filter(|old| {
+                !composition
+                    .sources
+                    .values()
+                    .filter_map(|s| s.native.as_ref())
+                    .any(|n| Arc::ptr_eq(old, n))
+            })
+            .cloned()
+            .collect();
         let static_sources = composition.runtime_sources();
         let agent_catalog = Arc::new(
             crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
@@ -953,7 +972,7 @@ impl InstalledBundleRefresh {
                 let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
                     .sources
                     .iter()
-                    .filter_map(|((id, _), s)| {
+                    .filter_map(|((id, ..), s)| {
                         Some((id.clone(), s.native.as_ref()?.providers.clone()?))
                     })
                     .collect();
@@ -995,13 +1014,8 @@ impl InstalledBundleRefresh {
                                 .set_stateful_reducers(reducers)
                                 .map_err(|e| pub_err(&e))?;
                         }
-                        for (id, old) in &previous_native {
-                            let kept = composition.sources.iter().any(|(k, s)| {
-                                &k.0 == id && s.native.as_ref().is_some_and(|n| Arc::ptr_eq(old, n))
-                            });
-                            if !kept && let Some(g) = &old.governor {
-                                g.retire();
-                            }
+                        for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
+                            g.retire();
                         }
                         host.governor()
                             .retain_owner(&composition.bundles)
@@ -1029,17 +1043,23 @@ impl InstalledBundleRefresh {
             lock_unpoison(&self.pending_deferred_services).extend(deferred_services);
         }
         *watched_configs = composition.watched;
-        let mut base = lock_unpoison(&self.base);
-        *base = Arc::new(BaseCatalogs {
-            revision: base.revision + 1,
-            installed: published,
-            disabled,
-            unreadable_errors: errors.clone(),
-        });
-        drop(base);
+        {
+            let mut base = lock_unpoison(&self.base);
+            *base = Arc::new(BaseCatalogs {
+                revision: base.revision + 1,
+                installed: published,
+                disabled,
+                unreadable_errors: errors.clone(),
+            });
+        }
         self.sources.lock().startup_provider_kinds.take();
         self.initialized.store(true, Ordering::Release);
         *applied_gen = reg_gen.unwrap_or(0);
+        #[cfg(unix)]
+        {
+            drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
+            futures::future::join_all(retired_native.iter().map(|n| n.stop_services())).await;
+        }
         if errors.is_empty() {
             Ok(true)
         } else {
