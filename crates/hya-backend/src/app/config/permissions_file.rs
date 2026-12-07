@@ -29,12 +29,11 @@ static CLI_TRUST: RwLock<ProjectTrustStatus> = RwLock::new(None);
 
 fn parse_mode<'de, D: Deserializer<'de>>(d: D) -> Result<PM, D::Error> {
     let s = String::deserialize(d)?;
-    (if s == "danger" {
-        Some(PM::Bypass)
-    } else {
-        PM::from_label(&s)
+    PM::from_label(&s).ok_or_else(|| {
+        serde::de::Error::custom(format!(
+            "invalid permission mode {s:?}; expected default, accept_edits, plan, dont_ask, or bypass"
+        ))
     })
-    .ok_or_else(|| serde::de::Error::custom("invalid permission mode"))
 }
 fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PM>, D::Error> {
     parse_mode(d).map(Some)
@@ -334,18 +333,15 @@ pub(crate) fn path_is_blocked(f: &PermissionsFile, path: &Path) -> anyhow::Resul
         || recorded_trust(f, &canonical_path(path)?) == Some(PT::None))
 }
 
-fn mode_rank(m: PM) -> usize {
-    const ORDER: [PM; 8] = [
-        PM::DontAsk,
-        PM::Strict,
-        PM::Plan,
-        PM::Default,
-        PM::AcceptEdits,
-        PM::Allow,
-        PM::Bypass,
-        PM::Danger,
-    ];
-    ORDER.iter().position(|&x| x == m).unwrap_or(ORDER.len())
+/// Restrictiveness order used when Project roots select different modes.
+fn mode_rank(m: PM) -> u8 {
+    match m {
+        PM::DontAsk => 0,
+        PM::Plan => 1,
+        PM::Default => 2,
+        PM::AcceptEdits => 3,
+        PM::Bypass => 4,
+    }
 }
 
 macro_rules! ext {

@@ -94,7 +94,7 @@ impl IsolatedRunEnv {
 
         let canonical_project = fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
         let permissions = format!(
-            "schema_version = 1\ndefault_mode = \"allow\"\n\n[projects.{}]\ntrust = \"all\"\n",
+            "schema_version = 1\ndefault_mode = \"bypass\"\n\n[projects.{}]\ntrust = \"all\"\n",
             serde_json::to_string(&canonical_project.to_string_lossy())
                 .expect("serialize project path"),
         );

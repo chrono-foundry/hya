@@ -8,6 +8,7 @@
     "default_mode": {
       "enum": [
         "default",
+        "manual",
         "accept_edits",
         "acceptEdits",
         "auto_edits",
@@ -17,8 +18,6 @@
         "bypass",
         "bypassPermissions",
         "yolo",
-        "allow",
-        "strict",
         "danger"
       ],
       "default": null
@@ -106,6 +105,7 @@
         "default_mode": {
           "enum": [
             "default",
+            "manual",
             "accept_edits",
             "acceptEdits",
             "auto_edits",
@@ -115,8 +115,6 @@
             "bypass",
             "bypassPermissions",
             "yolo",
-            "allow",
-            "strict",
             "danger"
           ],
           "default": null
@@ -188,6 +186,7 @@
         "default_mode": {
           "enum": [
             "default",
+            "manual",
             "accept_edits",
             "acceptEdits",
             "auto_edits",
@@ -197,8 +196,6 @@
             "bypass",
             "bypassPermissions",
             "yolo",
-            "allow",
-            "strict",
             "danger"
           ],
           "default": null

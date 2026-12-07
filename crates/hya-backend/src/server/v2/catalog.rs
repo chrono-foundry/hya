@@ -783,13 +783,6 @@ pub(crate) async fn permission_mode_rows(
     };
     Ok(modes
         .into_iter()
-        .filter(|m| {
-            st.permissions_control.is_none()
-                || !matches!(
-                    m.id.as_str(),
-                    permission_mode::MANUAL | permission_mode::YOLO
-                )
-        })
         .map(|m| pb::PermissionModeSummary {
             id: m.id,
             title: m.title,

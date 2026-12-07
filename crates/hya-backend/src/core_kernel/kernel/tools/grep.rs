@@ -26,7 +26,7 @@ const BIN_EXT: &str = "zip tar gz exe dll so class jar war 7z doc docx xls xlsx 
 const DISP_NOTE: &str =
     " Some matching context was omitted because it exceeded the display budget.";
 
-type PolicySource = Arc<dyn Fn() -> Option<Arc<dyn BatchSnapshot>> + Send + Sync>;
+type PolicySource = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
 type IgnRule = (usize, Regex, bool, bool, bool);
 type Warn = (PathBuf, PathBuf, bool, String);
 type Hit = (
@@ -41,7 +41,7 @@ type Hit = (
 tokio::task_local! { static GREP_POLICY: PolicySource; }
 
 pub async fn with_grep_policy<T>(
-    source: impl Fn() -> Option<Arc<dyn BatchSnapshot>> + Send + Sync + 'static,
+    source: impl Fn() -> Arc<dyn BatchSnapshot> + Send + Sync + 'static,
     execute: impl Future<Output = T>,
 ) -> T {
     GREP_POLICY.scope(Arc::new(source), execute).await
@@ -310,7 +310,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
 enum ScanPerm {
     Compiled(
         PolicySource,
-        Option<Arc<dyn BatchSnapshot>>,
+        Arc<dyn BatchSnapshot>,
         u64,
         PathBuf,
         Option<PathBuf>,
@@ -325,19 +325,18 @@ impl ScanPerm {
         wd: &Path,
         ext: Option<(PathBuf, Vec<PathBuf>)>,
     ) -> Self {
-        if let Some(src) = src
-            && let Some(s) = src()
-        {
+        if let Some(src) = src {
+            let s = src();
             return Self::Compiled(
                 src,
-                Some(s.clone()),
+                s.clone(),
                 s.generation(),
                 wd.into(),
                 PermissionPolicy::resolve_subject_path(wd),
                 ext,
             );
         }
-        Self::Direct(Arc::new(plane.grep_resource_check().await))
+        Self::Direct(Arc::new(plane.grep_resource_check()))
     }
     fn refresh(&mut self) {
         if let Self::Compiled(src, snap, ..) = self {
@@ -346,7 +345,7 @@ impl ScanPerm {
     }
     fn allows(&self, path: &Path, canon: &Path, explicit: bool) -> bool {
         let (mode, once) = match self {
-            Self::Compiled(_, Some(s), gen0, wd, cwd, ext) => {
+            Self::Compiled(_, s, gen0, wd, cwd, ext) => {
                 if let Some((adir, roots)) = ext
                     && !roots.iter().any(|r| canon.starts_with(r))
                 {
@@ -362,7 +361,6 @@ impl ScanPerm {
                     explicit && s.generation() == *gen0,
                 )
             }
-            Self::Compiled(_, None, ..) => return false,
             Self::Direct(f) => {
                 let m = f(&Resource::Path(path.to_string_lossy().into_owned()));
                 let cm = if path == canon {
@@ -380,9 +378,8 @@ impl ScanPerm {
     }
     fn denies_subtree(&self, dir: &Path) -> bool {
         match self {
-            Self::Compiled(_, Some(s), _, wd, ..) => s.denies_grep_subtree(dir, wd),
-            Self::Compiled(_, None, ..) => true,
-            _ => false,
+            Self::Compiled(_, s, _, wd, ..) => s.denies_grep_subtree(dir, wd),
+            Self::Direct(_) => false,
         }
     }
 }
@@ -834,7 +831,7 @@ fn open_regular(path: &Path) -> Option<File> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tool::{PermissionPlane, PermissionRules, Rule};
+    use crate::tool::{PermissionPlane, PermissionPolicy};
 
     #[tokio::test]
     async fn grep_respects_gitignore_glob_context_binary_skip_and_limit() {
@@ -845,12 +842,7 @@ mod tests {
         fs::write(root.join("ignored.rs"), "needle ignored\n").unwrap();
         fs::write(root.join("bin.dat"), b"\0needle\0").unwrap();
         fs::write(root.join("other.txt"), "needle txt\n").unwrap();
-        let plane = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-            Action::Grep,
-            "*",
-            Mode::Allow,
-        )]))
-        .0;
+        let plane = PermissionPlane::new(PermissionPolicy::default()).0;
         let ctx = ToolCtx::new(root.to_path_buf(), plane, CancellationToken::new());
         let out = exec(
             &ctx,

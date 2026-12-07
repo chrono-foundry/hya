@@ -3529,7 +3529,7 @@ mod tests {
     #[test]
     fn compile_view_and_semantic_fingerprint_are_deterministic() {
         let reg = registry();
-        let perm = PermissionPlane::new(crate::tool::PermissionRules::default()).0;
+        let perm = PermissionPlane::new(crate::tool::PermissionPolicy::default()).0;
         let b1 = reg.bind_turn(Path::new(".")).unwrap();
         let p = b1
             .agent_resource_policy(crate::engine::BARE_AGENT_ID)
@@ -3565,7 +3565,7 @@ mod tests {
         assert!(tool.schema().description.contains("- `doc://`: docs"));
         let ctx = ToolCtx::new(
             std::env::temp_dir(),
-            PermissionPlane::new(crate::tool::PermissionRules::default()).0,
+            PermissionPlane::new(crate::tool::PermissionPolicy::default()).0,
             tokio_util::sync::CancellationToken::new(),
         );
         assert_eq!(

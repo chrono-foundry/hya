@@ -10,9 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hya_backend::engine::skill_catalog::{
     discover, discover_skills_from_dirs_with_diagnostics, skill_dirs_for,
 };
-use hya_backend::tool::{
-    Action, Mode, PermissionPlane, PermissionRules, Rule, SkillPlane, ToolCtx, ToolError,
-};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy, SkillPlane, ToolCtx, ToolError};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -40,8 +38,8 @@ fn write_skill(dir: &Path, name: &str, description: &str, body: &str) {
     .unwrap();
 }
 
-fn ctx_with(rules: Vec<Rule>, skills: SkillPlane, workdir: PathBuf) -> ToolCtx {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(rules));
+fn ctx_with(policy: PermissionPolicy, skills: SkillPlane, workdir: PathBuf) -> ToolCtx {
+    let (permission, _rx) = PermissionPlane::new(policy);
     let mut ctx = ToolCtx::new(workdir, permission, CancellationToken::new());
     ctx.skills = skills;
     ctx.roots = vec![PathBuf::from(".")];
@@ -66,7 +64,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
     let out = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
+                crate::common::policy(&["Skill(writer)"], &[]),
                 SkillPlane::from_snapshot(Arc::clone(&snapshot)),
                 PathBuf::from("."),
             ),
@@ -87,7 +85,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
     let denied = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "writer", Mode::Deny)],
+                crate::common::policy(&[], &["Skill(writer)"]),
                 SkillPlane::from_snapshot(snapshot),
                 PathBuf::from("."),
             ),
@@ -99,7 +97,7 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
     let missing = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "missing", Mode::Allow)],
+                crate::common::policy(&["Skill(missing)"], &[]),
                 SkillPlane::default(),
                 PathBuf::from("."),
             ),
@@ -135,7 +133,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner(
     let out = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
+                crate::common::policy(&["Skill(writer)"], &[]),
                 SkillPlane::from_snapshot(Arc::new(
                     discover_skills_from_dirs_with_diagnostics(&[
                         first_root.clone(),
@@ -167,7 +165,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner(
     let out = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
+                crate::common::policy(&["Skill(writer)"], &[]),
                 SkillPlane::from_snapshot(Arc::new(
                     discover_skills_from_dirs_with_diagnostics(&[first_root, second_root]).skills,
                 )),
@@ -195,7 +193,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner(
     let out = tool
         .execute(
             &ctx_with(
-                vec![Rule::new(Action::Skill, "writer", Mode::Allow)],
+                crate::common::policy(&["Skill(writer)"], &[]),
                 SkillPlane::from_snapshot(Arc::new(discover(Some(&workdir), &[]).skills)),
                 workdir,
             ),

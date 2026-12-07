@@ -26,7 +26,7 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{
-    Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError, ToolPermission,
+    PermissionModel, PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission,
     ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
@@ -438,11 +438,7 @@ fn build_engine(
     let bundles = Arc::new(BundleCatalog::from_verified_catalogs(&[])?);
     let catalog = Arc::new(AgentCatalog::new(bundles)?);
     let runtime = Arc::new(RuntimeRegistry::new(registry, catalog).with_pure_skills(true));
-    let rules = PermissionRules::new(vec![
-        Rule::new(Action::Tool, "*", Mode::Allow),
-        Rule::new(Action::Read, "**", Mode::Allow),
-    ]);
-    let (perm, _asks) = PermissionPlane::new(rules);
+    let (perm, _asks) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));
     let engine = SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(provider)),

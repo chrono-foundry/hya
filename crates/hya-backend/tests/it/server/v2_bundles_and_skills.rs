@@ -20,7 +20,7 @@ use hya_backend::engine::{
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, V2Grpc, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
@@ -121,7 +121,7 @@ async fn bundle_api_state() -> AppState {
             ])
         })
         .unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(Vec::new())))),
@@ -500,7 +500,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     );
     runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
 
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
@@ -562,7 +562,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
 async fn skill_app() -> axum::Router {
     let mut agents = support::test_agents();
     agents.push(AgentFixture::main("helper").bundle_skill("helper-guide"));
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),

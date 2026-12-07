@@ -212,3 +212,27 @@ describe("session keeper", () => {
     expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${a}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
   })
 })
+
+describe("startup trust prompt", () => {
+  test("rehydrates after the user trusts a new project, keeping its skills", async () => {
+    let asked = false
+    app = await renderApp({
+      skipStart: true,
+      seed: {
+        skills: [{ name: "review", description: "Review code", source: "workspace", content: "# Review" }],
+        // The daemon's untrusted response: proto3 drops `trusted: false`.
+        onRequest: (method, path, _body, b) => {
+          if (asked || method !== "POST" || path !== "/v2/tui-hydrate") return undefined
+          asked = true
+          return Response.json({ location: { version: b.version }, trust: [{ canonicalPath: b.directory, trust: "", detectedArtifacts: [] }] })
+        },
+      },
+    })
+    const started = app.controller.start()
+    await app.waitForText("Project Trust")
+    await app.press("RETURN")
+    await started
+    expect(app.store.state.skills.map((s) => s.name)).toEqual(["review"])
+    expect(app.backend.calls.filter((c) => c.path === "/v2/tui-hydrate")).toHaveLength(2)
+  })
+})

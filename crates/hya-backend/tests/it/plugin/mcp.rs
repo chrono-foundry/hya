@@ -71,13 +71,7 @@ fn url_config(port: u16) -> McpServerConfig {
 
 fn ctx_allowing_mcp() -> hya_backend::tool::ToolCtx {
     let (permission, _rx) =
-        hya_backend::tool::PermissionPlane::new(hya_backend::tool::PermissionRules::new(vec![
-            hya_backend::tool::Rule::new(
-                hya_backend::tool::Action::Mcp,
-                "*",
-                hya_backend::tool::Mode::Allow,
-            ),
-        ]));
+        hya_backend::tool::PermissionPlane::new(crate::common::policy(&["Mcp"], &[]));
     hya_backend::tool::ToolCtx::new(
         std::env::temp_dir(),
         permission,

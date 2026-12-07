@@ -28,7 +28,7 @@ use hya_backend::provider::{
 };
 use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{Action, Mode, PermissionRules, Rule};
+use hya_backend::tool::PermissionPolicy;
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
@@ -290,10 +290,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
     }
 
     let dir = support::tempdir("shell-fidelity");
-    let rules = PermissionRules::new(vec![
-        Rule::new(Action::Bash, "**", Mode::Allow),
-        Rule::new(Action::Bash, "denied-cmd*", Mode::Deny),
-    ]);
+    let rules = crate::common::policy(&["Bash"], &["Bash(denied-cmd*)"]);
     let (base_engine, _asks) = engine_on(
         SessionStore::connect_memory().await.unwrap(),
         FakeProvider::scripted(vec![]),
@@ -624,7 +621,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
         .unwrap();
     assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
 
-    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionRules::default());
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
     let app = router(state_of(engine, workdir).build());
     let response = tokio::time::timeout(
         Duration::from_secs(5),
@@ -645,7 +642,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
 // ---- Ephemeral Sessions ----
 
 fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppStateBuilder {
-    let (engine, _) = engine_on(store, TextProvider, PermissionRules::default());
+    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
     state_of(engine, std::env::temp_dir()).with_ephemeral_grace(grace)
 }
 
@@ -917,7 +914,7 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         deleting: Notify::new(),
         finish: Notify::new(),
     });
-    let (engine, _) = engine_on(store, TextProvider, PermissionRules::default());
+    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
     let state = state_of(
         Arc::new((*engine).clone().with_hooks(hook.clone())),
         std::env::temp_dir(),
@@ -1098,7 +1095,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
         let (engine, _) = engine_on(
             SessionStore::connect(&db).await.unwrap(),
             TextProvider,
-            PermissionRules::default(),
+            PermissionPolicy::default(),
         );
         let mut ids = Vec::new();
         for _ in 0..4 {
@@ -1164,10 +1161,7 @@ async fn edit_fixture(
     script: Vec<Vec<FakeStep>>,
 ) -> (axum::Router, Arc<SessionEngine>, PathBuf) {
     let dir = support::tempdir(label).canonicalize().unwrap();
-    let rules = PermissionRules::new(vec![
-        Rule::new(Action::Edit, "**", Mode::Allow),
-        Rule::new(Action::Read, "**", Mode::Allow),
-    ]);
+    let rules = crate::common::policy(&["Edit", "Read"], &[]);
     let (state, _, engine) =
         state_with_rules(FakeProvider::scripted_turns(script), rules, dir.clone()).await;
     (router(state.build()), engine, dir)
