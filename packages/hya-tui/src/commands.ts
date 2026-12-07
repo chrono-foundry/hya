@@ -352,8 +352,9 @@ export async function backendCommand(ctx: CommandContext, inv: CommandInvocation
   if (store.state.selected?.parent) { store.set("status", revertReadOnlyStatus); return }
   if (!store.state.selected) await actions.newSession()
   const sel = store.state.selected; if (!sel) throw new Error("Session creation failed")
-  // The turn makes the session used, so /exit archives it like one a prompt used.
-  const turn = await client.createCommandTurn(sel.id, name, inv.argumentsText); actions.sessionUsed(sel.id)
+  // Like a prompt, the command marks its session used before the request, so /exit archives it even while the turn is being created.
+  actions.sessionUsed(sel.id)
+  const turn = await client.createCommandTurn(sel.id, name, inv.argumentsText)
   if (!name.startsWith(skillCommandPrefix)) store.rememberCommand(turn.id, inv.text)
   store.set("turnId", turn.id); store.set("status", turn.id ? `Command ${name} · ${turn.state.toLowerCase()}` : `Command ${name} finished`); actions.scheduleRefresh()
 }

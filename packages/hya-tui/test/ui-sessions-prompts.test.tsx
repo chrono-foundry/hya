@@ -179,6 +179,20 @@ describe("session keeper", () => {
     expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
   })
 
+  test("/exit archives a command's session while its turn request is still pending", async () => {
+    // The daemon creates the turn, but its response never reaches the TUI before /exit.
+    let held = false, created = false
+    app = await renderApp({ seed: {
+      commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }],
+      onRequest: async (method, path, body, b) => { if (held || method !== "POST" || !path.endsWith("/turns")) return undefined; held = true; await b.fetcher(`http://127.0.0.1:9999${path}`, { method, body: JSON.stringify(body) }); created = true; await new Promise(() => undefined); return undefined },
+    } })
+    const sid = app.store.state.selected!.id
+    await runCmd(app, "/init")
+    await app.waitFor(() => created, "command turn created on the daemon")
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+
   test("marks the session the command ran in, even after switching away while it was pending", async () => {
     let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
     app = await renderApp({ seed: {
