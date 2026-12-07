@@ -117,7 +117,7 @@ pub(crate) fn build_plan(
                 models_table.as_ref(),
                 &auth_store,
                 &agents_md_written_in_run,
-            );
+            )?;
 
             match &disposition {
                 ActionDisposition::Apply => {
@@ -237,75 +237,26 @@ fn evaluate_action(
     models: Option<&toml::Table>,
     auth_store: &JsonFileCredentialStore,
     agents_md_written_in_run: &BTreeSet<PathBuf>,
-) -> ActionDisposition {
-    let cfg_table = |scope: ActionScope| match scope {
-        ActionScope::User => user_cfg,
-        ActionScope::Project => project_cfg,
-    };
-
-    match action {
-        MigrationAction::SetDefaultModel { scope, model, .. } => {
-            let existing = cfg_table(*scope)
-                .and_then(|t| t.get("default_model"))
-                .and_then(TV::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match existing {
-                None => ActionDisposition::Apply,
-                Some(cur) if cur == model => ActionDisposition::SkipIdentical,
-                // Starter default written by first_run_config_bootstrap is replaceable without --force.
-                Some("hya/offline") if *scope == ActionScope::User => ActionDisposition::Apply,
-                Some(cur) => {
-                    conflict_disposition(force, format!("existing default_model = \"{cur}\""))
-                }
-            }
-        }
-        MigrationAction::SetReasoning { scope, effort, .. } => {
-            let existing = cfg_table(*scope)
-                .and_then(|t| t.get("reasoning"))
-                .and_then(TV::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match existing {
-                None => ActionDisposition::Apply,
-                Some(cur) if cur == effort => ActionDisposition::SkipIdentical,
-                Some(cur) => conflict_disposition(force, format!("existing reasoning = \"{cur}\"")),
-            }
-        }
-        MigrationAction::UpsertMcpServer { scope, name, .. } => {
-            let exists = cfg_table(*scope)
-                .and_then(|t| t.get("mcp"))
-                .and_then(TV::as_table)
-                .is_some_and(|m| m.contains_key(name));
-            if exists {
-                conflict_disposition(force, format!("existing [mcp.{name}] entry"))
-            } else {
-                ActionDisposition::Apply
-            }
-        }
-        MigrationAction::UpsertProvider { provider, .. } => {
-            let exists = models
-                .and_then(|t| t.get("providers"))
-                .and_then(TV::as_table)
-                .is_some_and(|p| p.contains_key(&provider.id));
-            if exists {
-                conflict_disposition(force, format!("existing [providers.{}] entry", provider.id))
-            } else {
-                ActionDisposition::Apply
-            }
-        }
+) -> Result<ActionDisposition> {
+    Ok(match action {
+        MigrationAction::SetDefaultModel { scope, .. }
+        | MigrationAction::SetReasoning { scope, .. }
+        | MigrationAction::UpsertMcpServer { scope, .. } => toml_disposition(
+            action,
+            force,
+            match scope {
+                ActionScope::User => user_cfg,
+                ActionScope::Project => project_cfg,
+            },
+        ),
+        MigrationAction::UpsertProvider { .. } => toml_disposition(action, force, models),
         MigrationAction::SaveCredential {
             provider_id, token, ..
-        } => match auth_store.load(provider_id) {
-            Ok(Some(existing)) if existing.signed_in() => {
-                if existing.access_token() == token.expose_secret().trim() {
-                    ActionDisposition::SkipIdentical
-                } else {
-                    conflict_disposition(force, "existing saved credential in auth.json".into())
-                }
-            }
-            _ => ActionDisposition::Apply,
-        },
+        } => credential_disposition(
+            auth_store.preview(provider_id)?.as_ref(),
+            token.expose_secret(),
+            force,
+        ),
         MigrationAction::MergeContextMarkdown {
             target_path,
             content,
@@ -313,7 +264,7 @@ fn evaluate_action(
         } => {
             if agents_md_written_in_run.contains(target_path) {
                 // Multiple sources contributing to AGENTS.md in the same run append cleanly.
-                return ActionDisposition::Apply;
+                return Ok(ActionDisposition::Apply);
             }
             match fs::read_to_string(target_path) {
                 Ok(existing) => {
@@ -342,6 +293,78 @@ fn evaluate_action(
                 ActionDisposition::Apply
             }
         }
+    })
+}
+
+fn credential_disposition(
+    existing: Option<&AuthCredential>,
+    token: &str,
+    force: bool,
+) -> ActionDisposition {
+    match existing.filter(|c| c.signed_in()) {
+        Some(c) if c.access_token() == token.trim() => ActionDisposition::SkipIdentical,
+        Some(_) => conflict_disposition(force, "existing saved credential in auth.json".into()),
+        None => ActionDisposition::Apply,
+    }
+}
+
+fn toml_disposition(
+    action: &MigrationAction,
+    force: bool,
+    table: Option<&toml::Table>,
+) -> ActionDisposition {
+    match action {
+        MigrationAction::SetDefaultModel { scope, model, .. } => {
+            let existing = table
+                .and_then(|t| t.get("default_model"))
+                .and_then(TV::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match existing {
+                None => ActionDisposition::Apply,
+                Some(cur) if cur == model => ActionDisposition::SkipIdentical,
+                // Starter default written by first_run_config_bootstrap is replaceable without --force.
+                Some("hya/offline") if *scope == ActionScope::User => ActionDisposition::Apply,
+                Some(cur) => {
+                    conflict_disposition(force, format!("existing default_model = \"{cur}\""))
+                }
+            }
+        }
+        MigrationAction::SetReasoning { effort, .. } => {
+            let existing = table
+                .and_then(|t| t.get("reasoning"))
+                .and_then(TV::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match existing {
+                None => ActionDisposition::Apply,
+                Some(cur) if cur == effort => ActionDisposition::SkipIdentical,
+                Some(cur) => conflict_disposition(force, format!("existing reasoning = \"{cur}\"")),
+            }
+        }
+        MigrationAction::UpsertMcpServer { name, .. } => {
+            let exists = table
+                .and_then(|t| t.get("mcp"))
+                .and_then(TV::as_table)
+                .is_some_and(|m| m.contains_key(name));
+            if exists {
+                conflict_disposition(force, format!("existing [mcp.{name}] entry"))
+            } else {
+                ActionDisposition::Apply
+            }
+        }
+        MigrationAction::UpsertProvider { provider, .. } => {
+            let exists = table
+                .and_then(|t| t.get("providers"))
+                .and_then(TV::as_table)
+                .is_some_and(|p| p.contains_key(&provider.id));
+            if exists {
+                conflict_disposition(force, format!("existing [providers.{}] entry", provider.id))
+            } else {
+                ActionDisposition::Apply
+            }
+        }
+        _ => unreachable!("TOML actions only"),
     }
 }
 
@@ -356,7 +379,7 @@ fn conflict_disposition(force: bool, existing: String) -> ActionDisposition {
 /// Execute all applicable actions in `plan` (or return immediately when `opts.dry_run`).
 pub(crate) fn execute_plan(
     ctx: &MigrationContext,
-    plan: MigrationPlan,
+    mut plan: MigrationPlan,
     dry_run: bool,
 ) -> Result<MigrationReport> {
     if dry_run {
@@ -369,20 +392,15 @@ pub(crate) fn execute_plan(
     }
 
     let mut user_cfg_actions = Vec::new();
-    let mut project_cfg_actions: BTreeMap<PathBuf, Vec<&MigrationAction>> = BTreeMap::new();
+    let mut project_cfg_actions: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     let mut provider_actions = Vec::new();
     let mut cred_actions = Vec::new();
-    let mut agents_md_actions: BTreeMap<PathBuf, Vec<&MigrationAction>> = BTreeMap::new();
+    let mut agents_md_actions: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     let mut file_actions = Vec::new();
 
-    let mut applied = 0usize;
-    let mut overwritten = 0usize;
-
-    for pa in &plan.actions {
-        match pa.disposition {
-            ActionDisposition::Apply => applied += 1,
-            ActionDisposition::Overwrite { .. } => overwritten += 1,
-            ActionDisposition::SkipConflict { .. } | ActionDisposition::SkipIdentical => continue,
+    for (i, pa) in plan.actions.iter().enumerate() {
+        if !pa.disposition.will_write() {
+            continue;
         }
         match &pa.action {
             MigrationAction::SetDefaultModel {
@@ -396,7 +414,7 @@ pub(crate) fn execute_plan(
             | MigrationAction::UpsertMcpServer {
                 scope: ActionScope::User,
                 ..
-            } => user_cfg_actions.push(&pa.action),
+            } => user_cfg_actions.push(i),
             MigrationAction::SetDefaultModel {
                 scope: ActionScope::Project,
                 target_path,
@@ -415,44 +433,50 @@ pub(crate) fn execute_plan(
                 project_cfg_actions
                     .entry(target_path.clone())
                     .or_default()
-                    .push(&pa.action);
+                    .push(i);
             }
-            MigrationAction::UpsertProvider { .. } => provider_actions.push(&pa.action),
-            MigrationAction::SaveCredential { .. } => cred_actions.push(&pa.action),
+            MigrationAction::UpsertProvider { .. } => provider_actions.push(i),
+            MigrationAction::SaveCredential { .. } => cred_actions.push(i),
             MigrationAction::MergeContextMarkdown { target_path, .. } => {
                 agents_md_actions
                     .entry(target_path.clone())
                     .or_default()
-                    .push(&pa.action);
+                    .push(i);
             }
             MigrationAction::CopyCommandFile { .. } | MigrationAction::CopySkillDir { .. } => {
-                file_actions.push(&pa.action);
+                file_actions.push(i);
             }
         }
     }
 
     if !user_cfg_actions.is_empty() {
-        apply_user_config(&ctx.config_file, &user_cfg_actions)?;
+        apply_user_config(&ctx.config_file, &user_cfg_actions, &mut plan)?;
     }
 
     for (proj_cfg, acts) in &project_cfg_actions {
-        apply_project_config(&ctx.config_file, proj_cfg, acts)?;
+        apply_project_config(&ctx.config_file, proj_cfg, acts, &mut plan)?;
     }
 
     if !provider_actions.is_empty() {
-        apply_models_file(&ctx.models_file, &provider_actions)?;
+        apply_models_file(&ctx.models_file, &provider_actions, &mut plan)?;
     }
 
     if !cred_actions.is_empty() {
-        apply_credentials(&ctx.auth_file, &cred_actions)?;
+        apply_credentials(&ctx.auth_file, &cred_actions, &mut plan)?;
     }
 
     for (target, acts) in &agents_md_actions {
-        apply_agents_md(target, acts)?;
+        apply_agents_md(
+            target,
+            &acts
+                .iter()
+                .map(|&i| &plan.actions[i].action)
+                .collect::<Vec<_>>(),
+        )?;
     }
 
-    for act in &file_actions {
-        match act {
+    for i in file_actions {
+        match &plan.actions[i].action {
             MigrationAction::CopyCommandFile {
                 source_path,
                 target_path,
@@ -474,7 +498,9 @@ pub(crate) fn execute_plan(
         }
     }
 
-    let summary = plan.summary(applied, overwritten);
+    let mut summary = plan.summary(0, 0);
+    summary.applied = summary.to_apply;
+    summary.overwritten = summary.to_overwrite;
     Ok(MigrationReport {
         dry_run: false,
         plan,
@@ -482,10 +508,12 @@ pub(crate) fn execute_plan(
     })
 }
 
-fn apply_user_config(path: &Path, actions: &[&MigrationAction]) -> Result<()> {
+fn apply_user_config(path: &Path, actions: &[usize], plan: &mut MigrationPlan) -> Result<()> {
     let _lock = lock_for(path)?;
     let mut doc = read_document(path)?;
-    apply_config_actions_to_doc(&mut doc, actions)?;
+    if !apply_config_actions_to_doc(&mut doc, actions, plan)? {
+        return Ok(());
+    }
     write_document(path, &doc).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
@@ -493,7 +521,8 @@ fn apply_user_config(path: &Path, actions: &[&MigrationAction]) -> Result<()> {
 fn apply_project_config(
     base_cfg: &Path,
     proj_cfg: &Path,
-    actions: &[&MigrationAction],
+    actions: &[usize],
+    plan: &mut MigrationPlan,
 ) -> Result<()> {
     let _lock = lock_for(proj_cfg)?;
     let raw = match fs::read_to_string(proj_cfg) {
@@ -506,7 +535,9 @@ fn apply_project_config(
     let mut doc: DocumentMut = raw
         .parse()
         .with_context(|| format!("parse {}", proj_cfg.display()))?;
-    apply_config_actions_to_doc(&mut doc, actions)?;
+    if !apply_config_actions_to_doc(&mut doc, actions, plan)? {
+        return Ok(());
+    }
     let rendered = doc.to_string();
     let parsed: toml::Table =
         toml::from_str(&rendered).with_context(|| format!("validate {}", proj_cfg.display()))?;
@@ -530,9 +561,19 @@ fn apply_project_config(
     Ok(())
 }
 
-fn apply_config_actions_to_doc(doc: &mut DocumentMut, actions: &[&MigrationAction]) -> Result<()> {
-    for act in actions {
-        match act {
+fn apply_config_actions_to_doc(
+    doc: &mut DocumentMut,
+    actions: &[usize],
+    plan: &mut MigrationPlan,
+) -> Result<bool> {
+    let latest = toml::from_str(&doc.to_string())?;
+    let mut dirty = false;
+    for &i in actions {
+        if !recheck_toml(plan, i, &latest) {
+            continue;
+        }
+        dirty = true;
+        match &plan.actions[i].action {
             MigrationAction::SetDefaultModel { model, .. } => {
                 set_value(doc.as_table_mut(), "default_model", model.as_str());
             }
@@ -549,7 +590,7 @@ fn apply_config_actions_to_doc(doc: &mut DocumentMut, actions: &[&MigrationActio
             _ => {}
         }
     }
-    Ok(())
+    Ok(dirty)
 }
 
 fn write_mcp_table(tbl: &mut Table, cfg: &MigratedMcpServer) {
@@ -586,15 +627,25 @@ fn write_mcp_table(tbl: &mut Table, cfg: &MigratedMcpServer) {
     }
 }
 
-fn apply_models_file(models_path: &Path, actions: &[&MigrationAction]) -> Result<()> {
+fn apply_models_file(
+    models_path: &Path,
+    actions: &[usize],
+    plan: &mut MigrationPlan,
+) -> Result<()> {
     config::edit_models_at(models_path, |doc| {
+        let latest = read_toml_opt(models_path);
+        let mut dirty = false;
         let providers = table_at(doc.as_table_mut(), "providers")?;
-        for act in actions {
-            if let MigrationAction::UpsertProvider { provider, .. } = act {
+        for &i in actions {
+            if latest.as_ref().is_some_and(|t| !recheck_toml(plan, i, t)) {
+                continue;
+            }
+            dirty = true;
+            if let MigrationAction::UpsertProvider { provider, .. } = &plan.actions[i].action {
                 write_provider_entry(providers, provider)?;
             }
         }
-        Ok((true, ()))
+        Ok((dirty, ()))
     })
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -659,21 +710,76 @@ fn model_entry_value(m: &MigratedModelEntry) -> Value {
     Value::InlineTable(t)
 }
 
-fn apply_credentials(auth_file: &Path, actions: &[&MigrationAction]) -> Result<()> {
+fn recheck_toml(plan: &mut MigrationPlan, i: usize, latest: &toml::Table) -> bool {
+    if plan.force {
+        return true;
+    }
+    let disposition = toml_disposition(&plan.actions[i].action, false, Some(latest));
+    record_recheck(plan, i, disposition)
+}
+
+fn record_recheck(plan: &mut MigrationPlan, i: usize, disposition: ActionDisposition) -> bool {
+    if disposition.will_write() {
+        return true;
+    }
+    let pa = &mut plan.actions[i];
+    let action = &pa.action;
+    if let MigrationAction::SaveCredential { provider_id, .. } = action {
+        plan.credential_notes.retain(|n| {
+            !(n.kind == CredentialNoteKind::ApiKeyImported
+                && n.provider_id == *provider_id
+                && n.source == action.source()
+                && n.source_path == action.source_path())
+        });
+        if let ActionDisposition::SkipConflict { existing } = &disposition {
+            plan.credential_notes.push(CredentialNote {
+                source: action.source(),
+                source_path: action.source_path().into(),
+                provider_id: provider_id.clone(),
+                kind: CredentialNoteKind::ApiKeySkippedConflict,
+                message: existing.clone(),
+                hint: None,
+            });
+        }
+    }
+    if let ActionDisposition::SkipConflict { existing } = &disposition {
+        plan.conflicts.push(MigrationConflict {
+            source: action.source(),
+            source_path: action.source_path().into(),
+            target_path: action.target_path().into(),
+            key: action.conflict_key(),
+            reason: existing.clone(),
+            will_overwrite: false,
+        });
+    }
+    pa.disposition = disposition;
+    false
+}
+
+fn apply_credentials(auth_file: &Path, actions: &[usize], plan: &mut MigrationPlan) -> Result<()> {
     let store = JsonFileCredentialStore::new(auth_file.to_path_buf());
-    for act in actions {
+    for &i in actions {
         if let MigrationAction::SaveCredential {
             provider_id, token, ..
-        } = act
+        } = &plan.actions[i].action
         {
+            let token = token.expose_secret().trim();
+            let mut disposition = ActionDisposition::Apply;
             store
-                .save(
+                .save_if(
                     provider_id,
                     &AuthCredential::Api {
-                        token: token.expose_secret().trim().to_owned(),
+                        token: token.into(),
+                    },
+                    |existing| {
+                        if !plan.force {
+                            disposition = credential_disposition(existing, token, false);
+                        }
+                        disposition.will_write()
                     },
                 )
                 .with_context(|| format!("save credential for `{provider_id}`"))?;
+            record_recheck(plan, i, disposition);
         }
     }
     Ok(())
@@ -714,25 +820,36 @@ fn copy_skill_entry(src: &Path, dst: &Path) -> Result<()> {
     let canon_src = src
         .canonicalize()
         .with_context(|| format!("resolve skill source {}", src.display()))?;
+    let parent = dst.parent().context("missing skill parent")?;
+    fs::create_dir_all(parent)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(&canon_src),
+        "skill destination inside source"
+    );
+    let stage = tempfile::tempdir_in(parent)?;
+    let new = stage.path().join("new");
     if canon_src.is_file() {
-        let bytes =
-            fs::read(&canon_src).with_context(|| format!("read skill {}", src.display()))?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(dst, bytes).with_context(|| format!("write skill {}", dst.display()))?;
-        return Ok(());
+        fs::copy(&canon_src, &new)?;
+    } else {
+        copy_dir_bounded(&canon_src, &canon_src, &new)?;
     }
-    if dst.exists() {
-        if dst.is_dir() {
-            fs::remove_dir_all(dst)
-                .with_context(|| format!("remove existing skill {}", dst.display()))?;
-        } else {
-            fs::remove_file(dst)
-                .with_context(|| format!("remove existing skill file {}", dst.display()))?;
+    let old = stage.path().join("old");
+    let backed_up = match fs::rename(dst, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = fs::rename(&new, dst) {
+        if backed_up && let Err(restore) = fs::rename(&old, dst) {
+            let saved = stage.keep().join("old");
+            anyhow::bail!(
+                "install skill: {e}; restore: {restore}; original preserved at {}",
+                saved.display()
+            );
         }
+        return Err(e.into());
     }
-    copy_dir_bounded(&canon_src, &canon_src, dst)
+    Ok(())
 }
 
 fn copy_dir_bounded(boundary: &Path, src: &Path, dst: &Path) -> Result<()> {
@@ -740,14 +857,17 @@ fn copy_dir_bounded(boundary: &Path, src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
         let entry = entry?;
         let path = entry.path();
-        let Ok(canon) = path.canonicalize() else {
-            continue;
-        };
+        let canon = path.canonicalize()?;
         if !canon.starts_with(boundary) {
             continue;
         }
         let target = dst.join(entry.file_name());
         if canon.is_dir() {
+            ensure!(
+                !entry.file_type()?.is_symlink(),
+                "directory symlink in skill: {}",
+                path.display()
+            );
             copy_dir_bounded(boundary, &canon, &target)?;
         } else if canon.is_file() {
             fs::copy(&canon, &target)
@@ -755,4 +875,95 @@ fn copy_dir_bounded(boundary: &Path, src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::{Scope, plan_migration};
+
+    #[test]
+    fn apply_preserves_keys_written_after_preview() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        fs::create_dir(dir.join(".claude"))?;
+        fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"model":"sonnet","env":{"ANTHROPIC_API_KEY":"sk-ant-source-secret"}}"#,
+        )?;
+        let ctx = MigrationContext {
+            home_dir: Some(dir.into()),
+            config_dir: dir.into(),
+            config_file: dir.join("config.toml"),
+            models_file: dir.join("models.toml"),
+            auth_file: dir.join("auth.json"),
+            project_dir: None,
+        };
+        let opts = MigrationOptions {
+            sources: vec![SourceKind::Claude],
+            scope: Scope::User,
+            force: false,
+            dry_run: false,
+        };
+        let plan = plan_migration(&ctx, &opts)?;
+        fs::write(
+            &ctx.config_file,
+            "schema_version = 3\ndefault_model = \"other/model\"\n",
+        )?;
+        let store = JsonFileCredentialStore::new(ctx.auth_file.clone());
+        store.save(
+            "anthropic",
+            &AuthCredential::Api {
+                token: "other-token".into(),
+            },
+        )?;
+        let report = execute_plan(&ctx, plan, false)?;
+        assert_eq!(report.summary.skipped_conflicts, 2);
+        assert_eq!(report.plan.conflicts.len(), 2);
+        assert!(
+            report
+                .plan
+                .credential_notes
+                .iter()
+                .any(|n| n.kind == CredentialNoteKind::ApiKeySkippedConflict)
+        );
+        assert!(
+            !report
+                .plan
+                .credential_notes
+                .iter()
+                .any(|n| n.kind == CredentialNoteKind::ApiKeyImported)
+        );
+        assert!(fs::read_to_string(&ctx.config_file)?.contains("other/model"));
+        assert_eq!(
+            store
+                .load("anthropic")?
+                .context("credential")?
+                .access_token(),
+            "other-token"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_skill_overwrite_preserves_original_and_cleans_stage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        let dst = root.path().join("skill");
+        fs::create_dir_all(src.join("nested"))?;
+        fs::create_dir(&dst)?;
+        fs::write(dst.join("old"), "original")?;
+        fs::write(src.join("new"), "replacement")?;
+        std::os::unix::fs::symlink(&src, src.join("nested/loop"))?;
+        assert!(copy_skill_entry(&src, &dst).is_err());
+        assert_eq!(fs::read_to_string(dst.join("old"))?, "original");
+        assert!(!dst.join("new").exists());
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        fs::remove_file(src.join("nested/loop"))?;
+        copy_skill_entry(&src, &dst)?;
+        assert!(!dst.join("old").exists());
+        assert_eq!(fs::read_to_string(dst.join("new"))?, "replacement");
+        Ok(())
+    }
 }

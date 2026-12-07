@@ -78,6 +78,7 @@ All source directories are strictly **read-only**—`hya migrate` never edits or
 - Literal API keys are written exclusively to `~/.local/share/hya/auth.json` (mode `0600`), never into `models.toml`.
 - Environment variable references (`{env:VAR}`) are preserved in `models.toml` and `config.toml`.
 - Raw OAuth session tokens from Claude Code, Codex, and Pi are intentionally never copied; re-authenticate directly in Hya with `hya auth login`.
+- For an MCP command, the JSON report shows only the executable (`program`) and the number of arguments (`arg_count`). Migration preserves the full command in the target configuration.
 - Secret values are never printed to `stdout`, `stderr`, `--dry-run`, or `--json`.
 
 For further configuration details, see [Models, Providers & Auth](models-and-auth.md), [Skills, Commands & MCP](skills-commands-and-mcp.md), and the [Configuration Reference](../reference/configuration.md).

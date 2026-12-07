@@ -120,6 +120,7 @@ fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> 
     let fx = EnvFixture::new()?;
     let ant_secret = "sk-ant-SECRET-CLAUDE-999";
     let mcp_secret = "mcp-secret-env-555";
+    let argv_secret = "literal-mcp-argv-token-213";
     let hdr_secret = "hdr-secret-444";
 
     fx.write(
@@ -130,7 +131,7 @@ fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> 
   "mcpServers": {{
     "filesystem": {{
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp", "--token", "{argv_secret}"],
       "env": {{
         "FS_TOKEN": "${{FS_TOKEN}}",
         "RAW_SECRET": "{mcp_secret}"
@@ -212,7 +213,7 @@ fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> 
 
     // 1) --dry-run (text + json) must not write any files and must never leak secrets.
     let (dry_text, dry_err) = fx.run_ok_text(&["migrate", "--from", "claude", "--dry-run"])?;
-    for secret in [ant_secret, mcp_secret, hdr_secret] {
+    for secret in [ant_secret, mcp_secret, hdr_secret, argv_secret] {
         assert!(
             !dry_text.contains(secret),
             "leaked secret in dry-run text: {dry_text}"
@@ -231,14 +232,24 @@ fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> 
     assert!(!fx.project.join(".hya/config.toml").exists());
     assert!(!fx.project.join("AGENTS.md").exists());
 
-    let (dry_json, dry_json_raw, _) =
+    let (dry_json, dry_json_raw, dry_json_err) =
         fx.run_ok_json(&["migrate", "--from", "claude", "--dry-run", "--json"])?;
-    for secret in [ant_secret, mcp_secret, hdr_secret] {
+    for secret in [ant_secret, mcp_secret, hdr_secret, argv_secret] {
         assert!(
-            !dry_json_raw.contains(secret),
+            !dry_json_raw.contains(secret) && !dry_json_err.contains(secret),
             "leaked secret in dry-run JSON: {dry_json_raw}"
         );
     }
+    assert!(fs::read_dir(&fx.hya_home)?.next().is_none());
+    assert!(!fx.project.join(".hya").exists());
+    let server = dry_json["actions"]
+        .as_array()
+        .context("actions")?
+        .iter()
+        .find(|a| a["detail"]["name"] == "filesystem")
+        .context("filesystem MCP")?;
+    assert_eq!(server["detail"]["config"]["program"], "npx");
+    assert_eq!(server["detail"]["config"]["arg_count"], 5);
     assert_eq!(dry_json["dry_run"], true);
     assert!(
         dry_json["already_interoperable"]
@@ -258,7 +269,7 @@ fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> 
     // 2) Real apply
     let (apply_json, apply_raw, apply_err) =
         fx.run_ok_json(&["migrate", "--from", "claude", "--json"])?;
-    for secret in [ant_secret, mcp_secret, hdr_secret] {
+    for secret in [ant_secret, mcp_secret, hdr_secret, argv_secret] {
         assert!(
             !apply_raw.contains(secret),
             "leaked secret in apply JSON: {apply_raw}"

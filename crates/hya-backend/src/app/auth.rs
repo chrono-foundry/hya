@@ -308,7 +308,7 @@ impl JsonFileCredentialStore {
         lock_for(&self.path).map_err(io::Error::other)
     }
 
-    fn read_raw_locked(&self) -> io::Result<(BTreeMap<String, serde_json::Value>, Regs)> {
+    fn read_raw(&self) -> io::Result<(BTreeMap<String, serde_json::Value>, Regs)> {
         let raw_creds: BTreeMap<String, serde_json::Value> = read_json(&self.path)?;
         let regs: Regs = read_json(&self.regs_path())?;
         Ok((raw_creds, regs))
@@ -458,7 +458,7 @@ impl JsonFileCredentialStore {
         &self,
     ) -> io::Result<HashMap<String, Result<Arc<CachedCredential>, io::Error>>> {
         let _l = self.lock()?;
-        let (raw_creds, regs) = self.read_raw_locked()?;
+        let (raw_creds, regs) = self.read_raw()?;
         let mut names = std::collections::BTreeSet::new();
         names.extend(raw_creds.keys().cloned());
         for (p, m) in &regs {
@@ -497,7 +497,7 @@ impl JsonFileCredentialStore {
     ) -> io::Result<R> {
         validate_provider_id(p)?;
         let _l = self.lock()?;
-        let (raw_creds, regs) = self.read_raw_locked()?;
+        let (raw_creds, regs) = self.read_raw()?;
         f(self.parse_provider(p, &raw_creds, &regs)?)
     }
 
@@ -509,7 +509,7 @@ impl JsonFileCredentialStore {
     ) -> io::Result<R> {
         validate_provider_id(p)?;
         let _l = self.lock()?;
-        let (raw_creds, regs) = self.read_raw_locked()?;
+        let (raw_creds, regs) = self.read_raw()?;
         let mut cur = self.parse_provider(p, &raw_creds, &regs)?;
         let (dirty, out) = f(&mut cur)?;
         if dirty {
@@ -538,6 +538,15 @@ impl JsonFileCredentialStore {
         self.read_provider(p, |s| s.map(|s| s.map[&s.active].to_cred()).transpose())
     }
 
+    /// Advisory snapshot for read-only previews. Writers must recheck under the store lock.
+    pub(crate) fn preview(&self, p: &str) -> io::Result<Option<AC>> {
+        validate_provider_id(p)?;
+        let (raw, regs) = self.read_raw()?;
+        self.parse_provider(p, &raw, &regs)?
+            .map(|s| s.map[&s.active].to_cred())
+            .transpose()
+    }
+
     pub(crate) fn load_usable(&self, p: &str) -> io::Result<Option<AC>> {
         self.read_provider(p, |s| {
             let Some(s) = s else { return Ok(None) };
@@ -553,39 +562,61 @@ impl JsonFileCredentialStore {
         })
     }
 
+    fn save_account(cur: &mut Option<Accts>, p: &str, cred: &AC) -> io::Result<u32> {
+        Ok(match cur.as_mut() {
+            Some(s) => {
+                let id = match s.find_id(|o| same_account(o, cred)) {
+                    Some(id) => id,
+                    None => s
+                        .map
+                        .last_key_value()
+                        .map_or(0, |(&i, _)| i)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            io::Error::other(format!("`{p}` has exhausted its account ids"))
+                        })?,
+                };
+                s.map.insert(id, StoredAccount::from_cred(cred));
+                s.active = id;
+                id
+            }
+            None => {
+                let map = BTreeMap::from([(1, StoredAccount::from_cred(cred))]);
+                *cur = Some(Accts { active: 1, map });
+                1
+            }
+        })
+    }
+
     pub fn save(&self, p: &str, cred: &AC) -> io::Result<u32> {
         self.edit(p, false, |cur| {
-            let id = match cur.as_mut() {
-                Some(s) => {
-                    let id = match s.find_id(|o| same_account(o, cred)) {
-                        Some(id) => id,
-                        None => s
-                            .map
-                            .last_key_value()
-                            .map_or(0, |(&i, _)| i)
-                            .checked_add(1)
-                            .ok_or_else(|| {
-                                io::Error::other(format!("`{p}` has exhausted its account ids"))
-                            })?,
-                    };
-                    s.map.insert(id, StoredAccount::from_cred(cred));
-                    s.active = id;
-                    id
-                }
-                None => {
-                    let map = BTreeMap::from([(1, StoredAccount::from_cred(cred))]);
-                    *cur = Some(Accts { active: 1, map });
-                    1
-                }
-            };
-            Ok((true, id))
+            Ok((true, Self::save_account(cur, p, cred)?))
+        })
+    }
+
+    pub(crate) fn save_if(
+        &self,
+        p: &str,
+        cred: &AC,
+        accept: impl FnOnce(Option<&AC>) -> bool,
+    ) -> io::Result<Option<u32>> {
+        self.edit(p, false, |cur| {
+            let existing = cur
+                .as_ref()
+                .map(|s| s.map[&s.active].to_cred())
+                .transpose()?;
+            if !accept(existing.as_ref()) {
+                return Ok((false, None));
+            }
+            let id = Self::save_account(cur, p, cred)?;
+            Ok((true, Some(id)))
         })
     }
 
     pub fn remove(&self, p: &str) -> io::Result<bool> {
         validate_provider_id(p)?;
         let _l = self.lock()?;
-        let (raw_creds, regs) = self.read_raw_locked()?;
+        let (raw_creds, regs) = self.read_raw()?;
         let existed = raw_creds.contains_key(p) || regs.get(p).is_some_and(|m| !m.is_empty());
         if existed {
             self.write_provider(p, None, raw_creds, regs, true)?;
@@ -595,7 +626,7 @@ impl JsonFileCredentialStore {
 
     pub fn list(&self) -> io::Result<Vec<String>> {
         let _l = self.lock()?;
-        let (raw_creds, regs) = self.read_raw_locked()?;
+        let (raw_creds, regs) = self.read_raw()?;
         let mut names = std::collections::BTreeSet::new();
         for p in raw_creds.keys() {
             validate_provider_id(p)?;

@@ -227,8 +227,9 @@ impl MigratedMcpServer {
     #[must_use]
     pub fn redacted_json(&self) -> Value {
         let mut obj = Map::new();
-        if !self.command.is_empty() {
-            obj.insert("command".into(), json!(self.command));
+        if let Some((program, args)) = self.command.split_first() {
+            obj.insert("program".into(), json!(program));
+            obj.insert("arg_count".into(), json!(args.len()));
         }
         if let Some(url) = &self.url {
             obj.insert("url".into(), json!(redact_url(url)));
