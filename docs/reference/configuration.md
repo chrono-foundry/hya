@@ -414,6 +414,8 @@ prompt_cache = true
 cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 ```
 
+For protocols that support tool-result images, Hya forwards images from tools such as `read` on the next model request when `modalities.input` includes `image` or the model's image support is unknown. An explicit input list without `image`, such as `modalities.input = ["text"]`, disables this forwarding. A custom model can have unknown image support when `catalog.models_dev = false` and `modalities.input` is omitted.
+
 Local Ollama model pin:
 
 ```toml

@@ -1033,7 +1033,7 @@ impl Provider for HttpProvider {
         Some(self.caps_for_model(self.models.get(self.served_model_name(m)?)))
     }
     fn sends_tool_images(&self, c: &Capabilities) -> bool {
-        self.protocol.supports_tool_images() && c.image_input == Some(true)
+        self.protocol.supports_tool_images() && c.image_input != Some(false)
     }
     fn reasoning_replay_policy(&self) -> ReasoningReplayPolicy {
         self.protocol.reasoning_replay_policy()

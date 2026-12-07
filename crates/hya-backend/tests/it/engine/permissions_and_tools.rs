@@ -177,6 +177,97 @@ fn approver_runtime(seen: Arc<Mutex<Vec<NativePermissionApproveInput>>>) -> Arc<
     registry
 }
 
+#[tokio::test]
+async fn permissions_bypass_completes_parallel_greps_and_read_after_bash() {
+    let dir = support::TestDir::new("bypass-parallel-tools");
+    let [bash, done] = bash_turn(
+        "mkdir fixture && printf 'alpha needle\\n' > fixture/a.txt && printf 'beta needle\\n' > fixture/b.txt",
+    );
+    let parallel = vec![
+        FakeStep::ToolCall {
+            name: "grep".into(),
+            input: json!({"path": "fixture", "pattern": "alpha needle"}),
+        },
+        FakeStep::ToolCall {
+            name: "grep".into(),
+            input: json!({"path": "fixture", "pattern": "beta needle"}),
+        },
+        FakeStep::ToolCall {
+            name: "read".into(),
+            input: json!({"path": "fixture/b.txt"}),
+        },
+        FakeStep::Finish(FinishReason::ToolCalls),
+    ];
+    let (permission, mut asks) = process_plane(PermissionModel::Bypass);
+    let engine = SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(
+            ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
+                bash, parallel, done,
+            ]))),
+        ),
+        support::builtin_test_runtime(),
+        permission,
+        EventBus::default(),
+    );
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    assert_eq!(engine.permission_mode(session).await.unwrap(), "bypass");
+    engine
+        .admit_user_prompt(session, "run".into())
+        .await
+        .unwrap();
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let finish = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .expect("bash and the parallel grep/grep/read step must finish within 5s")
+    .unwrap();
+    assert_eq!(finish, FinishReason::Stop);
+    assert!(asks.try_recv().is_err(), "bypass must never prompt");
+
+    let events = engine.replay(session).await.unwrap();
+    let decision = events
+        .iter()
+        .position(|e| {
+            matches!(&e.event, Event::PermissionBatchDecided { batch, .. }
+                if batch.allowed_count == 3 && batch.denied_count == 0 && batch.pending_count == 0)
+        })
+        .expect("one permission decision must allow all three calls");
+    let calls: Vec<_> = events[..decision]
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolCallRequested { call, name, .. } => Some((*call, name.as_str())),
+            _ => None,
+        })
+        .collect();
+    let [
+        (bash, "bash"),
+        (first, "grep"),
+        (second, "grep"),
+        (read, "read"),
+    ] = calls.as_slice()
+    else {
+        panic!("expected bash followed by grep/grep/read, got {calls:?}");
+    };
+    assert!(
+        events[..decision]
+            .iter()
+            .any(|e| matches!(&e.event, Event::ToolResult { call, .. } if call == bash))
+    );
+    for (expected_call, expected_text) in [
+        (first, "alpha needle"),
+        (second, "beta needle"),
+        (read, "beta needle"),
+    ] {
+        assert!(events[decision + 1..].iter().any(|e| {
+            matches!(&e.event, Event::ToolResult { call, output, .. }
+                if call == expected_call && output["output"].as_str().is_some_and(|s| s.contains(expected_text)))
+        }), "call {expected_call} must return {expected_text:?} after the permission decision");
+    }
+}
+
 async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     let dir = support::TestDir::new("perm-modes");
     let rt = || support::builtin_test_runtime();
