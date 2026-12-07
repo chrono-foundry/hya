@@ -285,16 +285,14 @@ async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile()
         &["enable", "--profile", "review", BUNDLE_ID],
     )?;
 
-    // A registry from before per-profile disables: its one global disable reaches every
-    // existing profile, with a notice printed once.
+    // A registry from before per-profile disables (0.59.2 and earlier): its one global
+    // disable reaches every existing profile, with a notice printed once.
     let reg = root.join("hya/bundles/registry.sqlite3");
     let mut conn = SqliteConnection::connect(&format!("sqlite://{}", reg.display())).await?;
     for sql in [
         "DROP TABLE bundle_profile_disabled",
         "DROP TABLE bundle_notice",
         "INSERT INTO bundle_disabled VALUES ('hya/valid-public')",
-        "DELETE FROM _sqlx_migrations WHERE version = 6",
-        "PRAGMA user_version = 5",
     ] {
         sqlx::query(sql).execute(&mut conn).await?;
     }
