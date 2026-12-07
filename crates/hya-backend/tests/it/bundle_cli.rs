@@ -553,3 +553,43 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     assert!(String::from_utf8(installed.stderr)?.contains("acme/dead-process"));
     Ok(())
 }
+
+#[tokio::test]
+async fn bundle_list_succeeds_under_concurrent_wal_writer_when_notices_are_empty() -> TestResult {
+    use sqlx::Connection as _;
+
+    let scratch = Scratch::new("hya-bundle-list-ro")?;
+    let root = &scratch.0;
+    let pkg = write_fixture(root)?;
+    ok(
+        "install",
+        root,
+        &["install", "-y", pkg.to_str().ok_or("pkg")?],
+    )?;
+
+    let registry_path = root.join("hya/bundles/registry.sqlite3");
+    let mut writer =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", registry_path.to_string_lossy()))
+            .await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
+
+    let started = std::time::Instant::now();
+    let root_dir = root.to_path_buf();
+    let list_out = tokio::task::spawn_blocking(move || run(&root_dir, &["list"])).await??;
+    let elapsed = started.elapsed();
+
+    sqlx::query("ROLLBACK").execute(&mut writer).await?;
+    writer.close().await?;
+
+    assert_success("bundle list under concurrent writer", &list_out);
+    assert!(
+        String::from_utf8_lossy(&list_out.stdout).contains(BUNDLE_ID),
+        "expected {BUNDLE_ID} in stdout: {}",
+        String::from_utf8_lossy(&list_out.stdout)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "bundle list waited on write lock ({elapsed:?})"
+    );
+    Ok(())
+}

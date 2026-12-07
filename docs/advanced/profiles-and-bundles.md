@@ -75,7 +75,7 @@ HYA_PROFILE=review hya exec "Review staged changes against main"
 
 ### One server and session history per profile
 
-Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and attach to any of them by name:
+Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and connect to any of them with `hya --profile <name>`:
 
 | Profile | Session database, server discovery/lock/log, `tui-state.json`, `hya.log` |
 | --- | --- |
@@ -93,6 +93,8 @@ hya server list                                 # the running server of every pr
 ```
 
 Sessions never mix: each server lists and resumes only the sessions in its own profile's database. `hya session list --all-profiles` reads all of them at once without starting a server. Sessions that a non-default profile created while every profile shared one database stay in the default profile's database.
+
+`hya server list`, `hya session list --all-profiles`, cross-profile bundle refresh, and `hya update` (without `--db`) enumerate `default` and every `profiles/*.toml` under the active config directory (`--config`, `HYA_CONFIG`, or the default config directory) together with their default databases; daemons running on a custom `--db` or profiles defined only under another `--config` are outside that set (pass `--db` to target a custom database directly). Bare `hya --profile <name>` attaches the TUI to that profile's local daemon; `hya attach` connects only to an explicit HTTP(S) server URL or `hya://` relay link (it does not discover local profile daemons by name, though its local TUI state follows the active profile).
 
 Precedence runs from lowest to highest: user `config.toml` → `extends` profile chain → trusted Project `.hya/config.toml` and `.hya/config.local.toml` → `HYA_PROFILE` / env vars → `--profile` and CLI flags.
 
@@ -126,7 +128,7 @@ hya bundle remove acme/weather -y
 
 Installing, upgrading, enabling, or disabling a bundle hot-reloads into a running local daemon automatically (or run `hya bundle refresh` / `/reload-bundles` after editing project-scoped bundle files on disk).
 
-Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove, from the CLI or the API, refreshes the running server of every profile. When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and the next `hya bundle` command that reads the installed bundles (such as `list`, `enable`, or `install`) prints which ones, once. Earlier hya releases keep opening the bundle registry, but they still see the old global disables.
+Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove, from the CLI or the API, refreshes the running default-database server of every profile in the active config directory (servers on a custom `--db` or profiles under another `--config` are outside that set). When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and the next `hya bundle` command that reads the installed bundles (such as `list`, `enable`, or `install`) prints which ones, once. Earlier hya releases keep opening the bundle registry, but they still see the old global disables.
 
 ### Importing Claude Code plugins (`--claude`)
 

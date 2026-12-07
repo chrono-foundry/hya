@@ -40,6 +40,26 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ProfileLaunchSource {
+    #[default]
+    Base,
+    Env,
+    Cli,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscoveredLaunch {
+    #[serde(default)]
+    pub(crate) profile_source: ProfileLaunchSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) explicit_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) config: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Discovery {
@@ -51,6 +71,25 @@ pub(crate) struct Discovery {
     pub(crate) relay: Option<DiscoveredRelay>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) allow_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch: Option<DiscoveredLaunch>,
+}
+
+pub(crate) fn current_launch() -> DiscoveredLaunch {
+    let (profile_source, explicit_profile) = if let Some(p) = crate::app::config::cli_profile() {
+        (ProfileLaunchSource::Cli, Some(p))
+    } else if let Some(p) = std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty()) {
+        (ProfileLaunchSource::Env, Some(p))
+    } else {
+        (ProfileLaunchSource::Base, None)
+    };
+    let config =
+        crate::app::config::selected_config_path().map(|p| std::path::absolute(&p).unwrap_or(p));
+    DiscoveredLaunch {
+        profile_source,
+        explicit_profile,
+        config,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,6 +721,7 @@ pub(crate) async fn cmd_serve(
                 resumed.len()
             );
         }
+        let launch = current_launch();
         if let Some(lock) = lock.as_mut() {
             let d = Discovery {
                 url: connect_url(addr),
@@ -690,6 +730,7 @@ pub(crate) async fn cmd_serve(
                 started_at: unix_ms(),
                 relay: None,
                 allow_hosts: hosts.extra_hosts(),
+                launch: Some(launch.clone()),
             };
             atomic_write(&lock.paths.discovery, &serde_json::to_vec(&d)?)?;
             lock.published = true;
@@ -703,10 +744,11 @@ pub(crate) async fn cmd_serve(
             rt,
             lock,
             rh,
+            launch,
         ))
     }
     .await;
-    let (url, lis, extra, extra_url, server, mut rt, lock, rh) = match prep {
+    let (url, lis, extra, extra_url, server, mut rt, lock, rh, launch) = match prep {
         Ok(p) => p,
         Err(e) => {
             exit_store
@@ -751,6 +793,7 @@ pub(crate) async fn cmd_serve(
                     started_at: unix_ms(),
                     relay: None,
                     allow_hosts: Vec::new(),
+                    launch: Some(launch),
                 })
                 .unwrap_or_default()
             });
@@ -1047,5 +1090,27 @@ mod tests {
                 .to_string()
                 .contains("--db")
         );
+    }
+
+    #[test]
+    fn discovery_deserializes_legacy_records_and_roundtrips_launch() {
+        let legacy: Discovery = serde_json::from_str(
+            r#"{"url":"http://127.0.0.1:8080","pid":42,"version":"0.59.2","startedAt":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.launch, None);
+        assert!(legacy.allow_hosts.is_empty());
+
+        let with_launch = Discovery {
+            launch: Some(DiscoveredLaunch {
+                profile_source: ProfileLaunchSource::Cli,
+                explicit_profile: Some("auto".into()),
+                config: Some(PathBuf::from("/tmp/hya/config.toml")),
+            }),
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&with_launch).unwrap();
+        let decoded: Discovery = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_launch);
     }
 }

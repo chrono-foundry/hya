@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { notificationBody, notificationSequence, sanitizeNotificationText, shouldNotify, terminalTitle, titleActivity, titleFromState, titleSequence, TitleWriter } from "../src/app/controller"
 import { parseArguments, usage } from "../src/cli"
 import { builtinPreset, builtinPresetNames, initTuiConfig, loadPaneLayout, loadPreferences, loadTuiConfig, parseTuiConfig, preferencesPath, presetNames, resolveTuiConfig, savePreferences, structureEntries, tuiConfigPath, tuiConfigTemplate } from "../src/config/tuiConfig"
-import { hyaCacheDir, hyaConfigDir, hyaDataDir, hyaProfileStateDir, hyaStateDir } from "../src/paths"
+import { hyaActiveConfigPath, hyaCacheDir, hyaConfigDir, hyaDataDir, hyaProfileStateDir, hyaStateDir, hyaStateProfile, validateProfileName } from "../src/paths"
 import { defaultDatabase } from "../src/cli"
 import { defaultPaneLayout, splitPane } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
@@ -83,6 +83,74 @@ describe("XDG paths and persisted preferences", () => {
     // The launcher hands over the state profile separately from HYA_PROFILE.
     expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
     expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "default", HYA_PROFILE: "auto" })).toBe("/h/state/sessions.db")
+  })
+
+  test("validateProfileName mirrors Rust profile_path rules and rejects traversal before read/write", () => {
+    for (const valid of ["default", "auto", "work.v1", "team_a-2.0", "A9.b_c-1", "a."]) {
+      expect(validateProfileName(valid)).toBe(valid)
+      expect(hyaProfileStateDir({ HYA_HOME: "/h", HYA_PROFILE: valid })).toBe(valid === "default" ? "/h/state" : `/h/state/profiles/${valid}`)
+    }
+    const invalid = ["", " ", "\t", " auto", "auto ", ".", "..", ".hidden", "a..b", "../other", "../../other", "a/b", "/abs", "a\\b", "..\\other", "auto:1", "café", "auto\0x"]
+    for (const bad of invalid) {
+      expect(() => validateProfileName(bad)).toThrow(/invalid profile name/)
+    }
+    const d = tempDir()
+    for (const bad of [" ", "..", ".hidden", "a..b", "../other", "../../other", "a/b", "a\\b"]) {
+      expect(() => hyaProfileStateDir({ HYA_HOME: d, HYA_STATE_PROFILE: bad })).toThrow(/invalid profile name/)
+      expect(() => hyaProfileStateDir({ HYA_HOME: d, HYA_PROFILE: bad })).toThrow(/invalid profile name/)
+      expect(() => defaultDatabase({ HYA_HOME: d, HYA_STATE_PROFILE: bad })).toThrow(/invalid profile name/)
+      expect(() => preferencesPath({ HYA_HOME: d, HYA_STATE_PROFILE: bad })).toThrow(/invalid profile name/)
+      expect(() => preferencesPath({ HYA_HOME: d, HYA_PROFILE: bad })).toThrow(/invalid profile name/)
+    }
+    // Invalid profile in config.toml (empty, whitespace, traversal, or non-string) is rejected before path resolution.
+    mkdirSync(join(d, "config"), { recursive: true })
+    for (const badToml of ['profile = ""', 'profile = "  "', 'profile = "../../other"', 'profile = "a/b"', 'profile = "a\\\\b"']) {
+      writeFileSync(join(d, "config", "config.toml"), `schema_version = 3\n${badToml}\n`)
+      expect(() => hyaProfileStateDir({ HYA_HOME: d })).toThrow(/invalid profile name/)
+    }
+    writeFileSync(join(d, "config", "config.toml"), "schema_version = 3\nprofile = 123\n")
+    expect(() => hyaProfileStateDir({ HYA_HOME: d })).toThrow(/profile must be a string/)
+  })
+
+  test("standalone profile resolution reads config.toml profile when HYA_STATE_PROFILE and HYA_PROFILE are unset", () => {
+    const d = tempDir()
+    // HYA_HOME/config/config.toml sets profile = "auto" with no profile env vars.
+    mkdirSync(join(d, "config"), { recursive: true })
+    writeFileSync(join(d, "config", "config.toml"), 'schema_version = 3\nprofile = "auto"\n')
+    expect(hyaActiveConfigPath({ HYA_HOME: d })).toBe(join(d, "config", "config.toml"))
+    expect(hyaStateProfile({ HYA_HOME: d })).toBe("auto")
+    expect(hyaProfileStateDir({ HYA_HOME: d })).toBe(join(d, "state", "profiles", "auto"))
+    expect(defaultDatabase({ HYA_HOME: d })).toBe(join(d, "state", "profiles", "auto", "sessions.db"))
+    expect(preferencesPath({ HYA_HOME: d })).toBe(join(d, "state", "profiles", "auto", "tui-state.json"))
+    // Empty HYA_PROFILE falls through to config.toml just like Rust.
+    expect(hyaStateProfile({ HYA_HOME: d, HYA_PROFILE: "" })).toBe("auto")
+    // Explicit env overrides config.toml: HYA_STATE_PROFILE > HYA_PROFILE > config.toml.
+    expect(hyaStateProfile({ HYA_HOME: d, HYA_PROFILE: "work.v1" })).toBe("work.v1")
+    expect(hyaStateProfile({ HYA_HOME: d, HYA_STATE_PROFILE: "default", HYA_PROFILE: "work.v1" })).toBe("default")
+
+    // XDG_CONFIG_HOME + XDG_STATE_HOME resolution.
+    const xdgCfg = join(d, "xdg-cfg"), xdgState = join(d, "xdg-state")
+    mkdirSync(join(xdgCfg, "hya"), { recursive: true })
+    writeFileSync(join(xdgCfg, "hya", "config.toml"), 'schema_version = 3\nprofile = "auto"\n')
+    expect(hyaProfileStateDir({ XDG_CONFIG_HOME: xdgCfg, XDG_STATE_HOME: xdgState })).toBe(join(xdgState, "hya", "profiles", "auto"))
+    expect(defaultDatabase({ XDG_CONFIG_HOME: xdgCfg, XDG_STATE_HOME: xdgState })).toBe(join(xdgState, "hya", "profiles", "auto", "sessions.db"))
+
+    // HOME fallback resolution.
+    const fakeHome = join(d, "home")
+    mkdirSync(join(fakeHome, ".config", "hya"), { recursive: true })
+    writeFileSync(join(fakeHome, ".config", "hya", "config.toml"), 'schema_version = 3\nprofile = "team.v2"\n')
+    expect(hyaProfileStateDir({ HOME: fakeHome })).toBe(join(fakeHome, ".local", "state", "hya", "profiles", "team.v2"))
+
+    // HYA_CONFIG overrides HYA_HOME/XDG_CONFIG_HOME.
+    const customCfg = join(d, "custom.toml")
+    writeFileSync(customCfg, 'schema_version = 3\nprofile = "custom-1"\n')
+    expect(hyaActiveConfigPath({ HYA_HOME: d, HYA_CONFIG: customCfg })).toBe(customCfg)
+    expect(hyaProfileStateDir({ HYA_HOME: d, HYA_CONFIG: customCfg })).toBe(join(d, "state", "profiles", "custom-1"))
+
+    // Nested [bundles.builtin].profile does not act as top-level profile.
+    writeFileSync(join(d, "config", "config.toml"), 'schema_version = 3\n\n[bundles.builtin]\nprofile = "full"\n')
+    expect(hyaStateProfile({ HYA_HOME: d })).toBe("default")
+    expect(hyaProfileStateDir({ HYA_HOME: d })).toBe(join(d, "state"))
   })
 
   test("loadPreferences and savePreferences round-trip fields and validate paneLayout", () => {

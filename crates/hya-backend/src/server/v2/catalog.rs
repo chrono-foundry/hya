@@ -268,11 +268,11 @@ pub(super) async fn bundle_verb(
         }
         other => return Err(V2Error::not_found(format!("no bundle method `{other}`"))),
     };
-    st.engine.invalidate_catalog_inputs();
-    let refresh = refresh_scope(&st, &dir, None).await?;
     if shared_change {
         bundles_mgr(&st)?.refresh_other_profiles();
     }
+    st.engine.invalidate_catalog_inputs();
+    let refresh = refresh_scope(&st, &dir, None).await?;
     Ok(Json(pb::BundleChange {
         bundle_id,
         refresh: Some(refresh),

@@ -116,8 +116,12 @@ impl NativeGeneration {
         Ok(())
     }
 
-    pub(crate) async fn stop_services(&self) {
+    pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn stop_services(&self) {
+        self.retire();
         for s in &self.services {
             if let Err(e) = s
                 .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)

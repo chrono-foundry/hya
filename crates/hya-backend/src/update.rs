@@ -302,25 +302,39 @@ async fn finish_ho(
     Ok(())
 }
 
-/// A server running before the update: its profile (`None` for an explicit `--db`), db and pid.
+/// A server running before the update: its recorded launch config/profile precedence, db and pid.
 struct Running {
-    profile: Option<String>,
+    launch: crate::daemon::DiscoveredLaunch,
     db: String,
     pid: u32,
+}
+
+fn legacy_launch(profile: Option<String>) -> Result<crate::daemon::DiscoveredLaunch> {
+    let config = crate::app::config::selected_config_path()
+        .map(|c| std::path::absolute(&c))
+        .transpose()?;
+    Ok(crate::daemon::DiscoveredLaunch {
+        profile_source: if profile.is_some() {
+            crate::daemon::ProfileLaunchSource::Cli
+        } else {
+            crate::daemon::ProfileLaunchSource::Base
+        },
+        explicit_profile: profile,
+        config,
+    })
 }
 
 /// `--db` names one server; otherwise every profile's server is restarted on the new release.
 async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
     let dbs = match db {
-        // An explicitly chosen profile still applies to the one server `--db` names.
+        // An explicitly chosen profile still applies only as fallback for a legacy discovery file.
         Some(d) => vec![(
             crate::app::config::cli_profile()
                 .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty())),
             crate::absolute_db(d.to_owned()),
         )],
         None => {
-            // The base profile's server was started without --profile, so Projects' own
-            // `profile` overlays apply there; restart it the same way.
+            // Fallback for older discovery files that predate `Discovery.launch`.
             let base = crate::app::config::base_profile()?;
             crate::profile_dbs()?
                 .into_iter()
@@ -329,10 +343,14 @@ async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
         }
     };
     let mut out = Vec::new();
-    for (profile, db) in dbs {
+    for (fallback_profile, db) in dbs {
         if let Some(f) = crate::daemon::running(&db).await {
+            let launch = match f.launch {
+                Some(l) => l,
+                None => legacy_launch(fallback_profile)?,
+            };
             out.push(Running {
-                profile,
+                launch,
                 db,
                 pid: f.pid,
             });
@@ -345,11 +363,18 @@ async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
     for s in servers {
         let mut cmd = Command::new(exe);
         cmd.env_remove("HYA_PROFILE");
-        if let Some(c) = crate::app::config::selected_config_path() {
-            cmd.arg("--config").arg(std::path::absolute(&c)?);
+        cmd.env_remove("HYA_CONFIG");
+        if let Some(c) = &s.launch.config {
+            cmd.arg("--config").arg(std::path::absolute(c)?);
         }
-        if let Some(p) = &s.profile {
-            cmd.args(["--profile", p]);
+        match (s.launch.profile_source, &s.launch.explicit_profile) {
+            (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+                cmd.args(["--profile", p]);
+            }
+            (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+                cmd.env("HYA_PROFILE", p);
+            }
+            _ => {}
         }
         let st = cmd
             .args(["--db", &s.db, "server", "restart"])

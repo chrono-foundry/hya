@@ -435,3 +435,139 @@ fn each_profile_has_its_own_daemon_and_server_list_shows_them() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn api_bundle_change_refreshes_other_profile_even_when_local_refresh_fails() -> TestResult {
+    let scratch = Scratch::new("hya-api-bundle-refresh-other")?;
+    std::fs::create_dir_all(scratch.0.join("config/hya/profiles"))?;
+    std::fs::write(scratch.0.join("config/hya/profiles/auto.toml"), "")?;
+    let blocked = scratch.0.join("blocked-project");
+    std::fs::create_dir_all(&blocked)?;
+    let blocked_s = blocked.to_string_lossy().into_owned();
+    let trust_out = run_bounded(
+        scratch.hya().args(["trust", "set", "none", &blocked_s]),
+        Duration::from_secs(15),
+    )?;
+    assert_success("trust none", &trust_out);
+
+    let mut daemons = Daemons(Vec::new());
+    let start_profile =
+        |profile: Option<&str>| -> Result<(i32, String), Box<dyn std::error::Error>> {
+            let mut cmd = scratch.hya();
+            if let Some(p) = profile {
+                cmd.args(["--profile", p]);
+            }
+            let out = run_bounded(
+                cmd.args(["server", "start", "--json"]),
+                Duration::from_secs(60),
+            )?;
+            assert_success("server start", &out);
+            let info = json(&out)?;
+            Ok((
+                pid_of(&info)?,
+                info["url"].as_str().ok_or("no url")?.to_owned(),
+            ))
+        };
+    let (base_pid, base_url) = start_profile(None)?;
+    daemons.0.push(base_pid);
+    let (auto_pid, auto_url) = start_profile(Some("auto"))?;
+    daemons.0.push(auto_pid);
+
+    let pkg = scratch.0.join("demo.hyabundle");
+    std::fs::write(
+        &pkg,
+        include_bytes!("../fixtures/bundle/packages/valid_public_bundle_copy.7z"),
+    )?;
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let wait_sse_catalog_updated = |mut stream: TcpStream| {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|e| e.to_string())?;
+            let mut buf = String::new();
+            let mut chunk = [0u8; 1024];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        if buf.contains("catalogUpdated") {
+                            return Ok(());
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Err(format!(
+                "other daemon never emitted catalogUpdated; got: {buf}"
+            ))
+        })
+    };
+
+    // 1. User-scope install on `default` daemon with a blocked `directory` causes local
+    // refresh_scope to fail after committing to the shared registry, yet `auto` still refreshes.
+    let sse_install = wait_sse_catalog_updated(open_events(&auto_url)?);
+    let resp = client
+        .post(format!("{base_url}/v2/bundles:install"))
+        .json(&hya_api::v2::InstallBundleRequest {
+            directory: blocked_s.clone(),
+            path: pkg.to_string_lossy().into_owned(),
+            project: false,
+            overwrite: false,
+        })
+        .send()
+        .await?;
+    assert!(
+        !resp.status().is_success(),
+        "expected local refresh failure for blocked directory, got {}",
+        resp.status()
+    );
+    sse_install
+        .await
+        .map_err(|e| format!("join sse_install: {e}"))?
+        .map_err(|e| format!("install refresh check: {e}"))?;
+
+    // 2. Same for user-scope uninstall when local refresh fails.
+    let sse_uninstall = wait_sse_catalog_updated(open_events(&auto_url)?);
+    let resp = client
+        .post(format!("{base_url}/v2/bundles:uninstall"))
+        .json(&hya_api::v2::UninstallBundleRequest {
+            directory: blocked_s,
+            bundle_id: "hya/valid-public".into(),
+            project: false,
+        })
+        .send()
+        .await?;
+    assert!(
+        !resp.status().is_success(),
+        "expected local refresh failure for blocked directory on uninstall, got {}",
+        resp.status()
+    );
+    sse_uninstall
+        .await
+        .map_err(|e| format!("join sse_uninstall: {e}"))?
+        .map_err(|e| format!("uninstall refresh check: {e}"))?;
+
+    for profile in [None, Some("auto")] {
+        let mut cmd = scratch.hya();
+        if let Some(p) = profile {
+            cmd.args(["--profile", p]);
+        }
+        assert_success(
+            "stop",
+            &run_bounded(cmd.args(["server", "stop"]), Duration::from_secs(30))?,
+        );
+    }
+    daemons.0.clear();
+    Ok(())
+}

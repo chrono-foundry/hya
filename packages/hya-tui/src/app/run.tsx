@@ -3,7 +3,7 @@ import { basename, dirname } from "node:path"
 import { createCliRenderer, type CliRenderer, type MouseEvent, type Selection } from "@opentui/core"
 import { render, useRenderer, useSelectionHandler, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createRoot, Show } from "solid-js"
-import { startBridge, takeServerToken, type Options, type WebInfo, BackendError, connectOrStart, defaultDatabase, findRunningServer, probeHealth, resolveHyaBinary, type Connection } from "../cli"
+import { startBridge, takeServerToken, type Options, type WebInfo, BackendError, connectOrStart, findRunningServer, probeHealth, resolveDaemonTarget, resolveHyaBinary, type Connection } from "../cli"
 import { HyaClient } from "../client"
 import { paintSelection } from "../components/Transcript"
 import { CommandPane, PaneWorkspace, Picker } from "../components/Workspace"
@@ -73,8 +73,8 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   const shutdown = async (code: number, mode: ExitMode, message?: string) => { if (stopping) return; stopping = true; watchAbort.abort(); try { if (renderer && !renderer.isDestroyed) renderer.destroy() } catch {}; title.stop(); if (message) process.stderr.write(`hya-tui: ${message}\n`); await extensionManager.stopAll().catch(() => undefined); await controller?.close(mode).catch(() => undefined); grpcClient?.close(); process.exit(code) }
   for (const [sig, code] of Object.entries(exitSignals)) process.on(sig, () => void shutdown(code, "signal"))
   const sup = launch.supervision; if (sup) setInterval(() => { if (process.ppid !== sup.parent) void shutdown(exitSignals.SIGHUP, "signal") }, 1000).unref()
-  const db = options.grpc ? undefined : options.db ?? (options.server ? undefined : defaultDatabase(process.env))
-  const connect = () => connectOrStart({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, directory: options.directory, db: db! }), daemonInfo = (c: Connection): BackendInfo => ({ pid: c.pid, db: c.db, startedAt: c.startedAt })
+  const target = resolveDaemonTarget(options, process.env), prefsPath = preferencesPath(process.env); let db = target.db
+  const connect = async () => { const c = await connectOrStart({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, directory: options.directory, db: db!, explicitDb: target.explicitDb }); if (c.db) db = c.db; return c }, daemonInfo = (c: Connection): BackendInfo => ({ pid: c.pid, db: c.db, startedAt: c.startedAt })
   const readyMeta = (r: ServerReadyPayload): BackendInfo => ({ ...(db ? { db } : r.db ? { db: r.db } : {}), ...(typeof r.pid === "number" ? { pid: r.pid } : {}), ...(typeof r.startedAt === "number" ? { startedAt: r.startedAt } : {}) })
   let server = options.grpc ? `grpc://${options.grpc}` : options.server, backend: BackendInfo | undefined, concurrentCold = !server && !options.grpc && Boolean(options.serverReadyFile), readyPromise: Promise<ServerReadyPayload | undefined> | undefined
   if (concurrentCold) {
@@ -96,7 +96,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     startupMark("tui_backend_connected")
   } else if (!backend) backend = db ? { db } : undefined
 
-  const prefsPath = preferencesPath(process.env), loaded = loadPreferences(prefsPath), warnings: string[] = []; setTerminalThemeMode(terminalModeFromEnv(process.env))
+  const loaded = loadPreferences(prefsPath), warnings: string[] = []; setTerminalThemeMode(terminalModeFromEnv(process.env))
   if (options.grpc) { const { GrpcHyaClient } = await import("../grpc_client"); grpcClient = new GrpcHyaClient(options.grpc, options.remote ? "" : options.directory) }
   const client = grpcClient ?? new HyaClient(server ?? "", options.remote ? "" : options.directory, fetch, serverToken)
   if (server) store.set("serverUrl", server); if (options.serverLabel) store.set("serverLabel", options.serverLabel); store.set("backend", backend); if (options.web) store.set("web", options.web); if (options.webTab) store.set("webTab", true)
@@ -116,7 +116,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     startup: { continue: options.continue, ...(options.session ? { session: options.session } : {}), ...(options.resume ? { resume: options.resume } : {}) },
     connectionHint: db ? `the hya server daemon of ${db} did not answer · hya server status` : options.grpc ? `the gRPC listener ${options.grpc} did not answer · check hya server and HYA_GRPC_BIND` : options.serverLabel ? "the remote backend did not answer · check the link and that its hya server run --relay runs" : "run hya server start or drop --server",
     bridge: (link, flags, onLine) => startBridge({ bin: resolveHyaBinary({ flag: options.hya, env: process.env }).path, link, flags, onLine }),
-    ...(db ? { home: connectSwitch, reconnect: connectSwitch, find: async () => { const f = await findRunningServer(db, options.directory); if (!f) return undefined; store.set("backend", { pid: f.pid, db, startedAt: f.startedAt }); return { url: f.url, pid: f.pid, started: false, generation: `${f.pid}:${f.startedAt}`, version: f.version, startedAt: f.startedAt } } } : options.grpc && !options.remote ? { home: async () => { await client.request("GET", "/v2/health"); store.set("backend", { explicit: true }); return { url: `grpc://${options.grpc}`, pid: 0, started: false } } } : options.server && !options.remote ? { home: async () => { if (!(await probeHealth(options.server!))) throw new Error(`${options.server} does not answer`); store.set("backend", { explicit: true }); return { url: options.server!, pid: 0, started: false } } } : {}),
+    ...(db ? { home: connectSwitch, reconnect: connectSwitch, find: async () => { const cur = db; if (!cur) return undefined; const f = await findRunningServer(cur, options.directory); if (!f) return undefined; store.set("backend", { pid: f.pid, db: cur, startedAt: f.startedAt }); return { url: f.url, pid: f.pid, started: false, generation: `${f.pid}:${f.startedAt}`, version: f.version, startedAt: f.startedAt } } } : options.grpc && !options.remote ? { home: async () => { await client.request("GET", "/v2/health"); store.set("backend", { explicit: true }); return { url: `grpc://${options.grpc}`, pid: 0, started: false } } } : options.server && !options.remote ? { home: async () => { if (!(await probeHealth(options.server!))) throw new Error(`${options.server} does not answer`); store.set("backend", { explicit: true }); return { url: options.server!, pid: 0, started: false } } } : {}),
     ...(db && reloadTui ? { onRestarted: reloadTui } : {}), preferencesPath: prefsPath, refreshExtensions, preferredPermissionMode: structure.preferredPermissionMode(),
     terminal: { copy: (t) => renderer?.copyToClipboardOSC52(t) ?? false, suspend: () => renderer?.suspend(), resume: () => renderer?.resume(), notify: (seq) => { process.stdout.write(seq) }, onFocusChange: (h) => { const onF = () => h(true), onB = () => h(false), attach = (r: CliRenderer) => { r.on("focus", onF); r.on("blur", onB) }; if (renderer) attach(renderer); else pendingFocusAttach = attach; return () => { if (pendingFocusAttach === attach) pendingFocusAttach = undefined; renderer?.off("focus", onF); renderer?.off("blur", onB) } } },
     onScopeChanged: refreshExtensions, ...(waitForServer ? { waitForServer } : {}), loadPreloadedExtensions: (catalog) => { const sk = extScope(); loadedExtScope = sk; setTimeout(() => { if (!stopping) void applyExtCatalog(catalog, sk) }, 0) },

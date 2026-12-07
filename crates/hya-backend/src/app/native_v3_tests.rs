@@ -344,6 +344,68 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
 }
 
 #[tokio::test]
+async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let refresh = Arc::new(
+        InstalledBundleRefresh::new(path)
+            .with_config_file(f._dir.path().join("config.toml"))
+            .with_host_runtime(f.host.clone())
+            .with_defer_cached_services(true)
+            .with_stop_services_gate(Arc::clone(&gate)),
+    );
+    let runtime = f.engine.runtime_registry();
+
+    install_host_peer(&registry, prepared(), 1).await;
+    // Initial non-explicit refresh defers service start.
+    assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+    let deferred = refresh.take_deferred_services();
+    assert_eq!(deferred.len(), 1);
+    let (retired_native, _ready_tx) = deferred.into_iter().next().unwrap();
+    // Pre-load the native library so we can query RPC counts, without starting its service.
+    let loaded = retired_native.loaded.get_or_load_async().await.unwrap();
+    let peer = loaded.client();
+    assert_eq!(service_calls(&peer).await, (0, 0));
+
+    // Disable the bundle and trigger an explicit refresh that retires `retired_native`.
+    registry
+        .set_bundle_enabled("default", ID, false)
+        .await
+        .unwrap();
+    let refresh_task = {
+        let refresh = Arc::clone(&refresh);
+        let runtime = Arc::clone(&runtime);
+        tokio::spawn(async move { refresh.refresh_explicit(&runtime).await })
+    };
+
+    // Wait until publication has finished and locks are released, while the detached
+    // `stop_services` task is paused before it calls `stop_services()`.
+    tokio::time::timeout(Duration::from_secs(15), gate.0.notified())
+        .await
+        .unwrap();
+
+    // A concurrent deferred START arriving after publish and before STOP runs must be a no-op.
+    retired_native.start_services().await.unwrap();
+    assert_eq!(service_calls(&peer).await, (0, 0));
+
+    gate.1.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), refresh_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(service_calls(&peer).await, (0, 0));
+    drop(retired_native);
+    loaded.shutdown().await;
+}
+
+#[tokio::test]
 async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;

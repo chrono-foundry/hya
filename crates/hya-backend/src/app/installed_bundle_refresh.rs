@@ -84,6 +84,8 @@ pub struct InstalledBundleRefresh {
     #[cfg(unix)]
     pending_deferred_services:
         std::sync::Mutex<Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)>>,
+    #[cfg(all(unix, test))]
+    stop_services_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     host_reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
@@ -521,6 +523,8 @@ impl InstalledBundleRefresh {
             defer_cached_services: AtomicBool::new(false),
             #[cfg(unix)]
             pending_deferred_services: std::sync::Mutex::new(Vec::new()),
+            #[cfg(all(unix, test))]
+            stop_services_gate: None,
             sources: Arc::new(SourceCache::default()),
             builtin_selection: BuiltinBundleSelection::full(),
             profile: "default".into(),
@@ -570,6 +574,14 @@ impl InstalledBundleRefresh {
         &self,
     ) -> Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)> {
         std::mem::take(&mut *lock_unpoison(&self.pending_deferred_services))
+    }
+    #[cfg(all(unix, test))]
+    pub(crate) fn with_stop_services_gate(
+        mut self,
+        gate: Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
+    ) -> Self {
+        self.stop_services_gate = Some(gate);
+        self
     }
     pub(crate) fn attach_providers(&self, providers: &Arc<ProviderManager>) {
         assert!(self.providers.set(Arc::downgrade(providers)).is_ok());
@@ -1028,10 +1040,20 @@ impl InstalledBundleRefresh {
                         p.publish();
                         routes_published = true;
                     }
+                    // Mark retired generations synchronously before the new snapshot becomes
+                    // visible, so no concurrent deferred START can fire before the STOP task runs.
+                    #[cfg(unix)]
+                    for n in &retired_native {
+                        n.retire();
+                    }
                     Ok(())
                 },
             )
             .map_err(CoreError::runtime_refresh)?;
+        #[cfg(unix)]
+        for n in &retired_native {
+            n.retire();
+        }
         if !routes_published && let Some(p) = &provider_pub {
             p.publish();
         }
@@ -1060,7 +1082,16 @@ impl InstalledBundleRefresh {
             drop((_owner_transfer, applied_gen, reg_guard, watched_configs));
             // Detached: the retired generations already left the base, so a dropped request
             // future must not skip stopping them.
+            #[cfg(test)]
+            let stop_gate = self.stop_services_gate.clone();
             let stops = tokio::spawn(async move {
+                #[cfg(test)]
+                if !retired_native.is_empty()
+                    && let Some(gate) = stop_gate
+                {
+                    gate.0.notify_one();
+                    gate.1.notified().await;
+                }
                 futures::future::join_all(retired_native.iter().map(|n| n.stop_services())).await;
             });
             // The task is only cancelled when the runtime shuts down; a panic stays a panic.

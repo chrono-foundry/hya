@@ -1886,6 +1886,12 @@ impl BundleRegistry {
 
     /// Takes the pending notices; only the process that shows them to the user calls this.
     async fn take_notices(pool: &sqlx::SqlitePool) -> Result<Vec<String>, BundleRegistryError> {
+        let has_notice: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bundle_notice)")
+            .fetch_one(pool)
+            .await?;
+        if !has_notice {
+            return Ok(Vec::new());
+        }
         Ok(
             sqlx::query_scalar("DELETE FROM bundle_notice RETURNING text")
                 .fetch_all(pool)
@@ -2831,6 +2837,17 @@ async fn delete_bundle_rows(
         .bind(id)
         .execute(&mut **tx)
         .await?;
+    let has_legacy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_disabled')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_legacy {
+        sqlx::query("DELETE FROM bundle_disabled WHERE bundle_id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(n)
 }
 
@@ -3785,6 +3802,143 @@ mod tests {
         reg.pool.close().await;
         let reg = BundleRegistry::connect(&path).await?;
         assert!(reg.disabled_bundle_ids("default").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn take_notices_stays_read_only_when_empty_under_concurrent_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx::Connection as _;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let path_str = path.to_string_lossy();
+        let reg = BundleRegistry::connect(&path_str).await?;
+
+        let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite://{path_str}")).await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
+
+        let notices = BundleRegistry::take_notices(&reg.pool).await?;
+        assert!(notices.is_empty());
+
+        sqlx::query("ROLLBACK").execute(&mut writer).await?;
+        writer.close().await?;
+        reg.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uninstall_and_displacement_clear_legacy_bundle_disabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let make_cand = |id: &str, ns: &str, rev: u8| {
+            let manifest = format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: test }}\nnamespace: {ns}\n"
+            );
+            let prep = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+                id,
+                vec![crate::bundle::SourceFile::new(
+                    "bundle.yaml",
+                    manifest.into_bytes(),
+                )],
+            ))
+            .unwrap();
+            BundleInstallCandidate {
+                source_digest: [rev; 32],
+                prepared_digest: prep.digest().to_owned(),
+                prepared_bytes: prep.bytes().to_vec(),
+                installed_at: i64::from(rev),
+            }
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let path_str = path.to_string_lossy();
+        let reg = BundleRegistry::connect(&path_str).await?;
+        reg.install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            make_cand("test/off", "off", 1),
+        )
+        .await?;
+        reg.install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            make_cand("test/old-ns", "shared", 2),
+        )
+        .await?;
+        reg.pool.close().await;
+
+        // Simulate a pre-profile 0.59.2 registry with legacy global disables.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path_str}")).await?;
+        for sql in [
+            "DROP TABLE bundle_profile_disabled",
+            "DROP TABLE bundle_notice",
+            "INSERT INTO bundle_disabled VALUES ('test/off')",
+            "INSERT INTO bundle_disabled VALUES ('test/old-ns')",
+        ] {
+            sqlx::query(sql).execute(&pool).await?;
+        }
+        pool.close().await;
+
+        // Reconnect triggers migration into bundle_profile_disabled while keeping legacy rows.
+        let reg = BundleRegistry::connect(&path_str).await?;
+        assert!(
+            reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/off")
+        );
+
+        // 1. Uninstall removes both per-profile and legacy bundle_disabled rows.
+        reg.uninstall("test/off").await?;
+        let legacy: Vec<String> =
+            sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
+                .fetch_all(&reg.pool)
+                .await?;
+        assert_eq!(legacy, ["test/old-ns"]);
+        assert!(
+            !reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/off")
+        );
+
+        // Reinstalling the same ID after uninstall must not resurrect disable state in either table.
+        reg.install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            make_cand("test/off", "off", 3),
+        )
+        .await?;
+        let legacy_after_reinstall: Vec<String> =
+            sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
+                .fetch_all(&reg.pool)
+                .await?;
+        assert_eq!(legacy_after_reinstall, ["test/old-ns"]);
+        assert!(
+            !reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/off")
+        );
+
+        // 2. Namespace displacement via OverwriteConflicts also clears legacy bundle_disabled.
+        reg.install(
+            &[],
+            NamespaceInstallPolicy::OverwriteConflicts,
+            make_cand("test/new-ns", "shared", 4),
+        )
+        .await?;
+        let legacy_after_displace: Vec<String> =
+            sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
+                .fetch_all(&reg.pool)
+                .await?;
+        assert!(
+            legacy_after_displace.is_empty(),
+            "stale legacy rows left after displacement: {legacy_after_displace:?}"
+        );
+        assert!(
+            !reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/old-ns")
+        );
         Ok(())
     }
 

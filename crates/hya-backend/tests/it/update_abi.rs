@@ -490,3 +490,361 @@ impl Drop for DaemonGuard {
         }
     }
 }
+
+/// A mock release whose `bin/hya` delegates `update-preflight` and `server restart` to the real
+/// `hya` binary (optionally failing `server restart` after stopping the old daemon to exercise
+/// rollback restart).
+fn release_delegating(root: &Path, version: &str, fail_restart: bool, format: ReleaseFormat) {
+    let target = hya_backend::version::TARGET;
+    let name = format!("hya-{version}-{target}");
+    let package = root.join(&name);
+    let restart_body = if fail_restart {
+        // Stop the old daemon so rollback must restart it with its original launch precedence,
+        // then fail the restart to trigger rollback.
+        "\"$HYA_TEST_REAL_HYA\" $(printf '%s\\n' \"$@\" | sed 's/^restart$/stop/') >/dev/null 2>&1 || true; exit 42"
+    } else {
+        "exec \"$HYA_TEST_REAL_HYA\" \"$@\""
+    };
+    executable(
+        &package.join("bin/hya"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*update-preflight*)\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  exec \"$HYA_TEST_REAL_HYA\" \"$@\";;\n--version) echo 'hya {version}';;\n*' server restart') {restart_body} ;;\n*) exit 1;;\nesac\n"
+        ),
+    );
+    if matches!(format, ReleaseFormat::TarGzWithBun) {
+        executable(
+            &package.join("lib/hya/bin/bun"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.4.2; fi\n",
+        );
+        let (opentui_pkg, opentui_lib) = opentui_target_pkg(target);
+        let opentui_dir = package.join(format!("lib/hya/tui/node_modules/@opentui/{opentui_pkg}"));
+        write(&opentui_dir.join(opentui_lib), "seeded-opentui");
+        write(
+            &opentui_dir.join("package.json"),
+            format!("{{\"name\":\"@opentui/{opentui_pkg}\",\"version\":\"0.5.12\"}}\n"),
+        );
+    }
+    write(&package.join("lib/hya/bun-adapter/build"), version);
+    write(
+        &package.join("lib/hya/tui/frontend-version.ts"),
+        format!("export const frontendVersion = \"{version}\"\n"),
+    );
+    write(&package.join("lib/hya/tui-web/build"), version);
+    write(&package.join("bundles/hya-shipped.hyabundle"), version);
+
+    let dir = root.join(format!("download/v{version}"));
+    fs::create_dir_all(&dir).unwrap();
+    let (ext, tar_flag) = match format {
+        ReleaseFormat::TarGzWithBun => ("tar.gz", "-czf"),
+        ReleaseFormat::TarXzWithoutBun => ("tar.xz", "-cJf"),
+    };
+    let filename = format!("{name}.{ext}");
+    let archive = dir.join(&filename);
+    succeeded(
+        Command::new("tar")
+            .args([tar_flag])
+            .arg(&archive)
+            .arg(&name)
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    write(
+        &dir.join("SHA256SUMS"),
+        format!(
+            "{}  {filename}\n",
+            digest_bytes(&fs::read(&archive).unwrap())
+        ),
+    );
+}
+
+#[tokio::test]
+async fn update_preserves_explicit_and_implicit_profile_precedence_and_custom_db_env() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let prefix = root.join("prefix");
+    let releases = root.join("releases");
+    let release_url = reqwest::Url::from_directory_path(&releases).unwrap();
+    let no_bun_mirror = reqwest::Url::from_directory_path(root.join("no-bun-mirror")).unwrap();
+    let no_opentui_mirror =
+        reqwest::Url::from_file_path(root.join("no-opentui-mirror.tgz")).unwrap();
+    let hya_bin = hya_bin();
+
+    // Base config sets `profile = "auto"`.
+    // `auto` is clean; `proj` references a sentinel `permission_preset` so Project scope refresh
+    // visibly distinguishes whether the trusted Project's `profile = "proj"` overlay applied or
+    // was overridden by an explicit `--profile auto`.
+    let config_dir = root.join("config/hya");
+    write(
+        &config_dir.join("config.toml"),
+        "schema_version = 3\nprofile = \"auto\"\n",
+    );
+    write(&config_dir.join("profiles/auto.toml"), "");
+    write(
+        &config_dir.join("profiles/proj.toml"),
+        "permission_preset = \"missing-proj-preset\"\n",
+    );
+    let project = root.join("trusted-project");
+    write(&project.join(".hya/config.toml"), "profile = \"proj\"\n");
+
+    // An alternate config file where `auto` sets its own sentinel preset, to verify explicit
+    // `--db` does not inherit the updater's `HYA_CONFIG`.
+    let alt_config = root.join("alt/config.toml");
+    write(&alt_config, "schema_version = 3\nprofile = \"auto\"\n");
+    write(
+        &root.join("alt/profiles/auto.toml"),
+        "permission_preset = \"alt-config-preset\"\n",
+    );
+
+    let base_cmd = || {
+        let mut cmd = Command::new(&hya_bin);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("HYA_TEST_REAL_HYA", &hya_bin)
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env("HYA_TARGET", hya_backend::version::TARGET)
+            .env("HYA_RELEASES_URL", release_url.as_str())
+            .env("HYA_BUN_RELEASES_URL", no_bun_mirror.as_str())
+            .env("HYA_OPENTUI_TARBALL_URL", no_opentui_mirror.as_str())
+            .current_dir(&root);
+        cmd
+    };
+
+    succeeded(
+        base_cmd()
+            .args(["trust", "set", "all"])
+            .arg(&project)
+            .output()
+            .unwrap(),
+    );
+
+    // Seed initial installed release in `prefix`.
+    release_delegating(&releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(
+        base_cmd()
+            .args(["update", "--version", "9.9.1", "--prefix"])
+            .arg(&prefix)
+            .output()
+            .unwrap(),
+    );
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let register_project = |url: String, project: std::path::PathBuf| {
+        let client = client.clone();
+        async move {
+            let resp = client
+                .post(format!("{url}/v2/projects"))
+                .json(&hya_api::v2::CreateProjectRequest {
+                    name: "trusted-project".into(),
+                    roots: vec![project.to_string_lossy().into_owned()],
+                })
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                resp.status().is_success(),
+                "create project failed: {} {}",
+                resp.status(),
+                resp.text().await.unwrap()
+            );
+        }
+    };
+    let project_overlay_applied = |url: String, project: std::path::PathBuf| {
+        let client = client.clone();
+        async move {
+            let resp = client
+                .post(format!("{url}/v2/bundles:refresh"))
+                .json(&hya_api::v2::RefreshBundlesRequest {
+                    directory: project.to_string_lossy().into_owned(),
+                    session: None,
+                })
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let text = resp.text().await.unwrap();
+            assert!(
+                !text.contains("alt-config-preset"),
+                "daemon unexpectedly loaded updater HYA_CONFIG: {status} {text}"
+            );
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                assert!(
+                    text.contains("missing-proj-preset"),
+                    "unexpected 400 from /v2/bundles:refresh: {text}"
+                );
+                return true;
+            }
+            assert!(
+                status.is_success(),
+                "unexpected status from /v2/bundles:refresh: {status} {text}"
+            );
+            let body: hya_api::v2::RefreshBundlesResponse = serde_json::from_str(&text).unwrap();
+            assert_eq!(body.scope, "project", "expected registered project scope");
+            assert!(
+                body.errors.is_empty(),
+                "unexpected refresh errors: {:?}",
+                body.errors
+            );
+            false
+        }
+    };
+    let read_disc = |db: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(format!("{}.server.json", db.display())).unwrap()).unwrap()
+    };
+
+    let auto_db = root.join("state/hya/profiles/auto/sessions.db");
+
+    // 1. Implicit start on base profile `auto`: Project `profile = "proj"` applies before & after
+    // `hya update` (even when the updater itself has `HYA_PROFILE=auto` set!).
+    let started = base_cmd()
+        .args(["server", "start", "--json"])
+        .output()
+        .unwrap();
+    succeeded(started.clone());
+    let mut guard = DaemonGuard({
+        let mut c = base_cmd();
+        c.args(["server"]);
+        c
+    });
+    let info: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    let pid1 = info["pid"].as_i64().unwrap();
+    let url1 = info["url"].as_str().unwrap().to_owned();
+    register_project(url1.clone(), project.clone()).await;
+    assert_eq!(read_disc(&auto_db)["launch"]["profileSource"], "base");
+    assert!(
+        project_overlay_applied(url1, project.clone()).await,
+        "implicit base-profile daemon must apply trusted Project profile overlay"
+    );
+
+    release_delegating(&releases, "9.9.2", false, ReleaseFormat::TarXzWithoutBun);
+    succeeded(
+        base_cmd()
+            .env("HYA_PROFILE", "auto")
+            .args(["update", "--version", "9.9.2", "--prefix"])
+            .arg(&prefix)
+            .output()
+            .unwrap(),
+    );
+    let after1 = read_disc(&auto_db);
+    assert_ne!(after1["pid"].as_i64().unwrap(), pid1);
+    assert_eq!(after1["launch"]["profileSource"], "base");
+    assert!(
+        project_overlay_applied(after1["url"].as_str().unwrap().to_owned(), project.clone()).await,
+        "implicit daemon lost Project profile overlay after hya update"
+    );
+    drop(guard);
+
+    // 2. Explicit `--profile auto` start on the exact same base profile: Project overlay is
+    // overridden before AND after `hya update` AND after rollback!
+    let started = base_cmd()
+        .args(["--profile", "auto", "server", "start", "--json"])
+        .output()
+        .unwrap();
+    succeeded(started.clone());
+    guard = DaemonGuard({
+        let mut c = base_cmd();
+        c.args(["--profile", "auto", "server"]);
+        c
+    });
+    let info: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    let pid2 = info["pid"].as_i64().unwrap();
+    let url2 = info["url"].as_str().unwrap().to_owned();
+    assert_eq!(read_disc(&auto_db)["launch"]["profileSource"], "cli");
+    assert_eq!(read_disc(&auto_db)["launch"]["explicitProfile"], "auto");
+    assert!(
+        !project_overlay_applied(url2, project.clone()).await,
+        "explicit --profile auto daemon must override Project profile overlay"
+    );
+
+    release_delegating(&releases, "9.9.3", false, ReleaseFormat::TarXzWithoutBun);
+    succeeded(
+        base_cmd()
+            .args(["update", "--version", "9.9.3", "--prefix"])
+            .arg(&prefix)
+            .output()
+            .unwrap(),
+    );
+    let after2 = read_disc(&auto_db);
+    assert_ne!(after2["pid"].as_i64().unwrap(), pid2);
+    assert_eq!(after2["launch"]["profileSource"], "cli");
+    assert_eq!(after2["launch"]["explicitProfile"], "auto");
+    assert!(
+        !project_overlay_applied(after2["url"].as_str().unwrap().to_owned(), project.clone()).await,
+        "explicit --profile auto daemon lost --profile precedence after hya update"
+    );
+
+    // 2b. Rollback after failed restart must also preserve `--profile auto` precedence.
+    let pid_before_rb = after2["pid"].as_i64().unwrap();
+    release_delegating(&releases, "9.9.4", true, ReleaseFormat::TarXzWithoutBun);
+    let failed = base_cmd()
+        .args(["update", "--version", "9.9.4", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let after_rb = read_disc(&auto_db);
+    assert_ne!(after_rb["pid"].as_i64().unwrap(), pid_before_rb);
+    assert_eq!(after_rb["launch"]["profileSource"], "cli");
+    assert_eq!(after_rb["launch"]["explicitProfile"], "auto");
+    assert!(
+        !project_overlay_applied(
+            after_rb["url"].as_str().unwrap().to_owned(),
+            project.clone()
+        )
+        .await,
+        "explicit --profile auto daemon lost --profile precedence after rollback"
+    );
+    drop(guard);
+
+    // 3. Explicit `--db` daemon started implicitly must NOT inherit updater's `HYA_PROFILE` or
+    // `HYA_CONFIG` on `hya update --db <custom>`.
+    let custom_db = root.join("custom.db");
+    let started = base_cmd()
+        .arg("--db")
+        .arg(&custom_db)
+        .args(["server", "start", "--json"])
+        .output()
+        .unwrap();
+    succeeded(started.clone());
+    let _custom_guard = DaemonGuard({
+        let mut c = base_cmd();
+        c.arg("--db").arg(&custom_db).arg("server");
+        c
+    });
+    let info: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    let pid3 = info["pid"].as_i64().unwrap();
+    let url3 = info["url"].as_str().unwrap().to_owned();
+    register_project(url3.clone(), project.clone()).await;
+    assert!(
+        project_overlay_applied(url3, project.clone()).await,
+        "implicit custom --db daemon must apply trusted Project profile overlay"
+    );
+
+    release_delegating(&releases, "9.9.5", false, ReleaseFormat::TarXzWithoutBun);
+    succeeded(
+        base_cmd()
+            .env("HYA_PROFILE", "auto")
+            .env("HYA_CONFIG", &alt_config)
+            .arg("--db")
+            .arg(&custom_db)
+            .args(["update", "--version", "9.9.5", "--prefix"])
+            .arg(&prefix)
+            .output()
+            .unwrap(),
+    );
+    let after3 = read_disc(&custom_db);
+    assert_ne!(after3["pid"].as_i64().unwrap(), pid3);
+    assert_eq!(after3["launch"]["profileSource"], "base");
+    assert!(after3["launch"].get("config").is_none());
+    assert!(
+        project_overlay_applied(after3["url"].as_str().unwrap().to_owned(), project).await,
+        "custom --db daemon inherited updater's HYA_PROFILE/HYA_CONFIG"
+    );
+}

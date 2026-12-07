@@ -107,7 +107,7 @@ hya --web-port 0          # Pick any free port for WebUI (check /status for URL)
 
 ### `hya attach`
 
-Attach the local TUI and WebUI to a running HTTP/gRPC server or a remote `hya://` relay link.
+Attach the local TUI and WebUI to an explicit HTTP/gRPC server URL or a remote `hya://` relay link (`hya attach` does not auto-discover local profile daemons; use `hya --profile <name>` to attach to a local profile daemon).
 
 ```sh
 hya attach [<URL | LINK | ->] [--web-port <PORT>] [-c | -r [<ID>]] [--transport auto|grpc|ws] [--ca <PEM>]
@@ -197,7 +197,7 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 | `hya server run [--bind 127.0.0.1:8080] [--ephemeral] [--allow-host <HOST>]... [RELAY_FLAGS]` | Run the foreground HTTP/JSON+SSE+WS and `hya.v2` gRPC server. |
 | `hya server start [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Start the detached background daemon if not already running. |
 | `hya server status [--json]` | Print daemon URL, PID, version, DB path, uptime, log path, and relay status (exits `1` if stopped). |
-| `hya server list [--json]` | List the running daemon of `default` and every `profiles/*.toml` profile: profile, PID, URL, version, and database. Reads each profile's discovery file and health-checks the server it names; starts nothing. |
+| `hya server list [--json]` | List the running default-database daemon of `default` and every `profiles/*.toml` under the active config directory (`--config` / `HYA_CONFIG` / default): profile, PID, URL, version, and database. Reads each profile's discovery file and health-checks the server it names; starts nothing. Daemons on a custom `--db` or profiles only under another `--config` are outside this set. |
 | `hya server stop [--force] [--timeout <SECS>]` | Drain active turns and stop the daemon (default timeout `45`s; `--force` sends `SIGKILL` after timeout). |
 | `hya server restart [--force] [--timeout <SECS>] [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Stop and start a fresh daemon, preserving `--allow-host` and relay settings and restoring interrupted sessions. |
 | `hya server logs [-n, --lines <N>] [-f, --follow]` | Print or follow `<db>.server.log` (default last `100` lines). |
@@ -324,7 +324,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). |
 | `hya abi info [--json]` | Report host `hya_version`, `target`, `abi_semver`, `abi_major` (`3`), and Native ABI v3 interface IDs, revisions, and lifecycle status. |
 | `hya completions <bash\|zsh\|fish\|powershell>` | Print shell completions generated dynamically from core and enabled bundle commands. |
-| `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting any running daemon atomically. |
+| `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting running daemons atomically while preserving each daemon's launch profile/config precedence. Without `--db`, restarts the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |
 
 ---
 
