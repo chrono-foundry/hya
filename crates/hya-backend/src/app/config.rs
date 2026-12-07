@@ -1193,9 +1193,8 @@ impl EffectiveConfigReport {
                 .get(name)
                 .with_context(|| format!("unknown permission preset {name:?}"))?;
             ensure!(
-                !matches!(p.default_mode, Some(PM::Allow | PM::Bypass | PM::Danger))
-                    && p.bypass_ignores_deny != Some(true),
-                "shared project configuration cannot select profile {:?} with an allow or bypass permission preset",
+                p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+                "shared project configuration cannot select profile {:?} with a bypass permission preset",
                 self.settings.active_profile()
             );
         }
@@ -1616,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_project_profile_blocks_allow_preset_and_ignores_project_permissions_file()
+    fn shared_project_profile_blocks_bypass_preset_and_ignores_project_permissions_file()
     -> anyhow::Result<()> {
         let _env = crate::app::test_env::StableEnvGuard::new();
         let dir = tempfile::tempdir()?;
@@ -1630,7 +1629,7 @@ mod tests {
         std::fs::write(&cfg, "schema_version = 3\n")?;
         std::fs::write(
             dir.path().join("permissions.toml"),
-            "schema_version = 1\n[presets.auto]\ndefault_mode = 'allow'\n[presets.safe]\ndefault_mode = 'plan'\n",
+            "schema_version = 1\n[presets.auto]\ndefault_mode = 'bypass'\n[presets.safe]\ndefault_mode = 'plan'\n",
         )?;
         std::fs::write(profs.join("auto.toml"), "permission_preset = 'auto'\n")?;
         std::fs::write(profs.join("safe.toml"), "permission_preset = 'safe'\n")?;

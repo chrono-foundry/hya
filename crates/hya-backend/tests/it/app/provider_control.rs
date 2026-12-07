@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 use http_body_util::BodyExt;
 use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -173,7 +173,7 @@ async fn app_with_kinds(
     engine_router: hya_backend::provider::ProviderRouter,
     kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
 ) -> (axum::Router, hya_backend::server::AppState) {
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(engine_router),

@@ -21,7 +21,7 @@ use hya_backend::provider::{
 };
 use hya_backend::server::{AppState, router};
 use hya_backend::store::{OwnerRunId, SessionStore};
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
@@ -69,7 +69,7 @@ async fn provider_state() -> AppState {
     let (engine, _) = engine_on(
         SessionStore::connect_memory().await.unwrap(),
         provider,
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     );
     engine.publish_provider_catalog(
         engine.provider_router(),
@@ -373,7 +373,7 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
     let owner = OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(hya_backend::provider::DevProvider::new()))),
@@ -579,7 +579,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(
         SessionEngine::new(
             store.clone(),
@@ -700,7 +700,7 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         .into(),
         ..AgentModelConfiguration::default()
     });
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(EchoAttributionProvider))),

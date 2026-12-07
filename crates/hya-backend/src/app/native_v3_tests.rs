@@ -16,7 +16,7 @@ use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
 use crate::tool::host_runtime::HookPoint;
-use crate::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use crate::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
@@ -145,12 +145,7 @@ impl Fixture {
             crate::core_kernel::kernel::tools::standard_registry(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
-        let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-            Action::Read,
-            "*",
-            Mode::Allow,
-        )]))
-        .0;
+        let permission = PermissionPlane::new(PermissionPolicy::default()).0;
         let mut engine =
             SessionEngine::new(store, router, runtime, permission, EventBus::default())
                 .with_fenced_sidecars(host.fenced_sidecars.clone());

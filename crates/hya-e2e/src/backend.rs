@@ -79,7 +79,7 @@ impl BackendProcess {
         std::fs::write(
             root.join("config/hya/permissions.toml"),
             format!(
-                "schema_version = 1\ndefault_mode = \"allow\"\n\n[projects.{c}]\ntrust = \"all\"\n"
+                "schema_version = 1\ndefault_mode = \"bypass\"\n\n[projects.{c}]\ntrust = \"all\"\n"
             ),
         )?;
         std::fs::write(

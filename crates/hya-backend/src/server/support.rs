@@ -308,11 +308,22 @@ pub(crate) async fn session_skill_listing(
     if let Ok(b) = place.bind(st).await
         && let Ok(entries) = st.engine.session_skills_for_binding(session, &b).await
     {
-        for e in entries {
-            if e.origin == SkillCatalogOrigin::Virtual && !skills.iter().any(|s| s.name == e.name) {
-                skills.push(skill_info(e, place));
-            }
-        }
+        let listed: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                e.origin == SkillCatalogOrigin::Virtual && !skills.iter().any(|s| s.name == e.name)
+            })
+            .collect();
+        // The agent policy publishes a bundle skill under its short name and its qualified
+        // `bundle:` name; list the qualified one only when the short name of the same skill is listed.
+        let aliased = |e: &SkillCatalogEntry| {
+            e.name.starts_with("bundle:")
+                && listed.iter().any(|o| {
+                    !o.name.starts_with("bundle:") && o.path == e.path && o.content == e.content
+                })
+        };
+        let shown: Vec<_> = listed.iter().filter(|e| !aliased(e)).cloned().collect();
+        skills.extend(shown.into_iter().map(|e| skill_info(e, place)));
     }
     (skills, diags)
 }

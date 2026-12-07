@@ -20,7 +20,7 @@ use hya_backend::engine::{
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, V2Grpc, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
@@ -121,7 +121,7 @@ async fn bundle_api_state() -> AppState {
             ])
         })
         .unwrap();
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(Vec::new())))),
@@ -500,7 +500,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     );
     runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
 
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
@@ -562,7 +562,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
 async fn skill_app() -> axum::Router {
     let mut agents = support::test_agents();
     agents.push(AgentFixture::main("helper").bundle_skill("helper-guide"));
-    let (perm, _) = PermissionPlane::new(PermissionRules::default());
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
@@ -666,11 +666,32 @@ async fn session_lists_and_expands_agent_bundle_skills() {
         (&json!("bundle"), &json!("hya/server-tests-helper"))
     );
     assert!(named(&by_sess, "skills", "local").is_some());
+    let names = |v: &Value, list: &str| -> Vec<String> {
+        v[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // The qualified `bundle:` alias of a skill that also has its short name is not listed twice.
+    assert!(
+        !names(&by_sess, "skills")
+            .iter()
+            .any(|n| n.starts_with("bundle:")),
+        "{by_sess}"
+    );
 
     let cmds = ok_get(&app, &format!("/v2/commands?session={session}")).await;
     assert_eq!(
         named(&cmds, "commands", "skill:helper-guide").unwrap()["scope"],
         "bundle"
+    );
+    assert!(
+        !names(&cmds, "commands")
+            .iter()
+            .any(|n| n.starts_with("skill:bundle:")),
+        "{cmds}"
     );
 
     let turn = start_turn(
@@ -696,6 +717,37 @@ async fn session_lists_and_expands_agent_bundle_skills() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn session_keeps_qualified_bundle_skill_when_a_project_skill_shadows_its_name() {
+    let app = skill_app().await;
+    let dir = support::tempdir("skill-shadow");
+    write_rel(
+        &dir,
+        ".hya/skills/helper-guide/SKILL.md",
+        "---\nname: helper-guide\ndescription: a project skill\n---\nproject body\n",
+    );
+    let session = id_str(
+        &ok_post(
+            &app,
+            "/v2/sessions",
+            json!({"agent": "helper", "model": "fake", "workdir": dir.to_string_lossy()}),
+        )
+        .await["session"]["id"],
+    );
+    let qualified = "bundle:hya/server-tests-helper/skill/helper-guide";
+    let skills = ok_get(&app, &format!("/v2/skills?session={session}")).await;
+    assert_eq!(
+        named(&skills, "skills", "helper-guide").unwrap()["source"],
+        "project"
+    );
+    assert_eq!(
+        named(&skills, "skills", qualified).expect(qualified)["source"],
+        "bundle"
+    );
+    let cmds = ok_get(&app, &format!("/v2/commands?session={session}")).await;
+    assert!(named(&cmds, "commands", &format!("skill:{qualified}")).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Consolidated scenario suites.
 #[tokio::test]
 async fn v2_bundles_and_skills_suite_1() {
@@ -708,4 +760,5 @@ async fn v2_bundles_and_skills_suite_1() {
 async fn v2_bundles_and_skills_suite_2() {
     skill_listing_reports_diagnostics_and_manual_only_skills().await;
     session_lists_and_expands_agent_bundle_skills().await;
+    session_keeps_qualified_bundle_skill_when_a_project_skill_shadows_its_name().await;
 }

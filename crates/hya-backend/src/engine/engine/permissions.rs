@@ -4,7 +4,7 @@ use crate::engine::TurnBinding;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::{
     ModeApprover, PublishedPermissionMode, SessionPermissionMode, builtin_permission_modes,
-    derive_plane,
+    derive_plane, effective_model,
 };
 use crate::engine::store_bridge::commit_permission_change;
 use crate::tool::permission_batch::{
@@ -12,7 +12,7 @@ use crate::tool::permission_batch::{
 };
 use crate::tool::{
     Action, Decision, GrantScope, Invocation, Mode, PermissionInterceptor, PermissionModel,
-    PermissionPlane, ProjectScope, Resource, Rule,
+    PermissionPlane, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
-type StepView = (u64, PermissionPlane, Option<Arc<dyn BatchSnapshot>>);
+type StepView = (u64, PermissionPlane, Arc<dyn BatchSnapshot>);
 type ScanView = Arc<dyn Fn() -> Arc<dyn BatchSnapshot> + Send + Sync>;
 type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
 type ModeEntry = (u64, u64, Option<SessionPermissionMode>);
@@ -100,7 +100,7 @@ struct SessionPolicy {
     external_dirs: Vec<PathBuf>,
     grant_scope: GrantScope,
     view: Arc<dyn Fn() -> StepView + Send + Sync>,
-    scan: Option<ScanView>,
+    scan: ScanView,
     ask_hooks: Option<Arc<HookChain>>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,7 +150,7 @@ impl ToolPermission {
         if tool.name() == "grep" {
             let cell = self.approver.policy.clone();
             crate::core_kernel::kernel::tools::with_grep_policy(
-                move || rlock(&cell).scan.clone().map(|f| f()),
+                move || (rlock(&cell).scan)(),
                 tool.execute(ctx, input),
             )
             .await
@@ -303,13 +303,7 @@ impl SessionPermissions {
             let rev = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
             modes.insert(
                 s,
-                (
-                    seq,
-                    rev,
-                    value.map(|m| {
-                        SessionPermissionMode::parse(m).unwrap_or(SessionPermissionMode::Manual)
-                    }),
-                ),
+                (seq, rev, value.map(SessionPermissionMode::from_recorded)),
             );
         }
     }
@@ -333,22 +327,7 @@ impl SessionPermissions {
     }
 }
 
-fn effective_model(
-    process: PermissionModel,
-    mode: Option<&SessionPermissionMode>,
-) -> PermissionModel {
-    match mode {
-        Some(SessionPermissionMode::Yolo) => PermissionModel::Bypass,
-        Some(SessionPermissionMode::Policy(m)) => *m,
-        Some(SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. })
-            if matches!(process, PermissionModel::Danger | PermissionModel::Bypass) =>
-        {
-            PermissionModel::Default
-        }
-        _ => process,
-    }
-}
-
+/// A recorded mode this release cannot parse runs as `default`.
 struct LivePermissionAsk(SessionPolicyCell);
 impl LivePermissionAsk {
     fn interceptor(&self) -> Option<crate::engine::bundle_hooks::BundlePermissionInterceptor> {
@@ -439,7 +418,8 @@ impl SessionEngine {
                 .await?
                 .session
                 .permission_mode
-                .clone(),
+                .as_deref()
+                .map(|m| SessionPermissionMode::from_recorded(m).as_wire()),
         ))
     }
     pub async fn permission_mode(&self, s: SessionId) -> Result<String, CoreError> {
@@ -467,7 +447,7 @@ impl SessionEngine {
             .or(refreshed.as_ref())
             .and_then(TurnBinding::scoped_permission)
             .unwrap_or(&self.permission);
-        Ok(SessionPermissionMode::process_default(plane.invocation_model()).as_wire())
+        Ok(plane.invocation_model().as_str().into())
     }
     pub async fn reevaluate_permission_ask(
         &self,
@@ -478,8 +458,10 @@ impl SessionEngine {
     ) -> Result<Option<Decision>, CoreError> {
         let (_, rec) = self.recorded_permission_mode(session).await?;
         if !matches!(
-            rec.as_deref(),
-            Some("yolo" | "bypass" | "accept_edits" | "dont_ask")
+            rec.as_deref().map(SessionPermissionMode::from_recorded),
+            Some(SessionPermissionMode::Builtin(
+                PermissionModel::Bypass | PermissionModel::AcceptEdits | PermissionModel::DontAsk
+            ))
         ) {
             return Ok(None);
         }
@@ -488,17 +470,11 @@ impl SessionEngine {
         let model = plane.invocation_model();
         if !matches!(
             model,
-            Some(
-                PermissionModel::Bypass
-                    | PermissionModel::Danger
-                    | PermissionModel::AcceptEdits
-                    | PermissionModel::DontAsk
-            )
+            PermissionModel::Bypass | PermissionModel::AcceptEdits | PermissionModel::DontAsk
         ) {
             return Ok(None);
         }
-        if model == Some(PermissionModel::AcceptEdits)
-            && plane.has_policy()
+        if model == PermissionModel::AcceptEdits
             && (action == Action::Edit || action.as_str() == "write")
             && let Resource::Path(path) = resource
             && !path.contains("://")
@@ -531,11 +507,7 @@ impl SessionEngine {
             {
                 Mode::Allow
             }
-            None if matches!(
-                model,
-                Some(PermissionModel::Bypass | PermissionModel::DontAsk)
-            ) =>
-            {
+            None if matches!(model, PermissionModel::Bypass | PermissionModel::DontAsk) => {
                 Mode::Deny
             }
             None => Mode::Ask,
@@ -643,7 +615,7 @@ impl SessionEngine {
         let Some(recorded) = recorded else {
             return Ok(plane);
         };
-        let mode = SessionPermissionMode::parse(&recorded).unwrap_or(SessionPermissionMode::Manual);
+        let mode = SessionPermissionMode::from_recorded(&recorded);
         let approver = match &mode {
             SessionPermissionMode::Bundle { bundle, mode } => {
                 binding.permission_mode_hooks(bundle, mode).map(|h| {
@@ -893,59 +865,25 @@ impl SessionEngine {
                 Mutex::new(CanonicalPathCache::default()),
             );
             let resolve = move |p: &Path| mlock(&paths).resolve(p, &watches);
-            let (view, scan): (Arc<dyn Fn() -> StepView + Send + Sync>, Option<ScanView>) = if src
-                .has_policy()
-            {
-                let (compiled, scan) = src.compile_batch_with_scan(
-                    &workspace.roots,
-                    external_dirs,
-                    move |proc_m| {
-                        let (rev, mode) =
-                            modes.upgrade().map_or((0, None), |m| m.mode(session, root));
-                        let approver = match &mode {
-                            Some(SessionPermissionMode::Bundle { bundle, mode }) => {
-                                Some((bundle.clone(), mode.clone()))
-                            }
-                            _ => None,
-                        };
-                        (rev, effective_model(proc_m, mode.as_ref()), approver)
-                    },
-                    resolve,
-                );
-                (
-                    Arc::new(move || {
-                        let (s, p) = compiled();
-                        (s.generation(), p, Some(s))
-                    }),
-                    Some(scan),
-                )
-            } else {
-                let (base, atts) = (src.clone(), external_dirs.to_vec());
-                let legacy = src.track_legacy_grants(move || {
+            let (compiled, scan) = src.compile_batch_with_scan(
+                &workspace.roots,
+                external_dirs,
+                move |proc_m| {
                     let (rev, mode) = modes.upgrade().map_or((0, None), |m| m.mode(session, root));
-                    let canon: Vec<_> = atts.iter().filter_map(|d| resolve(d).ok()).collect();
-                    let rules = canon
-                        .iter()
-                        .map(|d| {
-                            Rule::new(
-                                Action::ExternalDirectory,
-                                d.join("*").to_string_lossy().replace('\\', "/"),
-                                Mode::Allow,
-                            )
-                        })
-                        .collect();
-                    let p = base.with_snapshot_rules(rules);
-                    let p = mode.map_or_else(|| p.clone(), |m| derive_plane(&p, &m, None));
-                    (rev, canon, p)
-                });
-                (
-                    Arc::new(move || {
-                        let (g, p) = legacy();
-                        (g, p, None)
-                    }),
-                    None,
-                )
-            };
+                    let approver = match &mode {
+                        Some(SessionPermissionMode::Bundle { bundle, mode }) => {
+                            Some((bundle.clone(), mode.clone()))
+                        }
+                        _ => None,
+                    };
+                    (rev, effective_model(proc_m, mode.as_ref()), approver)
+                },
+                resolve,
+            );
+            let view: Arc<dyn Fn() -> StepView + Send + Sync> = Arc::new(move || {
+                let (s, p) = compiled();
+                (s.generation(), p, s)
+            });
             SessionPolicy {
                 root,
                 binding: binding.clone(),

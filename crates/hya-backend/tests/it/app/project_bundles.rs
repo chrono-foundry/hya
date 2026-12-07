@@ -20,7 +20,7 @@ use hya_backend::provider::{
     ReasoningEffort,
 };
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use sha2::{Digest, Sha256};
@@ -163,7 +163,7 @@ impl Harness {
                 .with_config_file(config),
         );
         let refresh = Arc::new(hya_backend::app::ProjectScopeRefresh::new(installed));
-        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
         let engine = Arc::new(
             SessionEngine::new(
                 SessionStore::connect_memory().await.unwrap(),
@@ -812,7 +812,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(
         SessionEngine::new(
             store.clone(),

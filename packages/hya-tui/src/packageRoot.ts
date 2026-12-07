@@ -1,4 +1,5 @@
-import { basename, resolve } from "node:path"
+import { resolve } from "node:path"
 
-export const isBundled = basename(import.meta.dir) === "dist"
+// Source mode only: build.ts (patchRoot) replaces this module in dist bundles.
+export const isBundled = false
 export const packageRoot = resolve(import.meta.dir, "..")

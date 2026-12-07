@@ -33,17 +33,15 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum PermissionModel {
-    Allow = 0,
     #[default]
+    #[serde(alias = "manual")]
     Default = 1,
-    Strict = 2,
-    Danger = 3,
     #[serde(alias = "acceptEdits", alias = "auto_edits")]
     AcceptEdits = 4,
     Plan = 5,
     #[serde(alias = "dontAsk")]
     DontAsk = 6,
-    #[serde(alias = "bypassPermissions", alias = "yolo")]
+    #[serde(alias = "bypassPermissions", alias = "yolo", alias = "danger")]
     Bypass = 7,
 }
 
@@ -72,10 +70,6 @@ pub struct InvocationDecision {
     pub mode: Mode,
     pub subject: ExactSubject,
 }
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InvocationPolicy {
-    pub(crate) model: PermissionModel,
-}
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub action: Action,
@@ -98,10 +92,8 @@ pub struct AskRequest {
 }
 #[derive(Clone)]
 pub struct PermissionPlane {
-    pub(crate) snapshot: Arc<PermissionRules>,
     pub(crate) persistent: Arc<Mutex<PermissionRules>>,
-    pub(crate) invocation_policy: Option<Arc<InvocationPolicy>>,
-    pub(crate) policy: Option<Arc<RwLock<Arc<PolicyBackend>>>>,
+    pub(crate) policy: Arc<RwLock<Arc<PolicyBackend>>>,
     policy_model: Option<PermissionModel>,
     pub(crate) permission_workdir: Option<PathBuf>,
     pub(crate) approved_resource: Option<(Arc<PolicyBackend>, Action, Resource)>,
@@ -113,7 +105,6 @@ pub struct PermissionPlane {
     pub(crate) session: Option<SessionId>,
     pub(crate) message_id: Option<MessageId>,
     pub(crate) call_id: Option<ToolCallId>,
-    pub(crate) call_grant: bool,
     own_call: bool,
     pub(crate) interceptor: Option<Arc<dyn PermissionInterceptor>>,
 }
@@ -125,13 +116,9 @@ pub enum Decision {
     Reject { feedback: Option<String> },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RememberScope {
-    LegacyAction,
-    Exact(ExactSubject),
-    Scoped {
-        pattern: String,
-        scope: Option<GrantScope>,
-    },
+pub struct RememberScope {
+    pub pattern: String,
+    pub scope: Option<GrantScope>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GrantScope {
@@ -145,21 +132,27 @@ pub(crate) enum PolicyBackend {
         current: batch::PolicyView,
         generation: u64,
         resources: SmallVec<[(Action, Resource); 2]>,
-        legacy_call_grant: bool,
     },
 }
 
 impl PermissionModel {
+    /// The five built-in modes, in the order clients cycle through them.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::AcceptEdits,
+        Self::Plan,
+        Self::DontAsk,
+        Self::Bypass,
+    ];
+    /// Parse a canonical id or one of its accepted aliases (`manual`, `yolo`,
+    /// `danger`, and the Claude Code spellings).
     pub fn from_label(l: &str) -> Option<Self> {
         Some(match l {
-            "default" => Self::Default,
+            "default" | "manual" => Self::Default,
             "accept_edits" | "acceptEdits" | "auto_edits" => Self::AcceptEdits,
             "plan" => Self::Plan,
             "dont_ask" | "dontAsk" => Self::DontAsk,
-            "bypass" | "bypassPermissions" | "yolo" => Self::Bypass,
-            "allow" => Self::Allow,
-            "strict" => Self::Strict,
-            "danger" => Self::Danger,
+            "bypass" | "bypassPermissions" | "yolo" | "danger" => Self::Bypass,
             _ => return None,
         })
     }
@@ -170,22 +163,19 @@ impl PermissionModel {
             Self::Plan => "plan",
             Self::DontAsk => "dont_ask",
             Self::Bypass => "bypass",
-            Self::Allow => "allow",
-            Self::Strict => "strict",
-            Self::Danger => "danger",
         }
     }
+    /// How an action that would prompt resolves in this mode.
     pub(crate) fn resolve_ask(self) -> Mode {
         match self {
-            Self::Bypass | Self::Danger => Mode::Allow,
+            Self::Bypass => Mode::Allow,
             Self::DontAsk => Mode::Deny,
-            _ => Mode::Ask,
+            Self::Default | Self::AcceptEdits | Self::Plan => Mode::Ask,
         }
     }
+    /// Decision for an action no explicit rule matched.
     pub(crate) fn fallback(self, read_only: bool, file_edit: bool) -> Mode {
-        if self == Self::Allow
-            || (self != Self::Strict && (read_only || (self == Self::AcceptEdits && file_edit)))
-        {
+        if read_only || (self == Self::AcceptEdits && file_edit) {
             Mode::Allow
         } else {
             self.resolve_ask()
@@ -270,27 +260,6 @@ impl Invocation {
     }
 }
 
-impl InvocationPolicy {
-    getters! { pub fn model -> PermissionModel: |s| s.model; }
-    withers! { with_model(m: PermissionModel) => model; }
-    pub fn evaluate(&self, inv: &Invocation) -> InvocationDecision {
-        let mode = match self.model {
-            PermissionModel::Allow | PermissionModel::Danger => Mode::Allow,
-            PermissionModel::Strict => Mode::Ask,
-            PermissionModel::Default => inv.fallback,
-            m => m.fallback(
-                inv.fallback == Mode::Allow,
-                inv.operation()
-                    .is_some_and(|a| a == Action::Edit || a.as_str() == "write"),
-            ),
-        };
-        InvocationDecision {
-            mode,
-            subject: inv.primary.clone(),
-        }
-    }
-}
-
 impl Rule {
     pub fn new(action: Action, resource_pattern: impl Into<String>, mode: Mode) -> Self {
         Self {
@@ -305,16 +274,6 @@ impl PermissionRules {
     pub fn new(rules: Vec<Rule>) -> Self {
         Self { rules }
     }
-    pub fn evaluate(&self, a: Action, r: &Resource) -> Mode {
-        let t = r.pattern();
-        self.rules
-            .iter()
-            .filter(|x| x.action == a && glob_match(&x.resource_pattern, &t))
-            .fold(Mode::Ask, |_, x| x.mode)
-    }
-    pub(crate) fn grants(&self, a: Action, r: &Resource) -> bool {
-        self.matching_grant(&a, r).is_some()
-    }
     pub(crate) fn matching_grant(&self, a: &Action, r: &Resource) -> Option<&Rule> {
         let t = r.pattern();
         self.rules.iter().find(|x| {
@@ -326,11 +285,6 @@ impl PermissionRules {
                     glob_match(&x.resource_pattern, &t)
                 }
         })
-    }
-    pub fn derive_child(&self, extra: Vec<Rule>) -> PermissionRules {
-        let mut rules = self.rules.clone();
-        rules.extend(extra);
-        PermissionRules { rules }
     }
 }
 
@@ -347,11 +301,7 @@ pub(crate) fn grant_directory(p: &str) -> &str {
 
 impl RememberScope {
     pub fn pattern(&self) -> &str {
-        match self {
-            Self::LegacyAction => "*",
-            Self::Exact(s) => &s.value,
-            Self::Scoped { pattern, .. } => pattern,
-        }
+        &self.pattern
     }
 }
 
@@ -372,7 +322,7 @@ impl PolicyBackend {
         match self {
             Self::Static(p) => p.default_mode(),
             Self::Snapshot(s) => s.mode,
-            Self::Live { current, .. } => current().1.invocation_model().unwrap_or_default(),
+            Self::Live { current, .. } => current().1.invocation_model(),
         }
     }
     fn invocation_decision(
@@ -401,16 +351,7 @@ impl PolicyBackend {
                 current,
                 generation,
                 resources,
-                legacy_call_grant,
-            } => batch::live_resource_rule(
-                current,
-                *generation,
-                resources,
-                *legacy_call_grant,
-                a,
-                r,
-                wd,
-            ),
+            } => batch::live_resource_rule(current, *generation, resources, a, r, wd),
         }
     }
     fn resource_fallback(&self, m: PermissionModel, a: &Action, r: &Resource) -> Mode {
@@ -422,9 +363,8 @@ impl PolicyBackend {
             ),
             Self::Live { current, .. } => {
                 let (_, pl) = current();
-                pl.current_policy().map_or(Mode::Ask, |b| {
-                    b.resource_fallback(pl.active_model(&b), a, r)
-                })
+                let b = pl.current_policy();
+                b.resource_fallback(pl.active_model(&b), a, r)
             }
         }
     }
@@ -446,7 +386,7 @@ impl PolicyBackend {
         match self {
             Self::Static(p) => serde_json::to_vec(&p.spec).ok(),
             Self::Snapshot(s) => serde_json::to_vec(&s.policy.spec).ok(),
-            Self::Live { current, .. } => current().1.current_policy()?.semantic_spec_json(),
+            Self::Live { current, .. } => current().1.current_policy().semantic_spec_json(),
         }
     }
     fn additional_directories(&self) -> &[PathBuf] {
@@ -485,25 +425,13 @@ impl PermissionInterceptor for ChainInterceptor {
 }
 
 impl PermissionPlane {
-    pub fn new(rules: PermissionRules) -> (Self, mpsc::UnboundedReceiver<AskRequest>) {
-        Self::new_inner(rules, None)
-    }
-    pub fn new_with_policy(
-        rules: PermissionRules,
-        policy: InvocationPolicy,
-    ) -> (Self, mpsc::UnboundedReceiver<AskRequest>) {
-        Self::new_inner(rules, Some(policy))
-    }
-    fn new_inner(
-        rules: PermissionRules,
-        ip: Option<InvocationPolicy>,
-    ) -> (Self, mpsc::UnboundedReceiver<AskRequest>) {
+    pub fn new(policy: PermissionPolicy) -> (Self, mpsc::UnboundedReceiver<AskRequest>) {
         let (asks, rx) = mpsc::unbounded_channel();
         let plane = Self {
-            snapshot: Arc::new(rules),
             persistent: Arc::default(),
-            invocation_policy: ip.map(Arc::new),
-            policy: None,
+            policy: Arc::new(RwLock::new(Arc::new(PolicyBackend::Static(Arc::new(
+                policy,
+            ))))),
             policy_model: None,
             permission_workdir: None,
             approved_resource: None,
@@ -515,87 +443,58 @@ impl PermissionPlane {
             session: None,
             message_id: None,
             call_id: None,
-            call_grant: false,
             own_call: false,
             interceptor: None,
         };
         (plane, rx)
     }
     clone_setters! {
-        pub(crate) fn with_backend(b: Arc<PolicyBackend>) { policy = Some(Arc::new(RwLock::new(b))); policy_model = None; approved_resource = None; invoked_operation = None; call_grant = false; }
+        pub(crate) fn with_backend(b: Arc<PolicyBackend>) { policy = Arc::new(RwLock::new(b)); policy_model = None; approved_resource = None; invoked_operation = None; }
         pub fn with_permission_workdir(wd: PathBuf) { permission_workdir = Some(wd); }
         pub fn for_session(s: SessionId) { session = Some(s); }
         pub fn with_grant_scope(s: GrantScope) { grant_scope = Some(s); }
         pub fn approving_own_call() { own_call = true; }
         pub fn for_tool_call(m: MessageId, c: ToolCallId) { message_id = Some(m); call_id = Some(c); }
-        pub(crate) fn authorized() { call_grant = true; }
     }
     getters! {
-        pub fn has_policy -> bool: |s| s.policy.is_some();
-        pub(crate) fn current_policy -> Option<Arc<PolicyBackend>>: |s| s.policy.as_ref().map(|x| x.read().unwrap_or_else(PoisonError::into_inner).clone());
-        pub fn invocation_model -> Option<PermissionModel>: |s| s.current_policy().map(|p| s.active_model(&p)).or_else(|| s.invocation_policy.as_ref().map(|p| p.model));
+        pub(crate) fn current_policy -> Arc<PolicyBackend>: |s| s.policy.read().unwrap_or_else(PoisonError::into_inner).clone();
+        pub fn invocation_model -> PermissionModel: |s| s.active_model(&s.current_policy());
         pub fn grant_scope -> Option<GrantScope>: |s| s.grant_scope.clone().or_else(|| s.session.map(GrantScope::Session));
     }
     pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
         self.with_backend(Arc::new(PolicyBackend::Static(Arc::new(policy))))
     }
     pub fn replace_policy(&self, policy: PermissionPolicy) {
-        let Some(slot) = &self.policy else {
-            panic!("install a permission policy before replacing it");
-        };
-        *slot.write().unwrap_or_else(PoisonError::into_inner) =
+        *self.policy.write().unwrap_or_else(PoisonError::into_inner) =
             Arc::new(PolicyBackend::Static(Arc::new(policy)));
     }
     pub(crate) fn active_model(&self, b: &PolicyBackend) -> PermissionModel {
         self.policy_model.unwrap_or_else(|| b.default_mode())
     }
     pub fn evaluate_invocation(&self, inv: &Invocation) -> InvocationDecision {
-        if let Some(p) = self.current_policy() {
-            p.invocation_decision(
-                self.active_model(&p),
-                inv,
-                self.permission_workdir.as_deref(),
-            )
-        } else if let Some(p) = &self.invocation_policy {
-            p.evaluate(inv)
-        } else {
-            InvocationDecision {
-                mode: Mode::Allow,
-                subject: inv.primary.clone(),
-            }
-        }
+        let p = self.current_policy();
+        p.invocation_decision(
+            self.active_model(&p),
+            inv,
+            self.permission_workdir.as_deref(),
+        )
     }
     pub fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
-        let mut b = b"hya.permission.semantic-identity/v1".to_vec();
-        append_count(&mut b, self.snapshot.rules.len())?;
-        for r in &self.snapshot.rules {
-            append_action(&mut b, &r.action)?;
-            append_bytes(&mut b, r.resource_pattern.as_bytes())?;
-            b.push(r.mode as u8);
+        let mut b = b"hya.permission.semantic-identity/v2".to_vec();
+        let p = self.current_policy();
+        append_bytes(&mut b, &p.semantic_spec_json()?)?;
+        b.push(self.active_model(&p) as u8);
+        let dirs = p.additional_directories();
+        append_count(&mut b, dirs.len())?;
+        for d in dirs {
+            append_bytes(&mut b, d.as_os_str().as_encoded_bytes())?;
         }
-        match self.invocation_policy.as_deref() {
-            None => b.push(0),
-            Some(p) => {
-                b.extend([1, p.model as u8]);
-                append_count(&mut b, 0)?;
-            }
-        }
-        if let Some(p) = self.current_policy() {
-            append_bytes(&mut b, b"hya.permission.project-policy/v1")?;
-            append_bytes(&mut b, &p.semantic_spec_json()?)?;
-            b.push(self.active_model(&p) as u8);
-            let dirs = p.additional_directories();
-            append_count(&mut b, dirs.len())?;
-            for d in dirs {
-                append_bytes(&mut b, d.as_os_str().as_encoded_bytes())?;
-            }
-            append_bytes(
-                &mut b,
-                self.permission_workdir
-                    .as_deref()
-                    .map_or(b"", |d| d.as_os_str().as_encoded_bytes()),
-            )?;
-        }
+        append_bytes(
+            &mut b,
+            self.permission_workdir
+                .as_deref()
+                .map_or(b"", |d| d.as_os_str().as_encoded_bytes()),
+        )?;
         match self.interceptor.as_deref() {
             None => b.push(0),
             Some(i) => {
@@ -623,17 +522,7 @@ impl PermissionPlane {
     }
     pub fn with_invocation_model(&self, model: PermissionModel) -> Self {
         let mut p = self.clone();
-        if self.policy.is_some() {
-            p.policy_model = Some(model);
-        } else if p.invocation_model() != Some(model) {
-            p.invocation_policy = Some(Arc::new(
-                self.invocation_policy
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default()
-                    .with_model(model),
-            ));
-        }
+        p.policy_model = Some(model);
         p
     }
     pub async fn grant_scoped(&self, scope: GrantScope, action: Action, pattern: &str) {
@@ -655,40 +544,16 @@ impl PermissionPlane {
     pub(crate) fn approves_own(&self, a: &Action) -> bool {
         self.own_call && matches!(a, Action::Bash | Action::Tool)
     }
-    pub fn with_snapshot_rules(&self, extra: Vec<Rule>) -> Self {
-        let mut p = self.clone();
-        if !extra.is_empty() {
-            p.snapshot = Arc::new(self.snapshot.derive_child(extra));
-        }
-        p
-    }
     pub async fn authorize(&self, inv: &Invocation) -> Result<Self, PermissionError> {
-        if let Some(policy) = self.current_policy() {
-            let (m, (a, r)) = (self.active_model(&policy), inv.permission());
-            let d = policy.invocation_decision(m, inv, self.permission_workdir.as_deref());
-            self.enforce_policy_decision(m, d.mode, a.clone(), r.clone())
-                .await?;
-            let mut p = self.authorized();
-            p.invoked_operation = inv.operation();
-            p.approved_resource = Some((policy, a, r));
-            return Ok(p);
-        }
-        let Some(policy) = &self.invocation_policy else {
-            return Ok(self.clone());
-        };
-        let d = policy.evaluate(inv);
-        let (a, r) = d.subject.permission();
-        match d.mode {
-            Mode::Allow => Ok(self.authorized()),
-            Mode::Deny => Err(denied(a, r, None)),
-            Mode::Ask => {
-                if !self.native_grants.lock().await.contains(&d.subject) && !self.approves_own(&a) {
-                    self.intercept_or_ask(a, r, RememberScope::Exact(d.subject))
-                        .await?;
-                }
-                Ok(self.authorized())
-            }
-        }
+        let policy = self.current_policy();
+        let (m, (a, r)) = (self.active_model(&policy), inv.permission());
+        let d = policy.invocation_decision(m, inv, self.permission_workdir.as_deref());
+        self.enforce_policy_decision(m, d.mode, a.clone(), r.clone())
+            .await?;
+        let mut p = self.clone();
+        p.invoked_operation = inv.operation();
+        p.approved_resource = Some((policy, a, r));
+        Ok(p)
     }
     pub async fn grant_saved(&self, a: Action, pat: &str) {
         match saved_subject(&a, pat) {
@@ -718,7 +583,7 @@ impl PermissionPlane {
             Mode::Deny => Err(denied(a, r, None)),
             Mode::Ask if self.approves_own(&a) && m != PermissionModel::DontAsk => Ok(()),
             Mode::Ask => {
-                let rem = RememberScope::Scoped {
+                let rem = RememberScope {
                     pattern: r.pattern(),
                     scope: self.grant_scope(),
                 };
@@ -735,7 +600,7 @@ impl PermissionPlane {
         if let Some(i) = &self.interceptor
             && let Some(d) = i.intercept(self.session, a.clone(), &r).await
         {
-            return self.apply_decision(a, r, rem, d).await;
+            return self.apply_decision(a, r, d);
         }
         let (reply, rx) = oneshot::channel();
         let req = AskRequest {
@@ -745,14 +610,14 @@ impl PermissionPlane {
             call_id: self.call_id,
             action: a.clone(),
             resource: r.clone(),
-            remember: rem.clone(),
+            remember: rem,
             reply,
         };
         self.asks
             .send(req)
             .map_err(|_| PermissionError::Unavailable)?;
         let d = rx.await.map_err(|_| PermissionError::Unavailable)?;
-        self.apply_decision(a, r, rem, d).await
+        self.apply_decision(a, r, d)
     }
     pub(crate) fn resource_mode_with_policy(
         &self,
@@ -772,7 +637,7 @@ impl PermissionPlane {
         match policy.resource_rule(m, a, r, wd) {
             Some(Mode::Ask) if app || own => Mode::Allow,
             Some(mode) => mode,
-            None if app || self.snapshot.grants(a.clone(), r) || own => Mode::Allow,
+            None if app || own => Mode::Allow,
             None => policy.resource_fallback(m, a, r),
         }
     }
@@ -788,70 +653,17 @@ impl PermissionPlane {
             a
         }
     }
-    pub(crate) fn eval_legacy(&self, a: &Action, r: &Resource, allow_extra: bool) -> Mode {
-        let m = self.invocation_policy.as_ref().map(|p| p.model);
-        if m == Some(PermissionModel::Danger) {
-            return Mode::Allow;
-        }
-        match self.snapshot.evaluate(a.clone(), r) {
-            Mode::Ask if m == Some(PermissionModel::Allow) || allow_extra => Mode::Allow,
-            mode => mode,
-        }
-    }
-    async fn resource_mode(&self, a: &Action, r: &Resource) -> Mode {
-        if let Some(p) = self.current_policy() {
-            return self.resource_mode_with_policy(&p, a, r, true);
-        }
-        let m = self.eval_legacy(
-            a,
-            r,
-            (self.call_grant && *a != Action::ExternalDirectory) || self.approves_own(a),
-        );
-        if m != Mode::Ask {
-            return m;
-        }
-        if self.persistent.lock().await.grants(a.clone(), r)
-            || match self.grant_scope() {
-                Some(s) => self
-                    .scoped
-                    .lock()
-                    .await
-                    .get(&s)
-                    .is_some_and(|x| x.grants(a.clone(), r)),
-                None => false,
-            }
-        {
-            Mode::Allow
-        } else {
-            Mode::Ask
-        }
+    fn resource_mode(&self, a: &Action, r: &Resource) -> Mode {
+        self.resource_mode_with_policy(&self.current_policy(), a, r, true)
     }
     pub async fn is_resource_allowed(&self, a: Action, r: &Resource) -> bool {
-        self.resource_mode(&self.resource_action(a), r).await == Mode::Allow
+        self.resource_mode(&self.resource_action(a), r) == Mode::Allow
     }
     pub async fn assert(&self, a: Action, r: Resource) -> Result<(), PermissionError> {
-        let (pol, a) = (self.current_policy(), self.resource_action(a));
-        let mode = self.resource_mode(&a, &r).await;
-        if let Some(p) = pol {
-            return self
-                .enforce_policy_decision(self.active_model(&p), mode, a, r)
-                .await;
-        }
-        match mode {
-            Mode::Allow => Ok(()),
-            Mode::Deny => Err(denied(a, r, None)),
-            Mode::Ask => {
-                let rem = if a == Action::ExternalDirectory {
-                    RememberScope::Scoped {
-                        pattern: r.pattern(),
-                        scope: self.grant_scope(),
-                    }
-                } else {
-                    RememberScope::LegacyAction
-                };
-                self.intercept_or_ask(a, r, rem).await
-            }
-        }
+        let (p, a) = (self.current_policy(), self.resource_action(a));
+        let mode = self.resource_mode_with_policy(&p, &a, &r, true);
+        self.enforce_policy_decision(self.active_model(&p), mode, a, r)
+            .await
     }
     pub async fn check_non_interactive(
         &self,
@@ -859,86 +671,30 @@ impl PermissionPlane {
         r: &Resource,
         inv: Option<&Invocation>,
     ) -> Result<(), PermissionError> {
-        if let Some(p) = self.current_policy() {
-            let mode = p.combined_resource(
-                self.active_model(&p),
-                &a,
-                r,
-                inv,
-                self.permission_workdir.as_deref(),
-            );
-            return if mode == Mode::Allow {
-                Ok(())
-            } else {
-                Err(denied(a, r.clone(), None))
-            };
-        }
-        match self.eval_legacy(&a, r, false) {
-            Mode::Allow => return Ok(()),
-            Mode::Deny => return Err(denied(a, r.clone(), None)),
-            Mode::Ask => {}
-        }
-        let need = || {
-            Err(denied(
-                a.clone(),
-                r.clone(),
-                Some("permission requires interactive approval or an explicit allow rule".into()),
-            ))
-        };
-        if let Some(p) = &self.invocation_policy
-            && let Some(inv) = inv
-        {
-            let d = p.evaluate(inv);
-            return match d.mode {
-                Mode::Allow => Ok(()),
-                Mode::Deny => Err(denied(a, r.clone(), None)),
-                Mode::Ask
-                    if self.native_grants.lock().await.contains(&d.subject)
-                        || self.persistent.lock().await.grants(a.clone(), r) =>
-                {
-                    Ok(())
-                }
-                Mode::Ask => need(),
-            };
-        }
-        if self.persistent.lock().await.grants(a.clone(), r) {
+        let p = self.current_policy();
+        let mode = p.combined_resource(
+            self.active_model(&p),
+            &a,
+            r,
+            inv,
+            self.permission_workdir.as_deref(),
+        );
+        if mode == Mode::Allow {
             Ok(())
         } else {
-            need()
+            Err(denied(a, r.clone(), None))
         }
     }
-    pub(crate) async fn apply_decision(
+    /// Apply a prompt answer to this call. Remembered approvals are persisted
+    /// by the interaction plane, not here.
+    pub(crate) fn apply_decision(
         &self,
         a: Action,
         r: Resource,
-        rem: RememberScope,
         d: Decision,
     ) -> Result<(), PermissionError> {
         match d {
-            Decision::AllowOnce => Ok(()),
-            Decision::AllowAlways if self.policy.is_some() => Ok(()),
-            Decision::AllowAlways => {
-                match rem {
-                    RememberScope::LegacyAction => self
-                        .persistent
-                        .lock()
-                        .await
-                        .rules
-                        .push(Rule::new(a, "*", Mode::Allow)),
-                    RememberScope::Exact(s) => {
-                        self.native_grants.lock().await.insert(s);
-                    }
-                    RememberScope::Scoped {
-                        pattern,
-                        scope: Some(sc),
-                    } => self.grant_scoped(sc, a, &pattern).await,
-                    RememberScope::Scoped {
-                        pattern,
-                        scope: None,
-                    } => push_allow(&mut self.persistent.lock().await.rules, a, &pattern),
-                }
-                Ok(())
-            }
+            Decision::AllowOnce | Decision::AllowAlways => Ok(()),
             Decision::Reject { feedback } => Err(denied(a, r, feedback)),
         }
     }
@@ -989,27 +745,5 @@ fn append_count(b: &mut Vec<u8>, n: usize) -> Option<()> {
 fn append_bytes(b: &mut Vec<u8>, v: &[u8]) -> Option<()> {
     append_count(b, v.len())?;
     b.extend_from_slice(v);
-    Some(())
-}
-fn append_action(b: &mut Vec<u8>, a: &Action) -> Option<()> {
-    b.push(match a {
-        Action::Tool => 0,
-        Action::Read => 1,
-        Action::Edit => 2,
-        Action::Glob => 3,
-        Action::Grep => 4,
-        Action::Bash => 5,
-        Action::Task => 6,
-        Action::Mcp => 7,
-        Action::WebFetch => 8,
-        Action::WebSearch => 9,
-        Action::TodoWrite => 10,
-        Action::Skill => 11,
-        Action::ExternalDirectory => 13,
-        Action::Custom(n) => {
-            b.push(14);
-            return append_bytes(b, n.as_bytes());
-        }
-    });
     Some(())
 }

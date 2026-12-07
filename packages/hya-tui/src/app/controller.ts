@@ -176,7 +176,8 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       const knownExtensions = typeof client.knownExtensionDigests === "function" ? await client.knownExtensionDigests() : []
       const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true })
       let h = await client.hydrateTui(req()); requireCompatible(h.location?.version ?? h.bootstrap?.location?.version)
-      if (!remote && h.trusted === false) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
+      // proto3 omits `trusted: false`, so an untrusted response has no `trusted` field.
+      if (!remote && !h.trusted) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
       else if (!remote && h.trust?.length && allowProjectDecisions) await allowProjectDecisions(h.trust, false, [directory, ...(h.activeProject?.roots ?? [])])
       const bootstrap = h.bootstrap ?? { location: h.location }; let missing = h.initialSessionMissing ? ` · ${h.initialSessionMissing}` : ""
       batch(() => {
@@ -702,12 +703,13 @@ export function createController({ client, store, directory, remote: startedRemo
   const modes = createModeSwitcher({ store, client, preferredMode: preferredPermissionMode, saveMode: preferencesPath ? (m) => savePreferences(preferencesPath, { permissionMode: m }) : undefined })
   const keeper = createSessionKeeper({ client: { getSession: (id) => client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`), archiveSession: async (id) => { await client.setArchived(id, true) } } })
 
-  async function readCommands(): Promise<CommandSummary[]> { const sid = store.state.selected?.id, l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(), diagnostics: [] }; store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics); return l.commands }
-  async function readSkills(): Promise<SkillListing> { const [l] = await Promise.all([client.listSkills(store.state.selected?.id), readCommands()]); store.setSkills(l); return l }
+  async function readCommands(): Promise<CommandSummary[]> { const sid = store.state.selected?.id, l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
+  async function readSkills(): Promise<SkillListing> { const sid = store.state.selected?.id, [l] = await Promise.all([client.listSkills(sid), readCommands()]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
   async function refresh() {
     const sid = store.state.selected?.id
-    const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(), client.listPermissionModes().catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
-    store.applyCatalog({ sessions, interactions, models, agents, providers, commands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }); if (skills) store.setSkills(skills)
+    const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(), client.listPermissionModes().catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
+    const same = store.state.selected?.id === sid
+    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }); if (skills && same) store.setSkills(skills)
   }
   async function refreshProjects() { try { store.setProjects(await client.listProjects()) } catch (e) { store.set("projectsError", errorLine(e)); throw e } }
   const refreshTodos = async () => { if (store.state.selected) store.set("todos", await client.getSessionTodo(store.state.selected.id).catch(() => store.state.todos)) }
@@ -873,6 +875,8 @@ export function createController({ client, store, directory, remote: startedRemo
   const openRootSession = (sid: string) => { const byId = new Map(store.state.sessions.map((s) => [s.id, s])), seen = new Set<string>(); let s = byId.get(sid); while (s?.parent && !seen.has(s.id)) { seen.add(s.id); s = byId.get(s.parent) }; return openSession((s ?? byId.get(sid))?.id ?? sid) }
   const dispose = () => { sessionViews.dispose(); subscriptions.dispose(); views.dispose(); unsubscribeFocus?.(); secret.clear() }
   return {
+    // Bundle skills (/skill:<name>) follow the session agent's resource policy.
+    refreshSessionCatalog: () => void readSkills().catch((e: unknown) => status(`Command list refresh failed: ${String(e)}`)),
     ...actions, sessionViews, openRootSession, hostCommand, invokeBundleApi, readExtensionState, paneCommand, focusProjects, registry, submit, chips, fileExists, commandEntries, modes, pickerKey, choosePickerRow, closePicker, secretKey, ui, loadOlderMessages, start: backend.start, dispose,
     openSessionContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("session", id, pt), openProjectContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("project", id, pt),
     attachComposer: (a: ComposerAccess) => { composer = a; return () => { if (composer === a) composer = undefined } },

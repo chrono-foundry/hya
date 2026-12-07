@@ -184,13 +184,25 @@ fn normalize_output(content: Value) -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::{Mode, PermissionPlane, PermissionRules, Rule};
+    use crate::tool::{
+        Mode, PermissionPlane, PermissionPolicy, PermissionRuleSpec, format_rule_for_grant,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
     use tokio_util::sync::CancellationToken;
 
     fn ctx_with(action: Action, mode: Mode) -> ToolCtx {
-        let (permission, _rx) =
-            PermissionPlane::new(PermissionRules::new(vec![Rule::new(action, "*", mode)]));
+        let rule = vec![format_rule_for_grant(action, "*")];
+        let spec = match mode {
+            Mode::Allow => PermissionRuleSpec {
+                allow: rule,
+                ..Default::default()
+            },
+            _ => PermissionRuleSpec {
+                deny: rule,
+                ..Default::default()
+            },
+        };
+        let (permission, _rx) = PermissionPlane::new(PermissionPolicy::compile(spec).unwrap());
         ToolCtx::new(std::env::temp_dir(), permission, CancellationToken::new())
     }
 

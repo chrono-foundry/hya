@@ -7401,7 +7401,7 @@ pub struct SessionInfo {
     pub busy: bool,
     /// Effective permission mode of the session tree. See ListPermissionModes.
     /// The mode is recorded on the root session and inherited by its children.
-    /// Older sessions can report the compatibility IDs `manual` and `yolo`.
+    /// Labels recorded by older releases are reported by their canonical ID.
     #[prost(string, tag = "12")]
     #[serde(rename = "permissionMode", skip_serializing_if = "String::is_empty")]
     pub permission_mode: ::prost::alloc::string::String,
@@ -7684,10 +7684,12 @@ pub struct UpdateSessionRequest {
     #[serde(rename = "background", skip_serializing_if = "Option::is_none")]
     pub background: ::core::option::Option<bool>,
     /// New permission mode for the whole session tree. Accepts the IDs from
-    /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
-    /// Unknown or unavailable modes are rejected with `invalid_argument`.
-    /// Switching to `yolo` also allows (once) every pending permission ask of
-    /// the tree.
+    /// `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`,
+    /// `danger`, `bypassPermissions` (`bypass`); responses report the canonical
+    /// ID. Unknown or unavailable modes are rejected with `invalid_argument`.
+    /// Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the
+    /// tree's pending permission asks under the new mode; explicit `deny` rules
+    /// still apply unless `bypass_ignores_deny` is set.
     #[prost(string, optional, tag = "6")]
     #[serde(rename = "permissionMode", skip_serializing_if = "Option::is_none")]
     pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,

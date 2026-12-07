@@ -39,8 +39,8 @@ use crate::server::{AppState, AppStateBuilder, McpControl, RuntimeTaskOwner, Shu
 use crate::store::SessionStore;
 use crate::tool::host_runtime::{HostRuntime, NativeDriver};
 use crate::tool::{
-    Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,
-    PermissionRules, QuestionRequest, Rule, ToolPermission,
+    AskRequest, InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy,
+    QuestionRequest, ToolPermission,
 };
 
 pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
@@ -159,7 +159,8 @@ pub struct RuntimeConfig {
     pub plugins: Vec<PluginSpec>,
     pub default_agent: Option<String>,
     pub offline_notice: Option<OfflineNotice>,
-    pub permission: InvocationPolicy,
+    /// Process permission mode when no `permissions.toml` store is attached.
+    pub permission: PermissionModel,
     pub pending_discovery: Vec<config::PendingCatalogDiscovery>,
     pub pure: bool,
     pub settings: config::EngineSettings,
@@ -236,7 +237,7 @@ pub(crate) fn env_builtin_bundles() -> Option<String> {
 impl RuntimeConfig {
     pub(crate) fn with_yolo(mut self, yolo: bool) -> Self {
         if yolo {
-            self.permission = self.permission.with_model(PermissionModel::Bypass);
+            self.permission = PermissionModel::Bypass;
             self.settings.permission_mode_override = Some(PermissionModel::Bypass);
         }
         self
@@ -317,7 +318,6 @@ pub(crate) fn builtin_selection_for(
 
 pub(crate) fn offline_runtime(
     model_override: Option<String>,
-    strict: bool,
     kinds: Arc<ProviderKinds>,
 ) -> RuntimeConfig {
     let (router, model) = offline_router(model_override);
@@ -337,11 +337,7 @@ pub(crate) fn offline_runtime(
         offline_notice: Some(OfflineNotice {
             config_path: config::active_config_path(),
         }),
-        permission: if strict {
-            InvocationPolicy::default().with_model(PermissionModel::Strict)
-        } else {
-            InvocationPolicy::default()
-        },
+        permission: PermissionModel::Default,
         pending_discovery: Vec::new(),
         settings: config::EngineSettings::default(),
         pure: false,
@@ -368,21 +364,18 @@ pub async fn resolve_runtime(
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
     let mut runtime = match parsed {
-        None => offline_runtime(model_override, false, kinds),
+        None => offline_runtime(model_override, kinds),
         Some(p) => match configured_runtime(model_override.clone(), p, Arc::clone(&kinds)).await {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("hya: config error ({e:#}); using the offline provider");
-                offline_runtime(model_override, true, kinds)
+                offline_runtime(model_override, kinds)
             }
         },
     };
     if runtime.settings.permissions_store.is_none() {
         let (store, preset) = match perm_settings {
-            Some((s, p)) => {
-                runtime.settings.permission_mode_override = Some(PermissionModel::Strict);
-                (s, p)
-            }
+            Some(sp) => sp,
             None => (
                 Arc::new(config::PermissionsStore::open(
                     config::active_permissions_path()?,
@@ -423,7 +416,7 @@ async fn configured_runtime(
         plugins: plugins::resolve(cfg.plugins),
         default_agent: cfg.default_agent,
         offline_notice,
-        permission: InvocationPolicy::default().with_model(cfg.permission.default_mode()),
+        permission: cfg.permission.default_mode(),
         pending_discovery: cfg.pending_discovery,
         settings: cfg.settings,
         pure: false,
@@ -648,7 +641,7 @@ pub async fn build_session_engine(
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
     plugins: Vec<PluginSpec>,
-    tool_config: (InvocationPolicy, config::EngineSettings),
+    tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine> {
     build_session_engine_inner(
@@ -671,11 +664,11 @@ async fn build_session_engine_inner(
     agent: &AgentSpec,
     mcp: BTreeMap<String, McpServerConfig>,
     plugins: Vec<PluginSpec>,
-    tool_config: (InvocationPolicy, config::EngineSettings),
+    tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
 ) -> anyhow::Result<BuiltSessionEngine> {
-    let (invocation_policy, mut settings) = tool_config;
+    let (process_model, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = settings
         .file
@@ -757,18 +750,7 @@ async fn build_session_engine_inner(
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
-    let (permission, asks) = if settings.permissions_store.is_some() {
-        PermissionPlane::new(PermissionRules::default())
-    } else {
-        PermissionPlane::new_with_policy(
-            PermissionRules::new(vec![
-                Rule::new(Action::Read, "*", Mode::Allow),
-                Rule::new(Action::Glob, "*", Mode::Allow),
-                Rule::new(Action::Grep, "*", Mode::Allow),
-            ]),
-            invocation_policy,
-        )
-    };
+    let (permission, asks) = PermissionPlane::new(PermissionPolicy::with_mode(process_model));
     let permissions = settings
         .permissions_store
         .as_ref()
