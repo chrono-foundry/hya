@@ -116,4 +116,18 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.waitFor(() => app!.store.state.status.includes("Close the tab"), "webTab notice")
     expect(app.quitCalls).toEqual([])
   })
+
+  test("command pane Enter runs a prefix match or a picked entry, never an unpicked fuzzy match", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/rsm")
+    await app.waitForText("Unknown command /rsm")
+    expect(app.frame()).not.toContain("Enter resumes")
+    await runCmd(app, "/thinki")
+    await app.waitFor(() => app!.store.state.thinking, "/thinki runs /thinking")
+    app.controller.ui.command?.open("/rsm")
+    await app.render()
+    await app.press("ARROW_DOWN")
+    await app.press("RETURN")
+    await app.waitForText("Enter resumes")
+  })
 })
