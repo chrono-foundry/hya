@@ -607,7 +607,7 @@ pub(crate) fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
         if let Some(n) = p.file_stem().and_then(|s| s.to_str())
             && p.extension().is_some_and(|x| x == "toml")
             && profile_path(cfg, n).is_ok()
-            && p.metadata()?.is_file()
+            && p.is_file()
         {
             out.push(n.into());
         }
@@ -669,23 +669,30 @@ fn missing_profile(cfg: &Path, name: &str, path: &Path) -> anyhow::Error {
 /// The profile whose state directory holds the default database and server: `--profile`,
 /// then `HYA_PROFILE`, then the base config's `profile`. Project layers choose only a config
 /// overlay; the state directory cannot depend on them because they are found through the db.
+/// The profile a launch without `--profile` or `HYA_PROFILE` uses: `profile` in config.toml,
+/// else `default`.
+pub(crate) fn base_profile() -> anyhow::Result<String> {
+    let cfg = active_config_path();
+    match read_table(&cfg)
+        .context("parse hya config.toml")?
+        .as_ref()
+        .and_then(|t| t.get("profile"))
+    {
+        Some(v) => Ok(v
+            .as_str()
+            .with_context(|| format!("profile must be a string in {}", cfg.display()))?
+            .to_owned()),
+        None => Ok("default".to_owned()),
+    }
+}
+
 pub(crate) fn state_profile() -> anyhow::Result<String> {
     let cfg = active_config_path();
     let name = match cli_profile()
         .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|n| !n.is_empty()))
     {
         Some(n) => n,
-        None => match read_table(&cfg)
-            .context("parse hya config.toml")?
-            .as_ref()
-            .and_then(|t| t.get("profile"))
-        {
-            Some(v) => v
-                .as_str()
-                .with_context(|| format!("profile must be a string in {}", cfg.display()))?
-                .to_owned(),
-            None => "default".to_owned(),
-        },
+        None => base_profile()?,
     };
     let path = profile_path(&cfg, &name)?;
     if name != "default" && !path.is_file() {

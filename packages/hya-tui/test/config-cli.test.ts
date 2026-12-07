@@ -80,6 +80,9 @@ describe("XDG paths and persisted preferences", () => {
     expect(defaultDatabase({ HYA_HOME: "/h", HYA_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
     expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto" })).toBe("/xs/hya/profiles/auto/tui-state.json")
     expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto", HYA_TUI_STATE: "/t.json" })).toBe("/t.json")
+    // The launcher hands over the state profile separately from HYA_PROFILE.
+    expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
+    expect(defaultDatabase({ HYA_HOME: "/h", HYA_STATE_PROFILE: "default", HYA_PROFILE: "auto" })).toBe("/h/state/sessions.db")
   })
 
   test("loadPreferences and savePreferences round-trip fields and validate paneLayout", () => {

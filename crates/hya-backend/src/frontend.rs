@@ -193,7 +193,12 @@ impl LaunchCtx {
 
 fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink, profile: Option<&str>) {
     cmd.env_remove(relay::LINK_ENV);
+    // The TUI finds its state by HYA_STATE_PROFILE. HYA_PROFILE goes on only for an explicit
+    // --profile: a server the TUI starts must keep applying Projects' own `profile` overlays.
     if let Some(p) = profile {
+        cmd.env("HYA_STATE_PROFILE", p);
+    }
+    if let Some(p) = crate::app::config::cli_profile() {
         cmd.env("HYA_PROFILE", p);
     }
     match &b.token {

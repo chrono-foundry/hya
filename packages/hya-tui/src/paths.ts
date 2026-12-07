@@ -10,4 +10,4 @@ export const hyaDataDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_DATA_H
 export const hyaStateDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_STATE_HOME, e.HOME, "state", ".local/state")
 export const hyaCacheDir = (e: Env = process.env) => dir(e.HYA_HOME, e.XDG_CACHE_HOME, e.HOME, "cache", ".cache")
 // Mirrors `profile_state_dir` in crates/hya-backend/src/lib.rs: `default` keeps its state in the state dir itself.
-export const hyaProfileStateDir = (e: Env = process.env) => { const base = hyaStateDir(e) ?? ".local/state/hya", p = e.HYA_PROFILE; return p && p !== "default" ? append(base, `profiles/${p}`) : base }
+export const hyaProfileStateDir = (e: Env = process.env) => { const base = hyaStateDir(e) ?? ".local/state/hya", p = e.HYA_STATE_PROFILE ?? e.HYA_PROFILE; return p && p !== "default" ? append(base, `profiles/${p}`) : base }

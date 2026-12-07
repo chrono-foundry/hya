@@ -11,7 +11,7 @@
 | **Interactive UI** | `hya`, `hya -c` (`--continue`), `hya -r [<ID>]` (`--resume`), `hya --web-port <PORT>`, `hya attach [<URL>\|<LINK>\|-]` |
 | **Editor integration** | `hya acp [--temp]` |
 | **Headless & autopilot** | `hya exec <PROMPT\|->`, `hya -p <PROMPT>` (`--print`), `hya goal <GOAL>`, `hya loop --target <TARGET>`, `hya workflow ...` |
-| **Background daemon** | `hya server run\|start\|status\|stop\|restart\|logs` |
+| **Background daemon** | `hya server run\|start\|status\|list\|stop\|restart\|logs` |
 | **Remote relay** | `hya relay proxy\|bridge\|doctor\|connect\|disconnect\|status\|link\|rotate` |
 | **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show\|create` |
 | **Trust & permissions** | `hya trust set\|show\|list`, `hya permissions show\|list\|add\|revoke` |
@@ -68,7 +68,7 @@ Global flags work before or after subcommands. Every command enforces a strict c
 | `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
-| `config schema`, `profile *`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
+| `config schema`, `profile *`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
 
@@ -197,7 +197,7 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 | `hya server run [--bind 127.0.0.1:8080] [--ephemeral] [--allow-host <HOST>]... [RELAY_FLAGS]` | Run the foreground HTTP/JSON+SSE+WS and `hya.v2` gRPC server. |
 | `hya server start [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Start the detached background daemon if not already running. |
 | `hya server status [--json]` | Print daemon URL, PID, version, DB path, uptime, log path, and relay status (exits `1` if stopped). |
-| `hya server list [--json]` | List the running daemon of `default` and every `profiles/*.toml` profile: profile, PID, URL, version, and database. Reads discovery files only and starts nothing. |
+| `hya server list [--json]` | List the running daemon of `default` and every `profiles/*.toml` profile: profile, PID, URL, version, and database. Reads each profile's discovery file and health-checks the server it names; starts nothing. |
 | `hya server stop [--force] [--timeout <SECS>]` | Drain active turns and stop the daemon (default timeout `45`s; `--force` sends `SIGKILL` after timeout). |
 | `hya server restart [--force] [--timeout <SECS>] [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Stop and start a fresh daemon, preserving `--allow-host` and relay settings and restoring interrupted sessions. |
 | `hya server logs [-n, --lines <N>] [-f, --follow]` | Print or follow `<db>.server.log` (default last `100` lines). |

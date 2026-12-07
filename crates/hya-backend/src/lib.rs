@@ -397,7 +397,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
             admin::cmd_config(
                 command,
-                &db()?,
+                db(),
                 model,
                 cli.bare,
                 cli.bundles.as_deref(),
@@ -460,8 +460,8 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 backend,
                 resume: cli_args::resolve_resume(args.continue_session, args.resume.as_deref()),
                 flags,
-                state_dir: state_dir(),
-                profile: None,
+                state_dir: active_state_dir()?,
+                profile: Some(app::config::state_profile()?),
                 connect,
                 connect_relay_ca,
                 allow_hosts: Vec::new(),
@@ -575,7 +575,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             .await
         }
         Some(Command::Doctor(jf)) => {
-            std::process::exit(admin::cmd_doctor(&db()?, &rt_flags(), jf.json).await?)
+            std::process::exit(admin::cmd_doctor(db(), &rt_flags(), jf.json).await?)
         }
         Some(Command::UpdatePreflight { socket, args }) => update::preflight(&socket, &args).await,
         Some(Command::Update(a)) => update::run(&a, cli.db.as_deref()).await,

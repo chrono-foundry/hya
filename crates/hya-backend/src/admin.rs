@@ -595,7 +595,7 @@ fn redact_val(v: &mut Value, sens: bool) {
 
 pub(crate) async fn cmd_config(
     cmd: ConfigCommand,
-    db: &str,
+    db: Result<String>,
     model: Option<String>,
     bare: bool,
     bundles: Option<&str>,
@@ -606,7 +606,8 @@ pub(crate) async fn cmd_config(
         .state_dir
         .as_deref()
         .unwrap_or(Path::new(".local/state/hya"));
-    let db = crate::absolute_db(db.to_owned());
+    // An unknown profile or broken config.toml is what `config validate` reports.
+    let db = db.map(crate::absolute_db);
     let cfg = active_config_path();
     let tui = crate::env_path("HYA_TUI_TOML")
         .or_else(|| crate::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
@@ -618,7 +619,8 @@ pub(crate) async fn cmd_config(
                 .join("tui.toml")
         });
     let load = async |dir, show| -> Result<_> {
-        let roots = registered_roots(&db, dir).await?;
+        let db = db.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let roots = registered_roots(db, dir).await?;
         let r = (|| {
             let pol = PermissionsStore::open(config::active_permissions_path()?)?;
             load_effective_config(
@@ -716,7 +718,7 @@ pub(crate) async fn cmd_config(
                 "auth_file": auth::auth_file_path(), "tui_config_file": tui, "tui_state_file": tui_st,
                 "models_registry_cache": paths.cache_dir.as_ref().map(|p| p.join("models-registry.json")),
                 "models_discovered_dir": paths.cache_dir.as_ref().map(|p| p.join("models-discovered")),
-                "db_file": db, "project_root": root,
+                "db_file": db?, "project_root": root,
                 "project_config_file": root.map(|p| p.join(".hya/config.toml")),
                 "project_local_config_file": root.map(|p| p.join(".hya/config.local.toml")),
             };
@@ -979,7 +981,7 @@ async fn offline_grants(db: &str, session: SessionId) -> Result<Vec<Value>> {
 }
 
 pub(crate) async fn cmd_doctor(
-    db: &str,
+    db: Result<String>,
     flags: &crate::app::RuntimeFlags,
     json: bool,
 ) -> Result<i32> {
@@ -1068,20 +1070,27 @@ pub(crate) async fn cmd_doctor(
             }
         }
     };
-    let c_dm = match daemon::running(db).await {
-        Some(f) => (
-            true,
-            format!(
-                "running pid {} at {} (v{}, db {db})",
-                f.pid, f.url, f.version
+    let c_dm = match &db {
+        Err(e) => (
+            false,
+            format!("{e:#}"),
+            Some("fix `profile` in config.toml, or create the profile with `hya profile create`"),
+        ),
+        Ok(db) => match daemon::running(db).await {
+            Some(f) => (
+                true,
+                format!(
+                    "running pid {} at {} (v{}, db {db})",
+                    f.pid, f.url, f.version
+                ),
+                None,
             ),
-            None,
-        ),
-        None => (
-            true,
-            format!("stopped for {db}"),
-            Some("start with `hya server start` or launch bare `hya`"),
-        ),
+            None => (
+                true,
+                format!("stopped for {db}"),
+                Some("start with `hya server start` or launch bare `hya`"),
+            ),
+        },
     };
     let c_fe = match crate::frontend::check_bun(crate::app::plugins::find_bun()) {
         Ok(p) => (true, format!("Bun available at {}", p.display()), None),

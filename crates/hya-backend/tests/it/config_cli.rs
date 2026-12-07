@@ -29,6 +29,33 @@ fn json(output: Output) -> anyhow::Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+/// Diagnostics still report a broken config.toml or an unknown profile, which now also
+/// decide the state directory.
+#[test]
+fn validate_and_doctor_report_a_broken_config_or_unknown_profile() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    for (setup, unknown) in [("profile = [", false), ("profile = \"nope\"", true)] {
+        write(home.path(), "config/config.toml", setup)?;
+        let validate = run(home.path(), &["config", "validate", "--json"])?;
+        assert!(!validate.status.success());
+        let report: Value = serde_json::from_slice(&validate.stdout)?;
+        assert_eq!(report["ok"], false, "{report}");
+        let doctor = run(home.path(), &["doctor", "--json"])?;
+        let report: Value = serde_json::from_slice(&doctor.stdout)
+            .with_context(|| String::from_utf8_lossy(&doctor.stderr).into_owned())?;
+        let text = report.to_string();
+        assert!(
+            text.contains(if unknown {
+                "hya profile create"
+            } else {
+                "config.toml"
+            }),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn schema_outputs_all_published_ids_and_writes_files() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
