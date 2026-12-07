@@ -655,6 +655,40 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         .find(|msg| msg["role"] == "user")
         .expect("user message");
     assert_eq!(user_msg["content"], prompt);
+
+    // 4. Under `--time-budget`, the deliverable gate keeps the run going while a path the
+    //    request names, absent at the start, is still missing.
+    let reqs_before = env.fake.requests().unwrap().len();
+    let out = env.backend.root.join("gate-out.txt");
+    env.fake
+        .push_scripts([
+            text_step("done early"),
+            tool_step(
+                "bash",
+                json!({ "command": format!("printf ok > '{}'", out.display()) }),
+            ),
+            text_step("WROTE"),
+            text_step("GATE_DONE"),
+        ])
+        .unwrap();
+    let gate_prompt = format!("Write ok to `{}`.", out.display());
+    run_bare(&env, None, false, &["--time-budget", "300"], &gate_prompt).await;
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok");
+    let requests = &env.fake.requests().unwrap()[reqs_before..];
+    let last = |i: usize| {
+        requests[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(requests.len(), 4);
+    let gate = last(1);
+    assert!(
+        gate.contains("did not exist when the run started")
+            && gate.contains(&out.display().to_string()),
+        "{gate}"
+    );
+    assert!(last(3).starts_with("[hya] Completion check"));
 }
 
 async fn core_refuses_shell_turns_without_a_bundle() {
