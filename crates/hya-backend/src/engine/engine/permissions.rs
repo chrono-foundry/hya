@@ -301,7 +301,10 @@ impl SessionPermissions {
         let mut modes = wlock(&self.modes);
         if modes.get(&s).is_none_or(|m| m.0 < seq) {
             let rev = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
-            modes.insert(s, (seq, rev, value.map(parse_recorded_mode)));
+            modes.insert(
+                s,
+                (seq, rev, value.map(SessionPermissionMode::from_recorded)),
+            );
         }
     }
     fn mode(&self, s: SessionId, root: SessionId) -> (u64, Option<SessionPermissionMode>) {
@@ -325,11 +328,6 @@ impl SessionPermissions {
 }
 
 /// A recorded mode this release cannot parse runs as `default`.
-fn parse_recorded_mode(m: &str) -> SessionPermissionMode {
-    SessionPermissionMode::parse(m)
-        .unwrap_or(SessionPermissionMode::Builtin(PermissionModel::Default))
-}
-
 struct LivePermissionAsk(SessionPolicyCell);
 impl LivePermissionAsk {
     fn interceptor(&self) -> Option<crate::engine::bundle_hooks::BundlePermissionInterceptor> {
@@ -420,7 +418,8 @@ impl SessionEngine {
                 .await?
                 .session
                 .permission_mode
-                .clone(),
+                .as_deref()
+                .map(|m| SessionPermissionMode::from_recorded(m).as_wire()),
         ))
     }
     pub async fn permission_mode(&self, s: SessionId) -> Result<String, CoreError> {
@@ -459,7 +458,7 @@ impl SessionEngine {
     ) -> Result<Option<Decision>, CoreError> {
         let (_, rec) = self.recorded_permission_mode(session).await?;
         if !matches!(
-            rec.as_deref().map(parse_recorded_mode),
+            rec.as_deref().map(SessionPermissionMode::from_recorded),
             Some(SessionPermissionMode::Builtin(
                 PermissionModel::Bypass | PermissionModel::AcceptEdits | PermissionModel::DontAsk
             ))
@@ -616,7 +615,7 @@ impl SessionEngine {
         let Some(recorded) = recorded else {
             return Ok(plane);
         };
-        let mode = parse_recorded_mode(&recorded);
+        let mode = SessionPermissionMode::from_recorded(&recorded);
         let approver = match &mode {
             SessionPermissionMode::Bundle { bundle, mode } => {
                 binding.permission_mode_hooks(bundle, mode).map(|h| {

@@ -262,6 +262,22 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
         .send(Decision::AllowOnce)
         .unwrap();
     assert_eq!(join_turn(task).await, FinishReason::Stop);
+
+    // 4. Labels recorded by older releases report their canonical mode.
+    for (old, canonical) in [("yolo", "bypass"), ("manual", "default")] {
+        engine
+            .store()
+            .append_event(
+                session,
+                &Event::SessionPermissionModeSet {
+                    session,
+                    mode: old.into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.permission_mode(session).await.unwrap(), canonical);
+    }
 }
 
 async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {

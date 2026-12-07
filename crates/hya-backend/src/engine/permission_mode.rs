@@ -33,6 +33,10 @@ impl SessionPermissionMode {
             mode: m.into(),
         })
     }
+    /// A recorded mode; labels from older releases resolve to their canonical mode.
+    pub(crate) fn from_recorded(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self::Builtin(PermissionModel::Default))
+    }
     pub(crate) fn as_wire(&self) -> String {
         match self {
             Self::Builtin(m) => m.as_str().into(),
