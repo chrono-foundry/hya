@@ -178,6 +178,7 @@ message ProviderAttemptError {
   optional uint32 http_status = 2;
   optional uint64 retry_after_secs = 3;
   string message = 4;
+  string attempt_id = 5;
 }
 
 message ProviderAccountSelectInput {
@@ -194,6 +195,7 @@ message ProviderAccountSelectInput {
 message ProviderAccountSelectOutcome {
   optional string select_account = 1;
   bool skip_same_account_retry = 2;
+  bool pool_exhausted = 3;
 }
 
 message ProviderAttemptObservation {
@@ -209,6 +211,7 @@ message ProviderAttemptObservation {
   optional uint64 input_tokens = 10;
   optional uint64 output_tokens = 11;
   optional string error_class = 12;
+  string attempt_id = 13;
 }
 
 message PermissionApproveInput {

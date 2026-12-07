@@ -1155,10 +1155,7 @@ impl LiveAuth {
                     }),
                     session_headers: self.own_proto
                         || co.is_some_and(|o| o.oauth_type == self.proto),
-                    base_url_override: cur
-                        .as_deref()
-                        .and_then(|e| e.base_url().map(str::to_owned))
-                        .or(base_url_override),
+                    base_url_override: cur.as_deref().and_then(|e| e.base_url().map(str::to_owned)),
                     extra_headers: cur
                         .as_deref()
                         .map_or(extra_headers, |e| e.headers().clone()),
@@ -1326,18 +1323,17 @@ fn build_route(
         );
         if let Some(live) = live_auth(r.kind()) {
             let l2 = Arc::clone(&live);
+            let l3 = Arc::clone(&live);
             r = r
-                .with_credential_resolver(Arc::new(move || {
+                .with_account_resolver(Arc::new(move |sel| {
                     let l = Arc::clone(&l2);
-                    Box::pin(async move {
-                        let resolved = l.resolve_account(None).await?;
-                        Ok((resolved.credential, resolved.session_headers))
-                    })
+                    Box::pin(async move { l.resolve_account(sel.as_deref()).await })
                 }))
-                .with_auth_refresher(Arc::new(move |s| {
-                    let l = Arc::clone(&live);
-                    Box::pin(async move { l.refresh_account(None, s).await })
-                }));
+                .with_account_refresher(Arc::new(move |sel, s| {
+                    let l = Arc::clone(&l3);
+                    Box::pin(async move { l.refresh_account(sel.as_deref(), s).await })
+                }))
+                .with_account_lister(Arc::new(move || live.list_candidates()));
         }
         return Ok(PlannedRoute::Process(Arc::new(r)));
     }
@@ -2068,6 +2064,8 @@ pub(crate) async fn rebuild_providers(
 }
 
 pub(crate) struct ProbeAccountTarget {
+    pub(crate) provider_id: String,
+    pub(crate) kind: String,
     pub(crate) base_url: String,
     pub(crate) credential: Option<RouteCredential>,
     pub(crate) headers: BTreeMap<String, String>,
@@ -2204,6 +2202,11 @@ pub(crate) fn resolve_probe_target(
         .map_err(|e| HostError::Internal(e.to_string()))?
         .into_iter()
         .find(|p| p.id == provider);
+    let provider_kind = parsed
+        .as_ref()
+        .map(|p| p.kind.clone())
+        .or_else(|| preset(provider).map(|pr| pr.0.to_owned()))
+        .unwrap_or_else(|| "openai".to_owned());
     let default_base_url = parsed
         .as_ref()
         .map(|p| p.base_url.clone())
@@ -2237,6 +2240,8 @@ pub(crate) fn resolve_probe_target(
         let mut headers = provider_headers.clone();
         headers.extend(acc.headers.clone());
         Some(Ok(ProbeAccountTarget {
+            provider_id: provider.to_owned(),
+            kind: provider_kind.clone(),
             base_url,
             credential,
             headers,
@@ -2277,6 +2282,8 @@ pub(crate) fn resolve_probe_target(
                 let mut headers = provider_headers;
                 headers.extend(entry.headers().clone());
                 return Ok(ProbeAccountTarget {
+                    provider_id: provider.to_owned(),
+                    kind: provider_kind,
                     base_url,
                     credential,
                     headers,

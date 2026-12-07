@@ -164,6 +164,7 @@ crate::protojson::impl_de_msg!(
         (http_status, "httpStatus" | "http_status", opt_num),
         (retry_after_secs, "retryAfterSecs" | "retry_after_secs", opt_num),
         (message, "message", plain),
+        (attempt_id, "attemptId" | "attempt_id", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -186,6 +187,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (select_account, "selectAccount" | "select_account", opt_plain),
         (skip_same_account_retry, "skipSameAccountRetry" | "skip_same_account_retry", plain),
+        (pool_exhausted, "poolExhausted" | "pool_exhausted", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -204,6 +206,7 @@ crate::protojson::impl_de_msg!(
         (input_tokens, "inputTokens" | "input_tokens", opt_num),
         (output_tokens, "outputTokens" | "output_tokens", opt_num),
         (error_class, "errorClass" | "error_class", opt_plain),
+        (attempt_id, "attemptId" | "attempt_id", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

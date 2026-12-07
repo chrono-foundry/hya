@@ -95,7 +95,7 @@ api_key = "{env:ANTHROPIC_EU_KEY}"
 headers = { X-Region = "eu-west" }
 ```
 
-Saved accounts in `auth.json` and declarative `models.toml` accounts share one per-provider candidate list (with secrets kept host-side). Native ABI v3 bundles can subscribe to `provider.select_account` and `provider.attempt` to implement same-model Tier-1 account failover before Hya falls through to `[roles]` cross-model failover.
+Saved accounts in `auth.json` and declarative `models.toml` accounts share one per-provider candidate list, with secrets and arbitrary endpoints kept out of the ABI v3 RPC payloads (`host.ProviderAccounts`, `provider.select_account`, `provider.attempt`, and `model.fallback`). Native ABI v3 bundles can subscribe to `provider.select_account` and `provider.attempt` to implement same-model Tier-1 account failover before Hya falls through to `[roles]` cross-model failover. Note that installed native ABI v3 bundles run in-process inside the Hya daemon's OS security boundary, so only install native bundles you trust—the zero-secret and no-arbitrary-URL guarantees scope the ABI v3 RPC interface payloads.
 
 ## Local servers & custom models (`models.toml`)
 

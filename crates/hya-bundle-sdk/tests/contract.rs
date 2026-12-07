@@ -501,8 +501,8 @@ async fn claim_mutations_and_log_writes_share_the_batch_commit() {
 async fn provider_accounts_and_hook_helpers_match_wire_contract() {
     use hya_bundle_sdk::{
         HOOK_POINT_PROVIDER_ATTEMPT, HOOK_POINT_PROVIDER_SELECT_ACCOUNT,
-        decode_provider_attempt_observation, provider_attempt_interest,
-        provider_select_account_interest,
+        decode_provider_attempt_observation, provider_account_pool_exhausted,
+        provider_attempt_interest, provider_select_account_interest,
     };
     use hya_native_v3_wire::dispatch::host::provider_accounts;
     use hya_native_v3_wire::wire::bundle as b;
@@ -511,6 +511,11 @@ async fn provider_accounts_and_hook_helpers_match_wire_contract() {
     assert_eq!(select.point, b::HookPoint::Unspecified as i32);
     assert_eq!(select.hook_point_id, HOOK_POINT_PROVIDER_SELECT_ACCOUNT);
     assert_eq!(select.mode, b::HookMode::Intercept as i32);
+
+    let exhausted = provider_account_pool_exhausted();
+    assert_eq!(exhausted.select_account, None);
+    assert!(!exhausted.skip_same_account_retry);
+    assert!(exhausted.pool_exhausted);
 
     let attempt = provider_attempt_interest("obs-conduit");
     assert_eq!(attempt.point, b::HookPoint::Unspecified as i32);
@@ -531,6 +536,7 @@ async fn provider_accounts_and_hook_helpers_match_wire_contract() {
         input_tokens: None,
         output_tokens: None,
         error_class: Some("rate_limit".into()),
+        attempt_id: "att-123".into(),
     };
     let json = serde_json::to_vec(&obs).unwrap();
     let decoded = decode_provider_attempt_observation(&json).unwrap();

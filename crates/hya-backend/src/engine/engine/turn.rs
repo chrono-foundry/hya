@@ -175,8 +175,8 @@ fn can_failover_account(e: &ProviderError) -> bool {
     )
 }
 
-fn classify_attempt_error(e: &ProviderError) -> NativeProviderAttemptError {
-    let error_class = match e {
+fn provider_error_class(e: &ProviderError) -> &'static str {
+    match e {
         ProviderError::HttpStatus { status: 429, .. } => "rate_limited",
         ProviderError::AuthExpired { .. }
         | ProviderError::HttpStatus {
@@ -189,23 +189,56 @@ fn classify_attempt_error(e: &ProviderError) -> NativeProviderAttemptError {
         ProviderError::Transport(_) => "transport",
         ProviderError::UnknownModel(_) => "unknown_model",
         ProviderError::Incompatible(_) => "incompatible",
+        ProviderError::Encode(_) => "encode",
         ProviderError::Decode(_) => "decode",
         ProviderError::StreamInterrupted(_) => "stream_interrupted",
         ProviderError::Http(_) | ProviderError::Json(_) | ProviderError::HttpStatus { .. } => {
             "http"
         }
-    };
+    }
+}
+
+/// Host-generated sanitized provider error summary for hook ABI payloads.
+/// Never copies raw upstream HTTP error bodies or raw transport/auth diagnostics.
+fn sanitized_provider_error_summary(e: &ProviderError) -> String {
+    let class = provider_error_class(e);
+    match e {
+        ProviderError::HttpStatus {
+            status,
+            retry_after,
+            ..
+        } => match retry_after {
+            Some(d) => format!("HTTP {status} ({class}, retry_after={}s)", d.as_secs()),
+            None => format!("HTTP {status} ({class})"),
+        },
+        ProviderError::AuthExpired { .. } => {
+            format!("authentication expired or rejected ({class})")
+        }
+        ProviderError::Transport(_) => format!("provider transport error ({class})"),
+        ProviderError::UnknownModel(_) => format!("unknown model ({class})"),
+        ProviderError::Incompatible(_) => format!("incompatible provider request ({class})"),
+        ProviderError::Encode(_) => format!("request encoding failed ({class})"),
+        ProviderError::Decode(_) => format!("provider response decode failed ({class})"),
+        ProviderError::StreamInterrupted(_) => format!("provider stream interrupted ({class})"),
+        ProviderError::Http(_) => format!("provider HTTP error ({class})"),
+        ProviderError::Json(_) => format!("provider JSON error ({class})"),
+    }
+}
+
+fn classify_attempt_error(e: &ProviderError, attempt_id: String) -> NativeProviderAttemptError {
+    let error_class = provider_error_class(e);
     let http_status = match e {
         ProviderError::HttpStatus { status, .. } => Some(u32::from(*status)),
         _ => None,
     };
     let retry_after_secs = e.retry_after().map(|d| d.as_secs());
-    let message: String = e.to_string().chars().take(500).collect();
+    let message = sanitized_provider_error_summary(e);
     NativeProviderAttemptError {
         error_class: error_class.to_owned(),
         http_status,
         retry_after_secs,
         message,
+        attempt_id,
     }
 }
 
@@ -2368,6 +2401,7 @@ struct ActiveAccountAttempt {
     provider: String,
     model: String,
     account_id: String,
+    attempt_id: String,
     started: std::time::Instant,
 }
 
@@ -2375,6 +2409,7 @@ struct ProviderAttemptReport {
     provider: String,
     model: String,
     account_id: String,
+    attempt_id: String,
     outcome: &'static str,
     http_status: Option<u32>,
     retry_after_secs: Option<u64>,
@@ -2479,6 +2514,7 @@ impl EngineHarness<'_> {
                 input_tokens: report.input_tokens,
                 output_tokens: report.output_tokens,
                 error_class: report.error_class,
+                attempt_id: report.attempt_id,
             })
             .await;
     }
@@ -2532,6 +2568,7 @@ impl EngineHarness<'_> {
             .map_or_else(|| "default".to_owned(), |c| c.account_id.clone());
 
         if !has_select {
+            let attempt_id = uuid::Uuid::new_v4().to_string();
             let started = std::time::Instant::now();
             return match self
                 .routes
@@ -2551,18 +2588,20 @@ impl EngineHarness<'_> {
                         provider: provider_id,
                         model: model.to_string(),
                         account_id: default_account_id,
+                        attempt_id,
                         started,
                     });
                     Ok(st)
                 }
                 Err(e) => {
-                    let info = classify_attempt_error(&e);
+                    let info = classify_attempt_error(&e, attempt_id.clone());
                     self.emit_provider_attempt(
                         &hooks,
                         ProviderAttemptReport {
                             provider: provider_id,
                             model: model.to_string(),
                             account_id: default_account_id,
+                            attempt_id,
                             outcome: "error",
                             http_status: info.http_status,
                             retry_after_secs: info.retry_after_secs,
@@ -2600,6 +2639,17 @@ impl EngineHarness<'_> {
                 .await;
 
             let (selected_account, skip_retry) = match decision {
+                Some(outcome) if outcome.pool_exhausted => {
+                    return Err(
+                        last_provider_err.unwrap_or_else(|| ProviderError::HttpStatus {
+                            status: 503,
+                            message: format!(
+                                "no eligible accounts available for provider `{provider_id}`"
+                            ),
+                            retry_after: None,
+                        }),
+                    );
+                }
                 Some(outcome) => match outcome.select_account {
                     Some(raw_id) => {
                         let matched = candidates.iter().find(|c| {
@@ -2649,6 +2699,7 @@ impl EngineHarness<'_> {
                 break;
             }
 
+            let attempt_id = uuid::Uuid::new_v4().to_string();
             let started = std::time::Instant::now();
             match self
                 .routes
@@ -2670,19 +2721,21 @@ impl EngineHarness<'_> {
                         provider: provider_id,
                         model: model.to_string(),
                         account_id,
+                        attempt_id,
                         started,
                     });
                     return Ok(st);
                 }
                 Err(e) => {
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    let info = classify_attempt_error(&e);
+                    let info = classify_attempt_error(&e, attempt_id.clone());
                     self.emit_provider_attempt(
                         &hooks,
                         ProviderAttemptReport {
                             provider: provider_id.clone(),
                             model: model.to_string(),
                             account_id: account_id.clone(),
+                            attempt_id,
                             outcome: "error",
                             http_status: info.http_status,
                             retry_after_secs: info.retry_after_secs,
@@ -2958,7 +3011,7 @@ impl EngineHarness<'_> {
                     message: self.message,
                     model: failed.clone(),
                     error_class: ModelFailureClass::of(&error).as_str().to_string(),
-                    error_message: error.to_string(),
+                    error_message: sanitized_provider_error_summary(&error),
                     attempt: u32::try_from(tried.len()).unwrap_or(u32::MAX),
                     tried: tried.clone(),
                 })
@@ -3288,7 +3341,7 @@ impl Harness for EngineHarness<'_> {
             {
                 let (http_status, retry_after_secs, error_class) = match &failure.error {
                     CoreError::Provider(pe) => {
-                        let info = classify_attempt_error(pe);
+                        let info = classify_attempt_error(pe, att.attempt_id.clone());
                         (
                             info.http_status,
                             info.retry_after_secs,
@@ -3304,6 +3357,7 @@ impl Harness for EngineHarness<'_> {
                         provider: att.provider,
                         model: att.model,
                         account_id: att.account_id,
+                        attempt_id: att.attempt_id,
                         outcome: "mid_stream_error",
                         http_status,
                         retry_after_secs,
@@ -3321,11 +3375,13 @@ impl Harness for EngineHarness<'_> {
             let dl = deadline::current();
             let retryable = matches!(
                 &failure.error,
-                CoreError::Provider(e) if match e.retry_class() {
-                    ProviderRetryClass::Transient => true,
-                    ProviderRetryClass::InterruptedBody | ProviderRetryClass::TruncatedBody => !failure.saw_text,
-                    ProviderRetryClass::Terminal => false,
-                }
+                CoreError::Provider(e)
+                    if matches!(
+                        e.retry_class(),
+                        ProviderRetryClass::Transient
+                            | ProviderRetryClass::InterruptedBody
+                            | ProviderRetryClass::TruncatedBody
+                    )
             );
             let mut retry = self
                 .engine
@@ -3333,7 +3389,8 @@ impl Harness for EngineHarness<'_> {
                 .get(self.s.retries)
                 .copied()
                 .filter(|&w| {
-                    !failure.saw_tool_call
+                    !failure.saw_text
+                        && !failure.saw_tool_call
                         && retryable
                         && !self.cancel.is_cancelled()
                         && dl.is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > w)
@@ -3399,6 +3456,7 @@ impl Harness for EngineHarness<'_> {
                         provider: att.provider,
                         model: att.model,
                         account_id: att.account_id,
+                        attempt_id: att.attempt_id,
                         outcome: "ok",
                         http_status: Some(200),
                         retry_after_secs: None,

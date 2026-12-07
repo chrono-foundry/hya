@@ -132,6 +132,10 @@ impl ProviderManager {
         }
     }
 
+    pub(crate) fn shared_kinds(&self) -> Arc<ArcSwap<ProviderKinds>> {
+        Arc::clone(&self.kinds)
+    }
+
     async fn build(
         &self,
         ids: Option<&BTreeSet<String>>,

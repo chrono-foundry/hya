@@ -256,6 +256,7 @@ async fn concurrent_http1_requests_dial_in_parallel() {
     timeout(
         Duration::from_secs(5),
         try_join_all((0..2).map(|_| async {
+            let resolved = route.resolve_account(None).await?;
             let (response, _slot) = route
                 .send_request(
                     &url,
@@ -263,9 +264,8 @@ async fn concurrent_http1_requests_dial_in_parallel() {
                     &headers,
                     None,
                     1,
-                    None,
                     false,
-                    None,
+                    &resolved,
                 )
                 .await?;
             assert_eq!(response.version(), reqwest::Version::HTTP_11);
@@ -447,6 +447,7 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
     let route_429 =
         HttpProvider::new_openai_chat("test", &url_429, None, ["model".to_owned()]).unwrap();
     let body = Bytes::from_static(b"{}");
+    let resolved_429 = route_429.resolve_account(Some("acct-1")).await.unwrap();
     let err = route_429
         .send_request(
             &url_429,
@@ -454,9 +455,8 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
             &BTreeMap::new(),
             None,
             1,
-            Some("acct-1"),
             true,
-            None,
+            &resolved_429,
         )
         .await
         .err()
@@ -551,6 +551,7 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
                 Ok(())
             })
         }));
+    let resolved_401 = route_401.resolve_account(Some("acct-oauth")).await.unwrap();
     let (resp, _slot) = route_401
         .send_request(
             &url_401,
@@ -558,9 +559,8 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
             &BTreeMap::new(),
             None,
             1,
-            Some("acct-oauth"),
             true,
-            None,
+            &resolved_401,
         )
         .await
         .unwrap();

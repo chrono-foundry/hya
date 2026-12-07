@@ -187,11 +187,11 @@
       "name": "hya.native.v3.host.ProviderAccounts",
       "id": 14,
       "revision": 1,
-      "introduced_in": "0.59.0",
+      "introduced_in": "0.60.0",
       "methods": [
-        {"name": "ListAccounts", "id": 1, "revision": 1, "introduced_in": "0.59.0"},
-        {"name": "SetActiveAccount", "id": 2, "revision": 1, "introduced_in": "0.59.0"},
-        {"name": "ProbeAccount", "id": 3, "revision": 1, "introduced_in": "0.59.0"}
+        {"name": "ListAccounts", "id": 1, "revision": 1, "introduced_in": "0.60.0"},
+        {"name": "SetActiveAccount", "id": 2, "revision": 1, "introduced_in": "0.60.0"},
+        {"name": "ProbeAccount", "id": 3, "revision": 1, "introduced_in": "0.60.0"}
       ]
     },
     {

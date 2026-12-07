@@ -290,6 +290,9 @@ pub struct ProviderAttemptError {
     #[prost(string, tag = "4")]
     #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
     pub message: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    #[serde(rename = "attemptId", skip_serializing_if = "String::is_empty")]
+    pub attempt_id: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -331,6 +334,12 @@ pub struct ProviderAccountSelectOutcome {
         skip_serializing_if = "crate::protojson::is_default"
     )]
     pub skip_same_account_retry: bool,
+    #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "poolExhausted",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub pool_exhausted: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -387,6 +396,9 @@ pub struct ProviderAttemptObservation {
     #[prost(string, optional, tag = "12")]
     #[serde(rename = "errorClass", skip_serializing_if = "Option::is_none")]
     pub error_class: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "13")]
+    #[serde(rename = "attemptId", skip_serializing_if = "String::is_empty")]
+    pub attempt_id: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

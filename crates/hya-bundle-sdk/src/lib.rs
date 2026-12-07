@@ -81,6 +81,18 @@ pub fn provider_attempt_interest(observe_conduit: impl Into<String>) -> wire::bu
     }
 }
 
+/// Build a `ProviderAccountSelectOutcome` indicating that no eligible account
+/// remains in the bundle's pool (so the host must skip the default active
+/// account and fall through to Tier-2 model fallback).
+#[must_use]
+pub fn provider_account_pool_exhausted() -> wire::bundle::ProviderAccountSelectOutcome {
+    wire::bundle::ProviderAccountSelectOutcome {
+        select_account: None,
+        skip_same_account_retry: false,
+        pool_exhausted: true,
+    }
+}
+
 /// Decode a `provider.attempt` `HookObservation.payload_json` payload.
 pub fn decode_provider_attempt_observation(
     payload_json: &[u8],

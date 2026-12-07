@@ -953,6 +953,7 @@ impl NativeHook for Hook {
                     http_status: e.http_status,
                     retry_after_secs: e.retry_after_secs,
                     message: e.message,
+                    attempt_id: e.attempt_id,
                 }),
             };
             if !self.selected(HookPoint::ProviderSelectAccount, Some(i.session), val.agent.as_deref(), &val) { return Ok(None); }
@@ -960,6 +961,7 @@ impl NativeHook for Hook {
                 Some(Outcome::ProviderAccountSelect(o)) => Ok(Some(NativeProviderAccountSelectOutcome {
                     select_account: o.select_account,
                     skip_same_account_retry: o.skip_same_account_retry,
+                    pool_exhausted: o.pool_exhausted,
                 })),
                 None => Ok(None),
                 _ => Err(bad("unexpected provider.select_account outcome")),
@@ -979,6 +981,7 @@ impl NativeHook for Hook {
                 input_tokens: i.input_tokens,
                 output_tokens: i.output_tokens,
                 error_class: i.error_class,
+                attempt_id: i.attempt_id,
             };
             self.selected(HookPoint::ProviderAttempt, Some(i.session), obs.agent.as_deref(), &obs);
             Ok(())

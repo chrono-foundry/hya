@@ -74,6 +74,7 @@ pub(crate) struct AppHostRuntime {
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
+    provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
     governor: crate::app::native_v3::governor::Control,
     #[cfg(test)]
@@ -251,12 +252,31 @@ impl AppHostRuntime {
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
+            provider_kinds: OnceLock::new(),
             #[cfg(unix)]
             governor: crate::app::native_v3::governor::Control::new(Default::default(), false),
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
+    }
+
+    pub(crate) fn attach_provider_kinds(
+        &self,
+        kinds: Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>,
+    ) {
+        let _ = self.provider_kinds.set(kinds);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_provider_kinds(
+        self,
+        kinds: Arc<crate::app::provider_kinds::ProviderKinds>,
+    ) -> Self {
+        let _ = self
+            .provider_kinds
+            .set(Arc::new(arc_swap::ArcSwap::from(kinds)));
+        self
     }
 
     #[cfg(unix)]
@@ -1056,9 +1076,17 @@ impl HostRuntime for AppHostRuntime {
         probe_provider_account(provider: &'a str, account_ref: &'a str) -> ProviderAccountProbeResult {
             let auth_file = self.auth_file.clone();
             let models_file = self.models_file.clone();
+            let kinds = self
+                .provider_kinds
+                .get()
+                .map(|s| s.load_full())
+                .unwrap_or_else(|| Arc::new(crate::app::provider_kinds::ProviderKinds::core()));
             let provider = provider.to_owned();
             let account_ref = account_ref.to_owned();
             self.on_host(async move {
+                use crate::provider::{
+                    CatalogFailure, ProviderDiscoveryOutcome, RequestHeader, RequestPurpose,
+                };
                 let target = crate::app::config::resolve_probe_target(
                     auth_file.as_deref(),
                     models_file.as_deref(),
@@ -1066,35 +1094,141 @@ impl HostRuntime for AppHostRuntime {
                     &account_ref,
                 )?;
                 crate::app::config::validate_base_url(&target.base_url).map_err(bad)?;
-                let probe_url = format!("{}/models", target.base_url.trim_end_matches('/'));
-                let mut headers = reqwest::header::HeaderMap::new();
-                headers.insert(
-                    reqwest::header::ACCEPT,
-                    reqwest::header::HeaderValue::from_static("application/json"),
-                );
-                let has_explicit_auth = target
-                    .headers
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key"));
-                if !has_explicit_auth
-                    && let Some(cred) = &target.credential
-                {
-                    let mut val = reqwest::header::HeaderValue::from_str(&format!(
-                        "Bearer {}",
-                        cred.token()
+                let pr = kinds.protocol(&target.kind).cloned().ok_or_else(|| {
+                    HostError::Unavailable(format!(
+                        "provider kind `{}` is unavailable for probing",
+                        target.kind
                     ))
-                    .map_err(|_| bad("invalid credential header"))?;
-                    val.set_sensitive(true);
-                    headers.insert(reqwest::header::AUTHORIZATION, val);
+                })?;
+
+                // Route through process provider discovery when backed by a process provider
+                // (e.g., Anthropic sends x-api-key + anthropic-version with redirects blocked).
+                if let Some(pk) = kinds.process_provider(pr.kind()) {
+                    let started = std::time::Instant::now();
+                    let outcome = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        pk.discover(
+                            &target.provider_id,
+                            Some(&target.kind),
+                            &target.base_url,
+                            target.credential,
+                            &target.headers,
+                        ),
+                    )
+                    .await;
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    return Ok(match outcome {
+                        Err(_) => ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: None,
+                            latency_ms,
+                            error: Some("probe timed out".to_owned()),
+                        },
+                        Ok(
+                            ProviderDiscoveryOutcome::Discovered { .. }
+                            | ProviderDiscoveryOutcome::Empty { .. },
+                        ) => ProviderAccountProbeResult {
+                            ok: true,
+                            http_status: Some(200),
+                            latency_ms,
+                            error: None,
+                        },
+                        Ok(ProviderDiscoveryOutcome::AuthRejected) => ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: Some(401),
+                            latency_ms,
+                            error: Some("HTTP 401".to_owned()),
+                        },
+                        Ok(ProviderDiscoveryOutcome::AuthRequired) => ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: Some(401),
+                            latency_ms,
+                            error: Some("authentication required".to_owned()),
+                        },
+                        Ok(ProviderDiscoveryOutcome::Unsupported { .. }) => {
+                            ProviderAccountProbeResult {
+                                ok: false,
+                                http_status: None,
+                                latency_ms,
+                                error: Some("unsupported provider kind".to_owned()),
+                            }
+                        }
+                        Ok(ProviderDiscoveryOutcome::Failed { error }) => match error {
+                            CatalogFailure::HttpStatus { status } => ProviderAccountProbeResult {
+                                ok: false,
+                                http_status: Some(u32::from(status)),
+                                latency_ms,
+                                error: Some(format!("HTTP {status}")),
+                            },
+                            CatalogFailure::Timeout => ProviderAccountProbeResult {
+                                ok: false,
+                                http_status: None,
+                                latency_ms,
+                                error: Some("probe timed out".to_owned()),
+                            },
+                            CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl => {
+                                ProviderAccountProbeResult {
+                                    ok: false,
+                                    http_status: None,
+                                    latency_ms,
+                                    error: Some("unsafe probe URL".to_owned()),
+                                }
+                            }
+                            CatalogFailure::Redirect => ProviderAccountProbeResult {
+                                ok: false,
+                                http_status: None,
+                                latency_ms,
+                                error: Some("redirect blocked".to_owned()),
+                            },
+                            CatalogFailure::Transport
+                            | CatalogFailure::Decode
+                            | CatalogFailure::Schema
+                            | CatalogFailure::BodyTooLarge
+                            | CatalogFailure::PaginationLimit => ProviderAccountProbeResult {
+                                ok: false,
+                                http_status: None,
+                                latency_ms,
+                                error: Some("transport error".to_owned()),
+                            },
+                        },
+                    });
                 }
-                for (k, v) in &target.headers {
-                    let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                        .map_err(|_| bad("invalid account header name"))?;
-                    let mut val = reqwest::header::HeaderValue::from_str(v)
-                        .map_err(|_| bad("invalid account header value"))?;
-                    val.set_sensitive(true);
-                    headers.insert(name, val);
-                }
+
+                // Route through native ABI v3 HostProtocol catalog_request or built-in Protocol
+                // catalog auth headers (never hardcode generic Bearer).
+                let (probe_url, headers) = if let Some(codec) = kinds.host_codec(pr.kind()) {
+                    crate::provider::http::host_codec::probe_request(
+                        codec.as_ref(),
+                        &target.base_url,
+                        target.credential.as_ref(),
+                        &target.headers,
+                    )
+                    .await
+                    .map_err(|_| bad("failed to build provider catalog probe request"))?
+                } else {
+                    let url_str = pr.models_url(&target.base_url).map_err(|_| {
+                        bad("provider protocol does not support model-list probing")
+                    })?;
+                    let probe_url =
+                        reqwest::Url::parse(&url_str).map_err(|_| bad("invalid probe URL"))?;
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert(
+                        reqwest::header::ACCEPT,
+                        reqwest::header::HeaderValue::from_static("application/json"),
+                    );
+                    let mut ah =
+                        pr.auth_headers(target.credential.as_ref(), RequestPurpose::Catalog, None);
+                    ah.extend(
+                        target
+                            .headers
+                            .iter()
+                            .map(|(k, v)| RequestHeader::new(k.clone(), v.clone(), true)),
+                    );
+                    crate::provider::http::insert_headers(&mut headers, ah)
+                        .map_err(|_| bad("invalid account probe headers"))?;
+                    (probe_url, headers)
+                };
+
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(std::time::Duration::from_secs(5))
@@ -1102,7 +1236,7 @@ impl HostRuntime for AppHostRuntime {
                     .build()
                     .map_err(|e| HostError::Internal(e.to_string()))?;
                 let started = std::time::Instant::now();
-                match client.get(&probe_url).headers(headers).send().await {
+                match client.get(probe_url).headers(headers).send().await {
                     Ok(resp) => {
                         let status = resp.status();
                         let latency_ms = started.elapsed().as_millis() as u64;
@@ -1267,5 +1401,182 @@ mod tests {
         let (pure_host, _pe) = build(true);
         assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bearer() {
+        use crate::app::auth::{
+            AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
+        };
+        use crate::provider::{
+            CatalogFailure, CompletionRequest, Decoder, Protocol, ProviderError, ProviderKindEntry,
+            ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
+        };
+        use http_body_util::Full;
+        use hyper::{Response, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        struct AnthropicLikeProtocol;
+        impl Protocol for AnthropicLikeProtocol {
+            fn kind(&self) -> &'static str {
+                "anthropic-probe-test"
+            }
+            fn description(&self) -> &'static str {
+                "Anthropic-style x-api-key protocol"
+            }
+            fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
+                Ok(format!("{}/models", base.trim_end_matches('/')))
+            }
+            fn auth_headers(
+                &self,
+                cred: Option<&RouteCredential>,
+                _purpose: RequestPurpose,
+                _model: Option<&str>,
+            ) -> Vec<RequestHeader> {
+                let mut h = vec![RequestHeader::new("anthropic-version", "2023-06-01", false)];
+                if let Some(c) = cred {
+                    h.push(RequestHeader::new("x-api-key", c.token(), true));
+                }
+                h
+            }
+            fn encode(&self, _: &CompletionRequest) -> Result<Value, ProviderError> {
+                Err(ProviderError::Http("unused".into()))
+            }
+            fn decoder(
+                &self,
+                _: SessionId,
+                _: MessageId,
+                _: Option<ReasoningEffort>,
+            ) -> Box<dyn Decoder> {
+                unreachable!()
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let seen = seen.clone();
+                                async move {
+                                    let hdr = |name: &str| {
+                                        req.headers()
+                                            .get(name)
+                                            .and_then(|v| v.to_str().ok())
+                                            .map(str::to_owned)
+                                    };
+                                    seen.lock().unwrap().push((
+                                        req.uri().path().to_owned(),
+                                        hdr("authorization"),
+                                        hdr("x-api-key"),
+                                        hdr("anthropic-version"),
+                                    ));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .body(Full::new(hyper::body::Bytes::from_static(
+                                                br#"{"data":[]}"#,
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let models_path = dir.path().join("models.toml");
+        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+        std::fs::write(
+            &models_path,
+            format!(
+                "schema_version = 1\n[providers.anthropic-custom]\nkind = \"anthropic-probe-test\"\nbase_url = \"{base_url}\"\n"
+            ),
+        )
+        .unwrap();
+        JsonFileCredentialStore::new(auth_path.clone())
+            .save_account(
+                "anthropic-custom",
+                &AuthCredential::Api {
+                    token: "sk-ant-key-123".into(),
+                },
+                SaveAccountOptions {
+                    mode: SaveAccountMode::InsertNew,
+                    label: Some("main".into()),
+                    base_url: None,
+                    headers: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+
+        let mut kinds = crate::app::provider_kinds::ProviderKinds::core();
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(AnthropicLikeProtocol),
+                    auth_flow: None,
+                },
+            )
+            .unwrap();
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = AppHostRuntime::new(
+            store,
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            router,
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        )
+        .with_account_files(auth_path, models_path)
+        .with_provider_kinds(Arc::new(kinds));
+
+        let res = host
+            .probe_provider_account("anthropic-custom", "main")
+            .await
+            .unwrap();
+        srv.abort();
+        assert!(res.ok, "probe failed: {:?}", res.error);
+        assert_eq!(res.http_status, Some(200));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "/v1/models".into(),
+                None, // MUST NOT send Authorization: Bearer
+                Some("sk-ant-key-123".into()),
+                Some("2023-06-01".into()),
+            )]
+        );
     }
 }

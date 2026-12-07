@@ -820,8 +820,7 @@ impl JsonFileCredentialStore {
                                         v.label().is_none()
                                             && v.to_cred().is_ok_and(|o| same_account(&o, cred))
                                     })
-                                    .map(|(&i, _)| i)
-                                    .or_else(|| s.find_id(|o| same_account(o, cred))),
+                                    .map(|(&i, _)| i),
                                 _ => s.find_id(|o| same_account(o, cred)),
                             };
                             match matched {
@@ -853,8 +852,8 @@ impl JsonFileCredentialStore {
             validate_account_label(lbl)?;
         }
         let base_url = match opts.base_url {
-            Some(u) => {
-                crate::app::config::validate_base_url(&u)
+            Some(ref u) => {
+                crate::app::config::validate_base_url(u)
                     .map_err(|m| io_err(EK::InvalidInput, m))?;
                 Some(u.trim_end_matches('/').to_owned())
             }
@@ -880,7 +879,7 @@ impl JsonFileCredentialStore {
         accept: impl FnOnce(Option<&AC>) -> bool,
     ) -> io::Result<Option<u32>> {
         let opts = SaveAccountOptions::default();
-        let stored = StoredAccount::from_cred(cred);
+        let stored = StoredAccount::from_cred_with_meta(cred, None, None, BTreeMap::new());
         stored.to_parts()?;
         self.edit(p, false, |cur| {
             let existing = cur
@@ -1956,5 +1955,68 @@ mod tests {
             Some("https://custom.anthropic.example/v1")
         );
         assert_eq!(accounts[0].credential.access_token(), "new-access");
+    }
+
+    #[test]
+    fn unlabeled_replace_or_insert_preserves_named_api_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Tenant".into(), "acme".into());
+
+        // Save a named API account with custom base_url and headers.
+        let named_id = store
+            .save_account(
+                "openai",
+                &AC::Api {
+                    token: "sk-named-work".into(),
+                },
+                SaveAccountOptions {
+                    mode: SaveAccountMode::ReplaceOrInsert,
+                    label: Some("work".into()),
+                    base_url: Some("https://relay.example/v1".into()),
+                    headers: hdrs.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(named_id, 1);
+
+        // Unlabeled ReplaceOrInsert (e.g. ordinary `hya auth login`) must NOT clobber
+        // the named slot's token, label, endpoint, or headers; it allocates a new slot.
+        let unlabeled_id = store
+            .save(
+                "openai",
+                &AC::Api {
+                    token: "sk-plain-1".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(unlabeled_id, 2);
+
+        // A second unlabeled login replaces the unlabeled slot (2) without touching slot 1.
+        let replaced_id = store
+            .save(
+                "openai",
+                &AC::Api {
+                    token: "sk-plain-2".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(replaced_id, 2);
+
+        let accounts = store.accounts("openai").unwrap();
+        assert_eq!(accounts.len(), 2);
+        let work = accounts.iter().find(|a| a.id == 1).unwrap();
+        assert_eq!(work.label.as_deref(), Some("work"));
+        assert_eq!(work.base_url.as_deref(), Some("https://relay.example/v1"));
+        assert_eq!(work.headers, hdrs);
+        assert_eq!(work.credential.access_token(), "sk-named-work");
+
+        let plain = accounts.iter().find(|a| a.id == 2).unwrap();
+        assert_eq!(plain.label, None);
+        assert_eq!(plain.base_url, None);
+        assert!(plain.headers.is_empty());
+        assert_eq!(plain.credential.access_token(), "sk-plain-2");
+        assert!(plain.active);
     }
 }

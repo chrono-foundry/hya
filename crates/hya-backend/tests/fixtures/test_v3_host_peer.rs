@@ -1376,6 +1376,7 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
                 b::ProviderAccountSelectOutcome {
                     select_account: chosen,
                     skip_same_account_retry: true,
+                    pool_exhausted: false,
                 },
             ))
         }
