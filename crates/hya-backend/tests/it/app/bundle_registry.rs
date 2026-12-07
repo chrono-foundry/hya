@@ -478,7 +478,7 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
         (
             6,
             "profile disabled",
-            "d3aef0e66b2212ac10e132fd86a1309c496a9be6e022169a1d8a4d5e9d77985421cd1d5cb0a9e440a11d28fb5d949fce",
+            "d287cd1b3b2bea06c18458d57005e50807dfcb6cde17f20ce43637ddf502935a934f0bfc7084e15fc1f27c3bb401fa6c",
         ),
     ];
     let path = temp_db();

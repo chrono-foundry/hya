@@ -370,7 +370,7 @@ async fn prove_activation_many(
 ) -> anyhow::Result<()> {
     let here = prove_activation_here(db, scope, items, reg, fb).await;
     if scope == WriteScope::User && !items.is_empty() {
-        refresh_other_profiles(db, fb).await?;
+        refresh_other_profiles(db, fb).await;
     }
     here
 }
@@ -657,7 +657,7 @@ pub(super) async fn remove(
     }
     let here = refresh_daemon(db, Some(id), fb).await;
     if proj.is_none() {
-        refresh_other_profiles(db, fb).await?;
+        refresh_other_profiles(db, fb).await;
     }
     here
 }

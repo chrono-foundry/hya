@@ -20,6 +20,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, Sqlite, Transaction};
 
 const SCHEMA_VERSION: i64 = 6;
+static SHOW_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Registries this process opens print and remove the notices left for the user (the
+/// `hya bundle` commands call it; servers do not, so their logs never swallow a notice).
+pub(crate) fn show_notices_here() {
+    SHOW_NOTICES.store(true, Ordering::Relaxed);
+}
 const NATIVE_ABI_MAJOR: i64 = 3;
 const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
     (
@@ -518,13 +525,13 @@ impl BundleRegistry {
             .idle_timeout(None)
             .connect_with(opts)
             .await?;
-        match Self::migrate(&pool).await {
-            Ok(Some(m)) => eprintln!(
-                "hya: bundle enable/disable now applies per profile; kept {} disabled in profiles {}",
-                m.bundles.join(", "),
-                m.profiles.join(", ")
-            ),
-            Ok(None) => {}
+        let notices = match Self::migrate(&pool).await {
+            Ok(()) if SHOW_NOTICES.load(Ordering::Relaxed) => Self::take_notices(&pool).await,
+            Ok(()) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        match notices {
+            Ok(n) => n.iter().for_each(|n| eprintln!("hya: {n}")),
             Err(e) => {
                 pool.close().await;
                 return Err(e);
@@ -1807,32 +1814,30 @@ impl BundleRegistry {
         )
     }
 
-    /// Runs pending migrations; reports the global disables that migration 6 copied to every
-    /// profile, which happens in exactly one process.
-    async fn migrate(
-        pool: &sqlx::SqlitePool,
-    ) -> Result<Option<ProfileDisableMigration>, BundleRegistryError> {
+    /// Runs pending migrations. Migration 6 copies the global disables to every profile and
+    /// leaves a notice for the next `hya bundle` command, whichever process migrates.
+    async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), BundleRegistryError> {
         if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(pool)
             .await?
             == SCHEMA_VERSION
         {
-            return Ok(None);
+            return Ok(());
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut copied = None;
         if sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&mut *tx)
             .await?
             != SCHEMA_VERSION
         {
-            let legacy: Vec<String> = if sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'bundle_disabled'",
+            let tables: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('bundle_disabled', 'bundle_profile_disabled')",
             )
-            .fetch_one(&mut *tx)
-            .await?
-                != 0
-            {
+            .fetch_all(&mut *tx)
+            .await?;
+            // Global disables exist only before migration 6; the old table stays afterwards
+            // for servers of earlier releases, but is never copied again.
+            let legacy: Vec<String> = if tables == ["bundle_disabled"] {
                 sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                     .fetch_all(&mut *tx)
                     .await?
@@ -1861,23 +1866,31 @@ impl BundleRegistry {
                             .await?;
                     }
                 }
-                copied = Some(ProfileDisableMigration {
-                    bundles: legacy,
-                    profiles,
-                });
+                sqlx::query("INSERT INTO bundle_notice(text) VALUES (?)")
+                    .bind(format!(
+                        "bundle enable/disable now applies per profile; kept {} disabled in profiles {}",
+                        legacy.join(", "),
+                        profiles.join(", ")
+                    ))
+                    .execute(&mut *tx)
+                    .await?;
             }
             sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        Ok(copied)
+        Ok(())
     }
-}
 
-struct ProfileDisableMigration {
-    bundles: Vec<String>,
-    profiles: Vec<String>,
+    /// Takes the pending notices; only the process that shows them to the user calls this.
+    async fn take_notices(pool: &sqlx::SqlitePool) -> Result<Vec<String>, BundleRegistryError> {
+        Ok(
+            sqlx::query_scalar("DELETE FROM bundle_notice RETURNING text")
+                .fetch_all(pool)
+                .await?,
+        )
+    }
 }
 
 fn data_err(m: impl Into<String>) -> BundleRegistryError {
@@ -3720,6 +3733,51 @@ mod tests {
                 .contains("test/native")
         );
         reg.uninstall("test/native").await?;
+        assert!(reg.disabled_bundle_ids("default").await?.is_empty());
+        Ok(())
+    }
+
+    /// A server that migrates first leaves the notice for the next `hya bundle` command, and
+    /// the legacy table stays readable for servers of earlier releases.
+    #[tokio::test]
+    async fn migration_6_queues_its_notice_and_keeps_the_legacy_table()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let path = path.to_string_lossy();
+        BundleRegistry::connect(&path).await?.pool.close().await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path}")).await?;
+        for sql in [
+            "DROP TABLE bundle_profile_disabled",
+            "DROP TABLE bundle_notice",
+            "INSERT INTO bundle_disabled VALUES ('test/off')",
+            "DELETE FROM _sqlx_migrations WHERE version = 6",
+            "PRAGMA user_version = 5",
+        ] {
+            sqlx::query(sql).execute(&pool).await?;
+        }
+        pool.close().await;
+
+        let reg = BundleRegistry::connect(&path).await?;
+        assert!(
+            reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/off")
+        );
+        let notices: Vec<String> = sqlx::query_scalar("SELECT text FROM bundle_notice")
+            .fetch_all(&reg.pool)
+            .await?;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("kept test/off disabled in profiles default"));
+        let legacy: Vec<String> = sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled")
+            .fetch_all(&reg.pool)
+            .await?;
+        assert_eq!(legacy, ["test/off"]);
+
+        // Enabling it again in the default profile is not undone by the legacy row.
+        reg.set_bundle_enabled("default", "test/off", true).await?;
+        reg.pool.close().await;
+        let reg = BundleRegistry::connect(&path).await?;
         assert!(reg.disabled_bundle_ids("default").await?.is_empty());
         Ok(())
     }

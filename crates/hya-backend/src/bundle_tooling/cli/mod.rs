@@ -556,6 +556,7 @@ pub(crate) async fn run_with_selection(
     sel: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<()> {
+    crate::app::bundle_registry::show_notices_here();
     run_inner(cmd, db, fb, Some(sel), pure).await
 }
 async fn run_inner(
@@ -794,11 +795,19 @@ async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow:
     Ok(())
 }
 /// User-scope install, upgrade and remove change the registry that every profile reads, so
-/// refresh the other profiles' running servers too; their outcome only warns.
-async fn refresh_other_profiles(db: &str, fb: &FindBackend) -> anyhow::Result<()> {
+/// refresh the other profiles' running servers too. The change itself already succeeded, so
+/// anything that goes wrong here only warns.
+async fn refresh_other_profiles(db: &str, fb: &FindBackend) {
+    let profiles = match crate::profile_dbs() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("warning: cannot list profiles to refresh their servers: {e:#}");
+            return;
+        }
+    };
     // Compare servers, not paths: `--db` may name a profile's database by another path.
     let here = fb(db).await.map(|b| b.url);
-    for (profile, other) in crate::profile_dbs()? {
+    for (profile, other) in profiles {
         let Some(found) = fb(&other).await else {
             continue;
         };
@@ -807,7 +816,9 @@ async fn refresh_other_profiles(db: &str, fb: &FindBackend) -> anyhow::Result<()
         }
         match post_refresh(&found.url, "").await {
             Ok(r) => {
-                report_refresh_errors_for(Some(&BTreeSet::new()), &r.errors)?;
+                for e in &r.errors {
+                    eprintln!("warning: profile {profile}: {}: {}", e.bundle_id, e.message);
+                }
                 println!(
                     "refreshed profile {profile} (pid {}): generation={}",
                     found.pid, r.generation
@@ -819,7 +830,6 @@ async fn refresh_other_profiles(db: &str, fb: &FindBackend) -> anyhow::Result<()
             ),
         }
     }
-    Ok(())
 }
 async fn installed_record_if_exists(
     id: &str,

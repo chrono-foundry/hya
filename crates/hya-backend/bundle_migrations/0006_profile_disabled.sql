@@ -3,4 +3,8 @@ CREATE TABLE IF NOT EXISTS bundle_profile_disabled (
     bundle_id TEXT NOT NULL,
     PRIMARY KEY (profile, bundle_id)
 ) WITHOUT ROWID;
-DROP TABLE IF EXISTS bundle_disabled;
+-- Notices for the user, shown and removed by the next `hya bundle` command.
+CREATE TABLE IF NOT EXISTS bundle_notice (
+    id INTEGER PRIMARY KEY,
+    text TEXT NOT NULL
+);

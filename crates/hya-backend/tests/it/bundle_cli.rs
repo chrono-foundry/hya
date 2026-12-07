@@ -291,7 +291,7 @@ async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile()
     let mut conn = SqliteConnection::connect(&format!("sqlite://{}", reg.display())).await?;
     for sql in [
         "DROP TABLE bundle_profile_disabled",
-        "CREATE TABLE bundle_disabled (bundle_id TEXT PRIMARY KEY NOT NULL)",
+        "DROP TABLE bundle_notice",
         "INSERT INTO bundle_disabled VALUES ('hya/valid-public')",
         "DELETE FROM _sqlx_migrations WHERE version = 6",
         "PRAGMA user_version = 5",
