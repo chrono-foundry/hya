@@ -105,6 +105,8 @@ hya -r hysec_01J...       # Resume a specific session ID
 hya --web-port 0          # Pick any free port for WebUI (check /status for URL)
 ```
 
+On a clean exit (`/exit`, `Ctrl+C` twice, `/to-background`, or `Ctrl+D`) from a persisted, non-temporary session, bare `hya` restores the terminal and prints a copy-pasteable, shell-quoted resume hint (`Resume this session with:\nhya [flags...] --resume <ID>`). It preserves `--config`, `--profile`, `--model`, `--effort`, `--yolo`, `--bare`, `--bundles`, `--pure`, and `--db`, omits `-c`, `-r`, `--web-port`, and `--allow-host`, and resolves subagent views to their root session ID. Unused sessions, temporary chats, reloads, signals, and error exits omit the hint.
+
 ### `hya attach`
 
 Attach the local TUI and WebUI to an explicit HTTP/gRPC server URL or a remote `hya://` relay link (`hya attach` does not auto-discover local profile daemons; use `hya --profile <name>` to attach to a local profile daemon).
@@ -121,6 +123,8 @@ hya attach [<URL | LINK | ->] [--web-port <PORT>] [-c | -r [<ID>]] [--transport 
 | `-r, --resume [<ID>]` | Resume a session ID or open the picker. |
 | `--transport <MODE>` | Relay transport binding (`auto`, `grpc`, `ws`; relay links only). |
 | `--ca <PEM>` | Additional trusted TLS root CA PEM file (relay links only). |
+
+On clean exit from a persisted session, `hya attach` prints a resume hint preserving non-secret flags (`--config`, `--profile`, `--model`, `--effort`, `--transport`, `--ca`) and safe credential-free `http(s)://` URLs (or `-` for stdin). Secret `hya://` relay links and URL credentials/queries/fragments are never echoed.
 
 ### `hya acp`
 

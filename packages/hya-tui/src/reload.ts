@@ -8,11 +8,13 @@ export function startupMark(mark: string, detail?: string): void {
   try { appendFileSync(path, `${JSON.stringify({ hya_startup: true, mark, wall_ms, pid: process.pid, ...(detail ? { detail } : {}) })}\n`) } catch {}
 }
 
-export const supervisedEnv = "HYA_TUI_SUPERVISED", reloadExitCode = 75, reloadFileEnv = "HYA_TUI_RELOAD_FILE", supervisorEnv = "HYA_TUI_SUPERVISOR", reloadStateEnv = "HYA_TUI_RELOAD"
+export const supervisedEnv = "HYA_TUI_SUPERVISED", reloadExitCode = 75, reloadFileEnv = "HYA_TUI_RELOAD_FILE", exitFileEnv = "HYA_TUI_EXIT_FILE", supervisorEnv = "HYA_TUI_SUPERVISOR", reloadStateEnv = "HYA_TUI_RELOAD"
 export interface Draft { text: string; cursor: number }
 export interface ReloadRequest { argv: string[]; draft?: Draft }
 export interface ReloadState { draft?: Draft }
 export interface Supervision { file: string; parent: number }
+export type ExitHintMode = "archive" | "background" | "signal"
+export interface ExitMetadata { session_id?: string; resumable: boolean; exit_mode: ExitHintMode }
 const isDraft = (v: unknown): v is Draft => typeof v === "object" && v !== null && typeof (v as Draft).text === "string" && typeof (v as Draft).cursor === "number"
 
 export function reloadArguments(argv: readonly string[], next: { session?: string; server?: string }): string[] {
@@ -32,6 +34,17 @@ export function reloadArguments(argv: readonly string[], next: { session?: strin
 export const requestReload = (file: string, req: ReloadRequest) => writeFileSync(file, JSON.stringify(req), { mode: 0o600 })
 export const parseReloadRequest = (text: string): ReloadRequest | undefined => { try { const v = JSON.parse(text) as Partial<ReloadRequest>; return Array.isArray(v.argv) && v.argv.every((a) => typeof a === "string") ? { argv: v.argv, ...(isDraft(v.draft) ? { draft: v.draft } : {}) } : undefined } catch { return undefined } }
 export const takeSupervision = (env: Record<string, string | undefined>): Supervision | undefined => { const file = env[reloadFileEnv], parent = Number(env[supervisorEnv]); delete env[reloadFileEnv]; delete env[supervisorEnv]; delete env[supervisedEnv]; return file && Number.isInteger(parent) && parent > 0 ? { file, parent } : undefined }
+export const takeExitFile = (env: Record<string, string | undefined>): string | undefined => { const file = env[exitFileEnv]; delete env[exitFileEnv]; return file?.trim() ? file : undefined }
+export const writeExitMetadata = (file: string, meta: ExitMetadata) => writeFileSync(file, JSON.stringify(meta), { mode: 0o600 })
+export const parseExitMetadata = (text: string): ExitMetadata | undefined => {
+  try {
+    const v = JSON.parse(text) as Partial<ExitMetadata>
+    if (typeof v.resumable !== "boolean") return undefined
+    if (v.exit_mode !== "archive" && v.exit_mode !== "background" && v.exit_mode !== "signal") return undefined
+    if (v.session_id !== undefined && v.session_id !== null && typeof v.session_id !== "string") return undefined
+    return { ...(typeof v.session_id === "string" && v.session_id ? { session_id: v.session_id } : {}), resumable: v.resumable, exit_mode: v.exit_mode }
+  } catch { return undefined }
+}
 export const takeReloadState = (env: Record<string, string | undefined>): ReloadState | undefined => { const raw = env[reloadStateEnv]; delete env[reloadStateEnv]; if (raw === undefined) return undefined; try { const v = JSON.parse(raw) as ReloadState; return typeof v === "object" && v !== null ? (isDraft(v.draft) ? { draft: v.draft } : {}) : undefined } catch { return undefined } }
 
 type Env = Record<string, string | undefined>

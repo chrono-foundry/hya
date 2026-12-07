@@ -23,6 +23,12 @@ Once inside Hya, you can switch or clean up chats anytime:
 - **`/sessions`** opens the searchable session picker: press **`F2`** to rename, **`Ctrl+D`** to delete, **`Ctrl+A`** to show or hide archived chats, or **`F3`** to search across all Projects.
 - **`/exit`** (or pressing **`Ctrl+C` twice**) closes the UI and archives the current session.
 - **`Ctrl+D`** on an empty input box (or `/to-background`) detaches your terminal while leaving background work alive. In the browser, just close the tab.
+- **Resume hint on exit:** When you cleanly exit a persisted session (`/exit`, `Ctrl+C` twice, `/to-background`, or `Ctrl+D`), Hya restores your terminal and prints a copy-pasteable, shell-quoted resume command:
+  ```text
+  Resume this session with:
+  hya --yolo --resume hysec_01J...
+  ```
+  The hint preserves relevant launch flags (`--config`, `--profile`, `--model`, `--effort`, `--yolo`, `--bare`, `--bundles`, `--pure`, `--db`), omits one-shot options (`-c`, `-r`, `--web-port`, `--allow-host`), resolves subagent views to their root session, and never echoes secret `hya://` relay links or URL credentials. Unused sessions, temporary `/new --temp` chats, TUI reloads, signals, and error exits do not print a hint.
 
 ## Everyday prompting
 

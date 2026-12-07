@@ -423,6 +423,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                     connect: None,
                     connect_relay_ca: None,
                     allow_hosts,
+                    resume_launch: frontend::ResumeLaunchSpec::from_bare_cli(&cli),
                 };
                 return frontend::run(req).await;
             }
@@ -439,6 +440,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 is_tty(),
                 "hya attach requires an interactive terminal (use `hya relay bridge` for a headless loopback bridge)"
             );
+            let resume_launch = frontend::ResumeLaunchSpec::from_attach_cli(&cli, args, &target);
             let (backend, connect, connect_relay_ca) = match target {
                 AttachTarget::Http(u) => (Some(u), None, None),
                 AttachTarget::Relay {
@@ -465,6 +467,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 connect,
                 connect_relay_ca,
                 allow_hosts: Vec::new(),
+                resume_launch,
             };
             frontend::run(req).await
         }

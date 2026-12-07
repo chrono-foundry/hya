@@ -211,6 +211,72 @@ describe("session keeper", () => {
     await app.controller.close("archive")
     expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${a}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
   })
+
+  test("controller.close emits resumable exit metadata for persisted archive/background exits and resolves subagents to root", async () => {
+    app = await renderApp({
+      seed: {
+        sessions: [
+          { id: "root_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", title: "Root", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+          { id: "sub_1", agent: "hya-sub", workdir: "/workspace", projectId: "prj_work", parent: "root_1", title: "Subagent", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+        ],
+      },
+      startup: { continue: false, session: "sub_1" },
+    })
+    await app.waitFor(() => app!.store.state.selected?.id === "sub_1", "opened subagent session")
+    const bgMeta = await app.controller.close("background")
+    expect(bgMeta).toEqual({ session_id: "root_1", resumable: true, exit_mode: "background" })
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith("/v2/sessions/root_1"))).toBe(false)
+    await app.dispose()
+    app = undefined
+
+    app = await renderApp({
+      seed: {
+        sessions: [
+          { id: "root_2", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", title: "Root 2", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+        ],
+      },
+      startup: { continue: false, session: "root_2" },
+    })
+    await app.waitFor(() => app!.store.state.selected?.id === "root_2", "opened root_2")
+    const archiveMeta = await app.controller.close("archive")
+    expect(archiveMeta).toEqual({ session_id: "root_2", resumable: true, exit_mode: "archive" })
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith("/v2/sessions/root_2") && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+
+  test("controller.close marks unused ephemeral, temporary, and signal exits as non-resumable", async () => {
+    // Fresh ephemeral session created on startup is not resumable.
+    app = await renderApp()
+    const freshId = app.store.state.selected!.id
+    expect(await app.controller.close("archive")).toEqual({ session_id: freshId, resumable: false, exit_mode: "archive" })
+    await app.dispose()
+    app = undefined
+
+    // Temporary session is not resumable even when persisted.
+    app = await renderApp({
+      seed: {
+        sessions: [
+          { id: "temp_1", agent: "hya-main", workdir: "/tmp/scratch", title: "Temp", kind: "SESSION_KIND_TEMPORARY", ephemeral: false },
+        ],
+      },
+      startup: { continue: false, session: "temp_1" },
+    })
+    await app.waitFor(() => app!.store.state.selected?.id === "temp_1", "opened temporary session")
+    expect(await app.controller.close("background")).toEqual({ session_id: "temp_1", resumable: false, exit_mode: "background" })
+    await app.dispose()
+    app = undefined
+
+    // Signal exit emits no exit metadata.
+    app = await renderApp({
+      seed: {
+        sessions: [
+          { id: "root_sig", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", title: "Signal", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+        ],
+      },
+      startup: { continue: false, session: "root_sig" },
+    })
+    await app.waitFor(() => app!.store.state.selected?.id === "root_sig", "opened root_sig")
+    expect(await app.controller.close("signal")).toBeUndefined()
+  })
 })
 
 describe("startup trust prompt", () => {

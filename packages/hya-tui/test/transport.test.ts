@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createDevHandler, withSession } from "../dev/main"
 import { createController, createDebounce, createReconnector, createSessionKeeper, SessionViews } from "../src/app/controller"
-import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveDaemonTarget, resolveHyaBinary, startBridge, startDaemonArgv, takeServerToken, type BridgeProcess } from "../src/cli"
-import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder } from "../src/client"
+import { finalizeExitHint } from "../src/app/run"
+import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, formatStandaloneResumeHint, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveDaemonTarget, resolveHyaBinary, shellQuote, startBridge, startDaemonArgv, takeServerToken, type BridgeProcess } from "../src/cli"
+import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder, type SessionInfo } from "../src/client"
 import { preferencesPath, tuiConfigPath } from "../src/config/tuiConfig"
 import { GrpcHyaClient, resolveGrpcOperation, resolveProtoRoot } from "../src/grpc_client"
-import { parseReloadRequest, reloadArguments, requestReload, startupMark, supervise, takeReloadState, takeSupervision } from "../src/reload"
+import { exitFileEnv, parseExitMetadata, parseReloadRequest, reloadArguments, reloadExitCode, requestReload, startupMark, supervise, takeExitFile, takeReloadState, takeSupervision } from "../src/reload"
 import { createAppStore } from "../src/state/store"
 import { tuiVersion } from "../src/version"
 
@@ -365,6 +366,93 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(await keeper.leave("used", "archive")).toBe("archived")
     expect(await keeper.leave("used", "background")).toBe("kept")
     expect(archived).toEqual(["used"])
+  })
+
+  test("createSessionKeeper.resolveExit resolves root sessions and excludes ephemeral, fresh, temporary, and signal exits", async () => {
+    const archived: string[] = []
+    const sessions: Record<string, SessionInfo> = {
+      root: { id: "root", agent: "a", workdir: "/w", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+      child: { id: "child", agent: "sub", workdir: "/w", parent: "root", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+      grandchild: { id: "grandchild", agent: "sub2", workdir: "/w", parent: "child", kind: "SESSION_KIND_PROJECT", ephemeral: false },
+      unused: { id: "unused", agent: "a", workdir: "/w", kind: "SESSION_KIND_PROJECT", ephemeral: true },
+      temp: { id: "temp", agent: "a", workdir: "/tmp/t", kind: "SESSION_KIND_TEMPORARY", ephemeral: false },
+      tempChild: { id: "tempChild", agent: "sub", workdir: "/tmp/t", parent: "temp", kind: "SESSION_KIND_TEMPORARY", ephemeral: false },
+    }
+    const keeper = createSessionKeeper({
+      client: {
+        getSession: async (id) => sessions[id]!,
+        archiveSession: async (id) => { archived.push(id) },
+      },
+    })
+    keeper.created("fresh")
+    expect(await keeper.resolveExit("fresh", "archive")).toEqual({ outcome: "unused", sessionId: "fresh", resumable: false })
+    expect(await keeper.resolveExit("unused", "archive")).toEqual({ outcome: "unused", sessionId: "unused", resumable: false })
+    expect(await keeper.resolveExit("unused", "background")).toEqual({ outcome: "unused", sessionId: "unused", resumable: false })
+    expect(await keeper.resolveExit("temp", "archive")).toEqual({ outcome: "archived", sessionId: "temp", resumable: false })
+    expect(await keeper.resolveExit("tempChild", "background")).toEqual({ outcome: "kept", sessionId: "temp", resumable: false })
+    expect(await keeper.resolveExit("root", "signal")).toEqual({ outcome: "kept", resumable: false })
+    expect(await keeper.resolveExit("grandchild", "background")).toEqual({ outcome: "kept", sessionId: "root", resumable: true })
+    expect(await keeper.resolveExit("child", "archive")).toEqual({ outcome: "archived", sessionId: "root", resumable: true })
+    expect(archived).toEqual(["temp", "root"])
+  })
+
+  test("exit metadata bridge and standalone resume hint respect clean exit modes, reload, signals, and secret redaction", () => {
+    const d = tempDir(), exitFile = join(d, "exit.json")
+    const env: Record<string, string | undefined> = { [exitFileEnv]: exitFile }
+    expect(takeExitFile(env)).toBe(exitFile)
+    expect(env[exitFileEnv]).toBeUndefined()
+
+    // Supervised clean exit writes JSON payload and prints nothing to stdout.
+    const out: string[] = []
+    finalizeExitHint({
+      code: 0,
+      mode: "archive",
+      meta: { session_id: "hysec_01", resumable: true, exit_mode: "archive" },
+      exitFile,
+      options: {},
+      writeStdout: (s) => out.push(s),
+    })
+    expect(out).toEqual([])
+    expect(parseExitMetadata(readFileSync(exitFile, "utf8"))).toEqual({
+      session_id: "hysec_01",
+      resumable: true,
+      exit_mode: "archive",
+    })
+
+    // Signal, reload (exit 75), and abnormal exit do NOT write exit metadata or print hints.
+    rmSync(exitFile, { force: true })
+    finalizeExitHint({ code: 130, mode: "signal", meta: { session_id: "hysec_01", resumable: true, exit_mode: "archive" }, exitFile, options: {}, writeStdout: (s) => out.push(s) })
+    finalizeExitHint({ code: reloadExitCode, mode: "signal", meta: { session_id: "hysec_01", resumable: true, exit_mode: "archive" }, exitFile, options: {}, writeStdout: (s) => out.push(s) })
+    finalizeExitHint({ code: 1, mode: "background", meta: { session_id: "hysec_01", resumable: true, exit_mode: "background" }, exitFile, options: {}, writeStdout: (s) => out.push(s) })
+    expect(existsSync(exitFile)).toBe(false)
+    expect(out).toEqual([])
+
+    // Standalone invocation prints shell-quoted hint on clean resumable exit and suppresses non-resumable/secret output.
+    finalizeExitHint({
+      code: 0,
+      mode: "background",
+      meta: { session_id: "hysec_02", resumable: true, exit_mode: "background" },
+      options: { db: "/tmp/my db/sessions.db" },
+      env: { HYA_PROFILE: "work", HYA_CONFIG: "/tmp/it's/config.toml" },
+      writeStdout: (s) => out.push(s),
+    })
+    expect(out).toEqual(["Resume this session with:\nhya --config '/tmp/it'\\''s/config.toml' --profile work --db '/tmp/my db/sessions.db' --resume hysec_02\n"])
+
+    out.length = 0
+    finalizeExitHint({
+      code: 0,
+      mode: "archive",
+      meta: { session_id: "hysec_03", resumable: false, exit_mode: "archive" },
+      options: {},
+      writeStdout: (s) => out.push(s),
+    })
+    expect(out).toEqual([])
+
+    expect(shellQuote("simple/path-1")).toBe("simple/path-1")
+    expect(shellQuote("a b'c")).toBe("'a b'\\''c'")
+    expect(formatStandaloneResumeHint({ server: "http://127.0.0.1:8080" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach http://127.0.0.1:8080 --resume hysec_04\n")
+    expect(formatStandaloneResumeHint({ server: "http://user:secret@127.0.0.1:8080" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach --resume hysec_04\n")
+    expect(formatStandaloneResumeHint({ server: "http://127.0.0.1:54321", remote: true, serverLabel: "remote" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach --resume hysec_04\n")
   })
 
   test("createReconnector switches when backend recovers on a new server and honors reconnect timer env overrides", async () => {

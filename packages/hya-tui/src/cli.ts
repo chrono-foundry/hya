@@ -44,6 +44,38 @@ export class BridgeError extends Error { constructor(message: string) { super(me
 const linkPattern = /\bhya(?:\+insecure)?:\/\/[^\s#]*#\S*/gi, bridgePrefix = /^(?:error:\s*)?(?:hya bridge:\s*)?/i, transports = ["auto", "grpc", "ws"] as const
 export const containsRelayLink = (text: string) => { linkPattern.lastIndex = 0; return linkPattern.test(text) }
 export const redactRelayLinks = (text: string) => text.replace(linkPattern, (l) => `${l.slice(0, l.indexOf("#"))}#…`)
+export function shellQuote(value: string): string {
+  if (value.length > 0 && /^[A-Za-z0-9_./:@+,=-]+$/.test(value)) return value
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+export function isSafeAttachUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && !u.search && !u.hash
+  } catch { return false }
+}
+export function formatStandaloneResumeCommand(options: Pick<Options, "server" | "db" | "remote" | "serverLabel">, sessionId: string, env: Record<string, string | undefined> = process.env): string {
+  const parts = ["hya"]
+  const config = env.HYA_CONFIG?.trim()
+  if (config) parts.push("--config", shellQuote(config))
+  const profile = env.HYA_PROFILE?.trim()
+  if (profile && profile !== "default") parts.push("--profile", shellQuote(profile))
+  const explicitServer = options.server?.replace(/\/+$/, "")
+  const attachMode = Boolean(options.remote || options.serverLabel || (explicitServer && !options.db))
+  if (attachMode) {
+    parts.push("attach")
+    if (explicitServer && !options.serverLabel && !containsRelayLink(explicitServer) && isSafeAttachUrl(explicitServer)) {
+      parts.push(shellQuote(explicitServer))
+    }
+  } else if (options.db) {
+    parts.push("--db", shellQuote(options.db))
+  }
+  parts.push("--resume", shellQuote(sessionId))
+  return redactRelayLinks(parts.join(" "))
+}
+export function formatStandaloneResumeHint(options: Pick<Options, "server" | "db" | "remote" | "serverLabel">, sessionId: string, env: Record<string, string | undefined> = process.env): string {
+  return `Resume this session with:\n${formatStandaloneResumeCommand(options, sessionId, env)}\n`
+}
 export const historyEntry = (text: string) => containsRelayLink(text) ? text.replace(linkPattern, "").replace(/[ \t]+/g, " ").trim() : text
 export const looksLikeRelayLink = (link: string) => /^hya(?:\+insecure)?:\/\/[^\s#]+#\S+$/i.test(link.trim())
 export const bridgeArgv = (bin: string, flags: BridgeFlags = {}) => [bin, "relay", "bridge", "-", "--json", "--exit-with-stdin", ...(flags.transport ? ["--transport", flags.transport] : []), ...(flags.relayCa ? ["--ca", flags.relayCa] : [])]
