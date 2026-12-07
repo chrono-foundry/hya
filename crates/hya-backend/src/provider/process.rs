@@ -15,7 +15,8 @@ use uuid::Uuid;
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
-    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
+    ProviderModelsResult, ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind,
+    ReasoningReplayWire,
 };
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::http::{
@@ -100,14 +101,15 @@ impl ProcessProviderKind {
         Arc::new(ProcessFacts(Arc::clone(self)))
     }
 
-    pub async fn discover(
+    pub(crate) async fn call_models(
         &self,
         provider_id: &str,
         route_kind: Option<&str>,
         base_url: &str,
         credential: Option<RouteCredential>,
         headers: &BTreeMap<String, String>,
-    ) -> ProviderDiscoveryOutcome {
+        timeout: Duration,
+    ) -> Result<ProviderModelsResult, CatalogFailure> {
         let params = ProviderModelsParams {
             kind: route_kind.unwrap_or(self.kind()).to_owned(),
             provider_id: provider_id.to_owned(),
@@ -120,50 +122,79 @@ impl ProcessProviderKind {
             }),
             headers: headers.clone(),
         };
+        match self.conn.call_provider_models(params, timeout).await {
+            Ok(res) => Ok(res),
+            Err(PluginError::Timeout { .. }) => Err(CatalogFailure::Timeout),
+            Err(_) => Err(CatalogFailure::Transport),
+        }
+    }
+
+    pub async fn discover(
+        &self,
+        provider_id: &str,
+        route_kind: Option<&str>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        headers: &BTreeMap<String, String>,
+    ) -> ProviderDiscoveryOutcome {
         let res = match self
-            .conn
-            .call_provider_models(params, DISCOVERY_TIMEOUT)
+            .call_models(
+                provider_id,
+                route_kind,
+                base_url,
+                credential,
+                headers,
+                DISCOVERY_TIMEOUT,
+            )
             .await
         {
             Ok(res) => res,
-            Err(PluginError::Timeout { .. }) => {
-                return ProviderDiscoveryOutcome::Failed {
-                    error: CatalogFailure::Timeout,
-                };
-            }
-            Err(_) => {
-                return ProviderDiscoveryOutcome::Failed {
-                    error: CatalogFailure::Transport,
-                };
-            }
+            Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
-        match res.auth {
-            ProviderAuthWire::AuthRequired => return ProviderDiscoveryOutcome::AuthRequired,
-            ProviderAuthWire::AuthRejected => return ProviderDiscoveryOutcome::AuthRejected,
-            ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {}
-        }
-        if let Some(err) = res.error {
+        classify_discovery_result(res)
+    }
+}
+
+fn classify_discovery_result(res: ProviderModelsResult) -> ProviderDiscoveryOutcome {
+    if let Some(err) = res.error {
+        let is_auth_http_status = err.kind == ProviderCatalogErrorKindWire::HttpStatus
+            && matches!(err.status, Some(401 | 403));
+        if !is_auth_http_status {
             return ProviderDiscoveryOutcome::Failed {
                 error: map_catalog_error(err),
             };
         }
-        let auth = match res.auth {
-            ProviderAuthWire::Credentialed => AuthPresence::Credentialed,
-            ProviderAuthWire::Unauthenticated
-            | ProviderAuthWire::AuthRequired
-            | ProviderAuthWire::AuthRejected => AuthPresence::Unauthenticated,
+        return match res.auth {
+            ProviderAuthWire::AuthRequired => ProviderDiscoveryOutcome::AuthRequired,
+            ProviderAuthWire::AuthRejected => ProviderDiscoveryOutcome::AuthRejected,
+            ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
+                ProviderDiscoveryOutcome::Failed {
+                    error: map_catalog_error(err),
+                }
+            }
         };
-        let models: Vec<DiscoveredModel> = res
-            .models
-            .into_iter()
-            .filter(|m| !m.id.trim().is_empty())
-            .map(map_discovered_model)
-            .collect();
-        if models.is_empty() {
-            ProviderDiscoveryOutcome::Empty { auth }
-        } else {
-            ProviderDiscoveryOutcome::Discovered { models, auth }
-        }
+    }
+    match res.auth {
+        ProviderAuthWire::AuthRequired => return ProviderDiscoveryOutcome::AuthRequired,
+        ProviderAuthWire::AuthRejected => return ProviderDiscoveryOutcome::AuthRejected,
+        ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {}
+    }
+    let auth = match res.auth {
+        ProviderAuthWire::Credentialed => AuthPresence::Credentialed,
+        ProviderAuthWire::Unauthenticated
+        | ProviderAuthWire::AuthRequired
+        | ProviderAuthWire::AuthRejected => AuthPresence::Unauthenticated,
+    };
+    let models: Vec<DiscoveredModel> = res
+        .models
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(map_discovered_model)
+        .collect();
+    if models.is_empty() {
+        ProviderDiscoveryOutcome::Empty { auth }
+    } else {
+        ProviderDiscoveryOutcome::Discovered { models, auth }
     }
 }
 
@@ -1790,5 +1821,200 @@ assets:
         assert_eq!(obs[1].account_id, "2");
         assert_eq!(obs[1].outcome, "ok");
         assert_ne!(obs[0].attempt_id, obs[1].attempt_id);
+    }
+
+    #[tokio::test]
+    async fn process_provider_discover_prefers_transport_error_over_auth_required() {
+        use crate::provider::CatalogFailure;
+
+        const ERROR_MOCK_PY: &str = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-err-prov", "version": "0.1.0", "kind": "bun"},
+            "tools": [],
+            "hooks": [],
+            "providers": [{
+                "kind": "mock-err-proc",
+                "aliases": [],
+                "description": "Mock error classification provider",
+                "prompt_cache": False,
+                "tool_images": False,
+                "min_output_tokens": 1,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True
+            }]
+        }})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        break
+    elif method == "provider/models":
+        mode = (params.get("headers") or {}).get("x-test-mode", "")
+        if mode == "auth_required_transport":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "transport", "message": "claude executable not found"}
+            }})
+        elif mode == "auth_required_timeout":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "timeout", "message": "sdk timed out"}
+            }})
+        elif mode == "auth_required_invalid_url":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "invalid_url", "message": "bad url"}
+            }})
+        elif mode == "auth_required_decode":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "decode", "message": "invalid json"}
+            }})
+        elif mode == "auth_required_schema":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "schema", "message": "unexpected schema"}
+            }})
+        elif mode == "auth_required_http_500":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "http_status", "status": 500, "message": "server error"}
+            }})
+        elif mode == "auth_required_http_401":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "http_status", "status": 401, "message": "unauthorized"}
+            }})
+        elif mode == "auth_rejected_http_403":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_rejected",
+                "models": [],
+                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": []
+            }})
+"#;
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-err-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-err
+  version: 0.1.0
+  publisher: test
+namespace: mock-err-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", ERROR_MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+        let pk = kinds.process_provider("mock-err-proc").unwrap();
+
+        let run = |mode: &str| {
+            let hdrs = BTreeMap::from([("x-test-mode".into(), mode.into())]);
+            async move {
+                pk.discover(
+                    "anthropic",
+                    Some("mock-err-proc"),
+                    "https://api.anthropic.com/v1",
+                    Some(RouteCredential::new("sk-ant-test", None)),
+                    &hdrs,
+                )
+                .await
+            }
+        };
+
+        assert!(matches!(
+            run("auth_required_transport").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Transport
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_timeout").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Timeout
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_invalid_url").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::InvalidUrl
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_decode").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Decode
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_schema").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::Schema
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_http_500").await,
+            ProviderDiscoveryOutcome::Failed {
+                error: CatalogFailure::HttpStatus { status: 500 }
+            }
+        ));
+        assert!(matches!(
+            run("auth_required_http_401").await,
+            ProviderDiscoveryOutcome::AuthRequired
+        ));
+        assert!(matches!(
+            run("auth_rejected_http_403").await,
+            ProviderDiscoveryOutcome::AuthRejected
+        ));
+        assert!(matches!(
+            run("auth_required_only").await,
+            ProviderDiscoveryOutcome::AuthRequired
+        ));
     }
 }

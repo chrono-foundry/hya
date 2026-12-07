@@ -1084,9 +1084,7 @@ impl HostRuntime for AppHostRuntime {
             let provider = provider.to_owned();
             let account_ref = account_ref.to_owned();
             self.on_host(async move {
-                use crate::provider::{
-                    CatalogFailure, ProviderDiscoveryOutcome, RequestHeader, RequestPurpose,
-                };
+                use crate::provider::{RequestHeader, RequestPurpose};
                 let target = crate::app::config::resolve_probe_target(
                     auth_file.as_deref(),
                     models_file.as_deref(),
@@ -1104,94 +1102,22 @@ impl HostRuntime for AppHostRuntime {
                 // Route through process provider discovery when backed by a process provider
                 // (e.g., Anthropic sends x-api-key + anthropic-version with redirects blocked).
                 if let Some(pk) = kinds.process_provider(pr.kind()) {
+                    let probe_timeout = std::time::Duration::from_secs(10);
                     let started = std::time::Instant::now();
                     let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        pk.discover(
+                        probe_timeout,
+                        pk.call_models(
                             &target.provider_id,
                             Some(&target.kind),
                             &target.base_url,
                             target.credential,
                             &target.headers,
+                            probe_timeout,
                         ),
                     )
                     .await;
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    return Ok(match outcome {
-                        Err(_) => ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: None,
-                            latency_ms,
-                            error: Some("probe timed out".to_owned()),
-                        },
-                        Ok(
-                            ProviderDiscoveryOutcome::Discovered { .. }
-                            | ProviderDiscoveryOutcome::Empty { .. },
-                        ) => ProviderAccountProbeResult {
-                            ok: true,
-                            http_status: Some(200),
-                            latency_ms,
-                            error: None,
-                        },
-                        Ok(ProviderDiscoveryOutcome::AuthRejected) => ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: Some(401),
-                            latency_ms,
-                            error: Some("HTTP 401".to_owned()),
-                        },
-                        Ok(ProviderDiscoveryOutcome::AuthRequired) => ProviderAccountProbeResult {
-                            ok: false,
-                            http_status: Some(401),
-                            latency_ms,
-                            error: Some("authentication required".to_owned()),
-                        },
-                        Ok(ProviderDiscoveryOutcome::Unsupported { .. }) => {
-                            ProviderAccountProbeResult {
-                                ok: false,
-                                http_status: None,
-                                latency_ms,
-                                error: Some("unsupported provider kind".to_owned()),
-                            }
-                        }
-                        Ok(ProviderDiscoveryOutcome::Failed { error }) => match error {
-                            CatalogFailure::HttpStatus { status } => ProviderAccountProbeResult {
-                                ok: false,
-                                http_status: Some(u32::from(status)),
-                                latency_ms,
-                                error: Some(format!("HTTP {status}")),
-                            },
-                            CatalogFailure::Timeout => ProviderAccountProbeResult {
-                                ok: false,
-                                http_status: None,
-                                latency_ms,
-                                error: Some("probe timed out".to_owned()),
-                            },
-                            CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl => {
-                                ProviderAccountProbeResult {
-                                    ok: false,
-                                    http_status: None,
-                                    latency_ms,
-                                    error: Some("unsafe probe URL".to_owned()),
-                                }
-                            }
-                            CatalogFailure::Redirect => ProviderAccountProbeResult {
-                                ok: false,
-                                http_status: None,
-                                latency_ms,
-                                error: Some("redirect blocked".to_owned()),
-                            },
-                            CatalogFailure::Transport
-                            | CatalogFailure::Decode
-                            | CatalogFailure::Schema
-                            | CatalogFailure::BodyTooLarge
-                            | CatalogFailure::PaginationLimit => ProviderAccountProbeResult {
-                                ok: false,
-                                http_status: None,
-                                latency_ms,
-                                error: Some("transport error".to_owned()),
-                            },
-                        },
-                    });
+                    return Ok(map_process_probe_outcome(outcome, latency_ms));
                 }
 
                 // Route through native ABI v3 HostProtocol catalog_request or built-in Protocol
@@ -1279,6 +1205,115 @@ impl crate::tool_loader::PreparedApi for AppHostRuntime {
         call: BundleApiInvocation,
     ) -> BoxFuture<'a, Result<crate::tool_loader::PreparedApiReply, HostError>> {
         Box::pin(self.invoke_api_with_offers(call))
+    }
+}
+
+fn map_process_probe_outcome(
+    outcome: Result<
+        Result<crate::plugin::messages::ProviderModelsResult, crate::provider::CatalogFailure>,
+        tokio::time::error::Elapsed,
+    >,
+    latency_ms: u64,
+) -> ProviderAccountProbeResult {
+    use crate::plugin::messages::{ProviderAuthWire, ProviderCatalogErrorKindWire};
+    use crate::provider::CatalogFailure;
+
+    match outcome {
+        Err(_) | Ok(Err(CatalogFailure::Timeout)) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("probe timed out".to_owned()),
+        },
+        Ok(Err(CatalogFailure::HttpStatus { status })) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: Some(u32::from(status)),
+            latency_ms,
+            error: Some(format!("HTTP {status}")),
+        },
+        Ok(Err(CatalogFailure::InvalidUrl | CatalogFailure::UnsafeUrl)) => {
+            ProviderAccountProbeResult {
+                ok: false,
+                http_status: None,
+                latency_ms,
+                error: Some("unsafe probe URL".to_owned()),
+            }
+        }
+        Ok(Err(CatalogFailure::Redirect)) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("redirect blocked".to_owned()),
+        },
+        Ok(Err(
+            CatalogFailure::Transport
+            | CatalogFailure::Decode
+            | CatalogFailure::Schema
+            | CatalogFailure::BodyTooLarge
+            | CatalogFailure::PaginationLimit,
+        )) => ProviderAccountProbeResult {
+            ok: false,
+            http_status: None,
+            latency_ms,
+            error: Some("transport error".to_owned()),
+        },
+        Ok(Ok(res)) => {
+            if let Some(err) = res.error {
+                return match err.kind {
+                    ProviderCatalogErrorKindWire::HttpStatus => {
+                        let status = err.status.unwrap_or(500);
+                        ProviderAccountProbeResult {
+                            ok: false,
+                            http_status: Some(u32::from(status)),
+                            latency_ms,
+                            error: Some(format!("HTTP {status}")),
+                        }
+                    }
+                    ProviderCatalogErrorKindWire::Timeout => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("probe timed out".to_owned()),
+                    },
+                    ProviderCatalogErrorKindWire::InvalidUrl => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("unsafe probe URL".to_owned()),
+                    },
+                    ProviderCatalogErrorKindWire::Transport
+                    | ProviderCatalogErrorKindWire::Decode
+                    | ProviderCatalogErrorKindWire::Schema => ProviderAccountProbeResult {
+                        ok: false,
+                        http_status: None,
+                        latency_ms,
+                        error: Some("transport error".to_owned()),
+                    },
+                };
+            }
+            match res.auth {
+                ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
+                    ProviderAccountProbeResult {
+                        ok: true,
+                        http_status: Some(200),
+                        latency_ms,
+                        error: None,
+                    }
+                }
+                ProviderAuthWire::AuthRejected => ProviderAccountProbeResult {
+                    ok: false,
+                    http_status: Some(401),
+                    latency_ms,
+                    error: Some("HTTP 401".to_owned()),
+                },
+                ProviderAuthWire::AuthRequired => ProviderAccountProbeResult {
+                    ok: false,
+                    http_status: Some(401),
+                    latency_ms,
+                    error: Some("authentication required".to_owned()),
+                },
+            }
+        }
     }
 }
 
@@ -1578,5 +1613,214 @@ mod tests {
                 Some("2023-06-01".into()),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn probe_account_process_provider_transport_error_with_auth_required_is_not_http_401() {
+        use crate::app::auth::{
+            AuthCredential, JsonFileCredentialStore, SaveAccountMode, SaveAccountOptions,
+        };
+        use crate::app::installed_bundle_refresh::ActiveBundles;
+        use crate::app::provider_kinds::load_from_active;
+        use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+        use std::collections::BTreeMap;
+
+        const PROBE_MOCK_PY: &str = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocol_version": 1,
+            "plugin": {"id": "mock-probe-prov", "version": "0.1.0", "kind": "bun"},
+            "tools": [],
+            "hooks": [],
+            "providers": [{
+                "kind": "mock-probe-proc",
+                "aliases": [],
+                "description": "Mock probe error provider",
+                "prompt_cache": False,
+                "tool_images": False,
+                "min_output_tokens": 1,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True
+            }]
+        }})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        break
+    elif method == "provider/models":
+        mode = (params.get("headers") or {}).get("x-test-mode", "")
+        if mode == "transport":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "transport", "message": "claude executable not found"}
+            }})
+        elif mode == "timeout":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": [],
+                "error": {"kind": "timeout", "message": "probe timed out"}
+            }})
+        elif mode == "http_403":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_rejected",
+                "models": [],
+                "error": {"kind": "http_status", "status": 403, "message": "forbidden"}
+            }})
+        elif mode == "auth_required_only":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "auth_required",
+                "models": []
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "auth": "credentialed",
+                "models": [{"id": "claude-ok"}]
+            }})
+"#;
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-probe-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/provider-probe-err
+  version: 0.1.0
+  publisher: test
+namespace: mock-probe-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", PROBE_MOCK_PY.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        let kinds = load_from_active(&active).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let models_path = dir.path().join("models.toml");
+        std::fs::write(
+            &models_path,
+            "schema_version = 1\n[providers.anthropic-proc]\nkind = \"mock-probe-proc\"\nbase_url = \"https://api.anthropic.com/v1\"\n",
+        )
+        .unwrap();
+        let cred_store = JsonFileCredentialStore::new(auth_path.clone());
+        for (label, mode) in [
+            ("transport", "transport"),
+            ("timeout", "timeout"),
+            ("forbidden", "http_403"),
+            ("unauth", "auth_required_only"),
+            ("healthy", "ok"),
+        ] {
+            cred_store
+                .save_account(
+                    "anthropic-proc",
+                    &AuthCredential::Api {
+                        token: format!("sk-ant-{label}"),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::InsertNew,
+                        label: Some(label.into()),
+                        base_url: None,
+                        headers: BTreeMap::from([("x-test-mode".into(), mode.into())]),
+                    },
+                )
+                .unwrap();
+        }
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: dir.path().to_path_buf(),
+            system_prompt: String::new(),
+            reasoning: None,
+        };
+        let host = AppHostRuntime::new(
+            store,
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            router,
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        )
+        .with_account_files(auth_path, models_path)
+        .with_provider_kinds(kinds);
+
+        // Transport failure alongside auth_required MUST NOT report HTTP 401.
+        let transport = host
+            .probe_provider_account("anthropic-proc", "transport")
+            .await
+            .unwrap();
+        assert!(!transport.ok);
+        assert_eq!(transport.http_status, None);
+        assert_eq!(transport.error.as_deref(), Some("transport error"));
+
+        // Timeout alongside auth_required MUST NOT report HTTP 401.
+        let timed_out = host
+            .probe_provider_account("anthropic-proc", "timeout")
+            .await
+            .unwrap();
+        assert!(!timed_out.ok);
+        assert_eq!(timed_out.http_status, None);
+        assert_eq!(timed_out.error.as_deref(), Some("probe timed out"));
+
+        // HTTP 403 alongside auth_rejected MUST preserve exact HTTP 403 status.
+        let forbidden = host
+            .probe_provider_account("anthropic-proc", "forbidden")
+            .await
+            .unwrap();
+        assert!(!forbidden.ok);
+        assert_eq!(forbidden.http_status, Some(403));
+        assert_eq!(forbidden.error.as_deref(), Some("HTTP 403"));
+
+        // Pure auth_required with no overriding local error still maps to HTTP 401.
+        let unauth = host
+            .probe_provider_account("anthropic-proc", "unauth")
+            .await
+            .unwrap();
+        assert!(!unauth.ok);
+        assert_eq!(unauth.http_status, Some(401));
+        assert_eq!(unauth.error.as_deref(), Some("authentication required"));
+
+        // Healthy account succeeds with HTTP 200.
+        let healthy = host
+            .probe_provider_account("anthropic-proc", "healthy")
+            .await
+            .unwrap();
+        assert!(healthy.ok);
+        assert_eq!(healthy.http_status, Some(200));
+        assert_eq!(healthy.error, None);
     }
 }
