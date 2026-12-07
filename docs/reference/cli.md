@@ -13,7 +13,7 @@
 | **Headless & autopilot** | `hya exec <PROMPT\|->`, `hya -p <PROMPT>` (`--print`), `hya goal <GOAL>`, `hya loop --target <TARGET>`, `hya workflow ...` |
 | **Background daemon** | `hya server run\|start\|status\|list\|stop\|restart\|logs` |
 | **Remote relay** | `hya relay proxy\|bridge\|doctor\|connect\|disconnect\|status\|link\|rotate` |
-| **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show\|create` |
+| **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show\|create`, `hya migrate` |
 | **Trust & permissions** | `hya trust set\|show\|list`, `hya permissions show\|list\|add\|revoke` |
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
@@ -68,7 +68,7 @@ Global flags work before or after subcommands. Every command enforces a strict c
 | `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
-| `config schema`, `profile *`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
+| `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
 
@@ -234,6 +234,7 @@ See [Configuration Reference](configuration.md) for file schemas and precedence.
 | `hya profile list` | List standalone `profiles/*.toml` names and descriptions. |
 | `hya profile show <NAME>` | Print the profile's file path, `extends` chain, description, and merged overrides as JSON. |
 | `hya profile create <NAME>` | Create an empty `profiles/<NAME>.toml` beside the active `config.toml` and print its path. Fails if it exists. Its state lives in `<state>/profiles/<NAME>/` once used. |
+| `hya migrate [--from <pi\|codex\|claude>...] [--dry-run] [--force] [--dir <DIR>] [--scope <all\|user\|project>] [--json]` | Discover, preview (`--dry-run`), and safely import user-level and project-level configuration from Claude Code, Codex, and Pi into Hya (`config.toml`, `models.toml`, `auth.json`, `AGENTS.md`, `commands/`, `skills/`). See [Migrating from Claude Code, Codex & Pi](../guide/migrating-to-hya.md). |
 
 ### Project trust and saved permission rules
 

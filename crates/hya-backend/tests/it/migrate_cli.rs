@@ -1,0 +1,860 @@
+//! End-to-end integration tests for `hya migrate` across Claude Code, Codex, and Pi.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{Context as _, Result};
+use serde_json::Value;
+
+struct EnvFixture {
+    _root: tempfile::TempDir,
+    hya_home: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+impl EnvFixture {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let hya_home = root.path().join("hya-home");
+        let home = root.path().join("user-home");
+        let project = root.path().join("project");
+        fs::create_dir_all(&hya_home)?;
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&project)?;
+        Ok(Self {
+            _root: root,
+            hya_home,
+            home,
+            project,
+        })
+    }
+
+    fn write(&self, path: &Path, content: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, content)?;
+        Ok(())
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(crate::common::hya_bin())
+            .current_dir(&self.project)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("HYA_HOME", &self.hya_home)
+            .args(args)
+            .output()?)
+    }
+
+    fn run_ok_text(&self, args: &[&str]) -> Result<(String, String)> {
+        let out = self.run(args)?;
+        let stdout = String::from_utf8(out.stdout)?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(
+            out.status.success(),
+            "command `hya {}` failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args.join(" ")
+        );
+        Ok((stdout, stderr))
+    }
+
+    fn run_ok_json(&self, args: &[&str]) -> Result<(Value, String, String)> {
+        let (stdout, stderr) = self.run_ok_text(args)?;
+        let json: Value = serde_json::from_str(&stdout)
+            .with_context(|| format!("invalid JSON from `hya {}`: {stdout}", args.join(" ")))?;
+        Ok((json, stdout, stderr))
+    }
+
+    fn assert_config_valid(&self) -> Result<()> {
+        let (out, err) = self.run_ok_text(&["config", "validate"])?;
+        assert!(out.contains("Configuration OK"), "{out}\n{err}");
+        Ok(())
+    }
+}
+
+fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.is_file() {
+                out.insert(path.clone(), fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let mut map = BTreeMap::new();
+    walk(root, &mut map)?;
+    Ok(map)
+}
+
+#[cfg(unix)]
+fn assert_mode_0600(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+    assert_eq!(
+        mode,
+        0o600,
+        "expected 0600 on {}, got {mode:o}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn assert_mode_0600(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[test]
+fn claude_code_migration_dry_run_apply_redaction_immutability_and_validate() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let ant_secret = "sk-ant-SECRET-CLAUDE-999";
+    let mcp_secret = "mcp-secret-env-555";
+    let hdr_secret = "hdr-secret-444";
+
+    fx.write(
+        &fx.home.join(".claude.json"),
+        &format!(
+            r#"{{
+  "oauthAccount": {{ "emailAddress": "dev@example.test" }},
+  "mcpServers": {{
+    "filesystem": {{
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "env": {{
+        "FS_TOKEN": "${{FS_TOKEN}}",
+        "RAW_SECRET": "{mcp_secret}"
+      }}
+    }},
+    "remote-docs": {{
+      "type": "sse",
+      "url": "https://mcp.example.test/sse",
+      "headers": {{ "Authorization": "Bearer {hdr_secret}" }}
+    }}
+  }}
+}}"#
+        ),
+    )?;
+
+    fx.write(
+        &fx.home.join(".claude/settings.json"),
+        &format!(
+            r#"{{
+  "model": "claude-sonnet-4-6",
+  "effortLevel": "high",
+  "env": {{
+    "ANTHROPIC_API_KEY": "{ant_secret}",
+    "ANTHROPIC_BASE_URL": "https://api.anthropic.example/v1"
+  }},
+  "hooks": {{ "PreToolUse": [] }},
+  "permissions": {{ "allow": ["Bash(git:*)"] }},
+  "enabledPlugins": {{ "superpowers": true }}
+}}"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".claude/settings.local.json"),
+        r#"{ "model": "claude-opus-4-6" }"#,
+    )?;
+    fx.write(
+        &fx.home.join(".claude/CLAUDE.md"),
+        "# Personal Claude rules\n",
+    )?;
+    fx.write(
+        &fx.home.join(".claude/commands/review.md"),
+        "---\ndescription: Review PR\n---\nReview the diff.\n",
+    )?;
+    fx.write(
+        &fx.home.join(".claude/commands/ops/deploy.md"),
+        "Deploy safely.\n",
+    )?;
+    fx.write(
+        &fx.home.join(".claude/skills/user-skill/SKILL.md"),
+        "---\nname: user-skill\ndescription: User skill\n---\nBody\n",
+    )?;
+
+    // Project-level Claude Code artifacts
+    fx.write(
+        &fx.project.join(".mcp.json"),
+        r#"{
+  "mcpServers": {
+    "repo-tools": {
+      "command": "node",
+      "args": ["./scripts/mcp.js"]
+    }
+  }
+}"#,
+    )?;
+    fx.write(
+        &fx.project.join(".claude/settings.json"),
+        r#"{ "model": "sonnet", "permissions": { "deny": ["Read(.env)"] } }"#,
+    )?;
+    fx.write(&fx.project.join("CLAUDE.md"), "# Repo Claude rules\n")?;
+    fx.write(&fx.project.join(".claude/commands/ship.md"), "Ship it.\n")?;
+    fx.write(
+        &fx.project.join(".claude/skills/repo-skill/SKILL.md"),
+        "---\nname: repo-skill\ndescription: Repo skill\n---\nRepo skill body\n",
+    )?;
+
+    let before_home = snapshot_tree(&fx.home)?;
+    let before_proj_claude = snapshot_tree(&fx.project.join(".claude"))?;
+    let before_mcp_json = fs::read(fx.project.join(".mcp.json"))?;
+
+    // 1) --dry-run (text + json) must not write any files and must never leak secrets.
+    let (dry_text, dry_err) = fx.run_ok_text(&["migrate", "--from", "claude", "--dry-run"])?;
+    for secret in [ant_secret, mcp_secret, hdr_secret] {
+        assert!(
+            !dry_text.contains(secret),
+            "leaked secret in dry-run text: {dry_text}"
+        );
+        assert!(
+            !dry_err.contains(secret),
+            "leaked secret in dry-run stderr: {dry_err}"
+        );
+    }
+    assert!(
+        dry_text.contains("Dry run (no files modified)"),
+        "{dry_text}"
+    );
+    assert!(!fx.hya_home.join("config/config.toml").exists());
+    assert!(!fx.hya_home.join("data/auth.json").exists());
+    assert!(!fx.project.join(".hya/config.toml").exists());
+    assert!(!fx.project.join("AGENTS.md").exists());
+
+    let (dry_json, dry_json_raw, _) =
+        fx.run_ok_json(&["migrate", "--from", "claude", "--dry-run", "--json"])?;
+    for secret in [ant_secret, mcp_secret, hdr_secret] {
+        assert!(
+            !dry_json_raw.contains(secret),
+            "leaked secret in dry-run JSON: {dry_json_raw}"
+        );
+    }
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(
+        dry_json["already_interoperable"]
+            .to_string()
+            .contains(".claude/skills"),
+        "{dry_json}"
+    );
+    let unsupported_str = dry_json["unsupported"].to_string();
+    assert!(unsupported_str.contains("hooks"), "{dry_json}");
+    assert!(unsupported_str.contains("permissions"), "{dry_json}");
+    assert!(unsupported_str.contains("enabledPlugins"), "{dry_json}");
+    assert!(
+        unsupported_str.contains("hya bundle install --claude"),
+        "{dry_json}"
+    );
+
+    // 2) Real apply
+    let (apply_json, apply_raw, apply_err) =
+        fx.run_ok_json(&["migrate", "--from", "claude", "--json"])?;
+    for secret in [ant_secret, mcp_secret, hdr_secret] {
+        assert!(
+            !apply_raw.contains(secret),
+            "leaked secret in apply JSON: {apply_raw}"
+        );
+        assert!(
+            !apply_err.contains(secret),
+            "leaked secret in apply stderr: {apply_err}"
+        );
+    }
+    assert_eq!(apply_json["dry_run"], false);
+    assert!(apply_json["summary"]["applied"].as_u64().unwrap_or(0) >= 8);
+
+    // Verify user config.toml
+    let user_cfg = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(
+        user_cfg.contains("default_model = \"anthropic/claude-opus-4-6\""),
+        "{user_cfg}"
+    );
+    assert!(user_cfg.contains("reasoning = \"high\""), "{user_cfg}");
+    assert!(user_cfg.contains("[mcp.filesystem]"), "{user_cfg}");
+    assert!(user_cfg.contains("{env:FS_TOKEN}"), "{user_cfg}");
+    assert!(user_cfg.contains("[mcp.remote-docs]"), "{user_cfg}");
+    assert!(user_cfg.contains("transport = \"sse\""), "{user_cfg}");
+
+    // Verify models.toml has NO raw secret
+    let models_toml = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(
+        !models_toml.contains(ant_secret),
+        "secret written to models.toml: {models_toml}"
+    );
+    assert!(
+        models_toml.contains("[providers.anthropic]"),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("base_url = \"https://api.anthropic.example/v1\""),
+        "{models_toml}"
+    );
+
+    // Verify auth.json has the secret with 0600 permissions
+    let auth_path = fx.hya_home.join("data/auth.json");
+    assert_mode_0600(&auth_path)?;
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "anthropic")?.as_deref(),
+        Some(ant_secret)
+    );
+
+    // Verify AGENTS.md, commands, and skills handling
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/AGENTS.md"))?
+            .contains("# Personal Claude rules")
+    );
+    assert!(fx.hya_home.join("config/commands/review.md").is_file());
+    assert!(fx.hya_home.join("config/commands/ops/deploy.md").is_file());
+    // User ~/.claude/skills is auto-discovered, so NOT copied
+    assert!(!fx.hya_home.join("config/skills/user-skill").exists());
+
+    // Verify project files
+    let proj_cfg = fs::read_to_string(fx.project.join(".hya/config.toml"))?;
+    assert!(
+        !proj_cfg.contains("schema_version"),
+        "project config must not contain schema_version: {proj_cfg}"
+    );
+    assert!(
+        proj_cfg.contains("default_model = \"anthropic/claude-sonnet-4-6\""),
+        "{proj_cfg}"
+    );
+    assert!(proj_cfg.contains("[mcp.repo-tools]"), "{proj_cfg}");
+    assert!(fs::read_to_string(fx.project.join("AGENTS.md"))?.contains("# Repo Claude rules"));
+    assert!(fx.project.join(".hya/commands/ship.md").is_file());
+    assert!(fx.project.join(".hya/skills/repo-skill/SKILL.md").is_file());
+
+    // Verify source immutability
+    assert_eq!(before_home, snapshot_tree(&fx.home)?);
+    assert_eq!(
+        before_proj_claude,
+        snapshot_tree(&fx.project.join(".claude"))?
+    );
+    assert_eq!(before_mcp_json, fs::read(fx.project.join(".mcp.json"))?);
+
+    // Verify `hya config validate` passes
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn codex_migration_maps_providers_env_key_mcp_and_skips_oauth_tokens() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let api_secret = "sk-proj-SECRET-CODEX-888";
+    let oauth_access = "eyJ-SECRET-CODEX-OAUTH-111";
+    let oauth_refresh = "rt-SECRET-CODEX-REFRESH-222";
+
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        r#"
+model = "gpt-5"
+model_provider = "azure-custom"
+model_reasoning_effort = "xhigh"
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+
+[model_providers.azure-custom]
+base_url = "https://azure.example.test/openai/v1"
+env_key = "AZURE_OPENAI_API_KEY"
+wire_api = "responses"
+http_headers = { "x-custom" = "val" }
+env_http_headers = { "api-key" = "AZURE_HEADER_KEY" }
+
+[model_providers.local-chat]
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "chat"
+
+[mcp_servers.git]
+command = "uvx"
+args = ["mcp-server-git"]
+env_vars = ["GIT_AUTHOR_NAME"]
+tool_timeout_sec = 45
+"#,
+    )?;
+    fx.write(
+        &fx.home.join(".codex/auth.json"),
+        &format!(
+            r#"{{
+  "OPENAI_API_KEY": "{api_secret}",
+  "auth_mode": "chatgpt",
+  "tokens": {{
+    "access_token": "{oauth_access}",
+    "refresh_token": "{oauth_refresh}"
+  }}
+}}"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".codex/skills/codex-skill/SKILL.md"),
+        "---\nname: codex-skill\ndescription: Codex skill\n---\n",
+    )?;
+    fx.write(&fx.project.join("AGENTS.md"), "# Native AGENTS.md\n")?;
+    fx.write(
+        &fx.project.join(".codex/config.toml"),
+        r#"
+model = "gpt-5-mini"
+[mcp_servers.proj-mcp]
+url = "https://mcp.project.example/mcp"
+"#,
+    )?;
+
+    let before_codex = snapshot_tree(&fx.home.join(".codex"))?;
+
+    let (report, raw_stdout, raw_stderr) =
+        fx.run_ok_json(&["migrate", "--from", "codex", "--json"])?;
+    for secret in [api_secret, oauth_access, oauth_refresh] {
+        assert!(
+            !raw_stdout.contains(secret),
+            "leaked secret in stdout: {raw_stdout}"
+        );
+        assert!(
+            !raw_stderr.contains(secret),
+            "leaked secret in stderr: {raw_stderr}"
+        );
+    }
+
+    let user_cfg = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(
+        user_cfg.contains("default_model = \"azure-custom/gpt-5\""),
+        "{user_cfg}"
+    );
+    assert!(user_cfg.contains("reasoning = \"xhigh\""), "{user_cfg}");
+    assert!(user_cfg.contains("[mcp.git]"), "{user_cfg}");
+    assert!(user_cfg.contains("timeout_ms = 45000"), "{user_cfg}");
+    assert!(user_cfg.contains("{env:GIT_AUTHOR_NAME}"), "{user_cfg}");
+
+    let models_toml = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(
+        models_toml.contains("[providers.azure-custom]"),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("kind = \"openai-response\""),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("api_key = \"{env:AZURE_OPENAI_API_KEY}\""),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("{env:AZURE_HEADER_KEY}"),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("[providers.local-chat]"),
+        "{models_toml}"
+    );
+    assert!(models_toml.contains("kind = \"openai\""), "{models_toml}");
+    assert!(!models_toml.contains(api_secret), "{models_toml}");
+
+    // API key imported to auth.json (0600), OAuth tokens NOT copied, actionable hint emitted.
+    let auth_path = fx.hya_home.join("data/auth.json");
+    assert_mode_0600(&auth_path)?;
+    let auth_raw = fs::read_to_string(&auth_path)?;
+    assert!(
+        !auth_raw.contains(oauth_access),
+        "OAuth access token must never be copied"
+    );
+    assert!(
+        !auth_raw.contains(oauth_refresh),
+        "OAuth refresh token must never be copied"
+    );
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openai")?.as_deref(),
+        Some(api_secret)
+    );
+    assert!(
+        report["credential_notes"]
+            .to_string()
+            .contains("hya auth login openai --oauth chatgpt-plan"),
+        "{report}"
+    );
+    assert!(
+        report["already_interoperable"]
+            .to_string()
+            .contains(".codex/skills"),
+        "{report}"
+    );
+    assert!(
+        report["already_interoperable"]
+            .to_string()
+            .contains("AGENTS.md"),
+        "{report}"
+    );
+
+    // Project config migrated cleanly
+    let proj_cfg = fs::read_to_string(fx.project.join(".hya/config.toml"))?;
+    assert!(
+        proj_cfg.contains("default_model = \"openai/gpt-5-mini\""),
+        "{proj_cfg}"
+    );
+    assert!(proj_cfg.contains("[mcp.proj-mcp]"), "{proj_cfg}");
+
+    assert_eq!(before_codex, snapshot_tree(&fx.home.join(".codex"))?);
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn pi_migration_maps_all_api_kinds_copies_skills_system_md_and_auth() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let models_secret = "sk-pi-SECRET-MODELS-777";
+    let auth_secret = "sk-pi-SECRET-AUTH-666";
+
+    fx.write(
+        &fx.home.join(".pi/agent/settings.json"),
+        r#"{
+  "defaultProvider": "my-anthropic",
+  "defaultModel": "claude-sonnet-4-6",
+  "defaultThinkingLevel": "off",
+  "theme": "dark",
+  "extensions": ["./ext.ts"]
+}"#,
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/models.json"),
+        &format!(
+            r#"{{
+  "providers": {{
+    "my-anthropic": {{
+      "baseUrl": "https://ant.example.test/v1",
+      "api": "anthropic-messages",
+      "apiKey": "MY_ANTHROPIC_ENV_KEY",
+      "models": [
+        {{
+          "id": "claude-sonnet-4-6",
+          "name": "Claude Sonnet 4.6",
+          "reasoning": true,
+          "contextWindow": 200000,
+          "maxTokens": 16384
+        }}
+      ]
+    }},
+    "my-openai-chat": {{
+      "baseUrl": "https://chat.example.test/v1",
+      "api": "openai-completions",
+      "apiKey": "{models_secret}",
+      "models": ["llama-3.3-70b"]
+    }},
+    "my-openai-resp": {{
+      "baseUrl": "https://resp.example.test/v1",
+      "api": "openai-responses",
+      "apiKey": "${{RESP_KEY}}"
+    }},
+    "my-google": {{
+      "baseUrl": "https://gemini.example.test/v1beta",
+      "api": "google-generative-ai",
+      "apiKey": "!op read op://vault/gemini"
+    }}
+  }}
+}}"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/auth.json"),
+        &format!(
+            r#"{{
+  "openrouter": {{ "type": "api_key", "key": "{auth_secret}" }},
+  "openai-codex": {{ "type": "oauth", "access": "secret-oauth-access", "refresh": "secret-oauth-refresh" }}
+}}"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/SYSTEM.md"),
+        "# Pi system instructions\n",
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/skills/pi-playbook/SKILL.md"),
+        "---\nname: pi-playbook\ndescription: Pi playbook\n---\nSteps...\n",
+    )?;
+    fx.write(
+        &fx.project.join(".pi/settings.json"),
+        r#"{ "defaultProvider": "my-openai-resp", "defaultModel": "gpt-5" }"#,
+    )?;
+    fx.write(
+        &fx.project.join(".pi/skills/proj-pi/SKILL.md"),
+        "---\nname: proj-pi\ndescription: Project Pi skill\n---\nBody\n",
+    )?;
+
+    let before_pi = snapshot_tree(&fx.home.join(".pi"))?;
+
+    let (report, raw_out, raw_err) = fx.run_ok_json(&["migrate", "--from", "pi", "--json"])?;
+    for secret in [
+        models_secret,
+        auth_secret,
+        "secret-oauth-access",
+        "secret-oauth-refresh",
+    ] {
+        assert!(
+            !raw_out.contains(secret),
+            "leaked secret in stdout: {raw_out}"
+        );
+        assert!(
+            !raw_err.contains(secret),
+            "leaked secret in stderr: {raw_err}"
+        );
+    }
+
+    let user_cfg = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(
+        user_cfg.contains("default_model = \"my-anthropic/claude-sonnet-4-6\""),
+        "{user_cfg}"
+    );
+    assert!(user_cfg.contains("reasoning = \"none\""), "{user_cfg}");
+
+    let models_toml = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(
+        !models_toml.contains(models_secret),
+        "literal key leaked into models.toml"
+    );
+    assert!(
+        models_toml.contains("kind = \"anthropic\""),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("api_key = \"{env:MY_ANTHROPIC_ENV_KEY}\""),
+        "{models_toml}"
+    );
+    assert!(models_toml.contains("kind = \"openai\""), "{models_toml}");
+    assert!(
+        models_toml.contains("kind = \"openai-response\""),
+        "{models_toml}"
+    );
+    assert!(
+        models_toml.contains("api_key = \"{env:RESP_KEY}\""),
+        "{models_toml}"
+    );
+    assert!(models_toml.contains("kind = \"google\""), "{models_toml}");
+
+    // Literal keys stored in auth.json (0600)
+    let auth_path = fx.hya_home.join("data/auth.json");
+    assert_mode_0600(&auth_path)?;
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "my-openai-chat")?
+            .as_deref(),
+        Some(models_secret)
+    );
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openrouter")?.as_deref(),
+        Some(auth_secret)
+    );
+    assert!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openai-codex")?.is_none()
+    );
+    assert!(
+        report["credential_notes"]
+            .to_string()
+            .contains("hya auth login"),
+        "{report}"
+    );
+
+    // Skills and SYSTEM.md copied
+    assert!(
+        fx.hya_home
+            .join("config/skills/pi-playbook/SKILL.md")
+            .is_file()
+    );
+    assert!(fx.project.join(".hya/skills/proj-pi/SKILL.md").is_file());
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/AGENTS.md"))?
+            .contains("# Pi system instructions")
+    );
+
+    assert_eq!(before_pi, snapshot_tree(&fx.home.join(".pi"))?);
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn conflict_preservation_comment_preservation_and_force_overwrite() -> Result<()> {
+    let fx = EnvFixture::new()?;
+
+    // Pre-populate existing Hya files WITH comments.
+    fx.write(
+        &fx.hya_home.join("config/config.toml"),
+        r#"#:schema https://hya.ed-aisys.com/schema/v3/config.json
+# user custom comment
+schema_version = 3
+default_model = "openai/gpt-4o"
+reasoning = "low"
+
+[mcp.shared]
+command = ["existing-mcp"]
+"#,
+    )?;
+    fx.write(
+        &fx.hya_home.join("config/models.toml"),
+        r#"#:schema https://hya.ed-aisys.com/schema/v3/models.json
+# models comment
+schema_version = 1
+
+[providers.custom]
+kind = "openai"
+base_url = "https://existing.example/v1"
+models = []
+"#,
+    )?;
+    hya_backend::app::auth::JsonFileCredentialStore::new(fx.hya_home.join("data/auth.json")).save(
+        "openai",
+        &hya_backend::app::auth::AuthCredential::Api {
+            token: "existing-openai-key".into(),
+        },
+    )?;
+    fx.write(
+        &fx.hya_home.join("config/AGENTS.md"),
+        "# Existing Hya AGENTS\n",
+    )?;
+    fx.write(
+        &fx.hya_home.join("config/commands/review.md"),
+        "existing review\n",
+    )?;
+
+    // Conflicting sources
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        r#"
+model = "gpt-5"
+model_reasoning_effort = "high"
+
+[model_providers.custom]
+base_url = "https://new-codex.example/v1"
+wire_api = "responses"
+
+[mcp_servers.shared]
+command = "new-mcp"
+
+[mcp_servers.fresh]
+command = "fresh-mcp"
+"#,
+    )?;
+    fx.write(
+        &fx.home.join(".codex/auth.json"),
+        r#"{ "OPENAI_API_KEY": "new-openai-key" }"#,
+    )?;
+    fx.write(&fx.home.join(".claude/CLAUDE.md"), "# New Claude AGENTS\n")?;
+    fx.write(&fx.home.join(".claude/commands/review.md"), "new review\n")?;
+
+    // 1) Default (no --force): preserves all conflicts, adds non-conflicting `mcp.fresh`, preserves comments.
+    let (report, _, _) = fx.run_ok_json(&["migrate", "--json"])?;
+    assert!(
+        report["summary"]["skipped_conflicts"].as_u64().unwrap_or(0) >= 6,
+        "{report}"
+    );
+    assert_eq!(report["summary"]["overwritten"], 0, "{report}");
+
+    let cfg = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(cfg.contains("# user custom comment"), "{cfg}");
+    assert!(cfg.contains("default_model = \"openai/gpt-4o\""), "{cfg}");
+    assert!(cfg.contains("reasoning = \"low\""), "{cfg}");
+    assert!(cfg.contains("existing-mcp"), "{cfg}");
+    assert!(cfg.contains("[mcp.fresh]"), "{cfg}");
+
+    let models = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(models.contains("# models comment"), "{models}");
+    assert!(models.contains("https://existing.example/v1"), "{models}");
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openai")?.as_deref(),
+        Some("existing-openai-key")
+    );
+    assert_eq!(
+        fs::read_to_string(fx.hya_home.join("config/AGENTS.md"))?,
+        "# Existing Hya AGENTS\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.hya_home.join("config/commands/review.md"))?,
+        "existing review\n"
+    );
+
+    // 2) With --force: overwrites conflicting entries while preserving comments.
+    let (force_report, _, _) = fx.run_ok_json(&["migrate", "--force", "--json"])?;
+    assert!(
+        force_report["summary"]["overwritten"].as_u64().unwrap_or(0) >= 6,
+        "{force_report}"
+    );
+
+    let cfg2 = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    assert!(cfg2.contains("# user custom comment"), "{cfg2}");
+    assert!(cfg2.contains("default_model = \"openai/gpt-5\""), "{cfg2}");
+    assert!(cfg2.contains("reasoning = \"high\""), "{cfg2}");
+    assert!(cfg2.contains("new-mcp"), "{cfg2}");
+
+    let models2 = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(models2.contains("# models comment"), "{models2}");
+    assert!(
+        models2.contains("https://new-codex.example/v1"),
+        "{models2}"
+    );
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "openai")?.as_deref(),
+        Some("new-openai-key")
+    );
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/AGENTS.md"))?.contains("# New Claude AGENTS")
+    );
+    assert_eq!(
+        fs::read_to_string(fx.hya_home.join("config/commands/review.md"))?,
+        "new review\n"
+    );
+
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn scope_filters_starter_offline_replacement_and_idempotency() -> Result<()> {
+    let fx = EnvFixture::new()?;
+
+    // Empty environment exits cleanly with a friendly message.
+    let (empty_out, _) = fx.run_ok_text(&["migrate"])?;
+    assert!(
+        empty_out.contains("No migratable configurations found"),
+        "{empty_out}"
+    );
+
+    // Starter config with default_model = "hya/offline" should be updated without --force.
+    fx.write(
+        &fx.hya_home.join("config/config.toml"),
+        "#:schema https://hya.ed-aisys.com/schema/v3/config.json\nschema_version = 3\ndefault_model = \"hya/offline\"\n",
+    )?;
+    fx.write(
+        &fx.home.join(".claude/settings.json"),
+        r#"{ "model": "claude-sonnet-4-6" }"#,
+    )?;
+    fx.write(&fx.project.join("CLAUDE.md"), "# Project guide\n")?;
+
+    // --scope user touches user config only, NOT project AGENTS.md
+    let (user_rep, _, _) = fx.run_ok_json(&["migrate", "--scope", "user", "--json"])?;
+    assert_eq!(user_rep["summary"]["applied"], 1, "{user_rep}");
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/config.toml"))?
+            .contains("default_model = \"anthropic/claude-sonnet-4-6\"")
+    );
+    assert!(!fx.project.join("AGENTS.md").exists());
+
+    // --scope project touches project AGENTS.md only
+    let (proj_rep, _, _) = fx.run_ok_json(&["migrate", "--scope", "project", "--json"])?;
+    assert_eq!(proj_rep["summary"]["applied"], 1, "{proj_rep}");
+    assert!(fx.project.join("AGENTS.md").is_file());
+
+    // Re-running is idempotent
+    let (rerun_rep, _, _) = fx.run_ok_json(&["migrate", "--json"])?;
+    assert_eq!(rerun_rep["summary"]["applied"], 0, "{rerun_rep}");
+    assert_eq!(rerun_rep["summary"]["overwritten"], 0, "{rerun_rep}");
+    assert!(
+        rerun_rep["summary"]["skipped_identical"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{rerun_rep}"
+    );
+
+    fx.assert_config_valid()?;
+    Ok(())
+}

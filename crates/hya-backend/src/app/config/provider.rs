@@ -243,7 +243,7 @@ fn de_models<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<ModelConfig>
     }
 }
 
-pub(super) fn preset(id: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+pub(crate) fn preset(id: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
     Some(match id {
         "anthropic" => (
             "anthropic",

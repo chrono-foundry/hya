@@ -1,0 +1,1163 @@
+//! Migration plan types, context resolution, secret redaction, and shared parsing helpers.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::app::{auth, config};
+use crate::plugin::mcp::bridge::valid_server_name;
+use crate::provider::SecretString;
+
+/// Supported configuration sources for `hya migrate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Pi,
+    Codex,
+    Claude,
+}
+
+impl SourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+        }
+    }
+}
+
+/// Scope filter for `hya migrate --scope`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    All,
+    User,
+    Project,
+}
+
+impl Scope {
+    #[must_use]
+    pub const fn includes_user(self) -> bool {
+        matches!(self, Self::All | Self::User)
+    }
+
+    #[must_use]
+    pub const fn includes_project(self) -> bool {
+        matches!(self, Self::All | Self::Project)
+    }
+}
+
+/// Scope of an individual migration action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionScope {
+    User,
+    Project,
+}
+
+/// Options controlling discovery, planning, and execution of a migration.
+#[derive(Clone, Debug, Default)]
+pub struct MigrationOptions {
+    /// Explicit ordered sources (`--from`). Empty means auto-discover all sources.
+    pub sources: Vec<SourceKind>,
+    pub scope: Scope,
+    pub dry_run: bool,
+    pub force: bool,
+}
+
+/// Resolved source and target filesystem locations for a migration run.
+#[derive(Clone, Debug)]
+pub struct MigrationContext {
+    pub home_dir: Option<PathBuf>,
+    pub config_file: PathBuf,
+    pub config_dir: PathBuf,
+    pub models_file: PathBuf,
+    pub auth_file: PathBuf,
+    pub project_dir: Option<PathBuf>,
+}
+
+impl MigrationContext {
+    /// Resolve migration paths from the active process environment and optional `--dir`.
+    pub fn from_env(project_dir: Option<PathBuf>, scope: Scope) -> anyhow::Result<Self> {
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let config_file = config::active_config_path();
+        let config_dir = config_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(crate::version::paths::config_dir)
+            .unwrap_or_else(|| PathBuf::from(".config/hya"));
+        let models_file = resolve_models_file(&config_file);
+        let auth_file = auth::auth_file_path().unwrap_or_else(|| config_dir.join("auth.json"));
+        let project_dir = if scope.includes_project() {
+            match project_dir {
+                Some(d) => Some(d),
+                None => std::env::current_dir().ok(),
+            }
+        } else {
+            project_dir
+        };
+        Ok(Self {
+            home_dir,
+            config_file,
+            config_dir,
+            models_file,
+            auth_file,
+            project_dir,
+        })
+    }
+
+    #[must_use]
+    pub fn project_config_file(&self) -> Option<PathBuf> {
+        self.project_dir
+            .as_ref()
+            .map(|d| d.join(".hya").join("config.toml"))
+    }
+
+    #[must_use]
+    pub fn user_agents_md(&self) -> PathBuf {
+        self.config_dir.join("AGENTS.md")
+    }
+
+    #[must_use]
+    pub fn project_agents_md(&self) -> Option<PathBuf> {
+        self.project_dir.as_ref().map(|d| d.join("AGENTS.md"))
+    }
+
+    #[must_use]
+    pub fn user_commands_dir(&self) -> PathBuf {
+        self.config_dir.join("commands")
+    }
+
+    #[must_use]
+    pub fn project_commands_dir(&self) -> Option<PathBuf> {
+        self.project_dir
+            .as_ref()
+            .map(|d| d.join(".hya").join("commands"))
+    }
+
+    #[must_use]
+    pub fn user_skills_dir(&self) -> PathBuf {
+        self.config_dir.join("skills")
+    }
+
+    #[must_use]
+    pub fn project_skills_dir(&self) -> Option<PathBuf> {
+        self.project_dir
+            .as_ref()
+            .map(|d| d.join(".hya").join("skills"))
+    }
+
+    #[must_use]
+    pub fn pi_agent_dir(&self) -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        self.home_dir.as_ref().map(|h| h.join(".pi").join("agent"))
+    }
+
+    #[must_use]
+    pub fn codex_dir(&self) -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        self.home_dir.as_ref().map(|h| h.join(".codex"))
+    }
+
+    #[must_use]
+    pub fn claude_dir(&self) -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        self.home_dir.as_ref().map(|h| h.join(".claude"))
+    }
+}
+
+fn resolve_models_file(config_file: &Path) -> PathBuf {
+    if let Some(env_models) = std::env::var_os("HYA_MODELS_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return env_models;
+    }
+    if let Ok(rep) = config::load_existing_layers(config_file, &[]) {
+        return config::models_path_from_report(config_file, &rep);
+    }
+    config_file.with_file_name("models.toml")
+}
+
+/// Summary of an external configuration source discovered on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DetectedSource {
+    pub source: SourceKind,
+    pub display_name: &'static str,
+    pub files: Vec<PathBuf>,
+}
+
+/// MCP server definition to write into `[mcp.<name>]` in Hya's `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigratedMcpServer {
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub transport: Option<String>,
+    pub enabled: Option<bool>,
+    pub timeout_ms: Option<u64>,
+    pub description: Option<String>,
+}
+
+impl MigratedMcpServer {
+    /// Produce a redacted JSON representation (never exposing literal env values).
+    #[must_use]
+    pub fn redacted_json(&self) -> Value {
+        let mut obj = Map::new();
+        if !self.command.is_empty() {
+            obj.insert("command".into(), json!(self.command));
+        }
+        if let Some(url) = &self.url {
+            obj.insert("url".into(), json!(redact_url(url)));
+        }
+        if let Some(transport) = &self.transport {
+            obj.insert("transport".into(), json!(transport));
+        }
+        if !self.env.is_empty() {
+            let env: BTreeMap<String, String> = self
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), redact_secret_ref_or_mask(v)))
+                .collect();
+            obj.insert("env".into(), json!(env));
+        }
+        if let Some(enabled) = self.enabled {
+            obj.insert("enabled".into(), json!(enabled));
+        }
+        if let Some(timeout_ms) = self.timeout_ms {
+            obj.insert("timeout_ms".into(), json!(timeout_ms));
+        }
+        if let Some(desc) = &self.description {
+            obj.insert("description".into(), json!(desc));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Model metadata entry to write under `[providers.<id>.models]` in `models.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MigratedModelEntry {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+}
+
+/// Provider definition to write into `[providers.<id>]` in `models.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigratedProvider {
+    pub id: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    /// Only `{env:VAR}` or `{file:path}` references — never a literal secret.
+    pub api_key_ref: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub models: Vec<MigratedModelEntry>,
+}
+
+impl MigratedProvider {
+    #[must_use]
+    pub fn redacted_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("kind".into(), json!(self.kind));
+        if let Some(url) = &self.base_url {
+            obj.insert("base_url".into(), json!(redact_url(url)));
+        }
+        if let Some(key_ref) = &self.api_key_ref {
+            obj.insert("api_key".into(), json!(redact_secret_ref_or_mask(key_ref)));
+        }
+        if !self.headers.is_empty() {
+            let hdrs: BTreeMap<String, String> = self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), redact_secret_ref_or_mask(v)))
+                .collect();
+            obj.insert("headers".into(), json!(hdrs));
+        }
+        if !self.models.is_empty() {
+            let ids: Vec<&str> = self.models.iter().map(|m| m.id.as_str()).collect();
+            obj.insert("models".into(), json!(ids));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// A typed, atomic migration action produced by a source adapter.
+#[derive(Clone, Debug)]
+pub enum MigrationAction {
+    SetDefaultModel {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        model: String,
+    },
+    SetReasoning {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        effort: String,
+    },
+    UpsertMcpServer {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        name: String,
+        config: MigratedMcpServer,
+    },
+    UpsertProvider {
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        provider: MigratedProvider,
+    },
+    SaveCredential {
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        provider_id: String,
+        token: SecretString,
+        note: String,
+    },
+    MergeContextMarkdown {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        source_label: String,
+        content: String,
+    },
+    CopyCommandFile {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        name: String,
+    },
+    CopySkillDir {
+        scope: ActionScope,
+        source: SourceKind,
+        source_path: PathBuf,
+        target_path: PathBuf,
+        name: String,
+    },
+}
+
+impl MigrationAction {
+    #[must_use]
+    pub const fn source(&self) -> SourceKind {
+        match self {
+            Self::SetDefaultModel { source, .. }
+            | Self::SetReasoning { source, .. }
+            | Self::UpsertMcpServer { source, .. }
+            | Self::UpsertProvider { source, .. }
+            | Self::SaveCredential { source, .. }
+            | Self::MergeContextMarkdown { source, .. }
+            | Self::CopyCommandFile { source, .. }
+            | Self::CopySkillDir { source, .. } => *source,
+        }
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> ActionScope {
+        match self {
+            Self::SetDefaultModel { scope, .. }
+            | Self::SetReasoning { scope, .. }
+            | Self::UpsertMcpServer { scope, .. }
+            | Self::MergeContextMarkdown { scope, .. }
+            | Self::CopyCommandFile { scope, .. }
+            | Self::CopySkillDir { scope, .. } => *scope,
+            Self::UpsertProvider { .. } | Self::SaveCredential { .. } => ActionScope::User,
+        }
+    }
+
+    #[must_use]
+    pub fn source_path(&self) -> &Path {
+        match self {
+            Self::SetDefaultModel { source_path, .. }
+            | Self::SetReasoning { source_path, .. }
+            | Self::UpsertMcpServer { source_path, .. }
+            | Self::UpsertProvider { source_path, .. }
+            | Self::SaveCredential { source_path, .. }
+            | Self::MergeContextMarkdown { source_path, .. }
+            | Self::CopyCommandFile { source_path, .. }
+            | Self::CopySkillDir { source_path, .. } => source_path,
+        }
+    }
+
+    #[must_use]
+    pub fn target_path(&self) -> &Path {
+        match self {
+            Self::SetDefaultModel { target_path, .. }
+            | Self::SetReasoning { target_path, .. }
+            | Self::UpsertMcpServer { target_path, .. }
+            | Self::UpsertProvider { target_path, .. }
+            | Self::SaveCredential { target_path, .. }
+            | Self::MergeContextMarkdown { target_path, .. }
+            | Self::CopyCommandFile { target_path, .. }
+            | Self::CopySkillDir { target_path, .. } => target_path,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::SetDefaultModel { .. } => "set_default_model",
+            Self::SetReasoning { .. } => "set_reasoning",
+            Self::UpsertMcpServer { .. } => "upsert_mcp_server",
+            Self::UpsertProvider { .. } => "upsert_provider",
+            Self::SaveCredential { .. } => "save_credential",
+            Self::MergeContextMarkdown { .. } => "import_context_markdown",
+            Self::CopyCommandFile { .. } => "copy_command",
+            Self::CopySkillDir { .. } => "copy_skill",
+        }
+    }
+
+    /// Key uniquely identifying the setting/artifact targeted by this action.
+    #[must_use]
+    pub fn conflict_key(&self) -> String {
+        match self {
+            Self::SetDefaultModel { .. } => "default_model".into(),
+            Self::SetReasoning { .. } => "reasoning".into(),
+            Self::UpsertMcpServer { name, .. } => format!("mcp.{name}"),
+            Self::UpsertProvider { provider, .. } => format!("providers.{}", provider.id),
+            Self::SaveCredential { provider_id, .. } => format!("auth.{provider_id}"),
+            Self::MergeContextMarkdown { .. } => "AGENTS.md".into(),
+            Self::CopyCommandFile { name, .. } => format!("commands/{name}"),
+            Self::CopySkillDir { name, .. } => format!("skills/{name}"),
+        }
+    }
+
+    /// Secret-safe human summary for CLI preview and completion reports.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::SetDefaultModel {
+                model, target_path, ..
+            } => format!(
+                "set default_model = \"{model}\" in {}",
+                target_path.display()
+            ),
+            Self::SetReasoning {
+                effort,
+                target_path,
+                ..
+            } => format!("set reasoning = \"{effort}\" in {}", target_path.display()),
+            Self::UpsertMcpServer {
+                name,
+                config,
+                target_path,
+                ..
+            } => {
+                let kind = if config.url.is_some() {
+                    "remote"
+                } else {
+                    "stdio"
+                };
+                format!(
+                    "import MCP server `{name}` ({kind}) into {}",
+                    target_path.display()
+                )
+            }
+            Self::UpsertProvider {
+                provider,
+                target_path,
+                ..
+            } => {
+                let models_note = if provider.models.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} model(s)", provider.models.len())
+                };
+                format!(
+                    "import provider `{}` (kind = \"{}\"{models_note}) into {}",
+                    provider.id,
+                    provider.kind,
+                    target_path.display()
+                )
+            }
+            Self::SaveCredential {
+                provider_id,
+                target_path,
+                note,
+                ..
+            } => format!(
+                "save API key for `{provider_id}` into {} (0600; {note})",
+                target_path.display()
+            ),
+            Self::MergeContextMarkdown {
+                source_label,
+                target_path,
+                content,
+                ..
+            } => format!(
+                "import {source_label} ({} bytes) into {}",
+                content.len(),
+                target_path.display()
+            ),
+            Self::CopyCommandFile {
+                name, target_path, ..
+            } => format!("copy command `{name}` to {}", target_path.display()),
+            Self::CopySkillDir {
+                name, target_path, ..
+            } => format!("copy skill `{name}` to {}", target_path.display()),
+        }
+    }
+
+    /// Secret-safe structured detail for `--json` output.
+    #[must_use]
+    pub fn redacted_detail_json(&self) -> Value {
+        match self {
+            Self::SetDefaultModel { model, .. } => json!({ "model": model }),
+            Self::SetReasoning { effort, .. } => json!({ "effort": effort }),
+            Self::UpsertMcpServer { name, config, .. } => {
+                json!({ "name": name, "config": config.redacted_json() })
+            }
+            Self::UpsertProvider { provider, .. } => provider.redacted_json(),
+            Self::SaveCredential {
+                provider_id, note, ..
+            } => json!({
+                "provider_id": provider_id,
+                "credential": "<redacted>",
+                "note": note,
+            }),
+            Self::MergeContextMarkdown {
+                source_label,
+                content,
+                ..
+            } => json!({
+                "source_label": source_label,
+                "bytes": content.len(),
+            }),
+            Self::CopyCommandFile { name, .. } => json!({ "name": name }),
+            Self::CopySkillDir { name, .. } => json!({ "name": name }),
+        }
+    }
+}
+
+/// How an action will be handled during apply given existing target state and `--force`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionDisposition {
+    Apply,
+    Overwrite { existing: String },
+    SkipConflict { existing: String },
+    SkipIdentical,
+}
+
+impl ActionDisposition {
+    #[must_use]
+    pub const fn will_write(&self) -> bool {
+        matches!(self, Self::Apply | Self::Overwrite { .. })
+    }
+}
+
+/// An action paired with its resolved disposition.
+#[derive(Clone, Debug)]
+pub struct PlannedAction {
+    pub action: MigrationAction,
+    pub disposition: ActionDisposition,
+}
+
+impl PlannedAction {
+    #[must_use]
+    pub fn to_redacted_json(&self) -> Value {
+        json!({
+            "source": self.action.source(),
+            "scope": self.action.scope(),
+            "kind": self.action.kind_str(),
+            "key": self.action.conflict_key(),
+            "source_path": self.action.source_path(),
+            "target_path": self.action.target_path(),
+            "disposition": self.disposition,
+            "description": self.action.describe(),
+            "detail": self.action.redacted_detail_json(),
+        })
+    }
+}
+
+/// Recorded conflict with an existing Hya setting or an earlier source in the same run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MigrationConflict {
+    pub source: SourceKind,
+    pub source_path: PathBuf,
+    pub target_path: PathBuf,
+    pub key: String,
+    pub reason: String,
+    pub will_overwrite: bool,
+}
+
+/// Source setting or feature that has no direct Hya equivalent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnsupportedItem {
+    pub source: SourceKind,
+    pub source_path: PathBuf,
+    pub item: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Note for items Hya already discovers or supports natively without copying.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InteroperableNote {
+    pub source: SourceKind,
+    pub source_path: PathBuf,
+    pub item: String,
+    pub note: String,
+}
+
+/// Category of credential handling note (never carries raw secret values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialNoteKind {
+    ApiKeyImported,
+    ApiKeySkippedConflict,
+    EnvVarPreserved,
+    OAuthHint,
+}
+
+/// Secret-safe note about credentials discovered in a source tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CredentialNote {
+    pub source: SourceKind,
+    pub source_path: PathBuf,
+    pub provider_id: String,
+    pub kind: CredentialNoteKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Raw discovery output returned by a single [`super::MigrationAdapter`].
+#[derive(Clone, Debug, Default)]
+pub struct SourceDiscovery {
+    pub files: Vec<PathBuf>,
+    pub actions: Vec<MigrationAction>,
+    pub unsupported: Vec<UnsupportedItem>,
+    pub already_interoperable: Vec<InteroperableNote>,
+    pub credential_notes: Vec<CredentialNote>,
+}
+
+/// Complete, inspected migration plan before any target files are modified.
+#[derive(Clone, Debug)]
+pub struct MigrationPlan {
+    pub scope: Scope,
+    pub force: bool,
+    pub discovered_sources: Vec<DetectedSource>,
+    pub actions: Vec<PlannedAction>,
+    pub conflicts: Vec<MigrationConflict>,
+    pub unsupported: Vec<UnsupportedItem>,
+    pub already_interoperable: Vec<InteroperableNote>,
+    pub credential_notes: Vec<CredentialNote>,
+}
+
+/// Aggregate counts for a plan or completed migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MigrationSummary {
+    pub total_actions: usize,
+    pub to_apply: usize,
+    pub to_overwrite: usize,
+    pub skipped_conflicts: usize,
+    pub skipped_identical: usize,
+    pub unsupported: usize,
+    pub already_interoperable: usize,
+    pub applied: usize,
+    pub overwritten: usize,
+}
+
+/// Result of executing (or previewing) a [`MigrationPlan`].
+#[derive(Clone, Debug)]
+pub struct MigrationReport {
+    pub dry_run: bool,
+    pub plan: MigrationPlan,
+    pub summary: MigrationSummary,
+}
+
+impl MigrationPlan {
+    #[must_use]
+    pub fn summary(&self, applied: usize, overwritten: usize) -> MigrationSummary {
+        let mut s = MigrationSummary {
+            total_actions: self.actions.len(),
+            unsupported: self.unsupported.len(),
+            already_interoperable: self.already_interoperable.len(),
+            applied,
+            overwritten,
+            ..Default::default()
+        };
+        for a in &self.actions {
+            match a.disposition {
+                ActionDisposition::Apply => s.to_apply += 1,
+                ActionDisposition::Overwrite { .. } => s.to_overwrite += 1,
+                ActionDisposition::SkipConflict { .. } => s.skipped_conflicts += 1,
+                ActionDisposition::SkipIdentical => s.skipped_identical += 1,
+            }
+        }
+        s
+    }
+}
+
+impl MigrationReport {
+    /// Render a strictly secret-free JSON report.
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let actions: Vec<Value> = self
+            .plan
+            .actions
+            .iter()
+            .map(PlannedAction::to_redacted_json)
+            .collect();
+        json!({
+            "dry_run": self.dry_run,
+            "force": self.plan.force,
+            "scope": self.plan.scope,
+            "sources": self.plan.discovered_sources,
+            "actions": actions,
+            "conflicts": self.plan.conflicts,
+            "unsupported": self.plan.unsupported,
+            "already_interoperable": self.plan.already_interoperable,
+            "credential_notes": self.plan.credential_notes,
+            "summary": self.summary,
+        })
+    }
+
+    /// Render a concise, secret-free human-readable report.
+    #[must_use]
+    pub fn render_text(&self, requested_sources: &[SourceKind]) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        if self.plan.discovered_sources.is_empty() {
+            if requested_sources.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "No migratable configurations found (checked Claude Code, Codex, and Pi)."
+                );
+            } else {
+                let names: Vec<_> = requested_sources.iter().map(|s| s.display_name()).collect();
+                let _ = writeln!(
+                    out,
+                    "No migratable configurations found for {}.",
+                    names.join(", ")
+                );
+            }
+            return out;
+        }
+
+        let mode = if self.dry_run {
+            "Dry run (no files modified)"
+        } else if self.plan.force {
+            "Migration applied (--force)"
+        } else {
+            "Migration applied"
+        };
+        let _ = writeln!(out, "hya migrate — {mode}");
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "Discovered sources:");
+        for src in &self.plan.discovered_sources {
+            let _ = writeln!(
+                out,
+                "  - {} ({} file{})",
+                src.display_name,
+                src.files.len(),
+                if src.files.len() == 1 { "" } else { "s" }
+            );
+        }
+
+        let write_actions: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter(|a| a.disposition.will_write())
+            .collect();
+        if !write_actions.is_empty() {
+            let heading = if self.dry_run {
+                "Planned changes:"
+            } else {
+                "Applied changes:"
+            };
+            let _ = writeln!(out, "\n{heading}");
+            for a in write_actions {
+                let tag = match a.disposition {
+                    ActionDisposition::Apply => "+",
+                    ActionDisposition::Overwrite { .. } => "~",
+                    _ => " ",
+                };
+                let _ = writeln!(
+                    out,
+                    "  [{tag}] [{}] {}",
+                    a.action.source().as_str(),
+                    a.action.describe()
+                );
+            }
+        }
+
+        let skipped_identical = self
+            .plan
+            .actions
+            .iter()
+            .filter(|a| matches!(a.disposition, ActionDisposition::SkipIdentical))
+            .count();
+        if skipped_identical > 0 {
+            let _ = writeln!(
+                out,
+                "\nAlready up to date: {skipped_identical} item{} unchanged.",
+                if skipped_identical == 1 { "" } else { "s" }
+            );
+        }
+
+        if !self.plan.conflicts.is_empty() {
+            let _ = writeln!(out, "\nConflicts:");
+            for c in &self.plan.conflicts {
+                let verb = if c.will_overwrite {
+                    if self.dry_run {
+                        "would overwrite (--force)"
+                    } else {
+                        "overwritten (--force)"
+                    }
+                } else {
+                    "skipped (pass --force to overwrite)"
+                };
+                let _ = writeln!(
+                    out,
+                    "  [!] [{}] {} in {}: {} — {verb}",
+                    c.source.as_str(),
+                    c.key,
+                    c.target_path.display(),
+                    c.reason
+                );
+            }
+        }
+
+        if !self.plan.already_interoperable.is_empty() {
+            let _ = writeln!(out, "\nAlready natively supported by Hya (no copy needed):");
+            for n in &self.plan.already_interoperable {
+                let _ = writeln!(out, "  [=] [{}] {}: {}", n.source.as_str(), n.item, n.note);
+            }
+        }
+
+        if !self.plan.credential_notes.is_empty() {
+            let _ = writeln!(out, "\nCredentials:");
+            for n in &self.plan.credential_notes {
+                let _ = writeln!(
+                    out,
+                    "  [*] [{}] {}: {}",
+                    n.source.as_str(),
+                    n.provider_id,
+                    n.message
+                );
+                if let Some(hint) = &n.hint {
+                    let _ = writeln!(out, "      hint: {hint}");
+                }
+            }
+        }
+
+        if !self.plan.unsupported.is_empty() {
+            let _ = writeln!(out, "\nUnsupported items:");
+            for u in &self.plan.unsupported {
+                let _ = writeln!(
+                    out,
+                    "  [-] [{}] {} ({}): {}",
+                    u.source.as_str(),
+                    u.item,
+                    u.source_path.display(),
+                    u.reason
+                );
+                if let Some(hint) = &u.hint {
+                    let _ = writeln!(out, "      hint: {hint}");
+                }
+            }
+        }
+
+        let s = &self.summary;
+        let _ = writeln!(out);
+        if self.dry_run {
+            let _ = writeln!(
+                out,
+                "Summary: {} to add, {} to overwrite, {} conflict(s) skipped, {} unchanged, {} unsupported, {} already interoperable.",
+                s.to_apply,
+                s.to_overwrite,
+                s.skipped_conflicts,
+                s.skipped_identical,
+                s.unsupported,
+                s.already_interoperable
+            );
+            if s.to_apply + s.to_overwrite > 0 {
+                let _ = writeln!(out, "Run `hya migrate` without --dry-run to apply.");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "Summary: {} added, {} overwritten, {} conflict(s) skipped, {} unchanged, {} unsupported, {} already interoperable.",
+                s.applied,
+                s.overwritten,
+                s.skipped_conflicts,
+                s.skipped_identical,
+                s.unsupported,
+                s.already_interoperable
+            );
+        }
+        out
+    }
+}
+
+/// Returns `true` if `s` is a valid Hya `{env:VAR}` or `{file:...}` secret reference.
+#[must_use]
+pub(crate) fn is_hya_secret_ref(s: &str) -> bool {
+    if let Some(name) = s.strip_prefix("{env:").and_then(|r| r.strip_suffix('}')) {
+        return is_env_var_name(name);
+    }
+    if let Some(path) = s.strip_prefix("{file:").and_then(|r| r.strip_suffix('}')) {
+        return !path.trim().is_empty();
+    }
+    false
+}
+
+/// Returns `true` if `name` is a valid ASCII environment variable identifier.
+#[must_use]
+pub(crate) fn is_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Convert `${VAR}` (or `$VAR` when `allow_bare_dollar` is true) into `{env:VAR}`.
+#[must_use]
+pub(crate) fn normalize_env_placeholder(raw: &str, allow_bare_dollar: bool) -> String {
+    let trimmed = raw.trim();
+    if is_hya_secret_ref(trimmed) {
+        return trimmed.to_owned();
+    }
+    if let Some(name) = trimmed
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .filter(|n| is_env_var_name(n))
+    {
+        return format!("{{env:{name}}}");
+    }
+    if allow_bare_dollar
+        && let Some(name) = trimmed.strip_prefix('$').filter(|n| is_env_var_name(n))
+    {
+        return format!("{{env:{name}}}");
+    }
+    raw.to_owned()
+}
+
+/// Classification of an API key value found in an external config file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SecretClassification {
+    /// Already a `{env:VAR}` or `{file:...}` reference (safe for `models.toml`).
+    Ref(String),
+    /// Shell-command helper like `!op read ...` (unsupported in Hya).
+    ShellCommand,
+    /// Literal API key secret (must go into `auth.json` mode `0600`, never `models.toml`).
+    Literal(String),
+}
+
+/// Classify an API key field from Pi/Claude/Codex configs.
+///
+/// When `treat_bare_upper_as_env` is true (Pi `models.json` convention), a bare
+/// all-uppercase identifier with `_` (such as `OPENAI_API_KEY` or `CUSTOM_TOKEN`)
+/// is treated as `{env:<NAME>}`.
+#[must_use]
+pub(crate) fn classify_api_key(raw: &str, treat_bare_upper_as_env: bool) -> SecretClassification {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('!') {
+        return SecretClassification::ShellCommand;
+    }
+    let normalized = normalize_env_placeholder(trimmed, true);
+    if is_hya_secret_ref(&normalized) {
+        return SecretClassification::Ref(normalized);
+    }
+    if treat_bare_upper_as_env
+        && trimmed.len() >= 3
+        && trimmed.contains('_')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+    {
+        return SecretClassification::Ref(format!("{{env:{trimmed}}}"));
+    }
+    SecretClassification::Literal(trimmed.to_owned())
+}
+
+/// Keep `{env:VAR}` / `{file:...}` references visible and redact literal values.
+#[must_use]
+pub(crate) fn redact_secret_ref_or_mask(val: &str) -> String {
+    if is_hya_secret_ref(val.trim()) {
+        val.trim().to_owned()
+    } else {
+        "<redacted>".to_owned()
+    }
+}
+
+/// Redact any embedded credentials or query secrets from URLs in human/JSON output.
+#[must_use]
+pub(crate) fn redact_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut u) => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_username("redacted");
+                let _ = u.set_password(None);
+            }
+            if u.query().is_some() {
+                u.set_query(Some("redacted"));
+            }
+            u.to_string()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
+/// Sanitize a source MCP server name to satisfy Hya's `valid_server_name` rule.
+#[must_use]
+pub(crate) fn sanitize_mcp_name(raw: &str) -> Option<String> {
+    if valid_server_name(raw) {
+        return Some(raw.to_owned());
+    }
+    let mapped: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut collapsed = String::with_capacity(mapped.len());
+    let mut prev_underscore = false;
+    for c in mapped.chars() {
+        if c == '_' && prev_underscore {
+            continue;
+        }
+        prev_underscore = c == '_';
+        collapsed.push(c);
+    }
+    let cleaned = collapsed.trim_matches('-').to_owned();
+    valid_server_name(&cleaned).then_some(cleaned)
+}
+
+/// Collect relative paths of `.md` files beneath `root`, staying strictly within `root`.
+pub(crate) fn collect_markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = root.canonicalize() else {
+        return out;
+    };
+    collect_markdown_inner(&canon_root, &canon_root, Path::new(""), &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn collect_markdown_inner(
+    boundary: &Path,
+    dir: &Path,
+    rel: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(boundary) {
+            continue;
+        }
+        let name = entry.file_name();
+        let next_rel = rel.join(&name);
+        if canon.is_dir() {
+            collect_markdown_inner(boundary, &canon, &next_rel, out);
+        } else if canon.is_file()
+            && canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            let clean = next_rel.to_string_lossy().replace('\\', "/");
+            if is_safe_relative_path(&next_rel) {
+                out.push((clean, path));
+            }
+        }
+    }
+}
+
+/// Collect direct skill entries (subdirectories or `.md` files) under `root`.
+pub(crate) fn collect_skill_entries(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(canon_root) = root.canonicalize() else {
+        return out;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(&canon_root) {
+            continue;
+        }
+        if canon.is_dir()
+            || (canon.is_file()
+                && canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md")))
+        {
+            out.push((name, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn is_safe_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
+}

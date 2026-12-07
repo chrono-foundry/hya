@@ -42,6 +42,7 @@ export default defineConfig({
         items: [
           { label: 'Interactive Mode (TUI & WebUI)', slug: 'guide/interactive' },
           { label: 'Models, Providers & Auth', slug: 'guide/models-and-auth' },
+          { label: 'Migrating from Claude Code, Codex & Pi', slug: 'guide/migrating-to-hya' },
           { label: 'Projects, Permissions & Trust', slug: 'guide/projects-and-permissions' },
           { label: 'Context, Memory & AGENTS.md', slug: 'guide/context-and-memory' },
           { label: 'Skills, Commands & MCP', slug: 'guide/skills-commands-and-mcp' },

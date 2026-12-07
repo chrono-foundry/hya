@@ -10,6 +10,7 @@ pub mod bundle_trust;
 pub mod code_mode;
 pub mod core_kernel;
 pub mod engine;
+pub mod migrate;
 pub mod plugin;
 pub mod provider;
 #[cfg(test)]
@@ -350,6 +351,7 @@ fn run(mut cli: Cli, rt: Option<tokio::runtime::Runtime>) -> Result<()> {
         Some(Command::Config {
             command: cli_args::ConfigCommand::Schema { kind, output },
         }) => admin::cmd_config_schema(&kind, output),
+        Some(Command::Migrate(args)) => migrate::cmd_migrate(args),
         cmd => {
             cli.command = cmd;
             let rt = match rt {
@@ -389,7 +391,12 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         return headless::exec_entry(run, &db()?, run_flags(&cli)?).await;
     }
     match cli.command.take() {
-        Some(Command::Trust { .. } | Command::Profile { .. } | Command::Abi { .. }) => {
+        Some(
+            Command::Trust { .. }
+            | Command::Profile { .. }
+            | Command::Abi { .. }
+            | Command::Migrate(_),
+        ) => {
             unreachable!()
         }
         Some(Command::Permissions { command }) => admin::cmd_permissions(command, &db()?).await,

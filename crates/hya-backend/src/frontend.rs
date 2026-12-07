@@ -295,6 +295,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
             vec![format!("hya: attached to {url}")],
         )
     } else {
+        crate::app::config::first_run_config_bootstrap(true)?;
         let _ = crate::app::builtin_selection_for(
             req.flags.runtime.bare,
             req.flags.runtime.bundles.as_deref(),
