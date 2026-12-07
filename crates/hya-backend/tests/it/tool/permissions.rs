@@ -39,6 +39,30 @@ fn spec_policy(spec: PermissionRuleSpec) -> PermissionPolicy {
 
 /// A session plane compiled the way the engine compiles one, so saved and
 /// scoped grants on `base` take part in decisions.
+#[test]
+fn session_snapshots_follow_the_plane_model_override() {
+    for (policy, model, expected) in [
+        (
+            PermissionPolicy::default(),
+            PermissionModel::Bypass,
+            Mode::Allow,
+        ),
+        (
+            PermissionPolicy::with_mode(PermissionModel::Bypass),
+            PermissionModel::Default,
+            Mode::Ask,
+        ),
+    ] {
+        let (base, _asks) = PermissionPlane::new(policy);
+        let plane = session_plane(
+            &base.with_invocation_model(model),
+            GrantScope::Session(SessionId::new()),
+        );
+        let inv = Invocation::command("bash", "printf x");
+        assert_eq!(plane.evaluate_invocation(&inv).mode, expected, "{model:?}");
+    }
+}
+
 fn session_plane(base: &PermissionPlane, scope: GrantScope) -> PermissionPlane {
     let view = base
         .for_session(SessionId::new())

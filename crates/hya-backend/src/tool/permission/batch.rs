@@ -898,7 +898,7 @@ impl SessionPolicy {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let source = self.source.current_policy();
         let ((rev, mode, _), saved) = (
-            (self.mode)(source.default_mode()),
+            (self.mode)(self.source.active_model(&source)),
             read_grants(&self.source, st.as_ref().map(|c| &c.2.saved)),
         );
         let same_base = |c: &CachedPolicy| {
