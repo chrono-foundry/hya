@@ -1299,16 +1299,28 @@ fn save_doc(path: &Path, s: &str) -> Result<(), ConfigEditError> {
     Ok(())
 }
 
-pub(crate) fn read_document(path: &Path) -> anyhow::Result<DocumentMut> {
-    let raw = read_opt(path)?.unwrap_or_else(|| DEFAULT_CONFIG_TOML.to_owned());
+pub(crate) fn parse_user_config_document(
+    path: &Path,
+    raw: Option<String>,
+) -> anyhow::Result<DocumentMut> {
+    let raw = raw.unwrap_or_else(|| DEFAULT_CONFIG_TOML.to_owned());
     parse_config(&raw)?;
     raw.parse()
         .with_context(|| format!("parse {}", path.display()))
 }
 
-pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
+pub(crate) fn validate_user_config_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
     let s = doc.to_string();
     parse_config(&s).map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
+    Ok(s)
+}
+
+pub(crate) fn read_document(path: &Path) -> anyhow::Result<DocumentMut> {
+    parse_user_config_document(path, read_opt(path)?)
+}
+
+pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
+    let s = validate_user_config_document(doc)?;
     save_doc(path, &s)
 }
 
@@ -1342,20 +1354,33 @@ pub(crate) fn active_models_path() -> anyhow::Result<PathBuf> {
     ))
 }
 
+pub(crate) fn parse_models_document(
+    path: &Path,
+    raw: Option<String>,
+) -> Result<DocumentMut, ConfigEditError> {
+    let raw = raw.unwrap_or_else(|| provider::DEFAULT_MODELS_TOML.to_owned());
+    provider::parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
+    raw.parse()
+        .map_err(|e| ConfigEditError::Io(anyhow::Error::from(e)))
+}
+
+pub(crate) fn validate_models_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
+    let s = doc.to_string();
+    provider::parse_models(&s)
+        .and_then(|f| provider::resolve_providers_filtered(&f, None, None, false))
+        .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
+    Ok(s)
+}
+
 pub(crate) fn edit_models_at<R>(
     path: &Path,
     f: impl FnOnce(&mut DocumentMut) -> Result<(bool, R), ConfigEditError>,
 ) -> Result<R, ConfigEditError> {
     let _lock = lock_for(path)?;
-    let raw = read_opt(path)?.unwrap_or_else(|| provider::DEFAULT_MODELS_TOML.to_owned());
-    provider::parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
-    let mut doc: DocumentMut = raw.parse().map_err(anyhow::Error::from)?;
+    let mut doc = parse_models_document(path, read_opt(path)?)?;
     let (dirty, out) = f(&mut doc)?;
     if dirty {
-        let s = doc.to_string();
-        provider::parse_models(&s)
-            .and_then(|f| provider::resolve_providers_filtered(&f, None, None, false))
-            .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
+        let s = validate_models_document(&doc)?;
         save_doc(path, &s)?;
     }
     Ok(out)

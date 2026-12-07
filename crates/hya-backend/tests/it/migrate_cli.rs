@@ -994,7 +994,7 @@ fn credential_bearing_urls_and_sensitive_literal_headers_are_omitted_without_lea
 [model_providers.clean-with-hdrs]
 base_url = "https://clean.example.test/v1"
 wire_api = "responses"
-http_headers = {{ "X-API-Key" = "{hdr_key_secret}", "Authorization" = "{hdr_auth_secret}", "X-Env-Key" = "${{MY_ENV_KEY}}", "X-Safe" = "plain-ok" }}
+http_headers = {{ "X-API-Key" = "{hdr_key_secret}", "Authorization" = "{hdr_auth_secret}", "X-Env-Key" = "${{MY_ENV_KEY}}", "X-Title" = "plain-ok" }}
 
 [model_providers.query-frag-url]
 base_url = "https://secret.example.test/v1?api_key={url_query_secret}#{url_frag_secret}"
@@ -1066,7 +1066,7 @@ url = "https://mcp.example.test/sse?token={url_query_secret}#{url_frag_secret}"
         models.contains("X-Env-Key = \"{env:MY_ENV_KEY}\""),
         "{models}"
     );
-    assert!(models.contains("X-Safe = \"plain-ok\""), "{models}");
+    assert!(models.contains("X-Title = \"plain-ok\""), "{models}");
     assert!(
         models.contains("X-API-Key = \"{env:PI_API_KEY}\""),
         "{models}"
@@ -1257,5 +1257,268 @@ wire_api = "responses"
         !fx.hya_home.join("config/config.toml").exists(),
         "preflight failure must prevent earlier independent writes to config.toml"
     );
+    Ok(())
+}
+
+#[test]
+fn forced_provider_replacement_strips_stale_api_key_headers_and_auth_credential() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let stale_token = "sk-stale-old-endpoint-secret-111";
+    let replacement_token = "sk-fresh-new-endpoint-secret-222";
+
+    // Pre-existing provider with api_key ref, headers, compat headers, AND a saved auth.json token.
+    fx.write(
+        &fx.hya_home.join("config/models.toml"),
+        r#"# preserve top comment
+schema_version = 1
+
+[providers.corp]
+kind = "openai-response"
+base_url = "https://old-corp.example/v1"
+api_key = "{env:OLD_CORP_KEY}"
+headers = { "Authorization" = "{env:OLD_CORP_AUTH}", "X-Region" = "us-east-old" }
+models = []
+
+[providers.corp.compat]
+headers = { "X-Compat-Auth" = "{env:OLD_COMPAT_AUTH}" }
+"#,
+    )?;
+    hya_backend::app::auth::JsonFileCredentialStore::new(fx.hya_home.join("data/auth.json")).save(
+        "corp",
+        &hya_backend::app::auth::AuthCredential::Api {
+            token: stale_token.into(),
+        },
+    )?;
+
+    // Incoming forced route switches endpoint and omits api_key, headers, and credential.
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        r#"
+[model_providers.corp]
+base_url = "https://new-corp.example/v1"
+wire_api = "chat"
+"#,
+    )?;
+
+    let (rep, raw_out, raw_err) =
+        fx.run_ok_json(&["migrate", "--from", "codex", "--force", "--json"])?;
+    assert!(!raw_out.contains(stale_token) && !raw_err.contains(stale_token));
+    assert_eq!(rep["summary"]["overwritten"], 1, "{rep}");
+
+    let models = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(models.contains("# preserve top comment"), "{models}");
+    assert!(models.contains("https://new-corp.example/v1"), "{models}");
+    assert!(models.contains("kind = \"openai\""), "{models}");
+    assert!(
+        !models.contains("OLD_CORP_KEY") && !models.contains("api_key"),
+        "stale api_key must be stripped on forced replacement: {models}"
+    );
+    assert!(
+        !models.contains("OLD_CORP_AUTH")
+            && !models.contains("us-east-old")
+            && !models.contains("OLD_COMPAT_AUTH")
+            && !models.contains("headers"),
+        "stale headers/compat must be stripped on forced replacement: {models}"
+    );
+    assert!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "corp")?.is_none(),
+        "stale auth.json credential must be cleared when forced replacement omits credentials"
+    );
+    fx.assert_config_valid()?;
+
+    // Second forced replacement supplying a new endpoint + new credential updates both coherently.
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        &format!(
+            r#"
+[model_providers.corp]
+base_url = "https://third-corp.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "{replacement_token}"
+http_headers = {{ "X-Region" = "eu-west-3" }}
+"#
+        ),
+    )?;
+    let (_, out2, err2) = fx.run_ok_json(&["migrate", "--from", "codex", "--force", "--json"])?;
+    assert!(!out2.contains(replacement_token) && !err2.contains(replacement_token));
+    let models2 = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    assert!(
+        models2.contains("https://third-corp.example/v1"),
+        "{models2}"
+    );
+    assert!(models2.contains("X-Region = \"eu-west-3\""), "{models2}");
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "corp")?.as_deref(),
+        Some(replacement_token)
+    );
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn literal_header_allowlist_omits_iap_jwt_and_preserves_env_and_file_refs() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let codex_iap_jwt = "eyJhbGciOiJFUzI1NiJ9.codex-iap-jwt-secret.sig123";
+    let pi_iap_jwt = "eyJhbGciOiJFUzI1NiJ9.pi-iap-jwt-secret.sig456";
+    let unlisted_val = "unlisted-custom-header-secret-789";
+
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        &format!(
+            r#"
+[model_providers.iap-codex]
+base_url = "https://iap-codex.example.test/v1"
+wire_api = "responses"
+http_headers = {{ "X-Goog-IAP-JWT-Assertion" = "{codex_iap_jwt}", "X-Unlisted-Custom" = "{unlisted_val}", "OpenAI-Organization" = "org-123", "Anthropic-Version" = "2023-06-01", "X-Custom-Env" = "${{CUSTOM_ENV_HDR}}" }}
+env_http_headers = {{ "X-Goog-IAP-JWT-Assertion-Ref" = "IAP_JWT_ENV" }}
+"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/models.json"),
+        &format!(
+            r#"{{
+  "providers": {{
+    "iap-pi": {{
+      "baseUrl": "https://iap-pi.example.test/v1",
+      "api": "anthropic-messages",
+      "headers": {{
+        "X-Goog-IAP-JWT-Assertion": "{pi_iap_jwt}",
+        "X-Goog-IAP-JWT-Assertion-Env": "{{env:PI_IAP_JWT}}",
+        "Authorization": "{{file:/run/secrets/pi-auth}}",
+        "Anthropic-Beta": "prompt-caching-2024-07-31",
+        "X-Region": "us-central1"
+      }}
+    }}
+  }}
+}}"#
+        ),
+    )?;
+
+    let (json_val, raw_out, raw_err) = fx.run_ok_json(&["migrate", "--json"])?;
+    for secret in [codex_iap_jwt, pi_iap_jwt, unlisted_val] {
+        assert!(
+            !raw_out.contains(secret) && !raw_err.contains(secret),
+            "leaked literal header secret `{secret}` in CLI output"
+        );
+    }
+
+    let models = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    for secret in [codex_iap_jwt, pi_iap_jwt, unlisted_val] {
+        assert!(
+            !models.contains(secret),
+            "literal header secret `{secret}` persisted to models.toml: {models}"
+        );
+    }
+
+    // Secret references ({env:...} and {file:...}) are preserved for ANY header name.
+    assert!(
+        models.contains("X-Custom-Env = \"{env:CUSTOM_ENV_HDR}\""),
+        "{models}"
+    );
+    assert!(
+        models.contains("X-Goog-IAP-JWT-Assertion-Ref = \"{env:IAP_JWT_ENV}\""),
+        "{models}"
+    );
+    assert!(
+        models.contains("X-Goog-IAP-JWT-Assertion-Env = \"{env:PI_IAP_JWT}\""),
+        "{models}"
+    );
+    assert!(
+        models.contains("Authorization = \"{file:/run/secrets/pi-auth}\""),
+        "{models}"
+    );
+
+    // Allowlisted non-secret metadata headers preserve literal values.
+    assert!(
+        models.contains("OpenAI-Organization = \"org-123\""),
+        "{models}"
+    );
+    assert!(
+        models.contains("Anthropic-Version = \"2023-06-01\""),
+        "{models}"
+    );
+    assert!(
+        models.contains("Anthropic-Beta = \"prompt-caching-2024-07-31\""),
+        "{models}"
+    );
+    assert!(models.contains("X-Region = \"us-central1\""), "{models}");
+
+    // Omitted literal headers produce value-free diagnostics naming the header.
+    let unsupported = json_val["unsupported"].to_string();
+    assert!(
+        unsupported.contains("model_providers.iap-codex.http_headers.X-Goog-IAP-JWT-Assertion"),
+        "{unsupported}"
+    );
+    assert!(
+        unsupported.contains("model_providers.iap-codex.http_headers.X-Unlisted-Custom"),
+        "{unsupported}"
+    );
+    assert!(
+        unsupported.contains("providers.iap-pi.headers.X-Goog-IAP-JWT-Assertion"),
+        "{unsupported}"
+    );
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
+fn no_force_skill_install_preserves_existing_empty_dir_and_openat_rejects_nested_symlink()
+-> Result<()> {
+    let fx = EnvFixture::new()?;
+    let pi_skills = fx.home.join(".pi/agent/skills");
+    fs::create_dir_all(pi_skills.join("existing-empty"))?;
+    fs::write(
+        pi_skills.join("existing-empty/SKILL.md"),
+        "---\nname: existing-empty\ndescription: Existing empty skill\n---\nBody\n",
+    )?;
+    fs::create_dir_all(pi_skills.join("fresh-skill/sub"))?;
+    fs::write(
+        pi_skills.join("fresh-skill/SKILL.md"),
+        "---\nname: fresh-skill\ndescription: Fresh skill\n---\nBody\n",
+    )?;
+    fs::write(pi_skills.join("fresh-skill/sub/notes.txt"), "nested\n")?;
+
+    // Pre-create an EMPTY destination directory for `existing-empty`.
+    let dst_empty = fx.hya_home.join("config/skills/existing-empty");
+    fs::create_dir_all(&dst_empty)?;
+
+    let (rep, _, _) = fx.run_ok_json(&["migrate", "--from", "pi", "--json"])?;
+    assert_eq!(rep["summary"]["applied"], 1, "{rep}");
+    assert_eq!(rep["summary"]["skipped_conflicts"], 1, "{rep}");
+    assert_eq!(
+        fs::read_dir(&dst_empty)?.count(),
+        0,
+        "no-force skill install must never overwrite an existing empty directory"
+    );
+    assert!(
+        fx.hya_home
+            .join("config/skills/fresh-skill/SKILL.md")
+            .is_file()
+    );
+    assert_eq!(
+        fs::read_to_string(fx.hya_home.join("config/skills/fresh-skill/sub/notes.txt"))?,
+        "nested\n"
+    );
+
+    // Nested symlink parent in commands dir must be rejected during fd-relative traversal.
+    #[cfg(unix)]
+    {
+        let src_cmds = fx.home.join(".claude/commands/ops");
+        fs::create_dir_all(&src_cmds)?;
+        fs::write(src_cmds.join("deploy.md"), "deploy\n")?;
+        let dst_cmds = fx.hya_home.join("config/commands");
+        fs::create_dir_all(&dst_cmds)?;
+        std::os::unix::fs::symlink(&src_cmds, dst_cmds.join("ops"))?;
+
+        let before = snapshot_tree(&fx.home.join(".claude"))?;
+        let out = fx.run(&["migrate", "--from", "claude"])?;
+        assert!(
+            !out.status.success(),
+            "nested symlink parent under commands/ must be rejected"
+        );
+        assert_eq!(before, snapshot_tree(&fx.home.join(".claude"))?);
+    }
+
     Ok(())
 }

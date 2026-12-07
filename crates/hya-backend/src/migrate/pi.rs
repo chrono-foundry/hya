@@ -11,9 +11,8 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
     UnsupportedItem, classify_api_key, collect_markdown_files, collect_skill_entries,
-    has_markdown_entry_shallow, has_skill_entry_shallow, is_hya_secret_ref,
-    is_sensitive_header_name, normalize_env_placeholder, relative_path_display,
-    validate_migration_url,
+    has_markdown_entry_shallow, has_skill_entry_shallow, is_allowed_literal_header_name,
+    is_hya_secret_ref, normalize_env_placeholder, relative_path_display, validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -548,12 +547,12 @@ fn parse_pi_models(
             for (k, v) in h {
                 if let Some(s) = v.as_str() {
                     let normalized = normalize_env_placeholder(s, false);
-                    if !is_hya_secret_ref(&normalized) && is_sensitive_header_name(k) {
+                    if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
                         out.unsupported.push(UnsupportedItem {
                             source: SourceKind::Pi,
                             source_path: source_path.to_path_buf(),
                             item: format!("providers.{id}.headers.{k}"),
-                            reason: "literal sensitive header omitted to keep secrets out of models.toml"
+                            reason: "literal header value omitted to keep potential secrets out of models.toml"
                                 .into(),
                             hint: Some(
                                 "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."

@@ -1080,33 +1080,25 @@ pub(crate) fn validate_migration_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `true` when an HTTP header name is likely to carry credentials or secrets.
+/// Strict allowlist of known non-secret HTTP metadata header names whose literal
+/// values may be copied into `models.toml`. All other headers must use `{env:VAR}`
+/// or `{file:...}` secret references.
 #[must_use]
-pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "x-api-key"
-            | "api-key"
-            | "x-auth-token"
-            | "cookie"
-            | "set-cookie"
-    ) {
-        return true;
-    }
-    lower.contains("auth")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("cookie")
-        || lower.contains("credential")
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| matches!(part, "key" | "apikey" | "sig" | "signature"))
-        || lower.ends_with("key")
+pub(crate) fn is_allowed_literal_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "anthropic-version"
+            | "anthropic-beta"
+            | "openai-organization"
+            | "openai-project"
+            | "http-referer"
+            | "x-title"
+            | "user-agent"
+            | "accept"
+            | "content-type"
+            | "x-region"
+            | "x-tenant"
+    )
 }
 
 /// Format a TOML parse error with file path, parse category, and line/column location only,

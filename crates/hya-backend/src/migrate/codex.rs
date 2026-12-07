@@ -12,8 +12,8 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
     MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
     SourceDiscovery, SourceKind, UnsupportedItem, classify_api_key, collect_skill_entries,
-    format_toml_error, has_skill_entry_shallow, is_env_var_name, is_hya_secret_ref,
-    is_sensitive_header_name, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
+    format_toml_error, has_skill_entry_shallow, is_allowed_literal_header_name, is_env_var_name,
+    is_hya_secret_ref, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -372,12 +372,12 @@ fn parse_codex_providers(
             for (k, v) in h {
                 if let Some(s) = v.as_str() {
                     let normalized = normalize_env_placeholder(s, false);
-                    if !is_hya_secret_ref(&normalized) && is_sensitive_header_name(k) {
+                    if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
                         out.unsupported.push(UnsupportedItem {
                             source: SourceKind::Codex,
                             source_path: source_path.to_path_buf(),
                             item: format!("model_providers.{id}.http_headers.{k}"),
-                            reason: "literal sensitive header omitted to keep secrets out of models.toml"
+                            reason: "literal header value omitted to keep potential secrets out of models.toml"
                                 .into(),
                             hint: Some(
                                 "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
