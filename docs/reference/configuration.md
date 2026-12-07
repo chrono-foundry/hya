@@ -314,7 +314,7 @@ Loaded only from registered Project roots with saved `trust = "all"` (`trust = "
 - **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
-  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` / `allow` or sets `bypass_ignores_deny = true`.
+  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`.
   - Under `bundles.builtin`, Project files may only add known first-party IDs to `enable` (cannot change `profile` or set `disable`).
   - Under `plugins.<id>`, Project files may only set `enabled` and `config` for plugins already declared by the user or a Project plugin manifest.
 
@@ -433,7 +433,7 @@ models = ["qwen3-coder:30b"]
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `schema_version` | `u32` | **Required (`1`)** | Permissions file schema version. |
-| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
+| `default_mode` | `string` | `"default"` | Initial permission mode (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). Aliases: `manual`, `acceptEdits`, `auto_edits`, `dontAsk`, `yolo`, `danger`, `bypassPermissions`; any other value is rejected. |
 | `bypass_ignores_deny` | `bool` | `false` | When `true`, `bypass` (`--yolo`) also skips explicit `deny` rules. |
 | `allow`, `ask`, `deny` | `string[]` | `[]` | Rule patterns such as `"Bash(git status)"`, `"Bash(git push *)"`, `"Read(.env)"`, `"WebFetch"`, `"mcp__docs__*"`. |
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |

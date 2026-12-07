@@ -20,7 +20,7 @@ use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ async fn nothing_reads_the_server_process_working_directory() {
             ]]);
             let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
             let tools = Arc::new(hya_backend::tool::ToolRegistry::default());
-            let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+            let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
             let store = SessionStore::connect_memory().await.unwrap();
             let engine = SessionEngine::new(
                 store,

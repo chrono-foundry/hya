@@ -1004,7 +1004,7 @@ mod tests {
     use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
     use crate::provider::ProviderRouter;
     use crate::provider_test_support::{FakeProvider, FakeStep};
-    use crate::tool::{PermissionPlane, PermissionRules, ToolRegistry};
+    use crate::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 
     #[tokio::test]
     async fn host_runtime_config_catalog_and_model_handoff() {
@@ -1063,7 +1063,7 @@ mod tests {
                         ToolRegistry::default().snapshot(),
                         Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),
                     )),
-                    PermissionPlane::new(PermissionRules::default()).0,
+                    PermissionPlane::new(PermissionPolicy::default()).0,
                     EventBus::default(),
                 )
                 .with_pure_context(pure),

@@ -117,7 +117,7 @@ message SessionInfo {
   bool busy = 11;
   // Effective permission mode of the session tree. See ListPermissionModes.
   // The mode is recorded on the root session and inherited by its children.
-  // Older sessions can report the compatibility IDs `manual` and `yolo`.
+  // Labels recorded by older releases are reported by their canonical ID.
   string permission_mode = 12;
   // Per-bundle extension state folded from `Event::Extension` events,
   // keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
@@ -307,10 +307,12 @@ message UpdateSessionRequest {
   // New background flag when set.
   optional bool background = 5;
   // New permission mode for the whole session tree. Accepts the IDs from
-  // `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
-  // Unknown or unavailable modes are rejected with `invalid_argument`.
-  // Switching to `yolo` also allows (once) every pending permission ask of
-  // the tree.
+  // `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`,
+  // `danger`, `bypassPermissions` (`bypass`); responses report the canonical
+  // ID. Unknown or unavailable modes are rejected with `invalid_argument`.
+  // Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the
+  // tree's pending permission asks under the new mode; explicit `deny` rules
+  // still apply unless `bypass_ignores_deny` is set.
   optional string permission_mode = 6;
   // Archive (`true`) or unarchive (`false`) a root session when set.
   // Idempotent: archiving an archived session keeps its first `archived_at`.

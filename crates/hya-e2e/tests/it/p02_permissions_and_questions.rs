@@ -319,7 +319,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     };
     let (first, updated) = tokio::join!(env.prompt(yolo_session, "first shell"), switch);
     first.expect("first turn finishes after yolo switch");
-    assert_eq!(updated["permissionMode"], json!("yolo"));
+    assert_eq!(updated["permissionMode"], json!("bypass"));
     assert_eq!(
         env.read_project_file("e2e-yolo-first.txt").unwrap(),
         "first"

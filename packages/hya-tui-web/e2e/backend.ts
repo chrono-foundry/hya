@@ -27,7 +27,7 @@ export const fakeModelRef = "fake/model"
 const providerKinds: Record<Protocol, string> = { chat: "openai-compatible", responses: "openai-response" }
 
 /** `default_mode` written to `permissions.toml` for the isolated backend. */
-export type PermissionModel = "default" | "allow" | "danger"
+export type PermissionModel = "default" | "accept_edits" | "plan" | "dont_ask" | "bypass"
 
 /** Files of one bundle source directory, by path relative to it (`bundle.yaml`, …). */
 export type BundleFiles = Record<string, string>

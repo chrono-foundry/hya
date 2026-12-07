@@ -1569,8 +1569,9 @@ async fn proj_info(
     }
     (info.busy, info.bundles_outdated) = (busy, outdated);
     info.permission_mode = if proj.session.parent.is_none()
-        && let Some(m) = proj.session.permission_mode.clone()
+        && let Some(m) = proj.session.permission_mode.as_deref()
     {
+        let m = crate::engine::permission_mode::SessionPermissionMode::from_recorded(m).as_wire();
         if let Some(c) = ctx {
             c.root_perm_mode.insert(session, m.clone());
         }

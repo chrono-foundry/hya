@@ -29,8 +29,7 @@ use hya_backend::engine::{
 use hya_backend::provider::{DevProvider, ProviderRouter};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{
-    Action, Decision, ExactSubject, GrantScope, InvocationPolicy, Mode, PermissionPlane,
-    PermissionRules, PermissionTarget, RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
+    Decision, GrantScope, PermissionPlane, PermissionPolicy, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
@@ -399,10 +398,8 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         ],
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
-    let (permission, mut asks) = PermissionPlane::new_with_policy(
-        PermissionRules::new(vec![Rule::new(Action::Bash, "printf pre-hook", Mode::Deny)]),
-        InvocationPolicy::default(),
-    );
+    let (permission, mut asks) =
+        PermissionPlane::new(crate::common::policy(&[], &["Bash(printf pre-hook)"]));
     let engine = Arc::new(
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
@@ -442,13 +439,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
     assert_eq!(corr_sess, Some(session));
     assert!(corr_msg.is_some() && corr_call.is_some());
     assert_eq!(resource, Resource::Command("printf post-hook".into()));
-    assert_eq!(
-        remember,
-        RememberScope::Exact(ExactSubject::new(
-            PermissionTarget::Command,
-            "printf post-hook"
-        ))
-    );
+    assert_eq!(remember.pattern(), "printf post-hook");
     assert!(asks.try_recv().is_err(), "one invocation must prompt once");
 }
 
@@ -465,7 +456,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     let lineage = Arc::new(Mutex::new(Vec::new()));
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted_turns(turns)),
-        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
+        crate::common::policy(&["Read"], &[]),
     )
     .await
     .with_hooks(Arc::new(ScriptedHook {
@@ -521,7 +512,7 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
             json!({ "path": path_text(&secret) }),
             Some("done"),
         ))),
-        PermissionRules::new(vec![Rule::new(Action::Read, "*", Mode::Deny)]),
+        crate::common::policy(&[], &["Read"]),
     )
     .await
     .with_hooks(Arc::new(support::MaskFirstResult::default()));
@@ -569,7 +560,7 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
             json!({ "command": "python3 -c 'import sys; sys.stdout.write(\"A\" * 51201)'" }),
             None,
         ))),
-        PermissionRules::new(vec![Rule::new(Action::Bash, "*", Mode::Allow)]),
+        crate::common::policy(&["Bash"], &[]),
     )
     .await
     .with_hooks(Arc::clone(&mask) as Arc<dyn NativeHook>);
@@ -600,7 +591,7 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
 async fn command_execute_before_mutates_text_before_user_message_is_admitted() {
     let engine = support::engine_with_provider(
         Arc::new(DevProvider::new()),
-        PermissionRules::new(vec![Rule::new(Action::Read, "*", Mode::Allow)]),
+        crate::common::policy(&["Read"], &[]),
     )
     .await
     .with_hooks(Arc::new(ScriptedHook {
@@ -650,15 +641,13 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]);
-    let engine = support::engine_with_provider(
-        Arc::new(provider),
-        PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
-    )
-    .await
-    .with_hooks(Arc::new(ScriptedHook {
-        text_replace: Some(("draft", "final")),
-        ..Default::default()
-    }));
+    let engine =
+        support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Bash"], &[]))
+            .await
+            .with_hooks(Arc::new(ScriptedHook {
+                text_replace: Some(("draft", "final")),
+                ..Default::default()
+            }));
     let session = support::create_root_session(&engine, "build", "fake", Path::new(".")).await;
     run_prompt(&engine, session, "build", Path::new("."), "say it").await;
 
@@ -724,7 +713,7 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
         Arc::clone(&registry),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", workdir.path()).await;
@@ -892,7 +881,7 @@ async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHook
     let mut engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await
     .with_hooks(Arc::new(ScriptedHook::for_scope(Arc::clone(&config))))
@@ -1093,7 +1082,7 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)))),
         support::test_runtime(Arc::new(tools)),
-        PermissionRules::new(vec![Rule::new(Action::Tool, "context_probe", Mode::Allow)]),
+        crate::common::policy(&["Tool(context_probe)"], &[]),
     )
     .await;
     ProbeHarness { engine, seen }
@@ -1173,7 +1162,7 @@ async fn empty_engine() -> SessionEngine {
     support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
-        PermissionRules::default(),
+        PermissionPolicy::default(),
     )
     .await
 }

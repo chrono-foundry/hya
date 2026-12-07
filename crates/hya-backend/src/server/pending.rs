@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_api::error::Code;
@@ -80,7 +79,6 @@ pub(crate) struct PermissionRequests {
     sweeps: Arc<std::sync::Mutex<BTreeMap<SessionId, u64>>>,
     saved_lock: Arc<Mutex<()>>,
     plane: Option<PermissionPlane>,
-    has_control: Arc<AtomicBool>,
     events: broadcast::Sender<PendingEvent>,
     store: SessionStore,
 }
@@ -152,7 +150,6 @@ impl PermissionRequests {
             sweeps: Arc::default(),
             saved_lock: Arc::default(),
             plane: None,
-            has_control: Arc::default(),
             events: broadcast::channel(4096).0,
             store,
         }
@@ -212,14 +209,11 @@ impl PermissionRequests {
         reqs
     }
 
-    pub(crate) fn set_permissions_control(&self, configured: bool) {
-        self.has_control.store(configured, Ordering::Relaxed);
-    }
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
         self.events.subscribe()
     }
     fn view(&self, id: &str, e: &PendingPermission) -> PermissionRequestView {
-        let always = always_pattern(e, self.has_control.load(Ordering::Relaxed));
+        let always = always_pattern(e);
         PermissionRequestView {
             id: id.to_owned(),
             session: e.session,
@@ -541,7 +535,7 @@ impl PermissionRequests {
         normalized: bool,
         control: Option<&dyn PermissionsControl>,
     ) -> Result<(), V2Error> {
-        let pattern = always_pattern(entry, control.is_some()).ok_or_else(|| {
+        let pattern = always_pattern(entry).ok_or_else(|| {
             V2Error::invalid_argument(
                 "this approval cannot be saved as an exact permission rule; choose Allow Once",
             )
@@ -603,7 +597,7 @@ impl PermissionRequests {
                 .await?;
         } else if let (
             Some(plane),
-            RememberScope::Scoped {
+            RememberScope {
                 scope: Some(sc),
                 pattern: pat,
             },
@@ -980,7 +974,7 @@ fn normalized_selector(e: &PendingPermission) -> Option<&'static str> {
         _ => None,
     }
 }
-fn always_pattern(e: &PendingPermission, has_control: bool) -> Option<String> {
+fn always_pattern(e: &PendingPermission) -> Option<String> {
     if e.group.finished.is_some()
         && let Some(k) = &e.group.key
     {
@@ -1007,13 +1001,6 @@ fn always_pattern(e: &PendingPermission, has_control: bool) -> Option<String> {
         }
     }
     let pat = e.remember.pattern();
-    if e.group.finished.is_none()
-        && !has_control
-        && e.action != Action::ExternalDirectory
-        && e.remember == RememberScope::LegacyAction
-    {
-        return Some(pat.to_owned());
-    }
     validate_savable_grant(&e.action, pat).ok()?;
     Some(pat.to_owned())
 }
@@ -1041,15 +1028,9 @@ fn validate_savable_grant(action: &Action, pattern: &str) -> Result<(), V2Error>
     Ok(())
 }
 fn saved_row(r: &RememberScope) -> Option<(String, String)> {
-    match r {
-        RememberScope::Scoped {
-            pattern,
-            scope: Some(GrantScope::Project(p)),
-        } => Some((p.clone(), pattern.clone())),
-        RememberScope::Scoped { .. } => None,
-        RememberScope::LegacyAction | RememberScope::Exact(_) => {
-            Some((GLOBAL_PROJECT.into(), r.pattern().into()))
-        }
+    match &r.scope {
+        Some(GrantScope::Project(p)) => Some((p.clone(), r.pattern.clone())),
+        _ => None,
     }
 }
 fn saved_project(r: &RememberScope) -> String {

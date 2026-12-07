@@ -205,7 +205,7 @@ async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
             .await,
     );
     assert_eq!(modes, ok_get(&app, "/v2/permission-modes").await);
-    assert_eq!(modes["modes"][1]["id"], json!("yolo"));
+    assert_eq!(modes["modes"][4]["id"], json!("bypass"));
 
     // Session create, permission mode, turn, events, fork, revert parity.
     let wd = std::env::temp_dir().to_string_lossy().into_owned();
@@ -231,15 +231,15 @@ async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
     };
     assert_eq!(
         grpc_json(session.update_session(upd).await)["permissionMode"],
-        json!("yolo")
+        json!("bypass")
     );
     assert_eq!(
         ok_patch(&app, &s_uri, json!({"permissionMode": "manual"})).await["permissionMode"],
-        json!("manual")
+        json!("default")
     );
     let bad_upd = pb::UpdateSessionRequest {
         session: sid.clone(),
-        permission_mode: Some("danger".into()),
+        permission_mode: Some("strict".into()),
         ..Default::default()
     };
     assert_eq!(
@@ -455,7 +455,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
             .await
             .unwrap(),
         parity_provider(),
-        hya_backend::tool::PermissionRules::default(),
+        hya_backend::tool::PermissionPolicy::default(),
     );
     let owner = hya_backend::store::OwnerRunId::new();
     engine.store().claim_runtime_owner(owner).unwrap();
@@ -1079,7 +1079,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
     let (engine, _asks) = engine_on(
         store.clone(),
         parity_provider(),
-        hya_backend::tool::PermissionRules::default(),
+        hya_backend::tool::PermissionPolicy::default(),
     );
     let state = state_of(engine, &dir).build();
     let app = router(state.clone());
