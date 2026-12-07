@@ -675,7 +675,11 @@ pub(crate) fn state_profile() -> anyhow::Result<String> {
         .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|n| !n.is_empty()))
     {
         Some(n) => n,
-        None => match read_table(&cfg)?.as_ref().and_then(|t| t.get("profile")) {
+        None => match read_table(&cfg)
+            .context("parse hya config.toml")?
+            .as_ref()
+            .and_then(|t| t.get("profile"))
+        {
             Some(v) => v
                 .as_str()
                 .with_context(|| format!("profile must be a string in {}", cfg.display()))?
