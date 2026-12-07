@@ -1,13 +1,13 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { bridgeTokenHeaders, serverTokenEnv, type SessionInfo } from "./client"
-import { hyaStateDir } from "./paths"
+import { hyaProfileStateDir } from "./paths"
 
 export const stripTerminalControls = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b[@-Z\\-_]/g, "").replace(/[\x00-\x1f\x7f]/g, " ")
 
 export type WebInfo = { url?: string; error?: string }
 export type Options = { server?: string; grpc?: string; directory: string; hya?: string; db?: string; continue: boolean; session?: string; resume?: { id?: string }; webTab?: boolean; web?: WebInfo; webStatusFile?: string; serverReadyFile?: string; remote?: boolean; serverLabel?: string }
-export const usage = "Usage: bun packages/hya-tui/src/main.ts [options]\nOptions:\n  --server URL | --grpc HOST:PORT  Backend HTTP URL or direct gRPC listener (mutually exclusive)\n  --dir PATH        Workspace directory (default: cwd)\n  --hya PATH        hya binary (--hya, then HYA_BIN, then hya on PATH)\n  --db PATH         SQLite database for daemon discovery/start (default: $XDG_STATE_HOME/hya/sessions.db)\n  -c, --continue    Open newest top-level session of --dir Project\n  -s, --session ID  Open session ID\n  --resume [ID]     Unarchive and open ID, or pick from active Project sessions\n  --remote          Start without a Project for --dir\n  --server-label T  Show T instead of server URL\n  --web-tab         Running inside a WebUI tab\n  --web-url URL | --web-error TEXT  WebUI address or startup failure\n  --web-status-file PATH | --server-ready-file PATH  Concurrent launcher handoff files\n  -h, --help        Show this help\nEnvironment: HYA_HOME, HYA_TUI_STATE (tui-state.json), HYA_TUI_TOML (tui.toml v2)\n"
+export const usage = "Usage: bun packages/hya-tui/src/main.ts [options]\nOptions:\n  --server URL | --grpc HOST:PORT  Backend HTTP URL or direct gRPC listener (mutually exclusive)\n  --dir PATH        Workspace directory (default: cwd)\n  --hya PATH        hya binary (--hya, then HYA_BIN, then hya on PATH)\n  --db PATH         SQLite database for daemon discovery/start (default: the HYA_PROFILE profile's sessions.db)\n  -c, --continue    Open newest top-level session of --dir Project\n  -s, --session ID  Open session ID\n  --resume [ID]     Unarchive and open ID, or pick from active Project sessions\n  --remote          Start without a Project for --dir\n  --server-label T  Show T instead of server URL\n  --web-tab         Running inside a WebUI tab\n  --web-url URL | --web-error TEXT  WebUI address or startup failure\n  --web-status-file PATH | --server-ready-file PATH  Concurrent launcher handoff files\n  -h, --help        Show this help\nEnvironment: HYA_HOME, HYA_PROFILE, HYA_TUI_STATE (tui-state.json), HYA_TUI_TOML (tui.toml v2)\n"
 
 const httpUrl = (raw: string, flag: string) => { const u = new URL(raw); if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`${flag} needs an HTTP URL`); return u.toString() }
 const valFlags: Record<string, string> = { "--server": "server", "--grpc": "grpc", "--dir": "dir", "--hya": "hya", "--db": "db", "--session": "session", "-s": "session", "--web-url": "webUrl", "--web-error": "webError", "--web-status-file": "webStatusFile", "--server-ready-file": "serverReadyFile", "--server-label": "serverLabel" }
@@ -99,7 +99,7 @@ export function resolveHyaBinary({ flag, env, which = (n) => Bun.which(n), exist
   const found = which("hya"); if (found) return { path: found, source: "PATH" }
   throw new BackendError("hya binary not found: pass --hya <path>, set HYA_BIN, or put hya on PATH (or connect to a running backend with --server <url>)")
 }
-export const defaultDatabase = (env: Record<string, string | undefined>) => join(hyaStateDir(env) ?? ".local/state/hya", "sessions.db")
+export const defaultDatabase = (env: Record<string, string | undefined>) => join(hyaProfileStateDir(env), "sessions.db")
 export const initialSessionId = (sessions: readonly SessionInfo[], startup: { continue: boolean; session?: string }, projectId?: string) => startup.session ?? (startup.continue && projectId ? sessions.filter((s) => !s.parent && !s.archived && s.projectId === projectId).reduce<SessionInfo | undefined>((b, s) => !b || (Date.parse(s.timeUpdated ?? "") || 0) > (Date.parse(b.timeUpdated ?? "") || 0) ? s : b, undefined)?.id : undefined)
 export const databasePaths = (db: string, directory: string) => !db || db === ":memory:" || db.startsWith("file:") || db.startsWith("sqlite:") ? undefined : (() => { const p = resolve(directory, db); let dir = dirname(p); try { dir = realpathSync(dir) } catch {}; const name = basename(p); return { lock: join(dir, `${name}.lock`), discovery: join(dir, `${name}.server.json`) } })()
 export function parseDiscovery(text: string): DiscoveryInfo | undefined {

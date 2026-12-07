@@ -234,6 +234,31 @@ pub(crate) async fn running(db: &str) -> Option<Discovery> {
     probe(&f.url, Duration::from_secs(2)).await.then_some(f)
 }
 
+/// `hya server list`: the running server of each profile, read from discovery files only.
+pub(crate) async fn cmd_server_list(json: bool) -> Result<()> {
+    let mut rows = Vec::new();
+    for (profile, db) in crate::profile_dbs()? {
+        if let Some(f) = running(&db).await {
+            rows.push((profile, db, f));
+        }
+    }
+    if json {
+        let v: Vec<_> = rows
+            .iter()
+            .map(|(p, db, f)| json!({"profile": p, "url": f.url, "pid": f.pid, "version": f.version, "startedAt": f.started_at, "db": db}))
+            .collect();
+        println!("{}", serde_json::Value::Array(v));
+    } else if rows.is_empty() {
+        println!("no hya server is running");
+    } else {
+        let w = rows.iter().map(|(p, ..)| p.len()).max().unwrap_or(0);
+        for (p, db, f) in &rows {
+            println!("{p:<w$}  pid {}  {}  hya {}  {db}", f.pid, f.url, f.version);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn find_backend(
     db: &str,
 ) -> futures::future::BoxFuture<'_, Option<crate::bundle_tooling::cli::RunningBackend>> {
@@ -805,7 +830,7 @@ pub(crate) async fn cmd_server_action(
         }
     };
     match action {
-        ServerCommand::Run { .. } => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::List(_) => unreachable!(),
         ServerCommand::Start { .. } | ServerCommand::Restart { .. } => {
             let (json, allow_host, rf, restart) = match action {
                 ServerCommand::Start {

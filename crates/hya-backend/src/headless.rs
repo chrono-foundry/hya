@@ -945,7 +945,7 @@ pub(crate) async fn cmd_database_api(
     args: serde_json::Value,
     flags: RunFlags,
 ) -> Result<()> {
-    let db_path = crate::resolve_default_db(cli.db.as_deref());
+    let db_path = crate::resolve_default_db(cli.db.as_deref())?;
     crate::store::validate_database_arg(&db_path)?;
     let cmd = db_cfg.command.as_str();
     if db_cfg.read {

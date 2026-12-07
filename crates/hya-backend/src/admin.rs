@@ -136,6 +136,24 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
             redact_config_json(&mut eff);
             print_json(&eff)?;
         }
+        ProfileCommand::Create { name } => {
+            let p = config::profile_path(&cfg, &name)?;
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(
+                        &mut f,
+                        b"#:schema https://hya.ed-aisys.com/schema/v3/profile.json\n",
+                    )
+                })
+                .with_context(|| format!("create profile {}", p.display()))?;
+            println!("{}", p.display());
+        }
     }
     Ok(())
 }
@@ -526,11 +544,7 @@ pub(crate) async fn cmd_config(
         .state_dir
         .as_deref()
         .unwrap_or(Path::new(".local/state/hya"));
-    let db = crate::absolute_db(if db.is_empty() {
-        state.join("sessions.db").to_string_lossy().into_owned()
-    } else {
-        db.to_owned()
-    });
+    let db = crate::absolute_db(db.to_owned());
     let cfg = active_config_path();
     let tui = crate::env_path("HYA_TUI_TOML")
         .or_else(|| crate::env_path("HYA_TUI_CONFIG").map(|p| p.with_file_name("tui.toml")))
@@ -628,12 +642,13 @@ pub(crate) async fn cmd_config(
         ConfigCommand::Paths(jf) => {
             let (rep, roots) = load(None, false).await?;
             let (ap, root) = (rep.settings.active_profile(), roots.first());
+            let prof_state = crate::profile_state_dir(state, &config::state_profile()?);
             let tui_st = crate::env_path("HYA_TUI_STATE")
                 .or_else(|| crate::env_path("HYA_TUI_CONFIG"))
-                .unwrap_or_else(|| state.join("tui-state.json"));
+                .unwrap_or_else(|| prof_state.join("tui-state.json"));
             let vals = jobj! {
                 "hya_home": crate::env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
-                "state_dir": state, "cache_dir": paths.cache_dir, "config_file": cfg,
+                "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
                 "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
                 "auth_file": auth::auth_file_path(), "tui_config_file": tui, "tui_state_file": tui_st,

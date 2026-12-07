@@ -13,7 +13,7 @@
 | **Headless & autopilot** | `hya exec <PROMPT\|->`, `hya -p <PROMPT>` (`--print`), `hya goal <GOAL>`, `hya loop --target <TARGET>`, `hya workflow ...` |
 | **Background daemon** | `hya server run\|start\|status\|stop\|restart\|logs` |
 | **Remote relay** | `hya relay proxy\|bridge\|doctor\|connect\|disconnect\|status\|link\|rotate` |
-| **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show` |
+| **Config & profiles** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show\|create` |
 | **Trust & permissions** | `hya trust set\|show\|list`, `hya permissions show\|list\|add\|revoke` |
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
@@ -55,7 +55,7 @@ Global flags work before or after subcommands. Every command enforces a strict c
 | `--bare` | `false` | Run with zero bundles (`hya-bare` agent and core tools only; conflicts with `--bundles`). Keeps `AGENTS.md`, disk skills, MCP, and plugins. |
 | `--bundles <SPEC>` | `$HYA_BUILTIN_BUNDLES` or `config.toml` | Enable a specific subset of installed bundles for this run (conflicts with `--bare`). |
 | `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and plugins, disk skills, and Code Mode). Combinable with `--bare` or `--bundles`. |
-| `--db <PATH>` | `~/.local/state/hya/sessions.db` | SQLite database path (`:memory:` for an in-memory store). |
+| `--db <PATH>` | The active profile's `sessions.db` (`~/.local/state/hya/sessions.db` for `default`, `~/.local/state/hya/profiles/<name>/sessions.db` otherwise) | SQLite database path (`:memory:` for an in-memory store). |
 
 | Command group | `--model` / `--effort` | `--yolo` | `--bare` / `--bundles` / `--pure` | `--db` | `--trust` |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -190,13 +190,14 @@ See [Daemon & Remote Relay](../advanced/daemon-and-relay.md) for deployment setu
 
 ### `hya server`
 
-Operates on `--db` (`~/.local/state/hya/sessions.db` by default).
+Operates on `--db`, which defaults to the active profile's database, so `hya --profile <name> server ...` controls that profile's daemon.
 
 | Command | Description |
 | --- | --- |
 | `hya server run [--bind 127.0.0.1:8080] [--ephemeral] [--allow-host <HOST>]... [RELAY_FLAGS]` | Run the foreground HTTP/JSON+SSE+WS and `hya.v2` gRPC server. |
 | `hya server start [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Start the detached background daemon if not already running. |
 | `hya server status [--json]` | Print daemon URL, PID, version, DB path, uptime, log path, and relay status (exits `1` if stopped). |
+| `hya server list [--json]` | List the running daemon of `default` and every `profiles/*.toml` profile: profile, PID, URL, version, and database. Reads discovery files only and starts nothing. |
 | `hya server stop [--force] [--timeout <SECS>]` | Drain active turns and stop the daemon (default timeout `45`s; `--force` sends `SIGKILL` after timeout). |
 | `hya server restart [--force] [--timeout <SECS>] [--allow-host <HOST>]... [RELAY_FLAGS] [--json]` | Stop and start a fresh daemon, preserving `--allow-host` and relay settings and restoring interrupted sessions. |
 | `hya server logs [-n, --lines <N>] [-f, --follow]` | Print or follow `<db>.server.log` (default last `100` lines). |
@@ -229,9 +230,10 @@ See [Configuration Reference](configuration.md) for file schemas and precedence.
 | `hya config schema [config\|models\|profile\|tui\|permissions] [-o, --output <PATH>]` | Emit the Draft 2020-12 JSON Schema for the given file kind (defaults to `config` on `stdout`). |
 | `hya config validate [--dir <PATH>] [--json]` | Validate `config.toml`, profile chain, applicable registered Project configs, `models.toml`, `permissions.toml` + active preset, and `tui.toml` (`version = 2`). |
 | `hya config show [--effective] [--json]` | Print merged config as JSON with secrets masked as `<redacted>`. `--effective` annotates each key with its source layer (`provenance` in `--json`). |
-| `hya config paths [--json]` | Print resolved XDG/`HYA_HOME` roots, config/data/state/cache file paths, and active profile/Project files. |
+| `hya config paths [--json]` | Print resolved XDG/`HYA_HOME` roots, config/data/state/cache file paths, the active profile's state directory (`profile_state_dir`), and active profile/Project files. |
 | `hya profile list` | List standalone `profiles/*.toml` names and descriptions. |
 | `hya profile show <NAME>` | Print the profile's file path, `extends` chain, description, and merged overrides as JSON. |
+| `hya profile create <NAME>` | Create an empty `profiles/<NAME>.toml` beside the active `config.toml` and print its path. Fails if it exists. Its state lives in `<state>/profiles/<NAME>/` once used. |
 
 ### Project trust and saved permission rules
 

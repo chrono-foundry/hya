@@ -594,7 +594,7 @@ pub(crate) fn profile_path(cfg: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(cfg.with_file_name("profiles").join(format!("{name}.toml")))
 }
 
-fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn profile_names(cfg: &Path) -> anyhow::Result<Vec<String>> {
     let dir = cfg.with_file_name("profiles");
     let es = match std::fs::read_dir(&dir) {
         Ok(e) => e,
@@ -654,6 +654,42 @@ pub fn list_profiles(cfg: &Path) -> anyhow::Result<Vec<ProfileSummary>> {
         .collect()
 }
 
+fn missing_profile(cfg: &Path, name: &str, path: &Path) -> anyhow::Error {
+    let avail = match profile_names(cfg) {
+        Ok(ns) if !ns.is_empty() => ns.join(", "),
+        Ok(_) => "(none)".into(),
+        Err(e) => return e,
+    };
+    anyhow::anyhow!(
+        "profile {name:?} was not found at {}; available profiles: {avail}; create it with `hya profile create {name}`",
+        path.display()
+    )
+}
+
+/// The profile whose state directory holds the default database and server: `--profile`,
+/// then `HYA_PROFILE`, then the base config's `profile`. Project layers choose only a config
+/// overlay; the state directory cannot depend on them because they are found through the db.
+pub(crate) fn state_profile() -> anyhow::Result<String> {
+    let cfg = active_config_path();
+    let name = match cli_profile()
+        .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|n| !n.is_empty()))
+    {
+        Some(n) => n,
+        None => match read_table(&cfg)?.as_ref().and_then(|t| t.get("profile")) {
+            Some(v) => v
+                .as_str()
+                .with_context(|| format!("profile must be a string in {}", cfg.display()))?
+                .to_owned(),
+            None => "default".to_owned(),
+        },
+    };
+    let path = profile_path(&cfg, &name)?;
+    if name != "default" && !path.is_file() {
+        return Err(missing_profile(&cfg, &name, &path));
+    }
+    Ok(name)
+}
+
 fn profile_chain(
     cfg: &Path,
     name: &str,
@@ -679,16 +715,7 @@ fn profile_chain(
             if opt_default && chain.is_empty() && cur == "default" {
                 break;
             }
-            let ns = profile_names(cfg)?;
-            let avail = if ns.is_empty() {
-                "(none)".into()
-            } else {
-                ns.join(", ")
-            };
-            anyhow::bail!(
-                "profile {cur:?} was not found at {}; available profiles: {avail}",
-                path.display()
-            );
+            return Err(missing_profile(cfg, &cur, &path));
         };
         let (sum, t) = read_profile(&path, &cur, t)?;
         let next = sum.extends.clone();

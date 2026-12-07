@@ -302,16 +302,55 @@ async fn finish_ho(
     Ok(())
 }
 
-async fn restart(exe: &Path, db: &str) -> Result<()> {
-    let st = Command::new(exe)
-        .args(["--db", db, "server", "restart"])
-        .status()
-        .await?;
-    ensure!(st.success(), "backend could not restart the daemon ({st})");
+/// A server running before the update: its profile (`None` for an explicit `--db`), db and pid.
+struct Running {
+    profile: Option<String>,
+    db: String,
+    pid: u32,
+}
+
+/// `--db` names one server; otherwise every profile's server is restarted on the new release.
+async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
+    let dbs = match db {
+        Some(d) => vec![(None, crate::absolute_db(d.to_owned()))],
+        None => crate::profile_dbs()?
+            .into_iter()
+            .map(|(p, d)| (Some(p), d))
+            .collect(),
+    };
+    let mut out = Vec::new();
+    for (profile, db) in dbs {
+        if let Some(f) = crate::daemon::running(&db).await {
+            out.push(Running {
+                profile,
+                db,
+                pid: f.pid,
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
+    for s in servers {
+        let mut cmd = Command::new(exe);
+        if let Some(p) = &s.profile {
+            cmd.args(["--profile", p]);
+        }
+        let st = cmd
+            .args(["--db", &s.db, "server", "restart"])
+            .status()
+            .await?;
+        ensure!(
+            st.success(),
+            "backend could not restart the daemon on {} ({st})",
+            s.db
+        );
+    }
     Ok(())
 }
 
-pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> Result<()> {
+pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<()> {
     let Some(mut act) = stage_release(args)? else {
         return Ok(());
     };
@@ -341,7 +380,7 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> Result<()> {
         let _ = finish_ho(sock, child, false).await;
         return Err(e);
     }
-    let running = crate::daemon::running(db).await;
+    let running = running_servers(db).await?;
     if let Err(e) = act.swap() {
         let rb = act
             .rollback()
@@ -364,11 +403,7 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> Result<()> {
         });
     }
     let exe = act.prefix.join("bin/hya");
-    let rr = if running.is_some() {
-        restart(&exe, db).await
-    } else {
-        Ok(())
-    };
+    let rr = restart(&exe, &running).await;
     let reg = finish_ho(sock, child, rr.is_ok()).await;
     let (err, mut fails) = match (rr, reg) {
         (Ok(()), Ok(())) => {
@@ -383,18 +418,21 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> Result<()> {
         fails.push(format!("restore release prefix: {e:#}"));
     }
     if fails.is_empty() {
-        if let Some(old) = running
-            && crate::daemon::running(db)
+        let mut moved = Vec::new();
+        for s in running {
+            if crate::daemon::running(&s.db)
                 .await
-                .is_none_or(|f| f.pid != old.pid)
-        {
-            let prev = if exe.is_file() {
-                exe
-            } else {
-                std::env::current_exe()?
-            };
-            restart(&prev, db).await.context("restored previous release and bundle registry, but could not restart the previous daemon")?;
+                .is_none_or(|f| f.pid != s.pid)
+            {
+                moved.push(s);
+            }
         }
+        let prev = if exe.is_file() {
+            exe
+        } else {
+            std::env::current_exe()?
+        };
+        restart(&prev, &moved).await.context("restored previous release and bundle registry, but could not restart the previous daemon")?;
         return Err(err.context("restored previous hya release and bundle registry"));
     }
     Err(err.context(fails.join("; ")))

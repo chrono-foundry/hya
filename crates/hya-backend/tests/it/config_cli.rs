@@ -152,13 +152,33 @@ fn paths_and_validate_resolve_inherited_models_and_tui() -> anyhow::Result<()> {
             .to_str()
             .context("UTF-8 path")?
     );
+    let review_state = home.path().join("state/profiles/review");
     assert_eq!(
         paths["db_file"],
+        review_state
+            .join("sessions.db")
+            .to_str()
+            .context("UTF-8 path")?
+    );
+    assert_eq!(
+        paths["tui_state_file"],
+        review_state
+            .join("tui-state.json")
+            .to_str()
+            .context("UTF-8 path")?
+    );
+    let base = json(run(home.path(), &["config", "paths", "--json"])?)?;
+    assert_eq!(
+        base["db_file"],
         home.path()
             .join("state/sessions.db")
             .to_str()
             .context("UTF-8 path")?
     );
+    let missing = run(home.path(), &["--profile", "nope", "config", "paths"])?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("hya profile create nope"));
+    assert!(!home.path().join("state/profiles/nope").exists());
     let args = ["config", "validate", "--profile", "review", "--json"];
     assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
     for (path, contents, diagnostic) in [

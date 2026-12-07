@@ -336,3 +336,74 @@ fn serve_relay_failure_cleans_discovery_and_locks() -> TestResult {
     daemon.0.clear();
     Ok(())
 }
+
+#[test]
+fn each_profile_has_its_own_daemon_and_server_list_shows_them() -> TestResult {
+    let scratch = Scratch::new("hya-daemon-profiles")?;
+    std::fs::create_dir_all(scratch.0.join("config/hya/profiles"))?;
+    std::fs::write(scratch.0.join("config/hya/profiles/auto.toml"), "")?;
+    let mut daemons = Daemons(Vec::new());
+    let hya = |env_profile: Option<&str>, args: &[&str]| {
+        let mut cmd = scratch.hya();
+        if let Some(p) = env_profile {
+            cmd.env("HYA_PROFILE", p);
+        }
+        run_bounded(cmd.args(args), Duration::from_secs(60))
+    };
+    let base = hya(None, &["server", "start", "--json"])?;
+    assert_success("default start", &base);
+    let base = json(&base)?;
+    daemons.0.push(pid_of(&base)?);
+    let auto = hya(None, &["--profile", "auto", "server", "start", "--json"])?;
+    assert_success("auto start", &auto);
+    let auto = json(&auto)?;
+    daemons.0.push(pid_of(&auto)?);
+    let state = scratch.0.join("state/hya");
+    assert_ne!(pid_of(&base)?, pid_of(&auto)?);
+    assert_eq!(
+        base["db"].as_str(),
+        Some(state.join("sessions.db").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        auto["db"].as_str(),
+        Some(
+            state
+                .join("profiles/auto/sessions.db")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    // HYA_PROFILE finds the same server as --profile.
+    let again = json(&hya(Some("auto"), &["server", "start", "--json"])?)?;
+    assert!(again["started"] == false && pid_of(&again)? == pid_of(&auto)?);
+
+    let list = hya(None, &["server", "list", "--json"])?;
+    assert_success("server list", &list);
+    let rows: Vec<(String, i64)> = json(&list)?
+        .as_array()
+        .ok_or("server list is not an array")?
+        .iter()
+        .map(|r| {
+            (
+                r["profile"].as_str().unwrap_or("").to_owned(),
+                r["pid"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("default".to_owned(), i64::from(pid_of(&base)?)),
+            ("auto".to_owned(), i64::from(pid_of(&auto)?))
+        ]
+    );
+    for profile in [None, Some("auto")] {
+        assert_success("stop", &hya(profile, &["server", "stop"])?);
+    }
+    let list = hya(None, &["server", "list"])?;
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout).trim(),
+        "no hya server is running"
+    );
+    Ok(())
+}

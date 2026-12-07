@@ -73,6 +73,27 @@ hya --profile review
 HYA_PROFILE=review hya exec "Review staged changes against main"
 ```
 
+### One server and session history per profile
+
+Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and attach to any of them by name:
+
+| Profile | Session database, server discovery/lock/log, `tui-state.json`, `hya.log` |
+| --- | --- |
+| `default` | The state directory itself (`~/.local/state/hya/`) |
+| any other `<name>` | `~/.local/state/hya/profiles/<name>/` |
+
+The state directory follows `HYA_HOME` and `XDG_STATE_HOME` as usual. The profile that selects the state is `--profile`, then `HYA_PROFILE`, then `profile` in `config.toml`; a non-default profile must exist as `profiles/<name>.toml`. A Project's `.hya/config.toml` `profile` key only chooses the config overlay of sessions in that Project and never moves state. An explicit `--db` still overrides the database path.
+
+```sh
+hya profile create auto                         # writes ~/.config/hya/profiles/auto.toml
+hya --profile auto server start                 # server on ~/.local/state/hya/profiles/auto/sessions.db
+hya --profile auto                              # the TUI finds and attaches to that server
+hya                                             # the default profile's server and sessions
+hya server list                                 # the running server of every profile
+```
+
+Sessions never mix: each server lists and resumes only the sessions in its own profile's database. Sessions that a non-default profile created while every profile shared one database stay in the default profile's database.
+
 Precedence runs from lowest to highest: user `config.toml` → `extends` profile chain → trusted Project `.hya/config.toml` and `.hya/config.local.toml` → `HYA_PROFILE` / env vars → `--profile` and CLI flags.
 
 ---

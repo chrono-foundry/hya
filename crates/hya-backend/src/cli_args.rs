@@ -154,6 +154,7 @@ cli_enums! {
         Stop { #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64 },
         Restart { #[arg(long)] json: bool, #[arg(long)] force: bool, #[arg(long, default_value_t = 45, value_name = "SECONDS")] timeout: u64, #[arg(long = "allow-host", value_name = "HOST")] allow_host: Vec<String>, #[command(flatten)] relay: RelayFlags },
         Status(JsonFlag),
+        List(JsonFlag),
         Logs { #[arg(short = 'f', long)] follow: bool, #[arg(short = 'n', long, default_value_t = 100, value_name = "N")] lines: usize },
     }
     RelayCommand [Subcommand, Clone, Debug, PartialEq, Eq] {
@@ -176,7 +177,7 @@ cli_enums! {
     TrustCommand [Subcommand] { Set { level: TrustLevel, path: Option<PathBuf> }, Show { path: Option<PathBuf> }, List(JsonFlag), All { path: Option<PathBuf> }, Limited { path: Option<PathBuf> }, None { path: Option<PathBuf> }, #[command(external_subcommand)] PathFirst(Vec<OsString>) }
     Bucket [Clone, Copy, ValueEnum] { Allow, Ask, Deny }
     PermissionsCommand [Subcommand] { Show { #[arg(long)] dir: Option<PathBuf>, #[arg(long)] json: bool, #[arg(long, value_name = "ID")] session: Option<SessionId>, #[arg(long, requires = "session", value_name = "URL")] backend: Option<String> }, List(JsonFlag), Add { bucket: Bucket, rule: String, #[arg(long)] project: Option<PathBuf> }, Revoke { id_or_rule: String, #[arg(long)] project: Option<PathBuf> } }
-    ProfileCommand [Subcommand] { List, Show { name: String } }
+    ProfileCommand [Subcommand] { List, Show { name: String }, Create { name: String } }
     AbiCommand [Debug, Subcommand] { Info(JsonFlag) }
     CompletionShell [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Bash, Zsh, Fish, Powershell }
     #[allow(clippy::large_enum_variant)]
@@ -227,6 +228,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Server { action: S::Run { .. } } => "hya server run": FULL_RUNTIME, Command::Server { action: S::Start { .. } } => "hya server start": FULL_RUNTIME,
         Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
         Command::Server { action: S::Status(_) } => "hya server status": DB_ONLY, Command::Server { action: S::Logs { .. } } => "hya server logs": DB_ONLY,
+        Command::Server { action: S::List(_) } => "hya server list": NONE,
         Command::Relay { command: R::Proxy(_) } => "hya relay proxy": NONE, Command::Relay { command: R::Bridge(_) } => "hya relay bridge": NONE,
         Command::Relay { command: R::Doctor(_) } => "hya relay doctor": NONE, Command::Relay { .. } => "hya relay": DB_ONLY,
         Command::Auth { command: A::Login { .. } } => "hya auth login": BUNDLES_AND_DB, Command::Auth { command: A::Logout { .. } } => "hya auth logout": BUNDLES_AND_DB,

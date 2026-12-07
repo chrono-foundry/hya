@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { notificationBody, notificationSequence, sanitizeNotificationText, shouldNotify, terminalTitle, titleActivity, titleFromState, titleSequence, TitleWriter } from "../src/app/controller"
 import { parseArguments, usage } from "../src/cli"
 import { builtinPreset, builtinPresetNames, initTuiConfig, loadPaneLayout, loadPreferences, loadTuiConfig, parseTuiConfig, preferencesPath, presetNames, resolveTuiConfig, savePreferences, structureEntries, tuiConfigPath, tuiConfigTemplate } from "../src/config/tuiConfig"
-import { hyaCacheDir, hyaConfigDir, hyaDataDir, hyaStateDir } from "../src/paths"
+import { hyaCacheDir, hyaConfigDir, hyaDataDir, hyaProfileStateDir, hyaStateDir } from "../src/paths"
+import { defaultDatabase } from "../src/cli"
 import { defaultPaneLayout, splitPane } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
 import { autoThemeFor, colors, defaultThemeName, setTerminalThemeMode, setTheme, setThemeSetting, syntaxStylesFor, terminalBackground, terminalModeFromEnv, themeName, themes } from "../src/theme"
@@ -71,6 +72,14 @@ describe("XDG paths and persisted preferences", () => {
     expect(hyaStateDir({ HOME: "/u" })).toBe("/u/.local/state/hya")
     expect(preferencesPath({ HYA_TUI_STATE: "/tmp/custom.json" })).toBe("/tmp/custom.json")
     expect(tuiConfigPath({ HYA_TUI_TOML: "/tmp/custom.toml" })).toBe("/tmp/custom.toml")
+  })
+
+  test("a non-default HYA_PROFILE moves the default database and TUI state under profiles/<name>", () => {
+    expect(hyaProfileStateDir({ HOME: "/u", HYA_PROFILE: "default" })).toBe("/u/.local/state/hya")
+    expect(defaultDatabase({ HOME: "/u" })).toBe("/u/.local/state/hya/sessions.db")
+    expect(defaultDatabase({ HYA_HOME: "/h", HYA_PROFILE: "auto" })).toBe("/h/state/profiles/auto/sessions.db")
+    expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto" })).toBe("/xs/hya/profiles/auto/tui-state.json")
+    expect(preferencesPath({ XDG_STATE_HOME: "/xs", HYA_PROFILE: "auto", HYA_TUI_STATE: "/t.json" })).toBe("/t.json")
   })
 
   test("loadPreferences and savePreferences round-trip fields and validate paneLayout", () => {
