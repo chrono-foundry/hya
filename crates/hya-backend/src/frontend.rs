@@ -201,6 +201,10 @@ fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink, profile: Optio
     if let Some(p) = crate::app::config::cli_profile() {
         cmd.env("HYA_PROFILE", p);
     }
+    // A server the TUI starts must read the same config, and so the same profiles.
+    if let Some(c) = crate::app::config::selected_config_path() {
+        cmd.env("HYA_CONFIG", std::path::absolute(&c).unwrap_or(c));
+    }
     match &b.token {
         Some(t) => cmd.env(relay::TOKEN_ENV, t),
         None => cmd.env_remove(relay::TOKEN_ENV),

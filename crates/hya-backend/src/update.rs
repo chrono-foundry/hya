@@ -372,6 +372,10 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<(
     let spath = tmp.path().join("update.sock");
     let lis = UnixListener::bind(&spath)?;
     let mut cmd = Command::new(act.dir.join("bin/hya"));
+    // The preflight may migrate the bundle registry, which lists the selected config's profiles.
+    if let Some(c) = crate::app::config::selected_config_path() {
+        cmd.arg("--config").arg(std::path::absolute(&c)?);
+    }
     cmd.arg("update-preflight").arg(&spath);
     if let Some(r) = &args.registry {
         cmd.args(["--registry", r]);
