@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createDevHandler, withSession } from "../dev/main"
@@ -9,7 +9,7 @@ import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths
 import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder, type SessionInfo } from "../src/client"
 import { preferencesPath, tuiConfigPath } from "../src/config/tuiConfig"
 import { GrpcHyaClient, resolveGrpcOperation, resolveProtoRoot } from "../src/grpc_client"
-import { exitFileEnv, parseExitMetadata, parseReloadRequest, reloadArguments, reloadExitCode, requestReload, startupMark, supervise, takeExitFile, takeReloadState, takeSupervision } from "../src/reload"
+import { exitFileEnv, parseExitMetadata, parseReloadRequest, reloadArguments, reloadExitCode, requestReload, startupMark, supervise, takeExitFile, takeReloadState, takeSupervision, writeExitMetadata } from "../src/reload"
 import { createAppStore } from "../src/state/store"
 import { tuiVersion } from "../src/version"
 
@@ -453,6 +453,90 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(formatStandaloneResumeHint({ server: "http://127.0.0.1:8080" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach http://127.0.0.1:8080 --resume hysec_04\n")
     expect(formatStandaloneResumeHint({ server: "http://user:secret@127.0.0.1:8080" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach --resume hysec_04\n")
     expect(formatStandaloneResumeHint({ server: "http://127.0.0.1:54321", remote: true, serverLabel: "remote" }, "hysec_04", {})).toBe("Resume this session with:\nhya attach --resume hysec_04\n")
+
+    // Standalone direct --grpc has no reconstructible `hya attach` target: omit misleading hint.
+    expect(formatStandaloneResumeHint({ grpc: "127.0.0.1:50051" }, "hysec_grpc", {})).toBeUndefined()
+    out.length = 0
+    finalizeExitHint({
+      code: 0,
+      mode: "background",
+      meta: { session_id: "hysec_grpc", resumable: true, exit_mode: "background" },
+      options: { grpc: "127.0.0.1:50051" },
+      writeStdout: (s) => out.push(s),
+    })
+    expect(out).toEqual([])
+  })
+
+  test("cached and timeout exit resolution reject ephemeral or fresh children of a persisted parent", async () => {
+    const persistedRoot: SessionInfo = { id: "root", agent: "a", workdir: "/w", kind: "SESSION_KIND_PROJECT", ephemeral: false }
+    const ephemeralChild: SessionInfo = { id: "ephChild", agent: "sub", workdir: "/w", parent: "root", kind: "SESSION_KIND_PROJECT", ephemeral: true }
+    const freshChild: SessionInfo = { id: "freshChild", agent: "sub", workdir: "/w", parent: "root", kind: "SESSION_KIND_PROJECT", ephemeral: false }
+    const persistedChild: SessionInfo = { id: "okChild", agent: "sub", workdir: "/w", parent: "root", kind: "SESSION_KIND_PROJECT", ephemeral: false }
+    const all = [persistedRoot, ephemeralChild, freshChild, persistedChild]
+
+    const failingKeeper = createSessionKeeper({
+      client: {
+        getSession: async () => { throw new Error("backend offline") },
+        archiveSession: async () => { throw new Error("backend offline") },
+      },
+    })
+    failingKeeper.created("freshChild")
+
+    // Catch fallback path (backend throws during exit)
+    expect(await failingKeeper.resolveExit("ephChild", "archive", { session: ephemeralChild, sessions: all })).toEqual({ outcome: "unused", sessionId: "root", resumable: false })
+    expect(await failingKeeper.resolveExit("freshChild", "background", { session: freshChild, sessions: all })).toEqual({ outcome: "unused", sessionId: "freshChild", resumable: false })
+    expect(await failingKeeper.resolveExit("okChild", "background", { session: persistedChild, sessions: all })).toEqual({ outcome: "kept", sessionId: "root", resumable: true })
+
+    // Timeout fallback path (`resolveCachedExit` used when resolveExit times out in controller.close)
+    expect(failingKeeper.resolveCachedExit(ephemeralChild, all)).toEqual({ outcome: "unused", sessionId: "root", resumable: false })
+    expect(failingKeeper.resolveCachedExit(freshChild, all)).toEqual({ outcome: "unused", sessionId: "root", resumable: false })
+    expect(failingKeeper.resolveCachedExit(persistedChild, all)).toEqual({ outcome: "kept", sessionId: "root", resumable: true })
+  })
+
+  test("writeExitMetadata uses exclusive O_NOFOLLOW 0600 open and standalone supervise strips inherited HYA_TUI_EXIT_FILE", async () => {
+    const d = tempDir()
+    const freshPath = join(d, "fresh-exit.json")
+    writeExitMetadata(freshPath, { session_id: "hysec_ok", resumable: true, exit_mode: "archive" })
+    expect(statSync(freshPath).mode & 0o777).toBe(0o600)
+
+    // Pre-existing regular file must never be truncated or overwritten.
+    const existing = join(d, "existing.txt")
+    writeFileSync(existing, "precious-content", { mode: 0o644 })
+    expect(() => writeExitMetadata(existing, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
+    expect(readFileSync(existing, "utf8")).toBe("precious-content")
+
+    // Symlink destination (both pointing to existing target and dangling) must fail safely.
+    const target = join(d, "victim.txt")
+    writeFileSync(target, "untouched")
+    const link = join(d, "exit-link.json")
+    symlinkSync(target, link)
+    expect(() => writeExitMetadata(link, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
+    expect(readFileSync(target, "utf8")).toBe("untouched")
+
+    const danglingTarget = join(d, "dangling-target.txt")
+    const danglingLink = join(d, "dangling-exit.json")
+    symlinkSync(danglingTarget, danglingLink)
+    expect(() => writeExitMetadata(danglingLink, { session_id: "hysec_bad", resumable: true, exit_mode: "archive" })).toThrow()
+    expect(existsSync(danglingTarget)).toBe(false)
+
+    // Standalone supervise() must clear inherited HYA_TUI_EXIT_FILE before spawning child.
+    const seenEnvs: Record<string, string | undefined>[] = []
+    const reloadFile = join(d, "reload.json")
+    const code = await supervise({
+      bun: "bun",
+      entry: "main.ts",
+      argv: [],
+      env: { PATH: process.env.PATH, [exitFileEnv]: existing },
+      file: reloadFile,
+      onSignal: () => {},
+      spawn: (_cmd, env) => {
+        seenEnvs.push({ ...env })
+        return { exited: Promise.resolve(0), kill: () => {} }
+      },
+    })
+    expect(code).toBe(0)
+    expect(seenEnvs).toHaveLength(1)
+    expect(seenEnvs[0]![exitFileEnv]).toBeUndefined()
   })
 
   test("createReconnector switches when backend recovers on a new server and honors reconnect timer env overrides", async () => {

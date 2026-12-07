@@ -726,10 +726,19 @@ impl<E: RpcError> StdioTransport<E> {
                 BufReader::new(reader),
                 Vec::new(),
             );
-            let reject_over = |id: Option<u64>, lim: usize| {
-                let lim = id.map_or(lim, |id| p.reply_limit(id));
-                if let Some(tx) = id.and_then(|id| p.take(id)) {
-                    let _ = tx.send(Err(E::oversized(lim)));
+            let reject_over = |id: Option<u64>, lim: usize| -> Option<E> {
+                match id {
+                    Some(req_id) => {
+                        let lim = p.reply_limit(req_id);
+                        if let Some(tx) = p.take(req_id) {
+                            let _ = tx.send(Err(E::oversized(lim)));
+                        }
+                        None
+                    }
+                    // Unroutable oversized frame (e.g. child notification with no JSON-RPC id):
+                    // closing the transport fails active streams explicitly rather than silently
+                    // dropping a notification and letting a later stream_end look successful.
+                    None => Some(E::oversized(lim)),
                 }
             };
             let err = loop {
@@ -750,7 +759,9 @@ impl<E: RpcError> StdioTransport<E> {
                             |id| p.reply_limit(id),
                         );
                         if sz > allowed {
-                            reject_over(id, allowed);
+                            if let Some(fatal) = reject_over(id, allowed) {
+                                break fatal;
+                            }
                             buf.clear();
                             buf.shrink_to_fit();
                             continue;
@@ -758,7 +769,9 @@ impl<E: RpcError> StdioTransport<E> {
                     }
                     Ok(_) => {}
                     Err(codec::FrameError::OversizedLine { id, limit }) => {
-                        reject_over(id, limit);
+                        if let Some(fatal) = reject_over(id, limit) {
+                            break fatal;
+                        }
                         continue;
                     }
                     Err(e) => break e.into(),

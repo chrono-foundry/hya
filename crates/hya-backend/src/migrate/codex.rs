@@ -12,7 +12,8 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
     MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
     SourceDiscovery, SourceKind, UnsupportedItem, classify_api_key, collect_skill_entries,
-    is_env_var_name, normalize_env_placeholder, sanitize_mcp_name,
+    format_toml_error, has_skill_entry_shallow, is_allowed_literal_header_name, is_env_var_name,
+    is_hya_secret_ref, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -37,7 +38,7 @@ impl MigrationAdapter for CodexAdapter {
                     files.push(p);
                 }
             }
-            if !collect_skill_entries(&dir.join("skills")).is_empty() {
+            if has_skill_entry_shallow(&dir.join("skills")) {
                 files.push(dir.join("skills"));
             }
         }
@@ -157,7 +158,7 @@ fn inspect_codex_toml(
                 source: SourceKind::Codex,
                 source_path: path.to_path_buf(),
                 item: "config.toml".into(),
-                reason: format!("invalid TOML: {e}"),
+                reason: format_toml_error(path, &raw, e.span(), e.message()),
                 hint: None,
             });
             return;
@@ -290,14 +291,14 @@ fn parse_codex_providers(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(u) => match config::validate_base_url(u) {
+            Some(u) => match validate_migration_url(u) {
                 Ok(()) => Some(u.to_owned()),
                 Err(e) => {
                     out.unsupported.push(UnsupportedItem {
                         source: SourceKind::Codex,
                         source_path: source_path.to_path_buf(),
                         item: format!("model_providers.{id}.base_url"),
-                        reason: format!("invalid base URL: {e}"),
+                        reason: e,
                         hint: None,
                     });
                     continue;
@@ -340,12 +341,13 @@ fn parse_codex_providers(
                     source: SourceKind::Codex,
                     source_path: source_path.to_path_buf(),
                     item: format!("model_providers.{id}.env_key"),
-                    reason: format!("`{env_key}` is not a valid environment variable name"),
+                    reason: "invalid environment variable name".into(),
                     hint: None,
                 });
             }
         }
 
+        let mut pending_literal_token: Option<SecretString> = None;
         if let Some(tok) = tbl
             .get("experimental_bearer_token")
             .and_then(TV::as_str)
@@ -359,14 +361,7 @@ fn parse_codex_providers(
                     }
                 }
                 SecretClassification::Literal(secret) => {
-                    out.actions.push(MigrationAction::SaveCredential {
-                        source: SourceKind::Codex,
-                        source_path: source_path.to_path_buf(),
-                        target_path: ctx.auth_file.clone(),
-                        provider_id: id.clone(),
-                        token: SecretString::new(secret),
-                        note: "from Codex model_providers.experimental_bearer_token".into(),
-                    });
+                    pending_literal_token = Some(SecretString::new(secret));
                 }
                 SecretClassification::ShellCommand => {}
             }
@@ -376,7 +371,22 @@ fn parse_codex_providers(
         if let Some(h) = tbl.get("http_headers").and_then(TV::as_table) {
             for (k, v) in h {
                 if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), normalize_env_placeholder(s, false));
+                    let normalized = normalize_env_placeholder(s, false);
+                    if !is_hya_secret_ref(&normalized) && !is_allowed_literal_header_name(k) {
+                        out.unsupported.push(UnsupportedItem {
+                            source: SourceKind::Codex,
+                            source_path: source_path.to_path_buf(),
+                            item: format!("model_providers.{id}.http_headers.{k}"),
+                            reason: "literal header value omitted to keep potential secrets out of models.toml"
+                                .into(),
+                            hint: Some(
+                                "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
+                                    .into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    headers.insert(k.clone(), normalized);
                 }
             }
         }
@@ -416,6 +426,17 @@ fn parse_codex_providers(
                 models: Vec::new(),
             },
         });
+        if let Some(token) = pending_literal_token {
+            out.actions.push(MigrationAction::SaveCredential {
+                source: SourceKind::Codex,
+                source_path: source_path.to_path_buf(),
+                target_path: ctx.auth_file.clone(),
+                provider_id: id.clone(),
+                token,
+                note: "from Codex model_providers.experimental_bearer_token".into(),
+                requires_provider_route: true,
+            });
+        }
     }
 }
 
@@ -439,12 +460,27 @@ fn parse_codex_mcp(
             continue;
         };
 
-        let url = tbl
+        let url = match tbl
             .get("url")
             .and_then(TV::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        {
+            Some(u) => match validate_migration_url(u) {
+                Ok(()) => Some(u.to_owned()),
+                Err(e) => {
+                    out.unsupported.push(UnsupportedItem {
+                        source: SourceKind::Codex,
+                        source_path: source_path.to_path_buf(),
+                        item: format!("mcp_servers.{raw_name}.url"),
+                        reason: e,
+                        hint: None,
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
 
         let mut command = Vec::new();
         if let Some(cmd) = tbl
@@ -600,6 +636,7 @@ fn inspect_codex_auth(ctx: &MigrationContext, auth_path: &Path, out: &mut Source
             provider_id: "openai".into(),
             token: SecretString::new(key.to_owned()),
             note: "from Codex auth.json OPENAI_API_KEY".into(),
+            requires_provider_route: false,
         });
     }
 

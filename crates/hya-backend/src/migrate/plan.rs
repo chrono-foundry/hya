@@ -1,6 +1,6 @@
 //! Migration plan types, context resolution, secret redaction, and shared parsing helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -350,6 +350,9 @@ pub enum MigrationAction {
         provider_id: String,
         token: SecretString,
         note: String,
+        /// True when the credential came from a provider route definition in the same run
+        /// and must be skipped if that provider route is skipped due to conflict.
+        requires_provider_route: bool,
     },
     MergeContextMarkdown {
         scope: ActionScope,
@@ -1031,7 +1034,7 @@ pub(crate) fn redact_secret_ref_or_mask(val: &str) -> String {
     }
 }
 
-/// Redact any embedded credentials or query secrets from URLs in human/JSON output.
+/// Redact any embedded credentials, query secrets, or fragments from URLs in human/JSON output.
 #[must_use]
 pub(crate) fn redact_url(raw: &str) -> String {
     match reqwest::Url::parse(raw) {
@@ -1043,10 +1046,107 @@ pub(crate) fn redact_url(raw: &str) -> String {
             if u.query().is_some() {
                 u.set_query(Some("redacted"));
             }
+            if u.fragment().is_some() {
+                u.set_fragment(None);
+            }
             u.to_string()
         }
         Err(_) => "<invalid-url>".to_owned(),
     }
+}
+
+/// Validate a URL for migration into config/models TOML, rejecting embedded credentials,
+/// query strings, and fragments with value-free diagnostics.
+pub(crate) fn validate_migration_url(raw: &str) -> Result<(), String> {
+    config::validate_base_url(raw)?;
+    let u = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(
+            "URL contains embedded credentials and was omitted to keep secrets out of config"
+                .into(),
+        );
+    }
+    if u.query().is_some() {
+        return Err(
+            "URL contains a query string and was omitted to avoid writing URL secrets to config"
+                .into(),
+        );
+    }
+    if u.fragment().is_some() {
+        return Err(
+            "URL contains a fragment and was omitted to avoid writing URL secrets to config".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Strict allowlist of known non-secret HTTP metadata header names whose literal
+/// values may be copied into `models.toml`. All other headers must use `{env:VAR}`
+/// or `{file:...}` secret references.
+#[must_use]
+pub(crate) fn is_allowed_literal_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "anthropic-version"
+            | "anthropic-beta"
+            | "openai-organization"
+            | "openai-project"
+            | "http-referer"
+            | "x-title"
+            | "user-agent"
+            | "accept"
+            | "content-type"
+            | "x-region"
+            | "x-tenant"
+    )
+}
+
+/// Format a TOML parse error with file path, parse category, and line/column location only,
+/// never embedding raw source excerpts that could disclose secrets.
+#[must_use]
+pub(crate) fn format_toml_error(
+    path: &Path,
+    raw: &str,
+    span: Option<std::ops::Range<usize>>,
+    raw_msg: &str,
+) -> String {
+    let lower = raw_msg.to_ascii_lowercase();
+    let category = if lower.contains("duplicate") {
+        "duplicate key"
+    } else if lower.contains("string") || lower.contains("escape") || lower.contains("newline") {
+        "invalid string"
+    } else if lower.contains("integer") || lower.contains("float") || lower.contains("number") {
+        "invalid number"
+    } else if lower.contains("date") || lower.contains("time") {
+        "invalid datetime"
+    } else if lower.contains("table") || lower.contains("array") {
+        "invalid table or array"
+    } else {
+        "syntax error"
+    };
+    if let Some((line, col)) = span.and_then(|s| byte_offset_to_line_col(raw, s.start)) {
+        format!(
+            "invalid TOML in {} ({category} at line {line}, column {col})",
+            path.display()
+        )
+    } else {
+        format!("invalid TOML in {} ({category})", path.display())
+    }
+}
+
+fn byte_offset_to_line_col(raw: &str, byte_offset: usize) -> Option<(usize, usize)> {
+    let clamped = byte_offset.min(raw.len());
+    let mut prefix_end = clamped;
+    while prefix_end > 0 && !raw.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let prefix = &raw[..prefix_end];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |tail| tail.chars().count() + 1);
+    Some((line, col))
 }
 
 /// Sanitize a source MCP server name to satisfy Hya's `valid_server_name` rule.
@@ -1078,13 +1178,22 @@ pub(crate) fn sanitize_mcp_name(raw: &str) -> Option<String> {
     valid_server_name(&cleaned).then_some(cleaned)
 }
 
-/// Collect relative paths of `.md` files beneath `root`, staying strictly within `root`.
-pub(crate) fn collect_markdown_files(root: &Path) -> Vec<(String, PathBuf)> {
+/// Collect validated native relative paths of `.md` files beneath `root`, staying strictly
+/// within `root`, skipping directory symlinks, and guarding against directory cycles.
+pub(crate) fn collect_markdown_files(root: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut out = Vec::new();
     let Ok(canon_root) = root.canonicalize() else {
         return out;
     };
-    collect_markdown_inner(&canon_root, &canon_root, Path::new(""), &mut out);
+    let mut visited = BTreeSet::new();
+    visited.insert(canon_root.clone());
+    collect_markdown_inner(
+        &canon_root,
+        &canon_root,
+        Path::new(""),
+        &mut visited,
+        &mut out,
+    );
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -1093,35 +1202,147 @@ fn collect_markdown_inner(
     boundary: &Path,
     dir: &Path,
     rel: &Path,
-    out: &mut Vec<(String, PathBuf)>,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(PathBuf, PathBuf)>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
+        let name = entry.file_name();
+        let next_rel = rel.join(&name);
+        if !is_safe_relative_path(&next_rel) {
+            continue;
+        }
+        if ft.is_symlink() {
+            // Never follow directory symlinks during discovery (prevents cycles and escapes).
+            if path.canonicalize().is_ok_and(|c| c.is_dir()) {
+                continue;
+            }
+        }
         let Ok(canon) = path.canonicalize() else {
             continue;
         };
         if !canon.starts_with(boundary) {
             continue;
         }
-        let name = entry.file_name();
-        let next_rel = rel.join(&name);
         if canon.is_dir() {
-            collect_markdown_inner(boundary, &canon, &next_rel, out);
+            if visited.insert(canon.clone()) {
+                collect_markdown_inner(boundary, &canon, &next_rel, visited, out);
+            }
         } else if canon.is_file()
             && canon
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         {
-            let clean = next_rel.to_string_lossy().replace('\\', "/");
-            if is_safe_relative_path(&next_rel) {
-                out.push((clean, path));
+            out.push((next_rel, path));
+        }
+    }
+}
+
+/// Shallow, non-recursive existence probe for markdown command/prompt directories.
+/// Skips symlinks and never recurses, preventing hangs or stack overflow on directory cycles.
+#[must_use]
+pub(crate) fn has_markdown_entry_shallow(root: &Path) -> bool {
+    const MAX_SHALLOW_ENTRIES: usize = 128;
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten().take(MAX_SHALLOW_ENTRIES) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if ft.is_file()
+            && Path::new(name_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            return true;
+        }
+        if ft.is_dir()
+            && let Ok(sub_entries) = std::fs::read_dir(entry.path())
+        {
+            for sub in sub_entries.flatten().take(MAX_SHALLOW_ENTRIES) {
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                if sub_ft.is_symlink() || !sub_ft.is_file() {
+                    continue;
+                }
+                if sub
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    return true;
+                }
             }
         }
     }
+    false
+}
+
+/// Shallow, non-recursive existence probe for skill directories.
+#[must_use]
+pub(crate) fn has_skill_entry_shallow(root: &Path) -> bool {
+    const MAX_SHALLOW_ENTRIES: usize = 128;
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten().take(MAX_SHALLOW_ENTRIES) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if ft.is_dir()
+            || (ft.is_file()
+                && Path::new(name_str)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Collect direct skill entries (subdirectories or `.md` files) under `root`.
@@ -1134,11 +1355,19 @@ pub(crate) fn collect_skill_entries(root: &Path) -> Vec<(String, PathBuf)> {
         return out;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || !is_safe_relative_path(Path::new(&name)) {
             continue;
         }
         let path = entry.path();
+        if ft.is_symlink() && path.canonicalize().is_ok_and(|c| c.is_dir()) {
+            continue;
+        }
         let Ok(canon) = path.canonicalize() else {
             continue;
         };
@@ -1159,6 +1388,43 @@ pub(crate) fn collect_skill_entries(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn is_safe_relative_path(path: &Path) -> bool {
-    !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
+/// Display name for a validated relative command path (uses `/` separator).
+#[must_use]
+pub(crate) fn relative_path_display(rel: &Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Strict relative path validator: requires one or more `Component::Normal` UTF-8 components
+/// and rejects any component containing `/`, `\`, `..`, `.`, or NUL.
+#[must_use]
+pub(crate) fn is_safe_relative_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in path.components() {
+        let Component::Normal(os) = comp else {
+            return false;
+        };
+        let Some(s) = os.to_str() else {
+            return false;
+        };
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains('\0')
+        {
+            return false;
+        }
+        has_component = true;
+    }
+    has_component
 }
