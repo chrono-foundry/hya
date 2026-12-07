@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, closeSync, constants as fsConstants, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs"
 import { constants } from "node:os"
 
 export function startupMark(mark: string, detail?: string): void {
@@ -35,7 +35,19 @@ export const requestReload = (file: string, req: ReloadRequest) => writeFileSync
 export const parseReloadRequest = (text: string): ReloadRequest | undefined => { try { const v = JSON.parse(text) as Partial<ReloadRequest>; return Array.isArray(v.argv) && v.argv.every((a) => typeof a === "string") ? { argv: v.argv, ...(isDraft(v.draft) ? { draft: v.draft } : {}) } : undefined } catch { return undefined } }
 export const takeSupervision = (env: Record<string, string | undefined>): Supervision | undefined => { const file = env[reloadFileEnv], parent = Number(env[supervisorEnv]); delete env[reloadFileEnv]; delete env[supervisorEnv]; delete env[supervisedEnv]; return file && Number.isInteger(parent) && parent > 0 ? { file, parent } : undefined }
 export const takeExitFile = (env: Record<string, string | undefined>): string | undefined => { const file = env[exitFileEnv]; delete env[exitFileEnv]; return file?.trim() ? file : undefined }
-export const writeExitMetadata = (file: string, meta: ExitMetadata) => writeFileSync(file, JSON.stringify(meta), { mode: 0o600 })
+export function writeExitMetadata(file: string, meta: ExitMetadata): void {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+  const fd = openSync(file, flags, 0o600)
+  try {
+    const buf = Buffer.from(JSON.stringify(meta), "utf8")
+    let offset = 0
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset)
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
 export const parseExitMetadata = (text: string): ExitMetadata | undefined => {
   try {
     const v = JSON.parse(text) as Partial<ExitMetadata>
@@ -54,7 +66,7 @@ const spawnApp = (cmd: string[], env: Env): SupervisedChild => { const c = Bun.s
 const listen = (h: (s: NodeJS.Signals) => void) => { for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as NodeJS.Signals[]) process.on(s, () => h(s)) }
 const takeReq = (file: string) => { let t: string; try { t = readFileSync(file, "utf8") } catch { return undefined }; rmSync(file, { force: true }); return parseReloadRequest(t) }
 export async function supervise({ bun, entry, argv, env, file, spawn = spawnApp, onSignal = listen }: { bun: string; entry: string; argv: string[]; env: Env; file: string; spawn?: (cmd: string[], env: Env) => SupervisedChild; onSignal?: (h: (s: NodeJS.Signals) => void) => void }): Promise<number> {
-  const base: Env = { ...env, [reloadFileEnv]: file, [supervisorEnv]: String(process.pid) }; delete base[reloadStateEnv]
+  const base: Env = { ...env, [reloadFileEnv]: file, [supervisorEnv]: String(process.pid) }; delete base[reloadStateEnv]; delete base[exitFileEnv]
   let signalled: NodeJS.Signals | undefined, current = spawn([bun, entry, ...argv], base)
   onSignal((s) => { signalled ??= s; current.kill(s) })
   for (;;) {

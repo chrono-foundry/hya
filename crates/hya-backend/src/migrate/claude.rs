@@ -11,9 +11,9 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedMcpServer,
     MigratedProvider, MigrationAction, MigrationContext, Scope, SecretClassification,
     SourceDiscovery, SourceKind, UnsupportedItem, classify_api_key, collect_markdown_files,
-    collect_skill_entries, normalize_env_placeholder, sanitize_mcp_name,
+    collect_skill_entries, has_markdown_entry_shallow, has_skill_entry_shallow,
+    normalize_env_placeholder, relative_path_display, sanitize_mcp_name, validate_migration_url,
 };
-use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString};
 
 pub(crate) struct ClaudeAdapter;
@@ -41,10 +41,10 @@ impl MigrationAdapter for ClaudeAdapter {
             ] {
                 push_if_file(&mut files, claude_dir.join(rel));
             }
-            if !collect_markdown_files(&claude_dir.join("commands")).is_empty() {
+            if has_markdown_entry_shallow(&claude_dir.join("commands")) {
                 files.push(claude_dir.join("commands"));
             }
-            if !collect_skill_entries(&claude_dir.join("skills")).is_empty() {
+            if has_skill_entry_shallow(&claude_dir.join("skills")) {
                 files.push(claude_dir.join("skills"));
             }
         }
@@ -58,10 +58,10 @@ impl MigrationAdapter for ClaudeAdapter {
             ] {
                 push_if_file(&mut files, proj.join(rel));
             }
-            if !collect_markdown_files(&proj.join(".claude/commands")).is_empty() {
+            if has_markdown_entry_shallow(&proj.join(".claude/commands")) {
                 files.push(proj.join(".claude/commands"));
             }
-            if !collect_skill_entries(&proj.join(".claude/skills")).is_empty() {
+            if has_skill_entry_shallow(&proj.join(".claude/skills")) {
                 files.push(proj.join(".claude/skills"));
             }
         }
@@ -240,12 +240,13 @@ fn inspect_user(ctx: &MigrationContext, scope: Scope, out: &mut SourceDiscovery)
     let cmds_dir = claude_dir.join("commands");
     for (rel, src) in collect_markdown_files(&cmds_dir) {
         out.files.push(src.clone());
+        let name = relative_path_display(&rel);
         out.actions.push(MigrationAction::CopyCommandFile {
             scope: ActionScope::User,
             source: SourceKind::Claude,
             source_path: src,
             target_path: ctx.user_commands_dir().join(&rel),
-            name: rel,
+            name,
         });
     }
 
@@ -360,12 +361,13 @@ fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscover
     if let Some(target_cmds) = ctx.project_commands_dir() {
         for (rel, src) in collect_markdown_files(&proj.join(".claude/commands")) {
             out.files.push(src.clone());
+            let name = relative_path_display(&rel);
             out.actions.push(MigrationAction::CopyCommandFile {
                 scope: ActionScope::Project,
                 source: SourceKind::Claude,
                 source_path: src,
                 target_path: target_cmds.join(&rel),
-                name: rel,
+                name,
             });
         }
     }
@@ -523,76 +525,85 @@ fn import_claude_env(
         let src_path = ant_key
             .or(ant_url)
             .map_or_else(PathBuf::new, |(_, p)| p.clone());
+        let mut base_url_valid = true;
         let base_url = match ant_url {
-            Some((u, p)) => match config::validate_base_url(u) {
+            Some((u, p)) => match validate_migration_url(u) {
                 Ok(()) => Some(u.clone()),
                 Err(e) => {
                     out.unsupported.push(UnsupportedItem {
                         source: SourceKind::Claude,
                         source_path: p.clone(),
                         item: "env.ANTHROPIC_BASE_URL".into(),
-                        reason: format!("invalid base URL: {e}"),
+                        reason: e,
                         hint: None,
                     });
+                    base_url_valid = false;
                     None
                 }
             },
             None => Some("https://api.anthropic.com/v1".to_owned()),
         };
 
-        let mut api_key_ref = None;
-        if let Some((raw_key, key_path)) = ant_key {
-            match classify_api_key(raw_key, false) {
-                SecretClassification::Ref(r) => {
-                    out.credential_notes.push(CredentialNote {
-                        source: SourceKind::Claude,
-                        source_path: key_path.clone(),
-                        provider_id: "anthropic".into(),
-                        kind: CredentialNoteKind::EnvVarPreserved,
-                        message: format!("preserved secret reference `{r}` in models.toml"),
-                        hint: None,
-                    });
-                    api_key_ref = Some(r);
+        if base_url_valid {
+            let mut api_key_ref = None;
+            let mut pending_literal_token: Option<(SecretString, PathBuf)> = None;
+            if let Some((raw_key, key_path)) = ant_key {
+                match classify_api_key(raw_key, false) {
+                    SecretClassification::Ref(r) => {
+                        out.credential_notes.push(CredentialNote {
+                            source: SourceKind::Claude,
+                            source_path: key_path.clone(),
+                            provider_id: "anthropic".into(),
+                            kind: CredentialNoteKind::EnvVarPreserved,
+                            message: format!("preserved secret reference `{r}` in models.toml"),
+                            hint: None,
+                        });
+                        api_key_ref = Some(r);
+                    }
+                    SecretClassification::ShellCommand => {
+                        out.unsupported.push(UnsupportedItem {
+                            source: SourceKind::Claude,
+                            source_path: key_path.clone(),
+                            item: "env.ANTHROPIC_API_KEY".into(),
+                            reason: "shell command key helpers are not supported".into(),
+                            hint: Some(
+                                "Store the API key via `hya auth login anthropic --api-key-stdin`."
+                                    .into(),
+                            ),
+                        });
+                    }
+                    SecretClassification::Literal(tok) => {
+                        pending_literal_token = Some((SecretString::new(tok), key_path.clone()));
+                    }
                 }
-                SecretClassification::ShellCommand => {
-                    out.unsupported.push(UnsupportedItem {
-                        source: SourceKind::Claude,
-                        source_path: key_path.clone(),
-                        item: "env.ANTHROPIC_API_KEY".into(),
-                        reason: "shell command key helpers are not supported".into(),
-                        hint: Some(
-                            "Store the API key via `hya auth login anthropic --api-key-stdin`."
-                                .into(),
-                        ),
-                    });
-                }
-                SecretClassification::Literal(tok) => {
+            }
+
+            if base_url.is_some() || api_key_ref.is_some() || ant_key.is_some() {
+                out.actions.push(MigrationAction::UpsertProvider {
+                    source: SourceKind::Claude,
+                    source_path: src_path,
+                    target_path: ctx.models_file.clone(),
+                    provider: MigratedProvider {
+                        id: "anthropic".into(),
+                        kind: "anthropic".into(),
+                        base_url,
+                        api_key_ref,
+                        headers: BTreeMap::new(),
+                        models: Vec::new(),
+                    },
+                });
+                if let Some((token, key_path)) = pending_literal_token {
                     out.actions.push(MigrationAction::SaveCredential {
                         source: SourceKind::Claude,
-                        source_path: key_path.clone(),
+                        source_path: key_path,
                         target_path: ctx.auth_file.clone(),
                         provider_id: "anthropic".into(),
-                        token: SecretString::new(tok),
+                        token,
                         note: "from Claude Code settings env".into(),
+                        requires_provider_route: true,
                     });
                 }
             }
-        }
-
-        if base_url.is_some() || api_key_ref.is_some() || ant_key.is_some() {
-            out.actions.push(MigrationAction::UpsertProvider {
-                source: SourceKind::Claude,
-                source_path: src_path,
-                target_path: ctx.models_file.clone(),
-                provider: MigratedProvider {
-                    id: "anthropic".into(),
-                    kind: "anthropic".into(),
-                    base_url,
-                    api_key_ref,
-                    headers: BTreeMap::new(),
-                    models: Vec::new(),
-                },
-            });
         }
     }
 
@@ -726,12 +737,27 @@ fn parse_mcp_servers(
             continue;
         };
 
-        let url = obj
+        let url = match obj
             .get("url")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        {
+            Some(u) => match validate_migration_url(u) {
+                Ok(()) => Some(u.to_owned()),
+                Err(e) => {
+                    out.unsupported.push(UnsupportedItem {
+                        source: SourceKind::Claude,
+                        source_path: source_path.to_path_buf(),
+                        item: format!("mcpServers.{raw_name}.url"),
+                        reason: e,
+                        hint: None,
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
 
         let mut command = Vec::new();
         if let Some(cmd) = obj

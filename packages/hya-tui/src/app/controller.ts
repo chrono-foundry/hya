@@ -45,6 +45,12 @@ function resolveCachedRoot(session: SessionInfo, sessions: readonly SessionInfo[
 export function createSessionKeeper({ client }: { client: { getSession(id: string): Promise<SessionInfo>; archiveSession(id: string): Promise<void> } }) {
   const fresh = new Set<string>()
   const isResumableRoot = (root: SessionInfo) => !root.parent && !root.ephemeral && !fresh.has(root.id) && root.kind !== "SESSION_KIND_TEMPORARY"
+  const isResumableSelection = (selected: SessionInfo, root: SessionInfo) => !selected.ephemeral && !fresh.has(selected.id) && isResumableRoot(root)
+  function resolveCachedExit(selected: SessionInfo, sessions: readonly SessionInfo[]): ExitResolution {
+    const root = resolveCachedRoot(selected, sessions)
+    if (selected.ephemeral || fresh.has(selected.id)) return { outcome: "unused", sessionId: root.id, resumable: false }
+    return { outcome: "kept", sessionId: root.id, resumable: isResumableSelection(selected, root) }
+  }
   async function rootSessionOf(first: SessionInfo): Promise<SessionInfo> {
     const seen = new Set<string>()
     let cur = first
@@ -62,8 +68,8 @@ export function createSessionKeeper({ client }: { client: { getSession(id: strin
     try {
       const s = await client.getSession(id)
       const root = await rootSessionOf(s)
-      const resumable = isResumableRoot(root)
-      if (s.ephemeral) return { outcome: "unused", sessionId: root.id, resumable: false }
+      if (s.ephemeral || fresh.has(s.id)) return { outcome: "unused", sessionId: root.id, resumable: false }
+      const resumable = isResumableSelection(s, root)
       if (mode === "archive") {
         try { await client.archiveSession(root.id); return { outcome: "archived", sessionId: root.id, resumable } }
         catch { return { outcome: "kept", sessionId: root.id, resumable } }
@@ -71,8 +77,7 @@ export function createSessionKeeper({ client }: { client: { getSession(id: strin
       return { outcome: "kept", sessionId: root.id, resumable }
     } catch {
       if (!fallback) return { outcome: "kept", resumable: false }
-      const root = resolveCachedRoot(fallback.session, fallback.sessions)
-      return { outcome: "kept", sessionId: root.id, resumable: isResumableRoot(root) }
+      return resolveCachedExit(fallback.session, fallback.sessions)
     }
   }
   return {
@@ -81,6 +86,7 @@ export function createSessionKeeper({ client }: { client: { getSession(id: strin
     created: (id: string) => { fresh.add(id) },
     used: (id: string) => { fresh.delete(id) },
     isFresh: (id: string) => fresh.has(id),
+    resolveCachedExit,
     resolveExit,
     async leave(id: string, mode: ExitMode): Promise<LeaveOutcome> {
       if (fresh.has(id)) return "unused"
@@ -981,10 +987,7 @@ export function createController({ client, store, directory, remote: startedRemo
             keeper.resolveExit(selected.id, mode, { session: selected, sessions: store.state.sessions }).catch(() => undefined),
             Bun.sleep(2_000).then(() => undefined),
           ])
-          const resolved = res ?? (() => {
-            const root = resolveCachedRoot(selected, store.state.sessions)
-            return { sessionId: root.id, resumable: !root.parent && !root.ephemeral && !keeper.isFresh(root.id) && root.kind !== "SESSION_KIND_TEMPORARY" }
-          })()
+          const resolved = res ?? keeper.resolveCachedExit(selected, store.state.sessions)
           exitMeta = { ...(resolved.sessionId ? { session_id: resolved.sessionId } : {}), resumable: !backend.viaBridge() && resolved.resumable, exit_mode: mode }
         }
       }

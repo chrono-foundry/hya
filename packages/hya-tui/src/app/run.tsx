@@ -50,7 +50,7 @@ export function App() {
 }
 
 export interface Launch { argv: string[]; supervision?: Supervision; exitFile?: string; reloaded?: ReloadState }
-export function finalizeExitHint(args: { code: number; mode: ExitMode; meta?: ExitMetadata; exitFile?: string; options: Pick<Options, "server" | "db" | "remote" | "serverLabel">; env?: Record<string, string | undefined>; writeStdout?: (text: string) => void }): void {
+export function finalizeExitHint(args: { code: number; mode: ExitMode; meta?: ExitMetadata; exitFile?: string; options: Pick<Options, "server" | "grpc" | "db" | "remote" | "serverLabel">; env?: Record<string, string | undefined>; writeStdout?: (text: string) => void }): void {
   if (args.code !== 0 || (args.mode !== "archive" && args.mode !== "background")) return
   const meta: ExitMetadata = args.meta ?? { resumable: false, exit_mode: args.mode }
   if (args.exitFile) {
@@ -58,8 +58,11 @@ export function finalizeExitHint(args: { code: number; mode: ExitMode; meta?: Ex
     return
   }
   if (meta.resumable && meta.session_id && !/[\x00-\x1f\x7f]/.test(meta.session_id)) {
-    const write = args.writeStdout ?? ((s: string) => { process.stdout.write(s) })
-    write(formatStandaloneResumeHint(args.options, meta.session_id, args.env))
+    const hint = formatStandaloneResumeHint(args.options, meta.session_id, args.env)
+    if (hint) {
+      const write = args.writeStdout ?? ((s: string) => { process.stdout.write(s) })
+      write(hint)
+    }
   }
 }
 export const reloadedNotice = "TUI reloaded (hya server restart)"

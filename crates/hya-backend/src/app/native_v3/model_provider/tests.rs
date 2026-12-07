@@ -670,6 +670,47 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
         "reply error leaked payload content: {reply_rendered}"
     );
 
+    // Peer-returned STATUS_RESOURCE_EXHAUSTED error replies must discard untrusted peer
+    // message/detail text so prompt or tool excerpts cannot leak, while naming the RPC target
+    // and phase and distinguishing peer rejection from locally measured overflow (no byte counts).
+    let peer_overflow_reply = Reply::from(Err(hya_native_v3_wire::rpc::CallError {
+        code: STATUS_RESOURCE_EXHAUSTED,
+        message: format!("peer tool schema excerpt: {secret}"),
+        detail: format!("raw detail {secret}").into_bytes(),
+    }));
+    let peer_err = Peer::decode_reply_raw(ENCODING_PROTOBUF, protocol::ENCODE, peer_overflow_reply)
+        .expect_err("peer-returned STATUS_RESOURCE_EXHAUSTED must fail");
+    assert_eq!(peer_err.code, STATUS_RESOURCE_EXHAUSTED);
+    assert!(
+        peer_err.detail.is_empty(),
+        "peer status 8 detail must be discarded"
+    );
+    let peer_rendered = encode_err(rpc_error(peer_err)).to_string();
+    assert!(
+        peer_rendered.contains("reply"),
+        "missing reply phase: {peer_rendered}"
+    );
+    assert!(
+        peer_rendered.contains("hya.native.v3.provider.Protocol.encode"),
+        "missing method name: {peer_rendered}"
+    );
+    assert!(
+        peer_rendered.contains("interface 201, method 1"),
+        "missing interface/method IDs: {peer_rendered}"
+    );
+    assert!(
+        peer_rendered.contains("rejected by peer") && peer_rendered.contains("resource exhausted"),
+        "must distinguish peer rejection from locally measured overflow: {peer_rendered}"
+    );
+    assert!(
+        !peer_rendered.contains("bytes"),
+        "peer rejection must not fabricate locally measured byte counts: {peer_rendered}"
+    );
+    assert!(
+        !peer_rendered.contains(secret),
+        "peer status 8 error leaked untrusted message/detail: {peer_rendered}"
+    );
+
     // Bare STATUS_RESOURCE_EXHAUSTED without a message should still render cleanly.
     let bare = rpc_error(STATUS_RESOURCE_EXHAUSTED.into()).to_string();
     assert!(

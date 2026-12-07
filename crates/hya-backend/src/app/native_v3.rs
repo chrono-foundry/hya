@@ -116,6 +116,22 @@ fn envelope_overflow_error(
     }
 }
 
+fn peer_resource_exhausted_error(
+    phase: &str,
+    interface_id: u32,
+    method_id: u32,
+    method_name: Option<&str>,
+) -> CallError {
+    let target = format_rpc_target(interface_id, method_id, method_name);
+    CallError {
+        code: STATUS_RESOURCE_EXHAUSTED,
+        message: format!(
+            "native RPC {phase} for {target} rejected by peer with status {STATUS_RESOURCE_EXHAUSTED} (resource exhausted)"
+        ),
+        detail: Vec::new(),
+    }
+}
+
 pub(super) fn offer_host_rpc<F, Fut>(
     mut rpc: HostRpc,
     iface: Option<(&'static str, u32, u32)>,
@@ -777,6 +793,14 @@ impl Peer {
         reply: Reply,
         max_bytes: usize,
     ) -> Result<Packet<O, Attachment>, CallError> {
+        if reply.code == STATUS_RESOURCE_EXHAUSTED {
+            return Err(peer_resource_exhausted_error(
+                "reply",
+                method.id.interface,
+                method.id.method,
+                Some(method.name()),
+            ));
+        }
         let enc = Result::<Encoded<Attachment>, CallError>::from(reply)?;
         if enc.message.len() > max_bytes {
             return Err(envelope_overflow_error(

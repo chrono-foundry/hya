@@ -421,11 +421,9 @@ pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
 }
 
 pub(crate) fn validate_base_url(url: &str) -> Result<(), String> {
-    let u = reqwest::Url::parse(url).map_err(|e| format!("invalid base URL `{url}`: {e}"))?;
+    let u = reqwest::Url::parse(url).map_err(|e| format!("invalid base URL: {e}"))?;
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return Err(format!(
-            "invalid base URL `{url}`: use http:// or https:// with a host"
-        ));
+        return Err("invalid base URL: use http:// or https:// with a host".into());
     }
     if !u.username().is_empty() || u.password().is_some() {
         return Err(

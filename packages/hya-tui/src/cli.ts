@@ -54,7 +54,9 @@ export function isSafeAttachUrl(raw: string): boolean {
     return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && !u.search && !u.hash
   } catch { return false }
 }
-export function formatStandaloneResumeCommand(options: Pick<Options, "server" | "db" | "remote" | "serverLabel">, sessionId: string, env: Record<string, string | undefined> = process.env): string {
+export type StandaloneResumeOptions = Pick<Options, "server" | "grpc" | "db" | "remote" | "serverLabel">
+export function formatStandaloneResumeCommand(options: StandaloneResumeOptions, sessionId: string, env: Record<string, string | undefined> = process.env): string | undefined {
+  if (options.grpc) return undefined
   const parts = ["hya"]
   const config = env.HYA_CONFIG?.trim()
   if (config) parts.push("--config", shellQuote(config))
@@ -73,8 +75,9 @@ export function formatStandaloneResumeCommand(options: Pick<Options, "server" | 
   parts.push("--resume", shellQuote(sessionId))
   return redactRelayLinks(parts.join(" "))
 }
-export function formatStandaloneResumeHint(options: Pick<Options, "server" | "db" | "remote" | "serverLabel">, sessionId: string, env: Record<string, string | undefined> = process.env): string {
-  return `Resume this session with:\n${formatStandaloneResumeCommand(options, sessionId, env)}\n`
+export function formatStandaloneResumeHint(options: StandaloneResumeOptions, sessionId: string, env: Record<string, string | undefined> = process.env): string | undefined {
+  const cmd = formatStandaloneResumeCommand(options, sessionId, env)
+  return cmd ? `Resume this session with:\n${cmd}\n` : undefined
 }
 export const historyEntry = (text: string) => containsRelayLink(text) ? text.replace(linkPattern, "").replace(/[ \t]+/g, " ").trim() : text
 export const looksLikeRelayLink = (link: string) => /^hya(?:\+insecure)?:\/\/[^\s#]+#\S+$/i.test(link.trim())

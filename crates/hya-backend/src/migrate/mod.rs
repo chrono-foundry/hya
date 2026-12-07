@@ -221,8 +221,11 @@ mod tests {
         );
         assert_eq!(redact_secret_ref_or_mask("{env:OK}"), "{env:OK}");
         assert_eq!(redact_secret_ref_or_mask("raw-secret"), "<redacted>");
-        assert!(!redact_url("https://user:pass@example.com/v1?key=secret").contains("pass"));
-        assert!(!redact_url("https://user:pass@example.com/v1?key=secret").contains("secret"));
+        let redacted = redact_url("https://user:pass@example.com/v1?key=secret#fragsecret");
+        assert!(!redacted.contains("pass"), "{redacted}");
+        assert!(!redacted.contains("secret"), "{redacted}");
+        assert!(!redacted.contains("fragsecret"), "{redacted}");
+        assert!(!redacted.contains('#'), "{redacted}");
     }
 
     #[test]

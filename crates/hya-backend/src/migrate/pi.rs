@@ -11,7 +11,9 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceDiscovery, SourceKind,
     UnsupportedItem, classify_api_key, collect_markdown_files, collect_skill_entries,
-    normalize_env_placeholder,
+    has_markdown_entry_shallow, has_skill_entry_shallow, is_hya_secret_ref,
+    is_sensitive_header_name, normalize_env_placeholder, relative_path_display,
+    validate_migration_url,
 };
 use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
@@ -42,10 +44,10 @@ impl MigrationAdapter for PiAdapter {
                     files.push(p);
                 }
             }
-            if !collect_skill_entries(&dir.join("skills")).is_empty() {
+            if has_skill_entry_shallow(&dir.join("skills")) {
                 files.push(dir.join("skills"));
             }
-            if !collect_markdown_files(&dir.join("prompts")).is_empty() {
+            if has_markdown_entry_shallow(&dir.join("prompts")) {
                 files.push(dir.join("prompts"));
             }
         }
@@ -57,10 +59,10 @@ impl MigrationAdapter for PiAdapter {
                     files.push(p);
                 }
             }
-            if !collect_skill_entries(&pi_dir.join("skills")).is_empty() {
+            if has_skill_entry_shallow(&pi_dir.join("skills")) {
                 files.push(pi_dir.join("skills"));
             }
-            if !collect_markdown_files(&pi_dir.join("prompts")).is_empty() {
+            if has_markdown_entry_shallow(&pi_dir.join("prompts")) {
                 files.push(pi_dir.join("prompts"));
             }
         }
@@ -188,12 +190,13 @@ fn inspect_user(ctx: &MigrationContext, pi_dir: &Path, out: &mut SourceDiscovery
 
     for (rel, src) in collect_markdown_files(&pi_dir.join("prompts")) {
         out.files.push(src.clone());
+        let name = relative_path_display(&rel);
         out.actions.push(MigrationAction::CopyCommandFile {
             scope: ActionScope::User,
             source: SourceKind::Pi,
             source_path: src,
             target_path: ctx.user_commands_dir().join(&rel),
-            name: rel,
+            name,
         });
     }
 }
@@ -258,12 +261,13 @@ fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut SourceDiscover
     if let Some(target_cmds) = ctx.project_commands_dir() {
         for (rel, src) in collect_markdown_files(&pi_dir.join("prompts")) {
             out.files.push(src.clone());
+            let name = relative_path_display(&rel);
             out.actions.push(MigrationAction::CopyCommandFile {
                 scope: ActionScope::Project,
                 source: SourceKind::Pi,
                 source_path: src,
                 target_path: target_cmds.join(&rel),
-                name: rel,
+                name,
             });
         }
     }
@@ -474,14 +478,14 @@ fn parse_pi_models(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(u) => match config::validate_base_url(u) {
+            Some(u) => match validate_migration_url(u) {
                 Ok(()) => Some(u.to_owned()),
                 Err(e) => {
                     out.unsupported.push(UnsupportedItem {
                         source: SourceKind::Pi,
                         source_path: source_path.to_path_buf(),
                         item: format!("providers.{id}.baseUrl"),
-                        reason: format!("invalid base URL: {e}"),
+                        reason: e,
                         hint: None,
                     });
                     continue;
@@ -502,6 +506,7 @@ fn parse_pi_models(
         }
 
         let mut api_key_ref = None;
+        let mut pending_literal_token: Option<SecretString> = None;
         if let Some(raw_key) = p
             .get("apiKey")
             .and_then(Value::as_str)
@@ -533,14 +538,7 @@ fn parse_pi_models(
                     });
                 }
                 SecretClassification::Literal(secret) => {
-                    out.actions.push(MigrationAction::SaveCredential {
-                        source: SourceKind::Pi,
-                        source_path: source_path.to_path_buf(),
-                        target_path: ctx.auth_file.clone(),
-                        provider_id: id.clone(),
-                        token: SecretString::new(secret),
-                        note: "from Pi models.json literal apiKey".into(),
-                    });
+                    pending_literal_token = Some(SecretString::new(secret));
                 }
             }
         }
@@ -549,7 +547,22 @@ fn parse_pi_models(
         if let Some(h) = p.get("headers").and_then(Value::as_object) {
             for (k, v) in h {
                 if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), normalize_env_placeholder(s, false));
+                    let normalized = normalize_env_placeholder(s, false);
+                    if !is_hya_secret_ref(&normalized) && is_sensitive_header_name(k) {
+                        out.unsupported.push(UnsupportedItem {
+                            source: SourceKind::Pi,
+                            source_path: source_path.to_path_buf(),
+                            item: format!("providers.{id}.headers.{k}"),
+                            reason: "literal sensitive header omitted to keep secrets out of models.toml"
+                                .into(),
+                            hint: Some(
+                                "Use an `{env:VAR}` or `{file:...}` secret reference in `models.toml` instead."
+                                    .into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    headers.insert(k.clone(), normalized);
                 }
             }
         }
@@ -615,6 +628,17 @@ fn parse_pi_models(
                 models,
             },
         });
+        if let Some(token) = pending_literal_token {
+            out.actions.push(MigrationAction::SaveCredential {
+                source: SourceKind::Pi,
+                source_path: source_path.to_path_buf(),
+                target_path: ctx.auth_file.clone(),
+                provider_id: id.clone(),
+                token,
+                note: "from Pi models.json literal apiKey".into(),
+                requires_provider_route: true,
+            });
+        }
     }
 }
 
@@ -732,6 +756,7 @@ fn import_pi_auth_key(
                 provider_id: provider_id.to_owned(),
                 token: SecretString::new(secret),
                 note: "from Pi auth.json".into(),
+                requires_provider_route: false,
             });
         }
     }

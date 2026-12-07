@@ -1773,4 +1773,102 @@ for line in sys.stdin:
         ));
         client.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn oversized_provider_notification_closes_transport_and_fails_active_stream() {
+        use crate::plugin::messages::{
+            METHOD_PROVIDER_STREAM_END, METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START,
+            PROVIDER_NOTIFICATION_FRAME_BYTES,
+        };
+        let (client_side, server_side) = duplex(128 * 1024);
+        let (cr, cw) = tokio::io::split(client_side);
+        let (sr, mut sw) = tokio::io::split(server_side);
+        let client = PluginClient::new(cr, cw);
+        let session = SessionId::new();
+        let message = MessageId::new();
+
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            let req: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], METHOD_PROVIDER_STREAM_START);
+            sw.write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // Emit an oversized `provider/stream_event` notification (> PROVIDER_NOTIFICATION_FRAME_BYTES)
+            // followed by a normal `provider/stream_end` (error: null).
+            // The host MUST fail the active stream explicitly rather than silently dropping the
+            // oversized delta and treating stream_end as a successful completion.
+            let huge_delta = "x".repeat(PROVIDER_NOTIFICATION_FRAME_BYTES + 1024);
+            let oversized = json!({
+                "jsonrpc": "2.0",
+                "method": METHOD_PROVIDER_STREAM_EVENT,
+                "params": {
+                    "stream_id": "s-oversize",
+                    "events": [Event::TextDelta { session, message, part: PartId::new(), delta: huge_delta }]
+                }
+            });
+            let _ = sw.write_all(format!("{oversized}\n").as_bytes()).await;
+            let end = json!({
+                "jsonrpc": "2.0",
+                "method": METHOD_PROVIDER_STREAM_END,
+                "params": { "stream_id": "s-oversize", "error": null }
+            });
+            let _ = sw.write_all(format!("{end}\n").as_bytes()).await;
+            let _ = sw.flush().await;
+        });
+
+        let mut handle = client
+            .start_provider_stream(
+                ProviderStreamStartParams {
+                    stream_id: "s-oversize".into(),
+                    kind: "anthropic".into(),
+                    provider_id: "anthropic".into(),
+                    base_url: "https://api.example.invalid/v1".into(),
+                    credential: None,
+                    session,
+                    message,
+                    model: "claude-sonnet-4-6".into(),
+                    system: None,
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    temperature: None,
+                    max_output_tokens: None,
+                    output_limit: None,
+                    reasoning_effort: None,
+                    images: false,
+                    prompt_cache: false,
+                    headers: BTreeMap::new(),
+                    compat: json!({}),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        match handle.recv().await {
+            Some(ProviderStreamFrame::Closed(reason)) => {
+                assert!(
+                    reason.contains("exceeded"),
+                    "expected oversized-line close reason, got: {reason}"
+                );
+            }
+            other => panic!(
+                "expected ProviderStreamFrame::Closed on oversized notification, got: {other:?}"
+            ),
+        }
+        assert!(
+            client.is_closed(),
+            "transport must close on unroutable oversized notification"
+        );
+        server.await.unwrap();
+        client.shutdown().await;
+    }
 }

@@ -314,6 +314,31 @@ pub(crate) fn is_safe_attach_url(raw: &str) -> bool {
         && u.fragment().is_none()
 }
 
+pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) if matches!(u.scheme(), "http" | "https") => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+            }
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        _ => "<redacted-url>".to_owned(),
+    }
+}
+
+fn format_frontends_stopped_log(outcome: &Result<(i32, Option<ExitMetadata>)>) -> String {
+    match outcome {
+        Ok((code, exit_meta)) => format!(
+            "hya: frontends stopped (exit_code={code}, has_exit_metadata={})",
+            exit_meta.is_some()
+        ),
+        Err(e) => format!("hya: frontends stopped (error: {e})"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExitMetadata {
     session_id: Option<String>,
@@ -535,9 +560,11 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
         let n = format!("hya: relay bridge to {} on {}", br.label(), br.url());
         (Some(bl), None, Some(br), vec![n])
     } else if let Some(url) = &req.backend {
+        let safe_url = sanitize_url_for_log(url);
+        let safe_base = safe_url.trim_end_matches('/');
         ensure!(
             daemon::probe(url, Duration::from_secs(2)).await,
-            "no hya server answers at {url} (GET {url}/v2/health); start one (`hya server start`) or check the URL"
+            "no hya server answers at {safe_base} (GET {safe_base}/v2/health); start one (`hya server start`) or check the URL"
         );
         (
             Some(BackendLink {
@@ -547,7 +574,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
             }),
             None,
             None,
-            vec![format!("hya: attached to {url}")],
+            vec![format!("hya: attached to {safe_base}")],
         )
     } else {
         crate::app::config::first_run_config_bootstrap(true)?;
@@ -596,6 +623,11 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     let mut signals = crate::headless::HangupSignals::install()?;
     let term = Terminal::detach(&log)?;
     let launch_dir = tempfile::Builder::new().prefix("hya-launch-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(launch_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
     let ctx = Arc::new(LaunchCtx {
         bun,
         tui,
@@ -619,7 +651,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             ctx.cwd.display(),
-            bl.url
+            sanitize_url_for_log(&bl.url)
         );
         notes.iter().for_each(|n| eprintln!("{n}"));
         crate::app::startup_trace::mark("frontend_backend_ready", None);
@@ -700,7 +732,7 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     if let Some(mut host) = ctx.web_slot.lock().await.take() {
         stop_child(&mut host, "web host").await;
     }
-    eprintln!("hya: frontends stopped ({outcome:?})");
+    eprintln!("{}", format_frontends_stopped_log(&outcome));
     term.restore();
     match outcome {
         Ok((code, exit_meta)) => {
@@ -849,7 +881,14 @@ async fn run_tui(
     let (mut cur, mut rstate, mut reloaded) = (argv.to_vec(), None::<String>, false);
     crate::app::startup_trace::mark("tui_supervisor_entry", None);
     loop {
-        let _ = std::fs::remove_file(&ef);
+        match std::fs::remove_file(&ef) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("remove stale exit metadata file {}", ef.display()));
+            }
+        }
         let (prog, args) = cur.split_first().context("empty TUI command")?;
         let [stdin, stdout, stderr] = term.stdio()?;
         let mut cmd = Command::new(prog);
@@ -1242,5 +1281,38 @@ mod tests {
             let _guard = CleanupFile(&exit_path);
         }
         assert!(!exit_path.exists());
+    }
+
+    #[test]
+    fn launcher_logs_redact_exit_metadata_and_attach_urls() {
+        let secret_meta = parse_exit_metadata(
+            r#"{"session_id":"hya://relay.example/room#TOP_SECRET_PSK","resumable":true,"exit_mode":"archive"}"#,
+        )
+        .unwrap();
+        let outcome: Result<(i32, Option<ExitMetadata>)> = Ok((0, Some(secret_meta)));
+        let line = format_frontends_stopped_log(&outcome);
+        assert_eq!(
+            line,
+            "hya: frontends stopped (exit_code=0, has_exit_metadata=true)"
+        );
+        assert!(!line.contains("TOP_SECRET_PSK"));
+        assert!(!line.contains("hya://"));
+
+        let empty_outcome: Result<(i32, Option<ExitMetadata>)> = Ok((130, None));
+        assert_eq!(
+            format_frontends_stopped_log(&empty_outcome),
+            "hya: frontends stopped (exit_code=130, has_exit_metadata=false)"
+        );
+
+        let sanitized =
+            sanitize_url_for_log("https://user:pass-secret@example.test:8443/api?token=qsec#fsec");
+        assert_eq!(sanitized, "https://example.test:8443/api");
+        assert!(!sanitized.contains("pass-secret"));
+        assert!(!sanitized.contains("qsec"));
+        assert!(!sanitized.contains("fsec"));
+        assert_eq!(
+            sanitize_url_for_log("hya://relay.example/room#psk"),
+            "<redacted-url>"
+        );
     }
 }

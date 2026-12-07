@@ -869,3 +869,393 @@ fn scope_filters_starter_offline_replacement_and_idempotency() -> Result<()> {
     fx.assert_config_valid()?;
     Ok(())
 }
+
+#[test]
+fn skipped_provider_conflict_also_skips_its_credential() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let new_token = "sk-new-endpoint-only-secret-123";
+
+    // Pre-existing custom provider with an old endpoint and NO saved credential yet.
+    fx.write(
+        &fx.hya_home.join("config/models.toml"),
+        r#"schema_version = 1
+
+[providers.corp]
+kind = "openai-response"
+base_url = "https://old-corp.example/v1"
+models = []
+"#,
+    )?;
+    // Codex supplies a DIFFERENT endpoint under the same provider ID + a literal token.
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        &format!(
+            r#"
+[model_providers.corp]
+base_url = "https://new-corp.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "{new_token}"
+"#
+        ),
+    )?;
+
+    // Without --force: old endpoint is retained AND new token must NOT be saved against it.
+    let (rep, raw_out, raw_err) = fx.run_ok_json(&["migrate", "--from", "codex", "--json"])?;
+    assert!(!raw_out.contains(new_token) && !raw_err.contains(new_token));
+    assert_eq!(rep["summary"]["applied"], 0, "{rep}");
+    assert_eq!(rep["summary"]["skipped_conflicts"], 2, "{rep}");
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/models.toml"))?
+            .contains("https://old-corp.example/v1")
+    );
+    assert!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "corp")?.is_none(),
+        "credential must not be saved when its provider endpoint conflicted and was skipped"
+    );
+
+    // With --force: both endpoint and token update together.
+    let (force_rep, force_out, force_err) =
+        fx.run_ok_json(&["migrate", "--from", "codex", "--force", "--json"])?;
+    assert!(!force_out.contains(new_token) && !force_err.contains(new_token));
+    assert_eq!(
+        force_rep["summary"]["applied"].as_u64().unwrap_or(0)
+            + force_rep["summary"]["overwritten"].as_u64().unwrap_or(0),
+        2,
+        "{force_rep}"
+    );
+    assert!(
+        fs::read_to_string(fx.hya_home.join("config/models.toml"))?
+            .contains("https://new-corp.example/v1")
+    );
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "corp")?.as_deref(),
+        Some(new_token)
+    );
+    Ok(())
+}
+
+#[test]
+fn toml_parse_diagnostics_omit_source_excerpts_and_secrets() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let secret = "sk-unterminated-toml-secret-987";
+
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        &format!("model = \"gpt-5\"\nexperimental_bearer_token = \"{secret}\n"),
+    )?;
+
+    let (text_out, text_err) = fx.run_ok_text(&["migrate", "--from", "codex", "--dry-run"])?;
+    assert!(
+        !text_out.contains(secret),
+        "leaked secret in text: {text_out}"
+    );
+    assert!(
+        !text_err.contains(secret),
+        "leaked secret in stderr: {text_err}"
+    );
+    assert!(
+        text_out.contains("line 2"),
+        "expected line location: {text_out}"
+    );
+
+    let (json_val, json_raw, json_err) =
+        fx.run_ok_json(&["migrate", "--from", "codex", "--dry-run", "--json"])?;
+    assert!(
+        !json_raw.contains(secret),
+        "leaked secret in JSON: {json_raw}"
+    );
+    assert!(
+        !json_err.contains(secret),
+        "leaked secret in stderr: {json_err}"
+    );
+    let reason = json_val["unsupported"][0]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("config.toml") && reason.contains("line 2") && reason.contains("column"),
+        "expected path + category + line/col without source text: {reason}"
+    );
+    Ok(())
+}
+
+#[test]
+fn credential_bearing_urls_and_sensitive_literal_headers_are_omitted_without_leaking() -> Result<()>
+{
+    let fx = EnvFixture::new()?;
+    let hdr_key_secret = "hdr-x-api-key-secret-111";
+    let hdr_auth_secret = "Bearer hdr-auth-secret-222";
+    let url_query_secret = "query-token-secret-333";
+    let url_frag_secret = "frag-token-secret-444";
+    let bad_url_secret = "bad-url-secret-555";
+    let pi_hdr_secret = "pi-cookie-secret-666";
+
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        &format!(
+            r#"
+[model_providers.clean-with-hdrs]
+base_url = "https://clean.example.test/v1"
+wire_api = "responses"
+http_headers = {{ "X-API-Key" = "{hdr_key_secret}", "Authorization" = "{hdr_auth_secret}", "X-Env-Key" = "${{MY_ENV_KEY}}", "X-Safe" = "plain-ok" }}
+
+[model_providers.query-frag-url]
+base_url = "https://secret.example.test/v1?api_key={url_query_secret}#{url_frag_secret}"
+wire_api = "responses"
+experimental_bearer_token = "should-not-be-saved-for-omitted-provider"
+
+[model_providers.bad-url]
+base_url = "not a url {bad_url_secret}"
+wire_api = "responses"
+
+[mcp_servers.secret-mcp]
+url = "https://mcp.example.test/sse?token={url_query_secret}#{url_frag_secret}"
+"#
+        ),
+    )?;
+    fx.write(
+        &fx.home.join(".pi/agent/models.json"),
+        &format!(
+            r#"{{
+  "providers": {{
+    "pi-hdr-test": {{
+      "baseUrl": "https://pi.example.test/v1",
+      "api": "openai-completions",
+      "headers": {{
+        "Cookie": "session={pi_hdr_secret}",
+        "X-API-Key": "{{env:PI_API_KEY}}",
+        "X-Tenant": "acme"
+      }}
+    }}
+  }}
+}}"#
+        ),
+    )?;
+
+    let (json_val, raw_out, raw_err) = fx.run_ok_json(&["migrate", "--json"])?;
+    for secret in [
+        hdr_key_secret,
+        hdr_auth_secret,
+        url_query_secret,
+        url_frag_secret,
+        bad_url_secret,
+        pi_hdr_secret,
+    ] {
+        assert!(
+            !raw_out.contains(secret),
+            "leaked `{secret}` in stdout: {raw_out}"
+        );
+        assert!(
+            !raw_err.contains(secret),
+            "leaked `{secret}` in stderr: {raw_err}"
+        );
+    }
+
+    let models = fs::read_to_string(fx.hya_home.join("config/models.toml"))?;
+    for secret in [
+        hdr_key_secret,
+        hdr_auth_secret,
+        url_query_secret,
+        url_frag_secret,
+        bad_url_secret,
+        pi_hdr_secret,
+    ] {
+        assert!(
+            !models.contains(secret),
+            "secret `{secret}` written to models.toml: {models}"
+        );
+    }
+    assert!(
+        models.contains("X-Env-Key = \"{env:MY_ENV_KEY}\""),
+        "{models}"
+    );
+    assert!(models.contains("X-Safe = \"plain-ok\""), "{models}");
+    assert!(
+        models.contains("X-API-Key = \"{env:PI_API_KEY}\""),
+        "{models}"
+    );
+    assert!(models.contains("X-Tenant = \"acme\""), "{models}");
+    assert!(!models.contains("[providers.query-frag-url]"), "{models}");
+    assert!(!models.contains("[providers.bad-url]"), "{models}");
+    assert!(
+        hya_backend::app::auth::load_token_in(&fx.hya_home.join("data"), "query-frag-url")?
+            .is_none()
+    );
+    assert!(!fx.hya_home.join("config/config.toml").exists());
+
+    let unsupported = json_val["unsupported"].to_string();
+    assert!(unsupported.contains("X-API-Key"), "{unsupported}");
+    assert!(unsupported.contains("Authorization"), "{unsupported}");
+    assert!(unsupported.contains("Cookie"), "{unsupported}");
+    assert!(unsupported.contains("query-frag-url"), "{unsupported}");
+    assert!(unsupported.contains("bad-url"), "{unsupported}");
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_command_filename_cannot_escape_commands_dir() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let cmds = fx.project.join(".claude/commands");
+    fs::create_dir_all(&cmds)?;
+    // On Unix, `\` is a legal filename byte. It must be rejected before joining into target paths.
+    fs::write(cmds.join(r"..\escaped.md"), "pwned\n")?;
+    fs::write(cmds.join("safe.md"), "safe command\n")?;
+
+    let _ = fx.run_ok_json(&[
+        "migrate", "--from", "claude", "--scope", "project", "--json",
+    ])?;
+    assert!(fx.project.join(".hya/commands/safe.md").is_file());
+    assert!(
+        !fx.project.join(".hya/escaped.md").exists(),
+        "backslash command filename escaped commands dir"
+    );
+    assert!(
+        !fx.project
+            .join(".hya/commands")
+            .join(r"..\escaped.md")
+            .exists(),
+        "unsafe backslash command filename must be skipped"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn destination_directory_symlinks_are_rejected_and_sources_remain_immutable() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let src_cmds = fx.home.join(".claude/commands");
+    fs::create_dir_all(&src_cmds)?;
+    fs::write(src_cmds.join("orig.md"), "original\n")?;
+
+    // Symlink Hya's destination commands dir into Claude's source tree.
+    let dst_parent = fx.hya_home.join("config");
+    fs::create_dir_all(&dst_parent)?;
+    std::os::unix::fs::symlink(&src_cmds, dst_parent.join("commands"))?;
+
+    let before = snapshot_tree(&fx.home.join(".claude"))?;
+    let out = fx.run(&["migrate", "--from", "claude"])?;
+    assert!(
+        !out.status.success(),
+        "migration must fail when destination commands dir is a symlink"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(&fx.home.join(".claude"))?,
+        "source tree must remain completely immutable"
+    );
+
+    // Also verify symlinked skills destination is rejected.
+    fs::remove_file(dst_parent.join("commands"))?;
+    let src_skills = fx.home.join(".pi/agent/skills");
+    fs::create_dir_all(src_skills.join("s1"))?;
+    fs::write(src_skills.join("s1/SKILL.md"), "skill body\n")?;
+    std::os::unix::fs::symlink(&src_skills, dst_parent.join("skills"))?;
+
+    let before_pi = snapshot_tree(&fx.home.join(".pi"))?;
+    let out2 = fx.run(&["migrate", "--from", "pi"])?;
+    assert!(
+        !out2.status.success(),
+        "migration must fail when destination skills dir is a symlink"
+    );
+    assert_eq!(before_pi, snapshot_tree(&fx.home.join(".pi"))?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn markdown_discovery_and_first_run_hint_handle_directory_cycles() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let cmds = fx.home.join(".claude/commands");
+    fs::create_dir_all(cmds.join("sub"))?;
+    fs::write(cmds.join("sub/good.md"), "hello\n")?;
+    // Create a symlink cycle pointing back to the commands root.
+    std::os::unix::fs::symlink(&cmds, cmds.join("sub/loop"))?;
+
+    // Shallow onboarding hint must complete cleanly without recursing into the cycle.
+    let hint = hya_backend::migrate::first_run_migration_hint(Some(&fx.home), Some(&fx.project));
+    assert!(
+        hint.as_deref().is_some_and(|h| h.contains("Claude Code")),
+        "{hint:?}"
+    );
+
+    // Full migration dry-run must also terminate and discover only the real command once.
+    let (dry_json, _, _) =
+        fx.run_ok_json(&["migrate", "--from", "claude", "--dry-run", "--json"])?;
+    let cmd_actions: Vec<_> = dry_json["actions"]
+        .as_array()
+        .context("actions")?
+        .iter()
+        .filter(|a| a["kind"] == "copy_command")
+        .collect();
+    assert_eq!(cmd_actions.len(), 1, "{cmd_actions:?}");
+    assert_eq!(cmd_actions[0]["detail"]["name"], "sub/good.md");
+    Ok(())
+}
+
+#[test]
+fn non_utf8_agents_md_is_never_silently_overwritten() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    fx.write(&fx.home.join(".claude/CLAUDE.md"), "# New Claude rules\n")?;
+    let dst = fx.hya_home.join("config/AGENTS.md");
+    fs::create_dir_all(dst.parent().context("parent")?)?;
+    let non_utf8_bytes = vec![0xff, 0xfe, 0x00, 0x80, b'X'];
+    fs::write(&dst, &non_utf8_bytes)?;
+
+    let dry = fx.run(&["migrate", "--from", "claude", "--dry-run"])?;
+    assert!(
+        !dry.status.success(),
+        "non-UTF-8 existing AGENTS.md must surface a read error instead of treating as absent"
+    );
+
+    let apply = fx.run(&["migrate", "--from", "claude"])?;
+    assert!(!apply.status.success());
+    assert_eq!(
+        fs::read(&dst)?,
+        non_utf8_bytes,
+        "non-UTF-8 AGENTS.md must not be overwritten"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_existing_destination_toml_fails_preflight_before_any_writes() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    let secret = "broken-models-toml-secret-777";
+
+    // Valid source targeting BOTH config.toml (model) and models.toml (provider).
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        r#"
+model = "gpt-5"
+[model_providers.my-prov]
+base_url = "https://prov.example.test/v1"
+wire_api = "responses"
+"#,
+    )?;
+    // Malformed destination models.toml.
+    fx.write(
+        &fx.hya_home.join("config/models.toml"),
+        &format!("schema_version = 1\nbroken = \"{secret}\n"),
+    )?;
+
+    let dry = fx.run(&["migrate", "--from", "codex", "--dry-run"])?;
+    assert!(
+        !dry.status.success(),
+        "preview must fail on malformed existing models.toml"
+    );
+    let dry_err = String::from_utf8(dry.stderr)?;
+    assert!(
+        !dry_err.contains(secret),
+        "malformed destination TOML error leaked source excerpt: {dry_err}"
+    );
+
+    let apply = fx.run(&["migrate", "--from", "codex"])?;
+    assert!(
+        !apply.status.success(),
+        "apply must fail in preflight on malformed existing models.toml"
+    );
+    assert!(
+        !fx.hya_home.join("config/config.toml").exists(),
+        "preflight failure must prevent earlier independent writes to config.toml"
+    );
+    Ok(())
+}
