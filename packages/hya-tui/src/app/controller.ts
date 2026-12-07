@@ -843,7 +843,8 @@ export function createController({ client, store, directory, remote: startedRemo
     const text = value.trim(); if (!text || trust.exiting || store.state.picker?.description) return
     try {
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) { status(relayLinkRefusedStatus); return }
-      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await registry.dispatch(text, { store, client, actions }); return }
+      // A backend command or skill runs a turn, so /exit must archive its session like one a prompt used.
+      if (source === "command" || (source === "auto" && text.startsWith("/"))) { if (!text.startsWith("/")) throw new Error("Command must start with /"); const [tok = ""] = text.split(/\s+/), ext = extensionManager.commands().find((e) => e.name === tok.slice(1)); if (ext) { await extensionManager.runSlashCommand(ext.extension, ext.name, text.slice(tok.length).trimStart(), text); return }; await registry.dispatch(text, { store, client, actions }); if (!registry.get(tok) && store.state.selected) keeper.used(store.state.selected.id); return }
       if (!store.state.selected) await backend.starting
       if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) { status(readOnlyStatus); return }

@@ -168,3 +168,14 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForText("Bundle todo")
   })
 })
+
+describe("session keeper", () => {
+  test("/exit archives a session whose only turn came from a backend command", async () => {
+    app = await renderApp({ seed: { commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }] } })
+    await runCmd(app, "/init")
+    await app.waitFor(() => app!.backend.calls.some((c) => c.method === "POST" && c.path.endsWith("/turns")), "command turn created")
+    const sid = app.store.state.selected!.id
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+})
