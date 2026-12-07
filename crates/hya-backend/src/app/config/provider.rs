@@ -117,8 +117,22 @@ pub(crate) struct ProviderRebuild {
     pub configured: BTreeSet<String>,
     pub discovery: BTreeMap<String, DiscoveryResult>,
 }
+enum PlannedRoute {
+    Http(Arc<HttpProvider>),
+    Process(Arc<crate::provider::ProcessProvider>),
+}
+
+impl PlannedRoute {
+    fn catalog(&self) -> Vec<ProviderModel> {
+        match self {
+            Self::Http(h) => crate::provider::Provider::catalog(h.as_ref()),
+            Self::Process(p) => crate::provider::Provider::catalog(p.as_ref()),
+        }
+    }
+}
+
 struct Plan {
-    routes: Vec<HttpProvider>,
+    routes: Vec<PlannedRoute>,
     models: Vec<ProviderModel>,
     state: ProviderCatalogState,
 }
@@ -694,15 +708,16 @@ fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> anyhow::Result
 }
 
 fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
-    kinds.host_codec(pr.kind()).map_or_else(
-        || {
-            pr.reasoning_variant_labels()
-                .iter()
-                .map(|s| (*s).into())
-                .collect()
-        },
-        |c| c.reasoning_variant_labels().to_vec(),
-    )
+    if let Some(c) = kinds.host_codec(pr.kind()) {
+        return c.reasoning_variant_labels().to_vec();
+    }
+    if let Some(p) = kinds.process_provider(pr.kind()) {
+        return p.reasoning_variant_labels().to_vec();
+    }
+    pr.reasoning_variant_labels()
+        .iter()
+        .map(|s| (*s).into())
+        .collect()
 }
 
 impl ParsedProvider {
@@ -1050,11 +1065,78 @@ fn build_route(
     kinds: &ProviderKinds,
     ms: &[ModelEntry],
     sh: bool,
-) -> anyhow::Result<HttpProvider> {
+) -> anyhow::Result<PlannedRoute> {
     let (pc, ids) = (
         p.prompt_cache.unwrap_or_else(|| pr.supports_prompt_cache()),
         ms.iter().map(|m| m.id.clone()),
     );
+    let live_auth = |proto_kind: &str| -> Option<Arc<LiveAuth>> {
+        let ap = crate::app::auth::auth_file_path()?;
+        let fb = if cred.saved {
+            configured_token(p)
+                .map(|k| k.map(|k| RouteCredential::new(k, None)))
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(cred.route())
+        };
+        Some(Arc::new(LiveAuth {
+            auth: crate::app::auth::cached_auth_file(ap),
+            flows: kinds
+                .oauth_types()
+                .filter_map(|k| Some((k.into(), Arc::clone(kinds.auth_flow(k)?))))
+                .collect(),
+            fallback: fb,
+            id: p.id.clone(),
+            own_proto: sh,
+            proto: proto_kind.into(),
+        }))
+    };
+    if let Some(pk) = kinds.process_provider(pr.kind()) {
+        let mut r = crate::provider::ProcessProvider::new(
+            p.id.clone(),
+            Arc::clone(pk),
+            &p.base_url,
+            cred.route(),
+            ids,
+        )
+        .with_model_metadata(ms.iter().map(|m| (m.id.clone(), m.meta.clone())))
+        .with_prompt_cache(pc)
+        .with_catalog_source(MCS::Configured)
+        .with_retry(p.retry)
+        .with_model_sources(ms.iter().map(|m| (m.id.clone(), m.source)))
+        .with_model_reasoning_variants(ms.iter().map(|m| (m.id.clone(), m.variants.clone())))
+        .with_model_reasoning_defaults(ms.iter().map(|m| (m.id.clone(), m.default_effort)))
+        .with_model_limits(
+            ms.iter()
+                .filter(|m| m.limit.context > 0 || m.limit.output > 0)
+                .map(|m| (m.id.clone(), m.limit.clone())),
+        )
+        .with_model_display_names(
+            ms.iter()
+                .filter_map(|m| m.display_name.clone().map(|n| (m.id.clone(), n))),
+        )
+        .with_model_image_input(
+            ms.iter()
+                .filter_map(|m| m.image_input.map(|i| (m.id.clone(), i))),
+        )
+        .with_model_reasoning_declared(
+            ms.iter()
+                .filter_map(|m| m.reasoning_declared.map(|d| (m.id.clone(), d))),
+        );
+        if let Some(live) = live_auth(r.kind()) {
+            let l2 = Arc::clone(&live);
+            r = r
+                .with_credential_resolver(Arc::new(move || {
+                    let l = Arc::clone(&l2);
+                    Box::pin(async move { l.resolve().await })
+                }))
+                .with_auth_refresher(Arc::new(move |s| {
+                    let l = Arc::clone(&live);
+                    Box::pin(async move { l.refresh(s).await })
+                }));
+        }
+        return Ok(PlannedRoute::Process(Arc::new(r)));
+    }
     let mut r = if kinds
         .protocol("openai")
         .is_some_and(|b| Arc::ptr_eq(b, &pr))
@@ -1091,25 +1173,7 @@ fn build_route(
     if let Some(c) = kinds.host_codec(r.kind()) {
         r = r.with_host_codec(c.clone());
     }
-    if let Some(ap) = crate::app::auth::auth_file_path() {
-        let fb = if cred.saved {
-            configured_token(p)
-                .map(|k| k.map(|k| RouteCredential::new(k, None)))
-                .map_err(|e| e.to_string())
-        } else {
-            Ok(cred.route())
-        };
-        let live = Arc::new(LiveAuth {
-            auth: crate::app::auth::cached_auth_file(ap),
-            flows: kinds
-                .oauth_types()
-                .filter_map(|k| Some((k.into(), Arc::clone(kinds.auth_flow(k)?))))
-                .collect(),
-            fallback: fb,
-            id: p.id.clone(),
-            own_proto: sh,
-            proto: r.kind().into(),
-        });
+    if let Some(live) = live_auth(r.kind()) {
         let l2 = Arc::clone(&live);
         r = r
             .with_credential_resolver(Arc::new(move || {
@@ -1121,7 +1185,7 @@ fn build_route(
                 Box::pin(async move { l.refresh(s).await })
             }));
     }
-    Ok(r)
+    Ok(PlannedRoute::Http(Arc::new(r)))
 }
 
 pub(crate) async fn discover_raw(
@@ -1132,6 +1196,9 @@ pub(crate) async fn discover_raw(
     cred: Option<RouteCredential>,
     hdrs: &BTreeMap<String, String>,
 ) -> PDO {
+    if let Some(pk) = kinds.process_provider(pr.kind()) {
+        return pk.discover(pid, url, cred, hdrs).await;
+    }
     match kinds.host_codec(pr.kind()) {
         Some(c) => crate::provider::http::host_codec::discover(c.as_ref(), url, cred, hdrs).await,
         None => {
@@ -1178,6 +1245,9 @@ async fn discover(
     } else {
         cred.route()
     };
+    let subscription_auth = kinds
+        .process_provider(pr.kind())
+        .is_some_and(|pk| pk.supports_subscription_auth());
     let (ts, fut) = (
         mc::now_ms(),
         discover_raw(kinds, &p.id, pr, &p.base_url, cur, &p.headers),
@@ -1223,7 +1293,14 @@ async fn discover(
             PAS::AuthRequired,
             PCR::Unavailable,
             Some(Vec::new()),
-            Some("the model list requires an API key (HTTP 401/403)".into()),
+            Some(
+                if subscription_auth {
+                    "authentication required (configure an API key or sign in to your subscription)"
+                } else {
+                    "the model list requires an API key (HTTP 401/403)"
+                }
+                .into(),
+            ),
         ),
         PDO::AuthRejected => mk(
             PAS::AuthRejected,
@@ -1376,7 +1453,7 @@ fn plan_one(
             &part,
             kind == pr.kind(),
         )?;
-        models.extend(crate::provider::Provider::catalog(&route));
+        models.extend(route.catalog());
         routes.push(route);
     }
     Ok(Plan {
@@ -1475,7 +1552,10 @@ fn splice(
     };
     for p in plans {
         for r in p.routes {
-            router = router.with_http(Arc::new(r));
+            router = match r {
+                PlannedRoute::Http(h) => router.with_http(h),
+                PlannedRoute::Process(pr) => router.with(pr),
+            };
         }
     }
     if offline {

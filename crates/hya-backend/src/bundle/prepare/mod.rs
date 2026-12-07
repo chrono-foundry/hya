@@ -471,13 +471,10 @@ fn resolve_runtime(bid: &str, rt: Option<&SourceRuntime>) -> Res<ResolvedRuntime
         aliases: Vec::new(),
         overrides: None,
     };
-    let (has_nat, has_js) = (
-        r.abi_version.is_some()
-            || r.crate_dir.is_some()
-            || r.library.is_some()
-            || !r.capabilities.is_empty(),
-        r.mode.is_some() || r.entry.is_some() || !r.command.is_empty() || r.timeout_ms.is_some(),
-    );
+    let has_nat_only = r.abi_version.is_some() || r.crate_dir.is_some() || r.library.is_some();
+    let has_nat = has_nat_only || !r.capabilities.is_empty();
+    let has_js =
+        r.mode.is_some() || r.entry.is_some() || !r.command.is_empty() || r.timeout_ms.is_some();
     match r.kind {
         PreparedRuntimeKind::Static => {
             check_all(
@@ -490,10 +487,10 @@ fn resolve_runtime(bid: &str, rt: Option<&SourceRuntime>) -> Res<ResolvedRuntime
             Ok((Some(base), None, None, None))
         }
         PreparedRuntimeKind::Js => {
-            if has_nat {
+            if has_nat_only {
                 bail_manifest!(
                     bid,
-                    "runtime: `kind: js` must not set native fields (`abi_version`, `crate_dir`, `library`, `capabilities`)"
+                    "runtime: `kind: js` must not set native fields (`abi_version`, `crate_dir`, `library`)"
                 );
             }
             if let Some(t) = r.timeout_ms
@@ -515,6 +512,32 @@ fn resolve_runtime(bid: &str, rt: Option<&SourceRuntime>) -> Res<ResolvedRuntime
                     "runtime: `kind: js` requires `mode` (`managed`, `process`, or `claude`)"
                 ),
             };
+            if !r.capabilities.is_empty() {
+                if mode != PreparedJsRuntimeMode::Process {
+                    bail_manifest!(
+                        bid,
+                        "runtime.capabilities: `kind: js` capabilities require `mode: process`"
+                    );
+                }
+                let mut seen = BTreeSet::new();
+                for &c in &r.capabilities {
+                    if c != PreparedNativeCapability::Providers {
+                        bail_manifest!(
+                            bid,
+                            "runtime.capabilities: `kind: js` only supports `providers` (got `{}`)",
+                            c.as_str()
+                        );
+                    }
+                    if !seen.insert(c) {
+                        bail_manifest!(
+                            bid,
+                            "runtime.capabilities: duplicate capability `{}`",
+                            c.as_str()
+                        );
+                    }
+                }
+                base.capabilities = seen.into_iter().collect();
+            }
             base.mode = Some(mode);
             match mode {
                 PreparedJsRuntimeMode::Managed => {

@@ -682,7 +682,136 @@ export type PermissionSource = ("user") |
 
 export type ProjectId = string
 
+export type ProviderAuthWire = ("credentialed") |
+("unauthenticated") |
+("auth_required") |
+("auth_rejected")
+
+export type ProviderCatalogErrorKindWire = ("transport") |
+("timeout") |
+("http_status") |
+("decode") |
+("schema") |
+("invalid_url")
+
+export type ProviderCredentialWire = {
+  readonly token: string
+  readonly account_id?: string | null
+}
+
+export type ProviderDiscoveredModelWire = {
+  readonly id: string
+  readonly display_name?: string | null
+  readonly reasoning_default?: string | null
+  readonly reasoning_variants?: ReadonlyArray<string>
+  readonly context_limit?: number | null
+  readonly output_limit?: number | null
+  readonly tools?: boolean | null
+  readonly image_input?: boolean | null
+  readonly cost?: ProviderModelCostWire | null
+}
+
+export type ProviderKindInfo = {
+  readonly kind: string
+  readonly aliases?: ReadonlyArray<string>
+  readonly description: string
+  readonly min_output_tokens?: number
+  readonly prompt_cache?: boolean
+  readonly tool_images?: boolean
+  readonly reasoning_replay?: ReasoningReplayWire
+  readonly reasoning_variant_labels?: ReadonlyArray<string>
+  readonly supports_subscription_auth?: boolean
+}
+
+export type ProviderModelCostWire = {
+  readonly input: number
+  readonly output: number
+  readonly cache_read?: number | null
+  readonly cache_write?: number | null
+}
+
+export type ProviderModelsErrorWire = {
+  readonly kind: ProviderCatalogErrorKindWire
+  readonly status?: number | null
+  readonly message?: string
+}
+
+export type ProviderModelsParams = {
+  readonly kind: string
+  readonly provider_id: string
+  readonly base_url: string
+  readonly credential: ProviderCredentialWire | null
+  readonly headers?: Readonly<Record<string, string>>
+}
+
+export type ProviderModelsResult = {
+  readonly auth: ProviderAuthWire
+  readonly models?: ReadonlyArray<ProviderDiscoveredModelWire>
+  readonly error?: ProviderModelsErrorWire | null
+}
+
+export type ProviderStreamCancelParams = {
+  readonly stream_id: string
+}
+
+export type ProviderStreamEndParams = {
+  readonly stream_id: string
+  readonly error?: ProviderWireError | null
+}
+
+export type ProviderStreamEventParams = {
+  readonly stream_id: string
+  readonly events: ReadonlyArray<Event>
+}
+
+export type ProviderStreamStartParams = {
+  readonly stream_id: string
+  readonly kind: string
+  readonly provider_id: string
+  readonly base_url: string
+  readonly credential: ProviderCredentialWire | null
+  readonly session: SessionId
+  readonly message: MessageId
+  readonly model: string
+  readonly system?: string | null
+  readonly messages: ReadonlyArray<Message>
+  readonly tools: ReadonlyArray<ToolSchema>
+  readonly temperature?: number | null
+  readonly max_output_tokens?: number | null
+  readonly output_limit?: number | null
+  readonly reasoning_effort?: string | null
+  readonly images: boolean
+  readonly prompt_cache: boolean
+  readonly headers?: Readonly<Record<string, string>>
+  readonly compat?: unknown
+}
+
+export type ProviderStreamStartResult = {
+  readonly ok: boolean
+}
+
+export type ProviderWireError = {
+  readonly kind: ProviderWireErrorKind
+  readonly status?: number | null
+  readonly message?: string
+  readonly retry_after_ms?: number | null
+}
+
+export type ProviderWireErrorKind = ("http_status") |
+("auth_expired") |
+("transport") |
+("stream_interrupted") |
+("decode") |
+("incompatible") |
+("http")
+
 export type QuestionRequestId = string
+
+export type ReasoningReplayWire = ("none") |
+("provider_data") |
+("signed_current_turn") |
+("reasoning_content") |
+("google_thought")
 
 export type Role = ("user") |
 ("assistant") |
@@ -1169,7 +1298,93 @@ export function isPermissionSource(value: unknown): value is PermissionSource {
 
 export function isProjectId(value: unknown): value is ProjectId { return typeof value === "string" }
 
+export function isProviderAuthWire(value: unknown): value is ProviderAuthWire {
+  return (value === "credentialed") ||
+    (value === "unauthenticated") ||
+    (value === "auth_required") ||
+    (value === "auth_rejected")
+}
+
+export function isProviderCatalogErrorKindWire(value: unknown): value is ProviderCatalogErrorKindWire {
+  return (value === "transport") ||
+    (value === "timeout") ||
+    (value === "http_status") ||
+    (value === "decode") ||
+    (value === "schema") ||
+    (value === "invalid_url")
+}
+
+export function isProviderCredentialWire(value: unknown): value is ProviderCredentialWire {
+  return isRecord(value) && ("token" in value && typeof value["token"] === "string") && (value["account_id"] === undefined || (value["account_id"] === null || typeof value["account_id"] === "string"))
+}
+
+export function isProviderDiscoveredModelWire(value: unknown): value is ProviderDiscoveredModelWire {
+  return isRecord(value) && ("id" in value && typeof value["id"] === "string") && (value["display_name"] === undefined || (value["display_name"] === null || typeof value["display_name"] === "string")) && (value["reasoning_default"] === undefined || (value["reasoning_default"] === null || typeof value["reasoning_default"] === "string")) && (value["reasoning_variants"] === undefined || (Array.isArray(value["reasoning_variants"]) && value["reasoning_variants"].every((item: unknown) => typeof item === "string"))) && (value["context_limit"] === undefined || (value["context_limit"] === null || (typeof value["context_limit"] === "number" && Number.isInteger(value["context_limit"]) && value["context_limit"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["tools"] === undefined || (value["tools"] === null || typeof value["tools"] === "boolean")) && (value["image_input"] === undefined || (value["image_input"] === null || typeof value["image_input"] === "boolean")) && (value["cost"] === undefined || (value["cost"] === null || isProviderModelCostWire(value["cost"])))
+}
+
+export function isProviderKindInfo(value: unknown): value is ProviderKindInfo {
+  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && (value["aliases"] === undefined || (Array.isArray(value["aliases"]) && value["aliases"].every((item: unknown) => typeof item === "string"))) && ("description" in value && typeof value["description"] === "string") && (value["min_output_tokens"] === undefined || (typeof value["min_output_tokens"] === "number" && Number.isInteger(value["min_output_tokens"]) && value["min_output_tokens"] >= 0)) && (value["prompt_cache"] === undefined || typeof value["prompt_cache"] === "boolean") && (value["tool_images"] === undefined || typeof value["tool_images"] === "boolean") && (value["reasoning_replay"] === undefined || isReasoningReplayWire(value["reasoning_replay"])) && (value["reasoning_variant_labels"] === undefined || (Array.isArray(value["reasoning_variant_labels"]) && value["reasoning_variant_labels"].every((item: unknown) => typeof item === "string"))) && (value["supports_subscription_auth"] === undefined || typeof value["supports_subscription_auth"] === "boolean")
+}
+
+export function isProviderModelCostWire(value: unknown): value is ProviderModelCostWire {
+  return isRecord(value) && ("input" in value && (typeof value["input"] === "number" && Number.isFinite(value["input"]))) && ("output" in value && (typeof value["output"] === "number" && Number.isFinite(value["output"]))) && (value["cache_read"] === undefined || (value["cache_read"] === null || (typeof value["cache_read"] === "number" && Number.isFinite(value["cache_read"])))) && (value["cache_write"] === undefined || (value["cache_write"] === null || (typeof value["cache_write"] === "number" && Number.isFinite(value["cache_write"]))))
+}
+
+export function isProviderModelsErrorWire(value: unknown): value is ProviderModelsErrorWire {
+  return isRecord(value) && ("kind" in value && isProviderCatalogErrorKindWire(value["kind"])) && (value["status"] === undefined || (value["status"] === null || (typeof value["status"] === "number" && Number.isInteger(value["status"]) && value["status"] >= 0))) && (value["message"] === undefined || typeof value["message"] === "string")
+}
+
+export function isProviderModelsParams(value: unknown): value is ProviderModelsParams {
+  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string")))
+}
+
+export function isProviderModelsResult(value: unknown): value is ProviderModelsResult {
+  return isRecord(value) && ("auth" in value && isProviderAuthWire(value["auth"])) && (value["models"] === undefined || (Array.isArray(value["models"]) && value["models"].every((item: unknown) => isProviderDiscoveredModelWire(item)))) && (value["error"] === undefined || (value["error"] === null || isProviderModelsErrorWire(value["error"])))
+}
+
+export function isProviderStreamCancelParams(value: unknown): value is ProviderStreamCancelParams {
+  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string")
+}
+
+export function isProviderStreamEndParams(value: unknown): value is ProviderStreamEndParams {
+  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string") && (value["error"] === undefined || (value["error"] === null || isProviderWireError(value["error"])))
+}
+
+export function isProviderStreamEventParams(value: unknown): value is ProviderStreamEventParams {
+  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string") && ("events" in value && (Array.isArray(value["events"]) && value["events"].every((item: unknown) => isEvent(item))))
+}
+
+export function isProviderStreamStartParams(value: unknown): value is ProviderStreamStartParams {
+  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string") && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("model" in value && typeof value["model"] === "string") && (value["system"] === undefined || (value["system"] === null || typeof value["system"] === "string")) && ("messages" in value && (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item)))) && ("tools" in value && (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item)))) && (value["temperature"] === undefined || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"])))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["reasoning_effort"] === undefined || (value["reasoning_effort"] === null || typeof value["reasoning_effort"] === "string")) && ("images" in value && typeof value["images"] === "boolean") && ("prompt_cache" in value && typeof value["prompt_cache"] === "boolean") && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string"))) && (value["compat"] === undefined || true)
+}
+
+export function isProviderStreamStartResult(value: unknown): value is ProviderStreamStartResult {
+  return isRecord(value) && ("ok" in value && typeof value["ok"] === "boolean")
+}
+
+export function isProviderWireError(value: unknown): value is ProviderWireError {
+  return isRecord(value) && ("kind" in value && isProviderWireErrorKind(value["kind"])) && (value["status"] === undefined || (value["status"] === null || (typeof value["status"] === "number" && Number.isInteger(value["status"]) && value["status"] >= 0))) && (value["message"] === undefined || typeof value["message"] === "string") && (value["retry_after_ms"] === undefined || (value["retry_after_ms"] === null || (typeof value["retry_after_ms"] === "number" && Number.isInteger(value["retry_after_ms"]) && value["retry_after_ms"] >= 0)))
+}
+
+export function isProviderWireErrorKind(value: unknown): value is ProviderWireErrorKind {
+  return (value === "http_status") ||
+    (value === "auth_expired") ||
+    (value === "transport") ||
+    (value === "stream_interrupted") ||
+    (value === "decode") ||
+    (value === "incompatible") ||
+    (value === "http")
+}
+
 export function isQuestionRequestId(value: unknown): value is QuestionRequestId { return typeof value === "string" }
+
+export function isReasoningReplayWire(value: unknown): value is ReasoningReplayWire {
+  return (value === "none") ||
+    (value === "provider_data") ||
+    (value === "signed_current_turn") ||
+    (value === "reasoning_content") ||
+    (value === "google_thought")
+}
 
 export function isRole(value: unknown): value is Role {
   return (value === "user") ||

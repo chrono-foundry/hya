@@ -10,9 +10,12 @@ mod native_capability;
 pub mod permission_bridge;
 pub mod protocol;
 
-pub use client::{ChildGuard, DEFAULT_CALL_TIMEOUT, INITIALIZE_TIMEOUT, PluginClient};
+pub use client::{
+    ChildGuard, DEFAULT_CALL_TIMEOUT, INITIALIZE_TIMEOUT, PluginClient, ProviderStreamFrame,
+    ProviderStreamHandle,
+};
 pub use error::PluginError;
-pub use host::{PluginHost, PluginStatus, PreparedPlugin};
+pub use host::{PluginConn, PluginHost, PluginStatus, PreparedPlugin};
 pub use messages::{
     HostInfo, MAX_SKILL_CONTENT_BYTES, MAX_SKILL_DIGEST_BYTES, MAX_SKILL_ID_BYTES,
     PROTOCOL_VERSION, PluginContributionSet, SkillContribution,

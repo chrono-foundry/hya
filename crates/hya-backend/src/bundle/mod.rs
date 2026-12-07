@@ -508,6 +508,9 @@ impl BundleSource {
                     return Err(BundleError::bad_path(rs, p.display().to_string()));
                 }
                 if m.is_dir() {
+                    if p.file_name().is_some_and(|name| name == "node_modules") {
+                        continue;
+                    }
                     walk(rs, &p, out)?;
                 } else if m.is_file() {
                     out.push(p);
@@ -2152,7 +2155,6 @@ fn validate_prepared_runtime(b: &Bundle) -> bool {
             rt.abi_version.is_none()
                 && rt.crate_dir.is_none()
                 && rt.library.is_none()
-                && rt.capabilities.is_empty()
                 && rt.entry.as_deref().is_none_or(|e| {
                     normalize_js_entry(bid, e).as_deref() == Ok(e)
                         && b.extensions
@@ -2161,14 +2163,18 @@ fn validate_prepared_runtime(b: &Bundle) -> bool {
                 })
                 && match rt.mode {
                     Some(PreparedJsRuntimeMode::Managed) => {
-                        rt.entry.is_some() && b.process.is_none()
+                        rt.capabilities.is_empty() && rt.entry.is_some() && b.process.is_none()
                     }
-                    Some(PreparedJsRuntimeMode::Process) => b
-                        .process
-                        .as_ref()
-                        .is_some_and(|p| p.kind == PreparedProcessKind::Bun),
+                    Some(PreparedJsRuntimeMode::Process) => {
+                        (rt.capabilities.is_empty()
+                            || rt.capabilities == [PreparedNativeCapability::Providers])
+                            && b.process
+                                .as_ref()
+                                .is_some_and(|p| p.kind == PreparedProcessKind::Bun)
+                    }
                     Some(PreparedJsRuntimeMode::Claude) => {
-                        rt.entry.is_none()
+                        rt.capabilities.is_empty()
+                            && rt.entry.is_none()
                             && b.process
                                 .as_ref()
                                 .is_some_and(|p| p.kind == PreparedProcessKind::Claude)

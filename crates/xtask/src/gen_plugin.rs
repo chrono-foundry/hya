@@ -511,8 +511,18 @@ fn outputs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     params.push_str("}\n");
     replies.push_str("}\n");
     methods.push_str("} as const\n");
-    g.pending
-        .extend(["HookRegistration".into(), "ToolCallParams".into()]);
+    g.pending.extend([
+        "HookRegistration".into(),
+        "ToolCallParams".into(),
+        "ProviderKindInfo".into(),
+        "ProviderModelsParams".into(),
+        "ProviderModelsResult".into(),
+        "ProviderStreamStartParams".into(),
+        "ProviderStreamStartResult".into(),
+        "ProviderStreamEventParams".into(),
+        "ProviderStreamEndParams".into(),
+        "ProviderStreamCancelParams".into(),
+    ]);
     g.defs.insert("HookName".into(), String::new());
     g.defs.insert(
         "HookId".into(),

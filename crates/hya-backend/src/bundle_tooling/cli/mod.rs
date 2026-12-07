@@ -1110,9 +1110,22 @@ async fn run_protocol_smoke(
             cfg_dir.to_string_lossy().into_owned(),
         ),
     ];
+    let declares_providers = b.runtime().is_some_and(|r| {
+        r.capabilities
+            .contains(&crate::bundle::PreparedNativeCapability::Providers)
+    });
     for k in ["PATH", "HOME"] {
         if let Ok(v) = std::env::var(k) {
             envs.push((k, v));
+        }
+    }
+    if declares_providers {
+        for &k in crate::app::bundle_runtime::PROVIDER_FORWARDED_ENV {
+            if k != "HOME"
+                && let Ok(v) = std::env::var(k)
+            {
+                envs.push((k, v));
+            }
         }
     }
     let mut child = tokio::process::Command::new(prog)
@@ -1206,6 +1219,32 @@ async fn run_protocol_smoke(
         dec_tools == act_tools && dec_hooks == names("hooks") && dec_apis == names("apis"),
         "protocol smoke declaration mismatch",
     )?;
+    let plugin_id = res
+        .get("plugin")
+        .and_then(|p| p["id"].as_str())
+        .unwrap_or(id.as_str());
+    let act_providers: Vec<crate::plugin::messages::ProviderKindInfo> = match res.get("providers") {
+        Some(v) => serde_json::from_value(v.clone())
+            .context("protocol smoke: invalid `providers` declaration")?,
+        None => Vec::new(),
+    };
+    crate::plugin::messages::PluginContributionSet {
+        providers: act_providers.clone(),
+        ..Default::default()
+    }
+    .validate(plugin_id)
+    .map_err(|e| anyhow::anyhow!("protocol smoke: invalid provider declaration: {e}"))?;
+    if declares_providers {
+        check(
+            !act_providers.is_empty(),
+            "protocol smoke: bundle declares `capabilities: [providers]` but `initialize` returned no providers",
+        )?;
+    } else {
+        check(
+            act_providers.is_empty(),
+            "protocol smoke: `initialize` returned `providers` without `capabilities: [providers]`",
+        )?;
+    }
     let _ = stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":{}}\n")
         .await;

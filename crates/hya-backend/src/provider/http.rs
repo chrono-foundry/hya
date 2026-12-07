@@ -978,7 +978,7 @@ fn header_value(value: &str, sensitive: bool, error: &str) -> Result<HeaderValue
     Ok(h)
 }
 
-fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
+pub(crate) fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
     if let Some(d) = error.retry_after() {
         return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
     }

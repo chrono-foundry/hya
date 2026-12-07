@@ -275,6 +275,28 @@ pub(crate) const fn trust_tier_label(t: TrustTier) -> &'static str {
 }
 
 impl BundleRegistryRecord {
+    #[cfg(test)]
+    pub(crate) fn test_record(
+        bundle_id: &str,
+        version: &str,
+        publisher: &str,
+        trust_tier: TrustTier,
+    ) -> Self {
+        Self {
+            bundle_id: bundle_id.into(),
+            version: version.into(),
+            publisher: publisher.into(),
+            source_digest: [0; 32],
+            trust_tier,
+            archive_sha256: None,
+            sigstore_bundle_json: None,
+            signed_archive: None,
+            prepared_digest: "old-digest".into(),
+            prepared_bytes: Vec::new(),
+            installed_at: 0,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn verify_stored_trust(&self, v: &BundleVerifier, p: &OfficialPolicy) -> TrustTier {
         self.verify_stored_trust_in(None, v, p)

@@ -9,7 +9,11 @@ pub enum PluginError {
     #[error("json: {0}")]
     Json(String),
     #[error("rpc error {code}: {message}")]
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<serde_json::Value>,
+    },
     #[error("plugin protocol version {got} != host {expected}")]
     ProtocolMismatch { expected: u32, got: u32 },
     #[error("plugin handshake id {got} != configured id {expected}")]
@@ -44,5 +48,10 @@ pub enum PluginError {
 crate::plugin::child_io::impl_rpc_error!(
     PluginError,
     FrameError::OversizedLine { limit, .. } => Self::OversizedLine(limit),
-    Self::OversizedLine
+    Self::OversizedLine,
+    |code, message, data| Self::Rpc {
+        code,
+        message,
+        data
+    }
 );

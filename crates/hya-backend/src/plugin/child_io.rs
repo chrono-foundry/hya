@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,14 @@ pub(crate) fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[doc(hidden)]
 macro_rules! __impl_plugin_rpc_error {
     ($err:ty, $over_arm:pat => $over_val:expr, $over_fn:expr) => {
+        $crate::__impl_plugin_rpc_error!(
+            $err,
+            $over_arm => $over_val,
+            $over_fn,
+            |code, message, _data| Self::Rpc { code, message }
+        );
+    };
+    ($err:ty, $over_arm:pat => $over_val:expr, $over_fn:expr, $rpc_fn:expr) => {
         impl From<$crate::plugin::child_io::codec::FrameError> for $err {
             fn from(e: $crate::plugin::child_io::codec::FrameError) -> Self {
                 use $crate::plugin::child_io::codec::FrameError;
@@ -53,8 +61,8 @@ macro_rules! __impl_plugin_rpc_error {
             fn missing_pipe(p: &'static str) -> Self {
                 Self::MissingPipe(p)
             }
-            fn rpc(code: i64, message: String) -> Self {
-                Self::Rpc { code, message }
+            fn rpc(code: i64, message: String, data: Option<serde_json::Value>) -> Self {
+                ($rpc_fn)(code, message, data)
             }
         }
     };
@@ -534,7 +542,7 @@ pub(crate) trait RpcError: From<codec::FrameError> + Clone + Send + Sync + 'stat
     fn oversized(limit: usize) -> Self;
     fn empty_command() -> Self;
     fn missing_pipe(pipe: &'static str) -> Self;
-    fn rpc(code: i64, message: String) -> Self;
+    fn rpc(code: i64, message: String, data: Option<Value>) -> Self;
 }
 
 pub(crate) struct ChildReaper {
@@ -615,7 +623,7 @@ pub(crate) fn response_result<E: RpcError>(r: JsonRpcResponse, null_ok: bool) ->
     match (r.result, r.error) {
         (Some(v), None) => Ok(v),
         (Some(v), Some(_)) if null_ok => Ok(v),
-        (_, Some(e)) => Err(E::rpc(e.code, e.message)),
+        (_, Some(e)) => Err(E::rpc(e.code, e.message, e.data)),
         (None, None) if null_ok => Ok(Value::Null),
         (None, None) => Err(codec::FrameError::Closed.into()),
     }
@@ -623,16 +631,22 @@ pub(crate) fn response_result<E: RpcError>(r: JsonRpcResponse, null_ok: bool) ->
 
 pub(crate) type SpawnedHandler = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+type CloseHook<E> = Arc<StdMutex<Option<Box<dyn FnOnce(&E) + Send>>>>;
+
 #[derive(Clone)]
 pub(crate) struct Closer<E> {
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) token: CancellationToken,
     pub(crate) pending: Arc<rpc::PendingReplies<Result<Value, E>>>,
+    on_close: CloseHook<E>,
 }
 
 impl<E: RpcError> Closer<E> {
     pub(crate) fn close(&self, err: E) {
         if !self.closed.swap(true, Ordering::SeqCst) {
+            if let Some(cb) = lock(&self.on_close).take() {
+                cb(&err);
+            }
             self.pending.close(Err(err));
             self.token.cancel();
         }
@@ -649,6 +663,7 @@ pub(crate) struct StdioTransport<E> {
     next_id: AtomicU64,
     pub(crate) admission: rpc::RequestAdmission,
     pub(crate) closer: Closer<E>,
+    notification_limit: Arc<AtomicUsize>,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -666,18 +681,41 @@ impl<E: RpcError> StdioTransport<E> {
     >(
         reader: R,
         writer: W,
-        mut on_line: F,
+        on_line: F,
     ) -> Arc<Self>
     where
         F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
             + Send
             + 'static,
     {
+        Self::new_with_on_close(reader, writer, on_line, |_| {})
+    }
+
+    pub(crate) fn new_with_on_close<
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+        F,
+        C,
+    >(
+        reader: R,
+        writer: W,
+        mut on_line: F,
+        on_close: C,
+    ) -> Arc<Self>
+    where
+        F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
+            + Send
+            + 'static,
+        C: FnOnce(&E) + Send + 'static,
+    {
         let closer = Closer {
             closed: Arc::default(),
             token: CancellationToken::new(),
             pending: Arc::default(),
+            on_close: Arc::new(StdMutex::new(Some(Box::new(on_close)))),
         };
+        let notification_limit = Arc::new(AtomicUsize::new(codec::MAX_LINE_BYTES));
+        let notif_limit = Arc::clone(&notification_limit);
         let (c, rc) = (closer.clone(), closer.clone());
         let (writer, pri, wt) =
             writer::spawn(writer, closer.token.clone(), move |e| c.close(e.into()));
@@ -699,14 +737,20 @@ impl<E: RpcError> StdioTransport<E> {
                 let next = tokio::select! {
                     biased;
                     () = rc.token.cancelled() => break codec::FrameError::Closed.into(),
-                    n = codec::read_line_with_limit(&mut r, &mut buf, || p.max_reply_limit()) => n,
+                    n = codec::read_line_with_limit(&mut r, &mut buf, || {
+                        p.max_reply_limit().max(notif_limit.load(Ordering::Relaxed))
+                    }) => n,
                 };
                 match next {
                     Ok(0) => break codec::FrameError::Closed.into(),
                     Ok(sz) if sz > codec::MAX_LINE_BYTES => {
                         let id = codec::response_id(&buf);
-                        if sz > id.map_or(codec::MAX_LINE_BYTES, |id| p.reply_limit(id)) {
-                            reject_over(id, codec::MAX_LINE_BYTES);
+                        let allowed = id.map_or_else(
+                            || notif_limit.load(Ordering::Relaxed),
+                            |id| p.reply_limit(id),
+                        );
+                        if sz > allowed {
+                            reject_over(id, allowed);
                             buf.clear();
                             buf.shrink_to_fit();
                             continue;
@@ -741,8 +785,13 @@ impl<E: RpcError> StdioTransport<E> {
             next_id: AtomicU64::new(1),
             admission: Default::default(),
             closer,
+            notification_limit,
             tasks: Mutex::new(vec![rt, wt]),
         })
+    }
+
+    pub(crate) fn raise_notification_limit(&self, limit: usize) {
+        self.notification_limit.fetch_max(limit, Ordering::Relaxed);
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -790,6 +839,19 @@ impl<E: RpcError> StdioTransport<E> {
         limit: usize,
         wait: bool,
     ) -> Result<Value, E> {
+        self.call_with_limits(method, params, timeout, limit, limit, wait)
+            .await
+    }
+
+    pub(crate) async fn call_with_limits(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        req_limit: usize,
+        rep_limit: usize,
+        wait: bool,
+    ) -> Result<Value, E> {
         let _p = if wait {
             let tok = self.closer.token.clone();
             Some(tokio::select! {
@@ -805,14 +867,17 @@ impl<E: RpcError> StdioTransport<E> {
                 .try_acquire(method)
                 .map_err(|_| E::overloaded())?
         };
-        tokio::time::timeout(timeout, self.request_once(method, params, limit, limit))
-            .await
-            .unwrap_or_else(|_| {
-                if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
-                    self.closer.close(codec::FrameError::Closed.into());
-                }
-                Err(E::timeout(method))
-            })
+        tokio::time::timeout(
+            timeout,
+            self.request_once(method, params, req_limit, rep_limit),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
+                self.closer.close(codec::FrameError::Closed.into());
+            }
+            Err(E::timeout(method))
+        })
     }
 
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), E> {
@@ -823,6 +888,14 @@ impl<E: RpcError> StdioTransport<E> {
             .send(&JsonRpcNotification::new(method, params))
             .await
             .map_err(Into::into)
+    }
+
+    pub(crate) fn try_notify(&self, method: &str, params: Value) -> Result<(), codec::FrameError> {
+        if self.is_closed() {
+            return Err(codec::FrameError::Closed);
+        }
+        self.writer
+            .try_reply(&JsonRpcNotification::new(method, params))
     }
 }
 

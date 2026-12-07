@@ -1,15 +1,21 @@
-//! Provider kinds the runtime routes: core OpenAI-compatible plus enabled native bundles.
+//! Provider kinds the runtime routes: core OpenAI-compatible plus enabled native and JS process bundles.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::app::bundle_config::BundleConfigResolver;
+use crate::app::bundle_runtime::{
+    BundleRuntimeConfig, ProcessProviderHost, start_process_provider_host,
+};
 use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
 #[cfg(unix)]
 use crate::app::native_v3::{Negotiated, descriptor_cache};
 use crate::bundle::{
-    BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind,
+    BuiltinBundleSelection, Bundle, PreparedJsRuntimeMode, PreparedNativeCapability,
+    PreparedRuntimeKind,
 };
 use crate::provider::http::host_codec::HostProtocol;
+use crate::provider::process::ProcessProviderKind;
 use crate::provider::{
     KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
 };
@@ -19,6 +25,7 @@ pub struct ProviderKinds {
     kinds: AbiProviderKinds,
     aliases: BTreeMap<String, String>,
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
+    process_kinds: BTreeMap<String, Arc<ProcessProviderKind>>,
     bundles: BTreeMap<String, Arc<BundleKinds>>,
 }
 #[cfg(unix)]
@@ -27,13 +34,23 @@ pub(crate) struct NativeKind {
     pub(crate) codec: Arc<dyn HostProtocol>,
     pub(crate) aliases: Vec<String>,
 }
+enum BundleKindsInner {
+    #[cfg(unix)]
+    Native {
+        digest: String,
+        generation: Arc<Negotiated>,
+        official: bool,
+    },
+    #[cfg(not(unix))]
+    NativeStub,
+    Process {
+        digest: String,
+        host: Arc<ProcessProviderHost>,
+        kinds: Vec<Arc<ProcessProviderKind>>,
+    },
+}
 pub(crate) struct BundleKinds {
-    #[cfg(unix)]
-    digest: String,
-    #[cfg(unix)]
-    pub(crate) generation: Arc<Negotiated>,
-    #[cfg(unix)]
-    official: bool,
+    inner: BundleKindsInner,
 }
 
 impl std::fmt::Debug for ProviderKinds {
@@ -65,6 +82,7 @@ impl ProviderKinds {
             kinds: AbiProviderKinds::core(),
             aliases: BTreeMap::new(),
             codecs: BTreeMap::new(),
+            process_kinds: BTreeMap::new(),
             bundles: BTreeMap::new(),
         }
     }
@@ -99,6 +117,32 @@ impl ProviderKinds {
         Ok(())
     }
 
+    pub(crate) fn register_process(
+        &mut self,
+        src: &str,
+        k: &Arc<ProcessProviderKind>,
+    ) -> Result<(), KindConflict> {
+        let kind = k.kind().to_owned();
+        let mut seen = std::collections::HashSet::from([kind.as_str()]);
+        for l in k.aliases() {
+            if !seen.insert(l.as_str()) {
+                return Err(conflict(src, l, src));
+            }
+            if let Some(ex) = self.protocol(l) {
+                return Err(conflict(src, l, ex.kind()));
+            }
+        }
+        let entry = ProviderKindEntry {
+            protocol: k.protocol_facts(),
+            auth_flow: None,
+        };
+        self.register(src, entry)?;
+        self.aliases
+            .extend(k.aliases().iter().map(|l| (l.clone(), kind.clone())));
+        self.process_kinds.insert(kind, Arc::clone(k));
+        Ok(())
+    }
+
     fn canon<'a>(&'a self, label: &'a str) -> &'a str {
         self.aliases.get(label).map_or(label, String::as_str)
     }
@@ -109,6 +153,10 @@ impl ProviderKinds {
 
     pub(crate) fn host_codec(&self, l: &str) -> Option<&Arc<dyn HostProtocol>> {
         self.codecs.get(self.canon(l))
+    }
+
+    pub(crate) fn process_provider(&self, l: &str) -> Option<&Arc<ProcessProviderKind>> {
+        self.process_kinds.get(self.canon(l))
     }
 
     pub(crate) fn supports_oauth(&self, l: &str) -> bool {
@@ -128,7 +176,30 @@ impl ProviderKinds {
     #[cfg(unix)]
     pub(crate) fn preloaded(&self, b: &Bundle, official: bool) -> Option<Arc<Negotiated>> {
         let l = self.bundles.get(&b.identity().id)?;
-        (l.digest == b.digest() && l.official == official).then(|| Arc::clone(&l.generation))
+        match &l.inner {
+            BundleKindsInner::Native {
+                digest,
+                generation,
+                official: off,
+            } if *digest == b.digest() && *off == official => Some(Arc::clone(generation)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preloaded_process(
+        &self,
+        b: &Bundle,
+        config_digest: Option<[u8; 32]>,
+    ) -> Option<Arc<ProcessProviderHost>> {
+        let l = self.bundles.get(&b.identity().id)?;
+        match &l.inner {
+            BundleKindsInner::Process { digest, host, .. }
+                if *digest == b.digest() && host.config_digest == config_digest =>
+            {
+                Some(Arc::clone(host))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn replacement(
@@ -161,10 +232,18 @@ impl ProviderKinds {
 
 impl BundleKinds {
     fn same_gen(a: &Arc<Self>, b: &Arc<Self>) -> bool {
-        #[cfg(unix)]
-        return Arc::ptr_eq(&a.generation, &b.generation);
-        #[cfg(not(unix))]
-        Arc::ptr_eq(a, b)
+        match (&a.inner, &b.inner) {
+            #[cfg(unix)]
+            (
+                BundleKindsInner::Native { generation: ag, .. },
+                BundleKindsInner::Native { generation: bg, .. },
+            ) => Arc::ptr_eq(ag, bg),
+            (
+                BundleKindsInner::Process { host: ah, .. },
+                BundleKindsInner::Process { host: bh, .. },
+            ) => Arc::ptr_eq(ah, bh),
+            _ => Arc::ptr_eq(a, b),
+        }
     }
 
     #[cfg(any(test, not(unix)))]
@@ -179,26 +258,50 @@ impl BundleKinds {
         {
             let _ = official;
             crate::tool_loader::load_bundle_v3(b)?;
-            Ok(Self {})
+            Ok(Self {
+                inner: BundleKindsInner::NativeStub,
+            })
         }
     }
 
     #[cfg(unix)]
     pub(crate) fn negotiated(b: &Bundle, official: bool, generation: Arc<Negotiated>) -> Self {
         Self {
-            digest: b.digest().to_owned(),
-            generation,
-            official,
+            inner: BundleKindsInner::Native {
+                digest: b.digest().to_owned(),
+                generation,
+                official,
+            },
+        }
+    }
+
+    pub(crate) fn process(b: &Bundle, host: Arc<ProcessProviderHost>) -> Self {
+        let kinds = host.kinds();
+        Self {
+            inner: BundleKindsInner::Process {
+                digest: b.digest().to_owned(),
+                host,
+                kinds,
+            },
         }
     }
 
     fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
-        #[cfg(unix)]
-        for k in &self.generation.kinds {
-            kinds.register_host(id, k)?;
+        match &self.inner {
+            #[cfg(unix)]
+            BundleKindsInner::Native { generation, .. } => {
+                for k in &generation.kinds {
+                    kinds.register_host(id, k)?;
+                }
+            }
+            #[cfg(not(unix))]
+            BundleKindsInner::NativeStub => {}
+            BundleKindsInner::Process { kinds: pk, .. } => {
+                for k in pk {
+                    kinds.register_process(id, k)?;
+                }
+            }
         }
-        #[cfg(not(unix))]
-        let _ = (kinds, id);
         Ok(())
     }
 }
@@ -211,24 +314,40 @@ pub(crate) async fn load(
 }
 
 pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
-    let mut specs = Vec::new();
+    let mut native_specs = Vec::new();
+    let mut process_specs = Vec::new();
+    let resolver =
+        BundleConfigResolver::new(crate::app::config::active_config_path(), BTreeMap::new());
     for cat in &active.installed {
         for b in cat.bundles() {
-            let Some(rt) = b
-                .runtime()
-                .filter(|r| r.kind == PreparedRuntimeKind::Native)
-            else {
+            let Some(rt) = b.runtime() else {
                 continue;
             };
-            crate::bundle::require_native_abi(&b.identity().id, rt.abi_version)?;
-            if rt
+            if !rt
                 .capabilities
                 .contains(&PreparedNativeCapability::Providers)
             {
-                let id = b.identity().id.clone();
-                let off =
-                    crate::bundle::BundleCatalog::from_verified_catalogs(&[cat])?.is_official(&id);
-                specs.push((id, b.clone(), off));
+                continue;
+            }
+            let id = b.identity().id.clone();
+            match rt.kind {
+                PreparedRuntimeKind::Native => {
+                    crate::bundle::require_native_abi(&id, rt.abi_version)?;
+                    let off = crate::bundle::BundleCatalog::from_verified_catalogs(&[cat])?
+                        .is_official(&id);
+                    native_specs.push((id, b.clone(), off));
+                }
+                PreparedRuntimeKind::Js if rt.mode == Some(PreparedJsRuntimeMode::Process) => {
+                    let proc = cat.bundle_process(&id).cloned().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{id}: JS process provider bundle is missing process command"
+                        )
+                    })?;
+                    let loc = resolver.location(&id)?;
+                    let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
+                    process_specs.push((id, b.clone(), proc, cfg));
+                }
+                _ => {}
             }
         }
     }
@@ -236,7 +355,7 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     #[cfg(unix)]
     {
         let mut misses = Vec::new();
-        for (id, b, off) in specs {
+        for (id, b, off) in native_specs {
             match Negotiated::try_load_cached(&b, off)
                 .map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?
             {
@@ -273,11 +392,25 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
         }
     }
     #[cfg(not(unix))]
-    for (id, b, off) in specs {
+    for (id, b, off) in native_specs {
         bundles.insert(
             id,
             Arc::new(BundleKinds::load(&b, off).map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?),
         );
+    }
+    if !process_specs.is_empty() {
+        let tasks = process_specs
+            .into_iter()
+            .map(|(id, b, proc, cfg)| async move {
+                let host = start_process_provider_host(&b, &proc, &cfg, None)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+                Ok::<_, anyhow::Error>((id, b, host))
+            });
+        for res in futures::future::join_all(tasks).await {
+            let (id, b, host) = res?;
+            bundles.insert(id, Arc::new(BundleKinds::process(&b, host)));
+        }
     }
     Ok(Arc::new(ProviderKinds::from_bundles(bundles)?))
 }

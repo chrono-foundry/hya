@@ -111,17 +111,31 @@ Write one UTF-8 JSON object per line to `stdout` and send all diagnostic logs to
 
 | Method | Direction | Summary |
 | --- | --- | --- |
-| `initialize` | Host → Plugin | Handshake (`{ protocol_version: 1, host: { name, version } }`, 5 s timeout). Reply with `{ protocol_version: 1, plugin: { id, version, kind }, hooks, tools, apis? }`. |
+| `initialize` | Host → Plugin | Handshake (`{ protocol_version: 1, host: { name, version } }`, 5 s timeout). Reply with `{ protocol_version: 1, plugin: { id, version, kind }, hooks, tools, apis?, providers? }`. |
 | `shutdown` | Host → Plugin | Graceful drain request (`{}` → `{}`) before process exit. |
 | `event` | Host → Plugin | One-way notification (`{ envelope }`, no `id`) when subscribed to `{ name: "event" }` (256-slot buffer; `seq: 0` live deltas vs `seq > 0` durable commits). |
 | `tool/call` | Host → Plugin | Run a custom tool (`{ tool, session, call, input, host_capability? }` → `{ ok: boolean, output, time_ms? }`). |
 | `api/request` | Host → Plugin | Handle a bundle `apis:` HTTP/gRPC route (`{ api, method, path, path_params, query, body, session?, call, host_capability }` → `{ status?: 200..599, body? }`). |
+| `provider/models` | Host → Plugin | Probe model catalog & auth status for a provider bundle (`capabilities: [providers]`). |
+| `provider/stream_start` | Host → Plugin | Start a streaming model completion (`{ stream_id, kind, provider_id, base_url, credential, session, message, model, system?, messages, tools, temperature?, max_output_tokens?, output_limit?, reasoning_effort?, images, prompt_cache, headers, compat }` → `{ ok: true }`). |
+| `provider/stream_event` | Plugin → Host | One-way notification pushing canonical Hya `Event[]` batches (`{ stream_id, events }`). |
+| `provider/stream_end` | Plugin → Host | One-way notification completing or failing a stream (`{ stream_id, error }`). |
+| `provider/stream_cancel` | Host → Plugin | One-way notification cancelling an in-flight stream (`{ stream_id }`). |
 | `host/capability` | Plugin → Host | Call back into Hya during an active `tool/call` or `api/request` using its `host_capability` token. |
 | `hook/<name>` | Host → Plugin | Execute a registered lifecycle hook (default 30 s timeout, configurable via `timeout_ms`). |
 
 **Framing & pipelining rules to keep in mind:**
-- **Frame size:** Ordinary frames allow up to **1 MiB** (including `\n`). `hook/chat.params` negotiated with `scope: "full_history"` allows up to **16 MiB** in each direction.
+- **Frame size:** Ordinary frames allow up to **1 MiB** (including `\n`). `hook/chat.params` negotiated with `scope: "full_history"` allows up to **16 MiB** in each direction. `provider/stream_start` allows up to **64 MiB** outgoing requests and **16 MiB** incoming `provider/stream_event` notifications.
 - **Concurrent in-flight calls:** Each connection admits up to **64 concurrent requests**. Read `stdin` continuously and match responses by JSON-RPC `id`—replies to `host/capability` use a priority queue so nested host calls never deadlock behind queued requests.
+
+## Multi-Language Model Provider Bundles (`capabilities: [providers]`)
+
+A portable bundle in TypeScript/Bun—or any language that speaks NDJSON JSON-RPC 2.0 over stdio—can supply streaming LLM providers by declaring `runtime: { kind: js, mode: process, command: [...], capabilities: [providers] }` in `bundle.yaml`. Hya retains full authority over the event store, tool execution, permissions, hooks, retry/fallback, and TUI while the provider process owns upstream transport, authentication, and decoding.
+
+1. **Registration (`initialize`):** Return a non-empty `providers` array of `{ kind, aliases?, description, min_output_tokens?, prompt_cache?, tool_images?, reasoning_replay?, reasoning_variant_labels?, supports_subscription_auth? }`. Bundles that do not declare `capabilities: [providers]` are rejected if they return `providers`, and `hya bundle verify --strict --protocol-smoke` validates this handshake.
+2. **Model discovery (`provider/models`):** Receives `{ kind, provider_id, base_url, credential: null | { token, account_id }, headers }` and replies with `{ auth: "credentialed" | "unauthenticated" | "auth_required" | "auth_rejected", models: [...], error?: { kind, status?, message } }`. Subscription-backed providers can return `"auth": "credentialed"` even when `credential` is `null`.
+3. **Streaming (`provider/stream_start`, `provider/stream_event`, `provider/stream_end`, `provider/stream_cancel`):** Reply `{ "ok": true }` immediately after launching the upstream call (or return a JSON-RPC error with `data: ProviderWireError`), push canonical Hya `Event` batches via `provider/stream_event`, and terminate with `provider/stream_end { stream_id, error: null | { kind, status?, message, retry_after_ms? } }`. Handle `provider/stream_cancel` to abort in-flight upstream requests cleanly.
+4. **Curated environment forwarding:** Provider bundles receive `HYA_BUNDLE_*`, `PATH`, and a curated host allowlist (`HOME`, `USER`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_EXECUTABLE`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in upper/lower case, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NODE_EXTRA_CA_CERTS`). Per-route API keys and OAuth tokens are always passed per request in `credential` rather than via process environment.
 
 ## Defining Custom Tools & Call Effects
 

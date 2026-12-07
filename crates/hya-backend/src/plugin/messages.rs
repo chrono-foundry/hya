@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::tool::Action;
 use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId, ToolSchema,
+    AgentName, Envelope, Event, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId,
+    ToolSchema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,11 +19,18 @@ pub const METHOD_EVENT: &str = "event";
 pub const METHOD_TOOL_CALL: &str = "tool/call";
 pub const METHOD_HOST_CAPABILITY: &str = "host/capability";
 pub const METHOD_API_REQUEST: &str = "api/request";
+pub const METHOD_PROVIDER_MODELS: &str = "provider/models";
+pub const METHOD_PROVIDER_STREAM_START: &str = "provider/stream_start";
+pub const METHOD_PROVIDER_STREAM_EVENT: &str = "provider/stream_event";
+pub const METHOD_PROVIDER_STREAM_END: &str = "provider/stream_end";
+pub const METHOD_PROVIDER_STREAM_CANCEL: &str = "provider/stream_cancel";
 pub const HOOK_METHOD_PREFIX: &str = "hook/";
 pub const MAX_SKILL_ID_BYTES: usize = 256;
 pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
 pub const MAX_SKILL_DIGEST_BYTES: usize = 64;
 pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const PROVIDER_REQUEST_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const PROVIDER_NOTIFICATION_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 macro_rules! plugin_hooks {
     ($($variant:ident: $wire:literal => $params:ty => $reply:ty,)*) => {
@@ -63,6 +71,12 @@ macro_rules! wire_items {
 fn default_api_status() -> u16 {
     200
 }
+fn default_min_output_tokens() -> u32 {
+    1
+}
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +103,7 @@ wire_items! {
     #[derive(Default)] #[serde(deny_unknown_fields)] struct PluginContributionSet {
         #[serde(default)] hooks: Vec<HookRegistration>, #[serde(default)] tools: Vec<ToolInfo>,
         #[serde(default)] skills: Vec<SkillContribution>, #[serde(default, skip_serializing_if = "Vec::is_empty")] apis: Vec<ApiInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] providers: Vec<ProviderKindInfo>,
     }
     #[serde(deny_unknown_fields)] struct PluginInfo { id: String, version: String, kind: PluginKindWire }
     #[serde(deny_unknown_fields, rename_all = "camelCase")] struct ToolInfo {
@@ -237,6 +252,49 @@ impl PluginContributionSet {
             txt("api", &a.name, "name", &a.name, MAX_SKILL_ID_BYTES)?;
             if !apis.insert(a.name.as_str()) {
                 return Err(dup("api", &a.name));
+            }
+        }
+        let mut providers = BTreeSet::new();
+        for p in &self.providers {
+            txt("provider", &p.kind, "kind", &p.kind, MAX_SKILL_ID_BYTES)?;
+            if p.kind.trim() != p.kind {
+                return Err(inv(
+                    "provider",
+                    &p.kind,
+                    "kind must not have leading or trailing whitespace".into(),
+                ));
+            }
+            if p.description.as_bytes().contains(&0) {
+                return Err(inv(
+                    "provider",
+                    &p.kind,
+                    "description must not contain NUL bytes".into(),
+                ));
+            }
+            if !providers.insert(p.kind.as_str()) {
+                return Err(dup("provider", &p.kind));
+            }
+            for alias in &p.aliases {
+                txt("provider", alias, "alias", alias, MAX_SKILL_ID_BYTES)?;
+                if alias.trim() != alias {
+                    return Err(inv(
+                        "provider",
+                        alias,
+                        "alias must not have leading or trailing whitespace".into(),
+                    ));
+                }
+                if !providers.insert(alias.as_str()) {
+                    return Err(dup("provider", alias));
+                }
+            }
+            for label in &p.reasoning_variant_labels {
+                if crate::provider::ReasoningEffort::parse(label).is_none() {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        format!("invalid reasoning variant label `{label}`"),
+                    ));
+                }
             }
         }
         Ok(())
@@ -693,4 +751,198 @@ pub struct ModelFallbackParams {
 pub enum ModelFallbackOutcomeWire {
     Retry { model: ModelRef },
     GiveUp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningReplayWire {
+    #[default]
+    None,
+    ProviderData,
+    SignedCurrentTurn,
+    ReasoningContent,
+    GoogleThought,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderKindInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub description: String,
+    #[serde(default = "default_min_output_tokens")]
+    pub min_output_tokens: u32,
+    #[serde(default)]
+    pub prompt_cache: bool,
+    #[serde(default = "default_true")]
+    pub tool_images: bool,
+    #[serde(default)]
+    pub reasoning_replay: ReasoningReplayWire,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_variant_labels: Vec<String>,
+    #[serde(default)]
+    pub supports_subscription_auth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCredentialWire {
+    pub token: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelsParams {
+    pub kind: String,
+    pub provider_id: String,
+    pub base_url: String,
+    pub credential: Option<ProviderCredentialWire>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuthWire {
+    Credentialed,
+    Unauthenticated,
+    AuthRequired,
+    AuthRejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderModelCostWire {
+    pub input: f64,
+    pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderDiscoveredModelWire {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_default: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_variants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ProviderModelCostWire>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderCatalogErrorKindWire {
+    Transport,
+    Timeout,
+    HttpStatus,
+    Decode,
+    Schema,
+    InvalidUrl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelsErrorWire {
+    pub kind: ProviderCatalogErrorKindWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderModelsResult {
+    pub auth: ProviderAuthWire,
+    #[serde(default)]
+    pub models: Vec<ProviderDiscoveredModelWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProviderModelsErrorWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderStreamStartParams {
+    pub stream_id: String,
+    pub kind: String,
+    pub provider_id: String,
+    pub base_url: String,
+    pub credential: Option<ProviderCredentialWire>,
+    pub session: SessionId,
+    pub message: MessageId,
+    pub model: String,
+    #[serde(default)]
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSchema>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub output_limit: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    pub images: bool,
+    pub prompt_cache: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub compat: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStreamStartResult {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderStreamEventParams {
+    pub stream_id: String,
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderWireErrorKind {
+    HttpStatus,
+    AuthExpired,
+    Transport,
+    StreamInterrupted,
+    Decode,
+    Incompatible,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderWireError {
+    pub kind: ProviderWireErrorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStreamEndParams {
+    pub stream_id: String,
+    #[serde(default)]
+    pub error: Option<ProviderWireError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStreamCancelParams {
+    pub stream_id: String,
 }

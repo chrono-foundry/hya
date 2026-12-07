@@ -24,8 +24,31 @@ use crate::plugin::PluginHost;
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpServerConfig, PreparedMcpServer};
 use crate::plugin::messages::{PluginContributionSet, SkillContribution};
+use crate::provider::process::ProcessProviderKind;
 use crate::tool::{NamedTool, SkillCatalogEntry, Tool, ToolPermission};
 use sha2::{Digest, Sha256};
+
+pub(crate) const PROVIDER_FORWARDED_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_EXECUTABLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
 
 macro_rules! ensure_inv {
     ($cond:expr, $($arg:tt)+) => {
@@ -38,14 +61,33 @@ macro_rules! ensure_inv {
 #[derive(Clone)]
 pub(crate) struct CachedBundleSource {
     pub(crate) source: RuntimeSource,
+    pub(crate) providers: Option<Arc<crate::app::provider_kinds::BundleKinds>>,
     #[cfg(unix)]
     pub(crate) native: Option<Arc<NativeGeneration>>,
+}
+
+pub(crate) struct ProcessProviderHost {
+    pub(crate) host: Arc<PluginHost>,
+    pub(crate) config_digest: Option<[u8; 32]>,
+    _root: DirGuard,
+}
+
+impl ProcessProviderHost {
+    pub(crate) fn kinds(self: &Arc<Self>) -> Vec<Arc<ProcessProviderKind>> {
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(self) as _;
+        self.host
+            .providers()
+            .into_iter()
+            .map(|(conn, info)| {
+                Arc::new(ProcessProviderKind::new(conn, info).with_owner(Arc::clone(&owner)))
+            })
+            .collect()
+    }
 }
 
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
     pub(crate) loaded: Arc<crate::app::native_v3::LazyLoaded>,
-    pub(crate) providers: Option<Arc<crate::app::provider_kinds::BundleKinds>>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
@@ -72,6 +114,7 @@ impl Drop for DirGuard {
 
 struct BundleOwner {
     plugin: Option<Arc<PluginHostAdapter>>,
+    _process_host: Option<Arc<ProcessProviderHost>>,
     #[cfg(unix)]
     native: Option<Arc<NativeGeneration>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
@@ -88,6 +131,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) official: bool,
     #[cfg(unix)]
     pub(crate) preload: Option<Arc<crate::app::native_v3::Negotiated>>,
+    pub(crate) preload_process: Option<Arc<ProcessProviderHost>>,
     #[cfg(unix)]
     pub(crate) defer_cached_services: bool,
 }
@@ -322,7 +366,11 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn process_env(root: &Path, cfg: &BundleConfigLocation) -> BTreeMap<String, String> {
+fn process_env(
+    root: &Path,
+    cfg: &BundleConfigLocation,
+    declares_providers: bool,
+) -> BTreeMap<String, String> {
     let mut env = cfg.env();
     let r = root.to_string_lossy().into_owned();
     env.insert("HYA_BUNDLE_ROOT".into(), r.clone());
@@ -330,7 +378,64 @@ fn process_env(root: &Path, cfg: &BundleConfigLocation) -> BTreeMap<String, Stri
     if let Ok(path) = std::env::var("PATH") {
         env.insert("PATH".into(), path);
     }
+    if declares_providers {
+        for &key in PROVIDER_FORWARDED_ENV {
+            if let Ok(val) = std::env::var(key) {
+                env.entry(key.into()).or_insert(val);
+            }
+        }
+    }
     env
+}
+
+pub(crate) async fn start_process_provider_host(
+    bundle: &Bundle,
+    proc: &PreparedProcessExtension,
+    config: &BundleRuntimeConfig,
+    reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+) -> Result<Arc<ProcessProviderHost>, CoreError> {
+    let id = &bundle.identity().id;
+    let root_guard = materialize(bundle)?;
+    let root = root_guard
+        .0
+        .as_deref()
+        .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+    let eff = config
+        .location()
+        .materialize(root)
+        .map_err(|e| invalid("prepare bundle configuration", e))?;
+    let (command, kind) =
+        resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
+    let spec = PluginSpec {
+        id: bundle.namespace().into(),
+        kind,
+        command,
+        timeout_ms: proc.timeout_ms,
+        env: process_env(root, &eff, true),
+        config: Default::default(),
+        plugin_dir: None,
+        launch: Default::default(),
+    };
+    let host = Arc::new(
+        PluginHost::connect(
+            spec.in_bundle(root.to_path_buf()),
+            crate::app::host_info(),
+            reads.map(session_usage_reader),
+        )
+        .await
+        .map_err(|e| invalid("start bundle process", e))?,
+    );
+    if host.declared_providers().is_empty() {
+        let _ = host.terminate().await;
+        return Err(CoreError::Invalid(format!(
+            "bundle `{id}` declares `capabilities: [providers]` but process did not register any providers"
+        )));
+    }
+    Ok(Arc::new(ProcessProviderHost {
+        host,
+        config_digest: config.digest(),
+        _root: root_guard,
+    }))
 }
 
 fn source_apis(
@@ -539,7 +644,7 @@ pub(crate) async fn prepare_source(
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
     #[cfg(unix)]
-    let (native, regs, native_hooks, native_apis, stateful) =
+    let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
             let host = parts.host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
@@ -588,7 +693,6 @@ pub(crate) async fn prepare_source(
             let drivers = std::mem::take(&mut regs.drivers);
             let native_gen = Arc::new(NativeGeneration {
                 loaded,
-                providers,
                 services,
                 reducer,
                 governor,
@@ -596,9 +700,17 @@ pub(crate) async fn prepare_source(
                 drivers,
                 tools,
             });
-            (Some(native_gen), regs, hooks, native_apis, stateful)
+            (
+                Some(native_gen),
+                providers,
+                regs,
+                hooks,
+                native_apis,
+                stateful,
+            )
         } else {
             (
+                None,
                 None,
                 Default::default(),
                 Vec::new(),
@@ -607,15 +719,16 @@ pub(crate) async fn prepare_source(
             )
         };
     #[cfg(not(unix))]
-    let stateful = {
+    let (mut bundle_providers, stateful) = {
         if crate::tool_loader::is_v3_bundle(bundle) {
             crate::tool_loader::load_bundle_v3(bundle)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
         }
-        declares_providers
+        (None, declares_providers)
     };
     let mut owner = BundleOwner {
         plugin: None,
+        _process_host: None,
         #[cfg(unix)]
         native: native.clone(),
         _mcp: Vec::new(),
@@ -627,37 +740,84 @@ pub(crate) async fn prepare_source(
     let mut decl = Sha256::new();
     decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
-        let root_guard = materialize(bundle)?;
-        let root = root_guard
-            .0
-            .as_deref()
-            .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
-        let eff = config
-            .location()
-            .materialize(root)
-            .map_err(|e| invalid("prepare bundle configuration", e))?;
+        let reuse_preloaded =
+            declares_providers && process.is_some() && parts.preload_process.is_some();
+        let mut root_guard = if reuse_preloaded && bundle.mcp().is_empty() {
+            None
+        } else {
+            Some(materialize(bundle)?)
+        };
+        let eff = if let Some(ref rg) = root_guard {
+            let root =
+                rg.0.as_deref()
+                    .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+            Some(
+                config
+                    .location()
+                    .materialize(root)
+                    .map_err(|e| invalid("prepare bundle configuration", e))?,
+            )
+        } else {
+            None
+        };
+        let mut spawned_provider_host: Option<Arc<PluginHost>> = None;
         if let Some(proc) = process {
-            let (command, kind) =
-                resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
-            let spec = PluginSpec {
-                id: bundle.namespace().into(),
-                kind,
-                command,
-                timeout_ms: proc.timeout_ms,
-                env: process_env(root, &eff),
-                config: Default::default(),
-                plugin_dir: None,
-                launch: Default::default(),
+            let host = if let Some(preloaded) = parts.preload_process.filter(|_| declares_providers)
+            {
+                let h = Arc::clone(&preloaded.host);
+                bundle_providers =
+                    Some(Arc::new(crate::app::provider_kinds::BundleKinds::process(
+                        bundle,
+                        Arc::clone(&preloaded),
+                    )));
+                owner._process_host = Some(preloaded);
+                h
+            } else {
+                let root = root_guard
+                    .as_ref()
+                    .and_then(|g| g.0.as_deref())
+                    .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+                let eff = eff
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Invalid("bundle config missing".into()))?;
+                let (command, kind) =
+                    resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
+                let spec = PluginSpec {
+                    id: bundle.namespace().into(),
+                    kind,
+                    command,
+                    timeout_ms: proc.timeout_ms,
+                    env: process_env(root, eff, declares_providers),
+                    config: Default::default(),
+                    plugin_dir: None,
+                    launch: Default::default(),
+                };
+                let h = Arc::new(
+                    PluginHost::connect(
+                        spec.in_bundle(root.to_path_buf()),
+                        crate::app::host_info(),
+                        parts.reads.map(session_usage_reader),
+                    )
+                    .await
+                    .map_err(|e| invalid("start bundle process", e))?,
+                );
+                if declares_providers {
+                    spawned_provider_host = Some(Arc::clone(&h));
+                }
+                h
             };
-            let host = Arc::new(
-                PluginHost::connect(
-                    spec.in_bundle(root.to_path_buf()),
-                    crate::app::host_info(),
-                    parts.reads.map(session_usage_reader),
-                )
-                .await
-                .map_err(|e| invalid("start bundle process", e))?,
-            );
+            let declared_providers = host.declared_providers();
+            if declares_providers {
+                ensure_inv!(
+                    !declared_providers.is_empty(),
+                    "bundle `{id}` declares `capabilities: [providers]` but process did not register any providers"
+                );
+            } else {
+                ensure_inv!(
+                    declared_providers.is_empty(),
+                    "bundle `{id}` process registered providers without declaring `capabilities: [providers]`"
+                );
+            }
             let tools = host.tools();
             let d_tools: BTreeSet<_> = bundle.tools().iter().map(|t| t.local_id.as_str()).collect();
             let a_tools: BTreeSet<_> = tools.iter().map(|t| t.name()).collect();
@@ -725,74 +885,100 @@ pub(crate) async fn prepare_source(
             hooks = Some(adapter.clone() as Arc<dyn crate::engine::NativeHook>);
             owner.plugin = Some(adapter);
         }
-        for res in bundle.mcp() {
-            let mut mc: McpServerConfig = serde_json::from_slice(res.content.as_bytes())
-                .map_err(|e| invalid("decode bundle MCP", e))?;
-            if mc.enabled == Some(false) {
-                continue;
-            }
-            if mc.description.is_some() || mc.exposure.is_some() || mc.tool_exposure.is_some() {
-                return Err(invalid(
-                    "decode bundle MCP",
-                    "`description`, `exposure`, and `tool_exposure` belong to `[mcp.<server>]` in the user's config",
-                ));
-            }
-            mc.command = argv_vars(&mc.command, root, eff.file(), eff.dir());
-            let mut env = eff.env();
-            if let Some(d) = mc.env.take() {
-                env.extend(
-                    d.into_iter()
-                        .map(|(k, v)| (k, expand_vars(&v, root, eff.file(), eff.dir()))),
-                );
-            }
-            mc.env = Some(env);
-            let srv = Arc::new(
-                crate::plugin::mcp::prepare_bundle(
-                    format!("{}_{}", bundle.namespace(), res.local_id),
-                    mc,
-                    root.to_path_buf(),
-                )
-                .await
-                .map_err(|e| invalid("start bundle MCP", e))?,
-            );
-            for (tool, effects) in srv.tools_with_effects() {
-                decl.update(
-                    serde_json::to_vec(&tool.schema())
-                        .map_err(|e| invalid("encode MCP schema", e))?,
-                );
-                if let Some(e) = effects {
-                    decl.update(
-                        serde_json::to_vec(e).map_err(|e| invalid("encode MCP effects", e))?,
+        if !bundle.mcp().is_empty() {
+            let root = root_guard
+                .as_ref()
+                .and_then(|g| g.0.as_deref())
+                .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+            let eff = eff
+                .as_ref()
+                .ok_or_else(|| CoreError::Invalid("bundle config missing".into()))?;
+            for res in bundle.mcp() {
+                let mut mc: McpServerConfig = serde_json::from_slice(res.content.as_bytes())
+                    .map_err(|e| invalid("decode bundle MCP", e))?;
+                if mc.enabled == Some(false) {
+                    continue;
+                }
+                if mc.description.is_some() || mc.exposure.is_some() || mc.tool_exposure.is_some() {
+                    return Err(invalid(
+                        "decode bundle MCP",
+                        "`description`, `exposure`, and `tool_exposure` belong to `[mcp.<server>]` in the user's config",
+                    ));
+                }
+                mc.command = argv_vars(&mc.command, root, eff.file(), eff.dir());
+                let mut env = eff.env();
+                if let Some(d) = mc.env.take() {
+                    env.extend(
+                        d.into_iter()
+                            .map(|(k, v)| (k, expand_vars(&v, root, eff.file(), eff.dir()))),
                     );
                 }
-                let local = tool
-                    .name()
-                    .strip_prefix(&format!("mcp__{}__", srv.name()))
-                    .ok_or_else(|| {
-                        CoreError::Invalid(format!(
-                            "bundle MCP tool `{}` has invalid server prefix",
-                            tool.name()
-                        ))
-                    })?
-                    .to_string();
-                let canonical = format!("{}__mcp__{}__{local}", bundle.namespace(), res.local_id);
-                let named: Arc<dyn Tool> =
-                    Arc::new(NamedTool::new(canonical.clone(), tool.clone()));
-                exports.push(
-                    RuntimeSourceExport::tool(
-                        format!("mcp/{}/{local}", res.local_id),
-                        canonical,
-                        Vec::new(),
-                        named,
-                        ToolPermission::Mcp,
+                mc.env = Some(env);
+                let srv = Arc::new(
+                    crate::plugin::mcp::prepare_bundle(
+                        format!("{}_{}", bundle.namespace(), res.local_id),
+                        mc,
+                        root.to_path_buf(),
                     )
-                    .with_effect_selector(effects.clone()),
+                    .await
+                    .map_err(|e| invalid("start bundle MCP", e))?,
                 );
+                for (tool, effects) in srv.tools_with_effects() {
+                    decl.update(
+                        serde_json::to_vec(&tool.schema())
+                            .map_err(|e| invalid("encode MCP schema", e))?,
+                    );
+                    if let Some(e) = effects {
+                        decl.update(
+                            serde_json::to_vec(e).map_err(|e| invalid("encode MCP effects", e))?,
+                        );
+                    }
+                    let local = tool
+                        .name()
+                        .strip_prefix(&format!("mcp__{}__", srv.name()))
+                        .ok_or_else(|| {
+                            CoreError::Invalid(format!(
+                                "bundle MCP tool `{}` has invalid server prefix",
+                                tool.name()
+                            ))
+                        })?
+                        .to_string();
+                    let canonical =
+                        format!("{}__mcp__{}__{local}", bundle.namespace(), res.local_id);
+                    let named: Arc<dyn Tool> =
+                        Arc::new(NamedTool::new(canonical.clone(), tool.clone()));
+                    exports.push(
+                        RuntimeSourceExport::tool(
+                            format!("mcp/{}/{local}", res.local_id),
+                            canonical,
+                            Vec::new(),
+                            named,
+                            ToolPermission::Mcp,
+                        )
+                        .with_effect_selector(effects.clone()),
+                    );
+                }
+                resources.extend(srv.resources());
+                owner._mcp.push(srv);
             }
-            resources.extend(srv.resources());
-            owner._mcp.push(srv);
         }
-        owner._root = Some(root_guard);
+        if let Some(host) = spawned_provider_host {
+            let root_guard = root_guard
+                .take()
+                .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+            let proc_host = Arc::new(ProcessProviderHost {
+                host,
+                config_digest: config.digest(),
+                _root: root_guard,
+            });
+            bundle_providers = Some(Arc::new(crate::app::provider_kinds::BundleKinds::process(
+                bundle,
+                Arc::clone(&proc_host),
+            )));
+            owner._process_host = Some(proc_host);
+        } else {
+            owner._root = root_guard;
+        }
     }
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
@@ -840,6 +1026,7 @@ pub(crate) async fn prepare_source(
     }
     Ok(CachedBundleSource {
         source,
+        providers: bundle_providers,
         #[cfg(unix)]
         native,
     })

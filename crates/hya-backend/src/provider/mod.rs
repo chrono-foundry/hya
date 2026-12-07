@@ -1,4 +1,5 @@
 pub mod http;
+pub mod process;
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -22,7 +23,10 @@ pub use {
     },
     compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField},
     dev::DevProvider,
-    http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig},
+    http::{
+        AuthRefresher, BearerResolver, CredentialResolver, HttpProvider, ModelLimitOverride,
+        ModelMetadata, RetryConfig,
+    },
     hya_native_v3_wire::domain::context::{ReasoningReplayPolicy, current_turn_start},
     kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds},
     oauth::{
@@ -30,6 +34,7 @@ pub use {
         ProviderAuthFlow, ReqwestOAuthHttpClient,
     },
     openai::{OpenAiChatDecoder, OpenAiChatProtocol},
+    process::{ProcessProvider, ProcessProviderKind},
     router::ProviderRouter,
     secrecy::{ExposeSecret, SecretString},
     wire::invalid_tool_arguments,

@@ -593,3 +593,109 @@ async fn bundle_list_succeeds_under_concurrent_wal_writer_when_notices_are_empty
     );
     Ok(())
 }
+
+#[test]
+fn bundle_verify_protocol_smoke_validates_js_process_providers() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-js-provider-smoke")?;
+    let root = &scratch.0;
+
+    let script = |providers_json: &str| {
+        format!(
+            r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "initialize":
+        res = {{"protocol_version": 1, "plugin": {{"id": "demo-prov", "version": "0.1.0", "kind": "bun"}}, "hooks": [], "tools": [], "providers": {providers_json}}}
+        print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}), flush=True)
+    elif req.get("method") == "shutdown":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": {{}}}}), flush=True)
+        break
+"#
+        )
+    };
+
+    let valid_providers = r#"[{"kind":"demo-proc","description":"Demo process provider","reasoning_replay":"signed_current_turn","supports_subscription_auth":True}]"#;
+
+    // 1. Valid JS process bundle with capabilities: [providers] passes --strict --protocol-smoke.
+    let good = write_pkg(
+        root,
+        "good-js-prov",
+        vec![
+            (
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\n  capabilities: [providers]\nassets:\n  - { id: main, path: main.py }\n",
+            ),
+            ("main.py", script(valid_providers).as_bytes()),
+        ],
+    )?;
+    let good_out = ok(
+        "verify valid js provider",
+        root,
+        &[
+            "verify",
+            "--strict",
+            "--protocol-smoke",
+            good.to_str().ok_or("good")?,
+        ],
+    )?;
+    assert!(good_out.contains("strict=passed"), "{good_out}");
+    assert!(good_out.contains("protocol_smoke=passed"), "{good_out}");
+
+    // 2. capabilities: [providers] returning empty providers fails --protocol-smoke.
+    let empty_prov = write_pkg(
+        root,
+        "empty-js-prov",
+        vec![
+            (
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\n  capabilities: [providers]\nassets:\n  - { id: main, path: main.py }\n",
+            ),
+            ("main.py", script("[]").as_bytes()),
+        ],
+    )?;
+    let empty_out = run(
+        root,
+        &[
+            "verify",
+            "--strict",
+            "--protocol-smoke",
+            empty_prov.to_str().ok_or("empty")?,
+        ],
+    )?;
+    assert!(
+        !empty_out.status.success()
+            && String::from_utf8_lossy(&empty_out.stderr).contains("returned no providers"),
+        "expected empty providers rejection: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+
+    // 3. Undeclared providers (missing capabilities: [providers]) fails --protocol-smoke.
+    let undeclared = write_pkg(
+        root,
+        "undeclared-js-prov",
+        vec![
+            (
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/demo-prov, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [python3, '${BUNDLE_ROOT}/main.py']\nassets:\n  - { id: main, path: main.py }\n",
+            ),
+            ("main.py", script(valid_providers).as_bytes()),
+        ],
+    )?;
+    let undeclared_out = run(
+        root,
+        &[
+            "verify",
+            "--strict",
+            "--protocol-smoke",
+            undeclared.to_str().ok_or("undeclared")?,
+        ],
+    )?;
+    assert!(
+        !undeclared_out.status.success()
+            && String::from_utf8_lossy(&undeclared_out.stderr)
+                .contains("without `capabilities: [providers]`"),
+        "expected undeclared providers rejection: {}",
+        String::from_utf8_lossy(&undeclared_out.stderr)
+    );
+    Ok(())
+}

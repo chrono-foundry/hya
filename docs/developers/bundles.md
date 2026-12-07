@@ -71,7 +71,7 @@ Every bundle chooses one `runtime.kind` (and any bundle can add a `tui:` block f
 | `runtime.kind` | Execution model | Best for | Target |
 | --- | --- | --- | --- |
 | `static` *(default)* | Declarative files only (zero extra processes) | Agents, skills, commands, workflows, channel templates, MCP configs, standalone TUI bundles | `"any"` |
-| `js` (`managed` \| `process` \| `claude`) | Isolated Bun or JSON-RPC 2.0 child process ([guide](plugins-and-hooks.md)) | Custom tools, hooks, HTTP `apis:`, custom `permission_modes:`, imported Claude Code plugins | `"any"` |
+| `js` (`managed` \| `process` \| `claude`) | Isolated Bun or JSON-RPC 2.0 child process ([guide](plugins-and-hooks.md)) | Custom tools, hooks, HTTP `apis:`, custom `permission_modes:`, portable multi-language model providers (`mode: process`, `capabilities: [providers]`), imported Claude Code plugins | `"any"` |
 | `native` (`abi_version: 3`) | Compiled `.so` / `.dylib` over C ABI v3 ([guide](native-abi.md)) | High-throughput tools, reducers, conduits, rewriters, services, drivers, model providers | Rust target triple |
 
 Include only the subdirectories your bundle uses:
@@ -105,7 +105,7 @@ my-bundle/
 | `requires` / `overrides` | Prerequisite `<publisher>/<name>` bundle IDs, or the bundle ID whose tools/commands this bundle replaces (e.g. `overrides: hya/bare`; `todo` and `rewrite` are reserved). |
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle to make the default primary agent. |
 | `tool_plane` | `internal_public` *(default)* or `full` (`full` requires verified `official` Sigstore provenance). |
-| `runtime` | `{ kind: static \| js \| native, ... }`. For `js`: `mode` (`managed` \| `process` \| `claude`), `entry` or `command`, `timeout_ms`. For `native`: `abi_version: 3`, `encoding` (`protobuf` \| `protojson`), `library`, `crate_dir`, `capabilities`, `required_interfaces`, `optional_interfaces`. |
+| `runtime` | `{ kind: static \| js \| native, ... }`. For `js`: `mode` (`managed` \| `process` \| `claude`), `entry` or `command`, `timeout_ms`, optional `capabilities: [providers]` (requires `mode: process`). For `native`: `abi_version: 3`, `encoding` (`protobuf` \| `protojson`), `library`, `crate_dir`, `capabilities`, `required_interfaces`, `optional_interfaces`. |
 | `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` self-check run in an isolated `0o700` directory on `verify` and `install`. |
 | `resources` | `{ tools, hooks, mcp, skills, commands }` entries (`{ id, path, aliases?, overrides? }`). |
 | `agents` | List of `{ path: "agents/<id>.md" }` files or inline agent definitions (`id`, `role`, `prompt`, `model_policy`, `resource_view`, `can_spawn`, `handoff`, `hook_refs`). |

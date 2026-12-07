@@ -13,6 +13,8 @@ fn v2_runtimes_descriptors_and_overrides_prepare_and_round_trip() -> Result<(), 
     standardized_v2_js_process_bundle_prepares_and_round_trips()?;
     native_bundle_does_not_require_declaring_native_rust_sources()?;
     providers_capability_round_trips_through_prepare()?;
+    js_process_providers_capability_validation_and_round_trip()?;
+    read_directory_skips_node_modules_including_symlinks()?;
     supports_managed_js_static_runtime_claude_agent_md_and_multi_tool_yaml()?;
     supports_overrides_hya_bare_and_strictly_reserves_todo_and_rewrite()?;
     Ok(())
@@ -363,6 +365,141 @@ runtime:
     let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest())?;
     let decoded_runtime = decoded.bundles()[0].runtime().expect("decoded runtime");
     assert_eq!(decoded_runtime.capabilities, expected);
+    Ok(())
+}
+
+fn js_process_providers_capability_validation_and_round_trip() -> Result<(), BundleError> {
+    let valid = BundleSource::new(
+        "js-provider",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                br#"kind: Bundle
+schema_version: 2
+identity:
+  id: acme/js-provider
+  version: 0.3.0
+  publisher: acme
+runtime:
+  kind: js
+  mode: process
+  entry: dist/main.mjs
+  command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']
+  capabilities: [providers]
+"#
+                .as_slice(),
+            ),
+            SourceFile::new("dist/main.mjs", b"console.error('provider');\n".as_slice()),
+        ],
+    );
+    let prepared = prepare_package(valid.clone())?;
+    let rt = prepared.bundles()[0].runtime().expect("js runtime");
+    assert_eq!(rt.kind, PreparedRuntimeKind::Js);
+    assert_eq!(rt.mode, Some(PreparedJsRuntimeMode::Process));
+    assert_eq!(rt.capabilities, vec![PreparedNativeCapability::Providers]);
+    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest())?;
+    assert_eq!(
+        decoded.bundles()[0].runtime().unwrap().capabilities,
+        vec![PreparedNativeCapability::Providers]
+    );
+    let closure = BundleSource::new("js-provider", package_closure(&valid)?);
+    assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
+
+    // Reject capabilities on managed JS mode.
+    let managed_bad = BundleSource::new(
+        "js-managed-prov",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/js-managed-prov, version: 0.1.0, publisher: acme }
+runtime:
+  kind: js
+  mode: managed
+  entry: src/index.ts
+  capabilities: [providers]
+"#
+                .as_slice(),
+            ),
+            SourceFile::new("src/index.ts", b"export {};\n".as_slice()),
+        ],
+    );
+    assert!(matches!(
+        prepare_package(managed_bad),
+        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mode: process")
+    ));
+
+    // Reject capabilities on claude JS mode.
+    let claude_bad = BundleSource::new(
+        "js-claude-prov",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            br#"kind: Bundle
+schema_version: 2
+identity: { id: acme/js-claude-prov, version: 0.1.0, publisher: acme }
+runtime:
+  kind: js
+  mode: claude
+  command: [bun, run, index.ts]
+  capabilities: [providers]
+"#
+            .as_slice(),
+        )],
+    );
+    assert!(matches!(
+        prepare_package(claude_bad),
+        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("mode: process")
+    ));
+
+    // Reject non-provider capabilities on kind: js.
+    for cap in ["tools", "hooks", "services", "drivers"] {
+        let non_prov = BundleSource::new(
+            "js-bad-cap",
+            vec![SourceFile::new(
+                "bundle.yaml",
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/js-bad-cap, version: 0.1.0, publisher: acme }}\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [{cap}]\n"
+                )
+                .into_bytes(),
+            )],
+        );
+        assert!(
+            matches!(
+                prepare_package(non_prov),
+                Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("only supports `providers`")
+            ),
+            "expected rejection for capability {cap}"
+        );
+    }
+
+    // Reject duplicate capability on kind: js.
+    let dup_cap = BundleSource::new(
+        "js-dup-cap",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-dup-cap, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  command: [bun, run, index.ts]\n  capabilities: [providers, providers]\n"
+                .as_slice(),
+        )],
+    );
+    assert!(matches!(
+        prepare_package(dup_cap),
+        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("duplicate capability")
+    ));
+
+    // Reject native-only fields on kind: js.
+    let native_field = BundleSource::new(
+        "js-abi",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-abi, version: 0.1.0, publisher: acme }\nruntime:\n  kind: js\n  mode: process\n  abi_version: 3\n  command: [bun, run, index.ts]\n  capabilities: [providers]\n"
+                .as_slice(),
+        )],
+    );
+    assert!(matches!(
+        prepare_package(native_field),
+        Err(BundleError::InvalidManifest { detail, .. }) if detail.contains("native fields")
+    ));
     Ok(())
 }
 
@@ -930,4 +1067,33 @@ fn native_abi_is_explicit_and_retired_majors_point_to_migration() {
             );
         }
     }
+}
+
+fn read_directory_skips_node_modules_including_symlinks() -> Result<(), BundleError> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("dist")).expect("mkdir dist");
+    std::fs::write(
+        root.join("bundle.yaml"),
+        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/js-prov, version: 0.1.0, publisher: acme }\nruntime: { kind: js, mode: process, entry: dist/main.mjs, command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs'], capabilities: [providers] }\n",
+    )
+    .expect("write manifest");
+    std::fs::write(root.join("dist/main.mjs"), "export {}\n").expect("write entry");
+    std::fs::create_dir_all(root.join("node_modules/.bin")).expect("mkdir node_modules");
+    std::fs::write(root.join("node_modules/pkg.js"), "ignored\n").expect("write pkg");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../pkg.js", root.join("node_modules/.bin/ignored-symlink"))
+        .expect("symlink");
+
+    let source = BundleSource::read_directory(root)?;
+    let paths: Vec<&str> = source.files().iter().map(SourceFile::path).collect();
+    assert!(paths.contains(&"bundle.yaml"), "{paths:?}");
+    assert!(paths.contains(&"dist/main.mjs"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("node_modules")),
+        "{paths:?}"
+    );
+    let prepared = prepare_package(source)?;
+    assert_eq!(prepared.bundles().len(), 1);
+    Ok(())
 }
