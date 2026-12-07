@@ -263,7 +263,7 @@ impl HeadlessRt {
         cancel.cancel();
         let st = self.built.engine().store().clone();
         let out = tokio::select! {
-            (out, _, ()) = async { tokio::join!(&mut work, self.built.drain(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
+            (out, _, ()) = async { tokio::join!(&mut work, self.built.drain_turns(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
             _ = sigs.int.recv() => {
                 eprintln!("hya: interrupted again; exiting without finishing the drain");
                 let _ = std::io::stdout().flush();
@@ -864,7 +864,8 @@ async fn cmd_exec(
             } else {
                 FinishCause::Shutdown
             };
-            sigs.guard_drain(&es, false, rt.built.drain(cause)).await;
+            sigs.guard_drain(&es, false, rt.built.drain_turns(cause))
+                .await;
         }
         if let Some((task, tx)) = jp.take() {
             let st = eng.store().clone();
