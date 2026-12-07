@@ -974,7 +974,7 @@ export function createController({ client, store, directory, remote: startedRemo
       const selected = store.state.selected
       let exitMeta: ExitMetadata | undefined
       if (mode === "archive" || mode === "background") {
-        if (!selected || trust.exiting || backend.viaBridge()) {
+        if (!selected || trust.exiting) {
           exitMeta = { resumable: false, exit_mode: mode }
         } else {
           const res = await Promise.race([
@@ -985,7 +985,7 @@ export function createController({ client, store, directory, remote: startedRemo
             const root = resolveCachedRoot(selected, store.state.sessions)
             return { sessionId: root.id, resumable: !root.parent && !root.ephemeral && !keeper.isFresh(root.id) && root.kind !== "SESSION_KIND_TEMPORARY" }
           })()
-          exitMeta = { ...(resolved.sessionId ? { session_id: resolved.sessionId } : {}), resumable: resolved.resumable, exit_mode: mode }
+          exitMeta = { ...(resolved.sessionId ? { session_id: resolved.sessionId } : {}), resumable: !backend.viaBridge() && resolved.resumable, exit_mode: mode }
         }
       }
       await backend.stopBridge()

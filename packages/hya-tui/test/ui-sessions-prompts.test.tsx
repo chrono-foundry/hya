@@ -243,6 +243,25 @@ describe("session keeper", () => {
     expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith("/v2/sessions/root_2") && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
   })
 
+  test("/exit archives the connected bridge session without a resume hint", async () => {
+    const url = "http://127.0.0.1:9998"
+    app = await renderApp({
+      seed: { sessions: [{ id: "remote_root", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", kind: "SESSION_KIND_PROJECT", ephemeral: false }] },
+      bridge: async () => ({
+        url, room: "room", proxy: "grpc", label: "remote", exited: new Promise<number>(() => {}),
+        stopping: false, lastLine: () => undefined, stop: async () => {},
+      }),
+    })
+    await app.controller.submit("/connect-remote hya+insecure://127.0.0.1:9000/room#key")
+    expect(app.client.baseUrl).toBe(url)
+    expect(await app.controller.openSession("remote_root")).toBe(true)
+    await app.controller.submit("/exit")
+    expect(app.quitCalls).toEqual(["archive"])
+    const meta = await app.controller.close(app.quitCalls[0])
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith("/v2/sessions/remote_root") && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+    expect(meta?.resumable).toBe(false)
+  })
+
   test("controller.close marks unused ephemeral, temporary, and signal exits as non-resumable", async () => {
     // Fresh ephemeral session created on startup is not resumable.
     app = await renderApp()
