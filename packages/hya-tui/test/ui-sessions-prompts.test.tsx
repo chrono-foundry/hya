@@ -169,6 +169,50 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
   })
 })
 
+describe("session keeper", () => {
+  test("/exit archives a session whose only turn came from a backend command", async () => {
+    app = await renderApp({ seed: { commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }] } })
+    await runCmd(app, "/init")
+    await app.waitFor(() => app!.backend.calls.some((c) => c.method === "POST" && c.path.endsWith("/turns")), "command turn created")
+    const sid = app.store.state.selected!.id
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+
+  test("/exit archives a command's session while its turn request is still pending", async () => {
+    // The daemon creates the turn, but its response never reaches the TUI before /exit.
+    let held = false, created = false
+    app = await renderApp({ seed: {
+      commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }],
+      onRequest: async (method, path, body, b) => { if (held || method !== "POST" || !path.endsWith("/turns")) return undefined; held = true; await b.fetcher(`http://127.0.0.1:9999${path}`, { method, body: JSON.stringify(body) }); created = true; await new Promise(() => undefined); return undefined },
+    } })
+    const sid = app.store.state.selected!.id
+    await runCmd(app, "/init")
+    await app.waitFor(() => created, "command turn created on the daemon")
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${sid}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+
+  test("marks the session the command ran in, even after switching away while it was pending", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r }); let held = false
+    app = await renderApp({ seed: {
+      commands: [{ name: "init", description: "guided AGENTS.md setup", source: "command" }],
+      onRequest: async (method, path) => { if (held || method !== "POST" || !path.endsWith("/turns")) return undefined; held = true; await gate; return undefined },
+    } })
+    const a = app.store.state.selected!.id
+    await runCmd(app, "/init")
+    await app.waitFor(() => held, "command turn requested")
+    await runCmd(app, "/new")
+    await app.waitFor(() => app!.store.state.selected?.id !== a, "switched to a new session")
+    release()
+    await app.waitFor(() => app!.store.state.turnId !== undefined, "command turn created")
+    await runCmd(app, `/open ${a}`)
+    await app.waitFor(() => app!.store.state.selected?.id === a, "back in the command's session")
+    await app.controller.close("archive")
+    expect(app.backend.calls.some((c) => c.method === "PATCH" && c.path.startsWith(`/v2/sessions/${a}`) && (c.body as { archived?: boolean })?.archived === true)).toBe(true)
+  })
+})
+
 describe("startup trust prompt", () => {
   test("rehydrates after the user trusts a new project, keeping its skills", async () => {
     let asked = false
