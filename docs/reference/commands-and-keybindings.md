@@ -16,7 +16,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `!<command>` then `Enter` | Composer | Run a shell command directly in the session without calling the model (`hya/direct-shell`) |
 | `/` | Empty composer | Open and focus the slash command bar |
 | `Ctrl+X` then `/` | Composer with draft | Open the command bar while keeping your current draft intact |
-| `Enter` | Command bar | Run the typed command. A highlighted suggestion runs instead only when its name starts with what you typed or you picked it with `Up` / `Down`; a suggestion that needs an argument is completed, not run |
+| `Enter` | Command bar | Run the typed command. A highlighted suggestion is taken instead only when its name starts with what you typed or you picked it with `Up` / `Down` / `Shift+Tab`; a suggestion that needs an argument is completed, not run |
 | `Ctrl+V` | Composer | Paste text or an image from the system clipboard |
 | `?` | Empty composer | Open the searchable shortcut and command help overlay |
 | `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards) |

@@ -130,4 +130,17 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.press("RETURN")
     await app.waitForText("Enter resumes")
   })
+
+  test("command pane Enter neither completes a fuzzy match nor lets a catalog refresh move a pick", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    await runCmd(app, "/rnm")
+    await app.waitForText("Unknown command /rnm")
+    app.controller.ui.command?.open("/rsm")
+    await app.render()
+    await app.press("ARROW_DOWN")
+    app.store.set("backendCommands", [...app.store.state.backendCommands, { name: "rasmus", description: "added by a refresh", source: "command" }])
+    await app.press("RETURN")
+    await app.waitForText("Enter resumes")
+    expect(app.backend.calls.some((c) => c.path.includes("rasmus"))).toBe(false)
+  })
 })
