@@ -3,7 +3,7 @@
 //! [`crate::common::run_isolated_subproc`] so they never race with other host
 //! tests under `cargo test`.
 
-mod support;
+pub(super) mod support;
 
 mod agent_model_control;
 mod bundle_registry;
