@@ -1,5 +1,7 @@
 //! Headless lead continuation loop (`exec`).
 
+use std::path::{Path, PathBuf};
+
 use anyhow::Context as _;
 use hya_native_v3_wire::domain::{
     FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
@@ -30,6 +32,10 @@ pub(crate) async fn run_headless_lead(
     cancel: CancellationToken,
     prompt: String,
 ) -> anyhow::Result<FinishReason> {
+    let gate = match crate::tool::deadline::current() {
+        Some(_) => absent_request_paths(&prompt),
+        None => Vec::new(),
+    };
     let Some(prompt) = engine
         .admit_turn(session, TurnStart::Always, &cancel, async {
             engine.admit_user_prompt(session, prompt).await.map(Some)
@@ -48,7 +54,7 @@ pub(crate) async fn run_headless_lead(
     engine
         .headless_run_lines(session, HeadlessRunPhase::Start)
         .await;
-    let finish = run_lead(engine, session, agent, cancel, prompt).await;
+    let finish = run_lead(engine, session, agent, cancel, prompt, &gate).await;
     engine
         .headless_run_lines(session, HeadlessRunPhase::End)
         .await;
@@ -61,6 +67,7 @@ async fn run_lead(
     agent: &AgentSpec,
     cancel: CancellationToken,
     initial_prompt: AdmittedTurn,
+    gate: &[PathBuf],
 ) -> Result<FinishReason, CoreError> {
     let (mut ignored, mut notices, mut last_notice) = (0u32, 0u32, None::<MessageId>);
     let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
@@ -80,9 +87,10 @@ async fn run_lead(
         if !matches!(finish, FinishReason::Stop | FinishReason::Length) || stage == Stage::Over {
             return Ok(finish);
         }
-        let work = engine
+        let mut work = engine
             .headless_run_lines(session, HeadlessRunPhase::TurnEnded { finish })
             .await;
+        work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
         let narr = narration(&proj, finish);
         if work.is_empty() && narr.is_none() {
@@ -139,6 +147,50 @@ async fn run_lead(
         drop(proj);
         last_notice = Some(engine.inject_system_message(session, msg).await?);
     }
+}
+
+/// Deliverable gate (on with `--time-budget`): absolute paths the request names that
+/// do not exist when the run starts. The run does not end while one is still missing.
+/// One-segment paths are skipped: in requests they are mostly URL routes (`/health`).
+fn absent_request_paths(request: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (i, _) in request.match_indices('/') {
+        if request[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && !"`'\"(<[".contains(c))
+        {
+            continue;
+        }
+        let rest = &request[i..];
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)))
+            .unwrap_or(rest.len());
+        let path = rest[..end].trim_end_matches(['.', '/']);
+        if path.matches('/').count() > 1 && !path.contains("//") && !Path::new(path).exists() {
+            let path = PathBuf::from(path);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn missing_deliverables(gate: &[PathBuf]) -> Option<String> {
+    let missing: Vec<_> = gate
+        .iter()
+        .filter(|p| !p.exists())
+        .map(|p| format!("`{}`", p.display()))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "The request names paths that did not exist when the run started and still do not: \
+             {}.\n  → Create each one the request asks for; if the request does not ask for one, \
+             say so in your final message.",
+            missing.join(", ")
+        )
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -401,5 +453,22 @@ mod tests {
             malformed_tool_markup("```xml\n</invoke>\n```\nAll good."),
             None
         );
+    }
+
+    #[test]
+    fn deliverable_gate_tracks_request_paths_absent_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (have, out) = (dir.path().join("in.xml"), dir.path().join("out.xml"));
+        std::fs::write(&have, "").unwrap();
+        let (have, out) = (have.display(), out.display());
+        let gate = absent_request_paths(&format!(
+            "Tune {have} and save it as {out}. Then write `{out}/` (see \
+             https://example.com{out}), serve /health and keep rel{out} too."
+        ));
+        assert_eq!(gate, [PathBuf::from(out.to_string())]);
+        let line = missing_deliverables(&gate).unwrap();
+        assert!(line.contains(&format!("`{out}`")), "{line}");
+        std::fs::write(out.to_string(), "").unwrap();
+        assert_eq!(missing_deliverables(&gate), None);
     }
 }

@@ -149,7 +149,7 @@ hya -p <PROMPT | ->
 | --- | --- |
 | `--json` | Stream committed `Event` envelopes as JSONL on `stdout`. |
 | `--include-subagents` | Include child and grandchild subagent events in `--json` output (in-process mode). |
-| `--time-budget <SECS>` | Wall-clock deadline in seconds; injects wrap-up notices and caps per-call `bash` waits. |
+| `--time-budget <SECS>` | Wall-clock deadline in seconds; injects wrap-up notices, caps per-call `bash` waits, and turns on the deliverable gate: the run does not end while an absolute path that the prompt names, and that was missing at the start, still does not exist ([details](../advanced/automation.md)). |
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
