@@ -673,6 +673,7 @@ pub(super) async fn test_provider_model(
                 ProviderError::Transport(_) => "transport".into(),
                 ProviderError::UnknownModel(_) => "unknown_model".into(),
                 ProviderError::Incompatible(_) => "incompatible".into(),
+                ProviderError::Encode(_) => "encode".into(),
                 ProviderError::Decode(_) | ProviderError::Json(_) => "decode".into(),
                 ProviderError::AuthExpired { .. } => "auth_expired".into(),
                 _ => "provider_error".into(),

@@ -264,3 +264,416 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     assert_eq!(flow.refresh(&cred, http).await.unwrap(), cred);
     assert!(!host_id.exists());
 }
+
+fn test_authority(purpose: Purpose) -> Authority<'static> {
+    Authority {
+        purpose,
+        has_bearer: true,
+        account_id: Some("fixture-account"),
+        gateway_partition: false,
+    }
+}
+
+fn concat_slices(slices: &[Bytes]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slices.iter().map(Bytes::len).sum());
+    for s in slices {
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+#[tokio::test]
+async fn long_multi_turn_history_encodes_and_compacts_without_envelope_overflow() {
+    use hya_native_v3_wire::domain::{TokenUsage, ToolCallId, ToolPartState};
+
+    let kinds = kinds();
+    let codec = kinds.host_codec("fixture").unwrap().clone();
+    let mut encoder = codec.encoder();
+    let compat = ModelCompat::default();
+    let system = "s".repeat(3000);
+
+    // 60 turns = 120 messages, each with ~940 B sub-1-KiB text/reasoning parts plus tool calls
+    // (total inline text > 150 KiB before per-packet spilling).
+    let turns = 60usize;
+    let mut messages = Vec::with_capacity(turns * 2);
+    let mut expected_text_bytes = 0usize;
+    for t in 0..turns {
+        let user_text = format!("user-turn-{t:03}-{}", "u".repeat(925));
+        assert!(user_text.len() <= 1024);
+        expected_text_bytes += user_text.len();
+        messages.push(Message::User {
+            id: MessageId::new(),
+            parts: vec![Part::Text {
+                id: PartId::new(),
+                text: user_text,
+            }],
+        });
+
+        let reasoning_text = format!("reason-turn-{t:03}-{}", "r".repeat(920));
+        let assistant_text = format!("asst-turn-{t:03}-{}", "a".repeat(925));
+        assert!(reasoning_text.len() <= 1024 && assistant_text.len() <= 1024);
+        expected_text_bytes += reasoning_text.len() + assistant_text.len();
+        messages.push(Message::Assistant {
+            id: MessageId::new(),
+            agent: "build".into(),
+            model: ModelRef::new("fixture/model"),
+            parts: vec![
+                Part::Reasoning {
+                    id: PartId::new(),
+                    text: reasoning_text,
+                    provider_data: None,
+                },
+                Part::Tool {
+                    id: PartId::new(),
+                    call_id: ToolCallId::new(),
+                    name: "read".into(),
+                    state: ToolPartState::Completed {
+                        input: json!({ "path": format!("src/file_{t}.rs") }),
+                        output: json!({ "ok": true, "turn": t }),
+                        time_ms: 4,
+                    },
+                    provider_data: None,
+                },
+                Part::Text {
+                    id: PartId::new(),
+                    text: assistant_text,
+                },
+            ],
+            last_step_start: Some(0),
+            last_round: None,
+            finish: Some(FinishReason::Stop),
+            tokens: Some(TokenUsage {
+                input: 100,
+                output: 50,
+                ..Default::default()
+            }),
+        });
+    }
+
+    let encoded = encoder
+        .encode(EncodeInput {
+            model: &ModelRef::new("fixture-model"),
+            base_url: "http://127.0.0.1:9999",
+            authority: test_authority(Purpose::Completion),
+            compat: &compat,
+            system: Some(&system),
+            messages: &messages,
+            unchanged_messages: 0,
+            tools: &[],
+            tool_revision: None,
+            output_limit: Some(4096),
+            max_output_tokens: Some(256),
+            temperature: None,
+            reasoning: None,
+            images: false,
+            prompt_cache: true,
+            session: Some(SessionId::new()),
+        })
+        .await
+        .expect("60-turn history must encode without hitting RPC envelope limit");
+    let body: Value = serde_json::from_slice(&concat_slices(&encoded.slices)).unwrap();
+    let wire_msgs = body["messages"].as_array().unwrap();
+    assert!(
+        wire_msgs.len() > messages.len(),
+        "expected system + 120 history messages + tool results, got {}",
+        wire_msgs.len()
+    );
+    assert_eq!(wire_msgs[0]["content"].as_str(), Some(system.as_str()));
+    assert!(
+        wire_msgs.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("asst-turn-059-")
+    );
+
+    let compact = codec
+        .compact_request(EncodeInput {
+            model: &ModelRef::new("fixture-model"),
+            base_url: "http://127.0.0.1:9999",
+            authority: test_authority(Purpose::Compaction),
+            compat: &compat,
+            system: Some(&system),
+            messages: &messages,
+            unchanged_messages: 0,
+            tools: &[],
+            tool_revision: None,
+            output_limit: Some(4096),
+            max_output_tokens: None,
+            temperature: None,
+            reasoning: None,
+            images: false,
+            prompt_cache: false,
+            session: Some(SessionId::new()),
+        })
+        .await
+        .expect("60-turn compact_request must succeed without hitting RPC envelope limit")
+        .expect("fixture supports compact_request");
+    let compact_body: Value = serde_json::from_slice(&concat_slices(&compact.slices)).unwrap();
+    assert_eq!(
+        compact_body["messages"].as_u64(),
+        Some(messages.len() as u64)
+    );
+    assert_eq!(
+        compact_body["system_len"].as_u64(),
+        Some(system.len() as u64)
+    );
+    assert_eq!(
+        compact_body["text_bytes"].as_u64(),
+        Some(expected_text_bytes as u64)
+    );
+}
+
+#[tokio::test]
+async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
+    use hya_native_v3_wire::domain::TokenUsage;
+    use prost::Message as _;
+
+    let kinds = kinds();
+    let codec = kinds.host_codec("fixture").unwrap().clone();
+    let mut encoder = codec.encoder();
+    let compat = ModelCompat::default();
+
+    // 640 short messages so per-message protobuf metadata alone exceeds HOST_MESSAGE_BYTES (64 KiB),
+    // even with zero inline text.
+    let total_messages = 640usize;
+    let mut messages = Vec::with_capacity(total_messages);
+    let mut expected_text_bytes = 0usize;
+    for i in 0..total_messages {
+        let text = format!("m{i:03}");
+        expected_text_bytes += text.len();
+        if i % 2 == 0 {
+            messages.push(Message::User {
+                id: MessageId::new(),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text,
+                }],
+            });
+        } else {
+            messages.push(Message::Assistant {
+                id: MessageId::new(),
+                agent: "build".into(),
+                model: ModelRef::new("fixture/model"),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text,
+                }],
+                last_step_start: Some(0),
+                last_round: None,
+                finish: Some(FinishReason::Stop),
+                tokens: Some(TokenUsage {
+                    input: 10,
+                    output: 5,
+                    cache_read: 2,
+                    cache_write: 1,
+                    reasoning: 0,
+                    reasoning_unknown: false,
+                }),
+            });
+        }
+    }
+
+    // Confirm metadata alone exceeds HOST_MESSAGE_BYTES (64 KiB) even with inline budget = 0.
+    let mut probe = Packet::new(p::EncodeRequest::default());
+    let mut probe_compact = Packet::new(p::CompactEncodeRequest::default());
+    let mut zero_budget = 0usize;
+    for (idx, m) in messages.iter().enumerate() {
+        let wm = encode_v3_message_with_budget(&mut probe, m, &mut zero_budget).unwrap();
+        probe.message.segments.push(p::EncodeSegment {
+            kind: p::SegmentKind::History as i32,
+            revision: idx as u64,
+            content: Some(p::encode_segment::Content::Messages(p::MessageSegment {
+                messages: vec![wm],
+            })),
+        });
+        let cm = encode_v3_message_with_budget(&mut probe_compact, m, &mut zero_budget).unwrap();
+        probe_compact.message.messages.push(cm);
+    }
+    assert!(
+        probe.message.encoded_len() > crate::tool_loader::HOST_MESSAGE_BYTES,
+        "expected metadata-only EncodeRequest to exceed 64 KiB, got {} bytes",
+        probe.message.encoded_len()
+    );
+    assert!(
+        probe_compact.message.encoded_len() > crate::tool_loader::HOST_MESSAGE_BYTES,
+        "expected metadata-only CompactEncodeRequest to exceed 64 KiB, got {} bytes",
+        probe_compact.message.encoded_len()
+    );
+
+    let encoded = encoder
+        .encode(EncodeInput {
+            model: &ModelRef::new("fixture-model"),
+            base_url: "http://127.0.0.1:9999",
+            authority: test_authority(Purpose::Completion),
+            compat: &compat,
+            system: None,
+            messages: &messages,
+            unchanged_messages: 0,
+            tools: &[],
+            tool_revision: None,
+            output_limit: Some(4096),
+            max_output_tokens: Some(64),
+            temperature: None,
+            reasoning: None,
+            images: false,
+            prompt_cache: false,
+            session: Some(SessionId::new()),
+        })
+        .await
+        .expect("420-message history exceeding 64 KiB metadata must encode cleanly");
+    let body: Value = serde_json::from_slice(&concat_slices(&encoded.slices)).unwrap();
+    assert_eq!(body["messages"].as_array().unwrap().len(), total_messages);
+
+    let compact = codec
+        .compact_request(EncodeInput {
+            model: &ModelRef::new("fixture-model"),
+            base_url: "http://127.0.0.1:9999",
+            authority: test_authority(Purpose::Compaction),
+            compat: &compat,
+            system: None,
+            messages: &messages,
+            unchanged_messages: 0,
+            tools: &[],
+            tool_revision: None,
+            output_limit: Some(4096),
+            max_output_tokens: None,
+            temperature: None,
+            reasoning: None,
+            images: false,
+            prompt_cache: false,
+            session: Some(SessionId::new()),
+        })
+        .await
+        .expect("420-message compact_request exceeding 64 KiB metadata must succeed")
+        .expect("fixture supports compact_request");
+    let compact_body: Value = serde_json::from_slice(&concat_slices(&compact.slices)).unwrap();
+    assert_eq!(
+        compact_body["messages"].as_u64(),
+        Some(total_messages as u64)
+    );
+    assert_eq!(
+        compact_body["text_bytes"].as_u64(),
+        Some(expected_text_bytes as u64)
+    );
+}
+
+#[tokio::test]
+async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
+    use crate::tool_loader::{HOST_MESSAGE_BYTES, Reply};
+    use hya_native_v3_wire::domain::ToolSchema;
+    use hya_native_v3_wire::ffi::{ENCODING_PROTOBUF, STATUS_OK, STATUS_RESOURCE_EXHAUSTED};
+
+    let kinds = kinds();
+    let codec = kinds.host_codec("fixture").unwrap().clone();
+    let mut encoder = codec.encoder();
+    let compat = ModelCompat::default();
+    let secret = "SECRET_SENTINEL_DO_NOT_LEAK_178";
+
+    // Build tool schemas whose inline protobuf descriptions exceed PROVIDER_PROTOCOL_MESSAGE_BYTES (4 MiB).
+    let desc_chunk = format!("{secret}:{}", "x".repeat(256 * 1024));
+    let tools: Vec<ToolSchema> = (0..18)
+        .map(|i| ToolSchema {
+            name: format!("tool_{i}").into(),
+            description: desc_chunk.clone(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        })
+        .collect();
+    let messages = vec![Message::User {
+        id: MessageId::new(),
+        parts: vec![Part::Text {
+            id: PartId::new(),
+            text: format!("prompt containing {secret}"),
+        }],
+    }];
+    let err = encoder
+        .encode(EncodeInput {
+            model: &ModelRef::new("fixture-model"),
+            base_url: "http://127.0.0.1:9999",
+            authority: test_authority(Purpose::Completion),
+            compat: &compat,
+            system: Some(secret),
+            messages: &messages,
+            unchanged_messages: 0,
+            tools: &tools,
+            tool_revision: None,
+            output_limit: Some(4096),
+            max_output_tokens: Some(64),
+            temperature: None,
+            reasoning: None,
+            images: false,
+            prompt_cache: false,
+            session: Some(SessionId::new()),
+        })
+        .await
+        .err()
+        .expect("request exceeding PROVIDER_PROTOCOL_MESSAGE_BYTES must fail");
+
+    assert!(
+        matches!(err, ProviderError::Encode(_)),
+        "encode-path overflow must not be mislabeled as ProviderError::Decode: {err:?}"
+    );
+    let rendered = err.to_string();
+    assert!(
+        rendered.starts_with("encode: "),
+        "unexpected prefix: {rendered}"
+    );
+    assert!(rendered.contains("request"), "missing phase: {rendered}");
+    assert!(
+        rendered.contains("hya.native.v3.provider.Protocol.encode"),
+        "missing method name: {rendered}"
+    );
+    assert!(
+        rendered.contains("interface 201, method 1"),
+        "missing interface/method IDs: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("{} bytes", PROVIDER_PROTOCOL_MESSAGE_BYTES)),
+        "missing byte limit: {rendered}"
+    );
+    assert!(
+        !rendered.contains(secret),
+        "error message leaked prompt/tool content: {rendered}"
+    );
+
+    // Reply-side overflow diagnostic on a normal 64 KiB RPC must report reply phase, method,
+    // measured byte size, and limit without leaking payload bytes.
+    let mut oversized_reply = vec![b'z'; HOST_MESSAGE_BYTES + 128];
+    oversized_reply[..secret.len()].copy_from_slice(secret.as_bytes());
+    let measured = oversized_reply.len();
+    let reply_err = Peer::decode_reply_raw(
+        ENCODING_PROTOBUF,
+        protocol::DECODE_READ,
+        Reply::new(STATUS_OK, oversized_reply),
+    )
+    .expect_err("reply exceeding HOST_MESSAGE_BYTES must fail");
+    assert_eq!(reply_err.code, STATUS_RESOURCE_EXHAUSTED);
+    let reply_rendered = reply_err.to_string();
+    assert!(
+        reply_rendered.contains("reply"),
+        "missing reply phase: {reply_rendered}"
+    );
+    assert!(
+        reply_rendered.contains("hya.native.v3.provider.Protocol.decode_read"),
+        "missing method name: {reply_rendered}"
+    );
+    assert!(
+        reply_rendered.contains("interface 201, method 3"),
+        "missing interface/method IDs: {reply_rendered}"
+    );
+    assert!(
+        reply_rendered.contains(&format!("{measured} bytes > {HOST_MESSAGE_BYTES} bytes")),
+        "missing measured size and limit: {reply_rendered}"
+    );
+    assert!(
+        !reply_rendered.contains(secret),
+        "reply error leaked payload content: {reply_rendered}"
+    );
+
+    // Bare STATUS_RESOURCE_EXHAUSTED without a message should still render cleanly.
+    let bare = rpc_error(STATUS_RESOURCE_EXHAUSTED.into()).to_string();
+    assert!(
+        bare.contains("resource exhausted") && !bare.ends_with(": "),
+        "unexpected bare status formatting: {bare}"
+    );
+}

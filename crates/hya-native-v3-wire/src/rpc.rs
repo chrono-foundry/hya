@@ -142,20 +142,35 @@ impl<A> FrameBatch<Vec<u8>, A> {
 }
 
 /// Generated typed caller for one method, independent of FFI lifetimes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Method<I, O> {
     /// Stable method address.
     pub id: MethodId,
+    name: &'static str,
     types: PhantomData<fn(I) -> O>,
 }
+impl<I, O> Clone for Method<I, O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<I, O> Copy for Method<I, O> {}
+impl<I, O> Method<I, O> {
+    /// Wire method name within its interface (for example, `encode`).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+}
 impl<I: WireMessage, O: WireMessage> Method<I, O> {
-    pub(crate) const fn new(interface: u32, method: u32, since: u32) -> Self {
+    pub(crate) const fn new(interface: u32, method: u32, since: u32, name: &'static str) -> Self {
         Self {
             id: MethodId {
                 interface,
                 method,
                 since,
             },
+            name,
             types: PhantomData,
         }
     }
@@ -183,7 +198,7 @@ macro_rules! service {
             pub const ID: u32 = $iface;
             /// Current interface revision.
             pub const REVISION: u32 = $rev;
-            $(#[doc = concat!("Typed caller for ", stringify!($f), ".")] pub const $c: Method<$in, $out> = Method::new(ID, $id, $since);)*
+            $(#[doc = concat!("Typed caller for ", stringify!($f), ".")] pub const $c: Method<$in, $out> = Method::new(ID, $id, $since, stringify!($f));)*
             /// Implement the methods offered by this peer.
             pub trait Handler<C, A>: Sync {
                 $(#[doc = concat!("Handle ", stringify!($f), ".")]

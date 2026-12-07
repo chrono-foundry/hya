@@ -145,6 +145,7 @@ fn provider_route_failure_class(e: &ProviderError) -> TurnRouteFailureClass {
         ProviderError::UnknownModel(_) => C::UnknownModel,
         ProviderError::AuthExpired { .. } => C::Auth,
         ProviderError::Incompatible(_) => C::Incompatible,
+        ProviderError::Encode(_) => C::Internal,
         ProviderError::Decode(_) => C::Decode,
     }
 }

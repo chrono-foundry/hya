@@ -352,15 +352,56 @@ impl State {
                 )
             }
             (protocol::ID, method) if method == protocol::COMPACT_REQUEST.id.method => {
-                let input = req
+                let packet = req
                     .take_packet()
                     .decode::<p::CompactEncodeRequest>(encoding)
-                    .unwrap()
-                    .message
-                    .input
                     .unwrap();
+                let input = packet.message.input.as_ref().unwrap();
+                let system = packet.message.system.clone().or_else(|| {
+                    packet
+                        .message
+                        .system_body
+                        .as_ref()
+                        .map(|r| String::from_utf8(bytes(&packet, r)).unwrap())
+                });
+                let side = Packet {
+                    message: (),
+                    attachments: packet
+                        .attachments
+                        .iter()
+                        .map(|item| Attachment::Bytes {
+                            media: item.media,
+                            data: item.bytes.clone(),
+                        })
+                        .collect(),
+                };
+                let mut text_bytes = 0usize;
+                let mut decoded = Vec::with_capacity(packet.message.messages.len());
+                for m in &packet.message.messages {
+                    let msg = decode_v3_message(&side, m).unwrap();
+                    match &msg {
+                        Message::System { content, .. } => text_bytes += content.len(),
+                        Message::User { parts, .. } | Message::Assistant { parts, .. } => {
+                            for part in parts {
+                                match part {
+                                    Part::Text { text, .. } | Part::Reasoning { text, .. } => {
+                                        text_bytes += text.len();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    decoded.push(msg);
+                }
                 let mut reply = Packet::new(p::CompactEncodeResponse::default());
-                let body = reply.attach(data(MEDIA_JSON, br#"{}"#.to_vec())).unwrap();
+                let summary = serde_json::to_vec(&json!({
+                    "messages": decoded.len(),
+                    "system_len": system.as_deref().map_or(0, str::len),
+                    "text_bytes": text_bytes,
+                }))
+                .unwrap();
+                let body = reply.attach(data(MEDIA_JSON, summary)).unwrap();
                 reply.message.request = Some(p::EncodedRequest {
                     url: format!("{}/compact", input.base_url),
                     auth_headers: bindings(input.authority.as_ref()),
