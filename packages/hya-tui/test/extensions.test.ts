@@ -292,12 +292,15 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     const dir = mkdtempSync(join(tmpdir(), "hya-confine-")), secret = join(temp, "secret.txt")
     await Bun.write(secret, "secret")
     await Bun.write(join(dir, "probe.ts"), `import { readFileSync, writeFileSync } from "node:fs"
+import { dlopen, FFIType, ptr } from "bun:ffi"
+const libc = dlopen("libc.so.6", { syscall: { args: [FFIType.i64, FFIType.u64, FFIType.u64], returns: FFIType.i64 } })
 const r = {}, go = async (k, f) => { try { await f(); r[k] = "allowed" } catch { r[k] = "blocked" } }
 await go("own", () => readFileSync(${JSON.stringify(join(dir, "probe.ts"))}))
 await go("secret", () => readFileSync(${JSON.stringify(secret)}))
 await go("write", () => writeFileSync(${JSON.stringify(join(temp, "written.txt"))}, "x"))
 await go("tcp", async () => { await fetch(${JSON.stringify(server.url.href)}) })
 await go("spawn", () => { if (!Bun.spawnSync(["/bin/sh", "-c", "true"]).success) throw new Error("failed") })
+await go("io_uring", () => { if (libc.symbols.syscall(425n, 1n, BigInt(ptr(new Uint8Array(120)))) < 0n) throw new Error("failed") })
 console.log(JSON.stringify(r))`)
     const run = async (argv: string[]) => JSON.parse(await new Response(Bun.spawn(argv, { stdout: "pipe", stderr: "inherit" }).stdout).text())
     const bun = realpathSync(process.execPath)
@@ -305,8 +308,9 @@ console.log(JSON.stringify(r))`)
       run([bun, join(dir, "probe.ts")]),
       run([bun, confineScript, dir, "--", bun, join(dir, "probe.ts")]),
     ])
-    expect(unconfined).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed" })
-    expect(confined).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked" })
+    // io_uring may be disabled on the host (sysctl, container seccomp), so only the confined result is fixed.
+    expect(unconfined).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed", io_uring: unconfined.io_uring })
+    expect(confined).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked", io_uring: "blocked" })
     rmSync(dir, { recursive: true, force: true })
 
     const extensions = manager({ sandbox: "required", cacheRoot: join(temp, "first-run", "cache") })
