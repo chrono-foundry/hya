@@ -78,6 +78,16 @@ fn failed_turn(code: String, msg: String) -> Error {
     };
     Error::new(-32011, msg).data(json!({"code": code}))
 }
+/// `-32012`: a valid MCP server from `mcpServers` could not start. The daemon's
+/// message names the server and the failing phase; malformed input stays `-32602`.
+fn peers(e: &anyhow::Error) -> Error {
+    match e.downcast_ref::<tonic::Status>() {
+        Some(s) if s.code() == tonic::Code::Unavailable => {
+            Error::new(-32012, s.message()).data(json!({"code": "mcp_startup_failed"}))
+        }
+        _ => inv(e.to_string()),
+    }
+}
 fn unk(id: &str) -> Error {
     Error::new(-32002, "Unknown session").data(json!({"sessionId": id}))
 }
@@ -731,7 +741,7 @@ impl Agent {
                 let (g, d) =
                     open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
                         .await
-                        .map_err(|e| inv(e.to_string()))?;
+                        .map_err(|e| peers(&e))?;
                 has_p.then(|| Peers {
                     cwd: canon.clone(),
                     model,

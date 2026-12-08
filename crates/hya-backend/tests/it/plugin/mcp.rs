@@ -14,11 +14,11 @@ use std::time::Duration;
 use hya_backend::plugin::mcp::McpServerConfig;
 use serde_json::json;
 
-const STREAMABLE_FIXTURE: &str = "tests/fixtures/plugin/mcp_streamable_http.py";
+pub(crate) const STREAMABLE_FIXTURE: &str = "tests/fixtures/plugin/mcp_streamable_http.py";
 const SSE_FIXTURE: &str = "tests/fixtures/plugin/mcp_http_sse.py";
 
 /// Owns the fixture child process; kill on drop so failed asserts clean up.
-struct FixtureServer(Child);
+pub(crate) struct FixtureServer(Child);
 
 impl Drop for FixtureServer {
     fn drop(&mut self) {
@@ -42,7 +42,7 @@ fn fixture_path(name: &str) -> PathBuf {
 
 /// Start a fixture on a port the fixture itself binds (`0`) and reports on its
 /// first stdout line, so parallel tests never race for a port.
-fn spawn_fixture(script: &str, args: &[&str]) -> (u16, FixtureServer) {
+pub(crate) fn spawn_fixture(script: &str, args: &[&str]) -> (u16, FixtureServer) {
     let mut child = Command::new("python3")
         .arg(fixture_path(script))
         .args(args)

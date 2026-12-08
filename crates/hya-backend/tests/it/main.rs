@@ -1,6 +1,7 @@
 //! Integration tests for `hya-backend`, built as one binary; each module covers one area.
 #![recursion_limit = "256"]
 
+mod acp_cli;
 mod app;
 mod bare_launch;
 mod bare_runtime;

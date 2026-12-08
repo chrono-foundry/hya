@@ -224,10 +224,22 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
         == (b.scheme(), b.host_str(), b.port_or_known_default())
 }
 
+/// The url can carry credentials, so transport errors drop it.
+fn http_io(e: reqwest::Error) -> McpError {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        msg = format!("{msg}: {s}");
+        src = s.source();
+    }
+    McpError::Io(msg)
+}
+
 async fn check_http(
     sent: reqwest::Result<reqwest::Response>,
 ) -> Result<reqwest::Response, McpError> {
-    let resp = sent.map_err(|e| McpError::Io(e.to_string()))?;
+    let resp = sent.map_err(http_io)?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
@@ -451,7 +463,10 @@ impl HttpTransport {
                 if ct.contains("text/event-stream") {
                     let mut events = resp.bytes_stream().eventsource();
                     while let Some(ev) = events.next().await {
-                        let ev = ev.map_err(|e| McpError::Io(e.to_string()))?;
+                        let ev = ev.map_err(|e| match e {
+                            eventsource_stream::EventStreamError::Transport(e) => http_io(e),
+                            other => McpError::Io(other.to_string()),
+                        })?;
                         if let Some(res) = sse_response(&ev) {
                             let parsed = res?;
                             if parsed.id == id {
@@ -461,10 +476,7 @@ impl HttpTransport {
                     }
                     Err(McpError::Closed)
                 } else {
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| McpError::Io(e.to_string()))?;
+                    let bytes = resp.bytes().await.map_err(http_io)?;
                     response_result(
                         serde_json::from_slice(&bytes)
                             .map_err(|e| McpError::Json(e.to_string()))?,

@@ -193,8 +193,19 @@ async fn connect_server(
     prepare_connected(name, client, guard, timeout).await
 }
 
-pub async fn prepare_peer(name: String, client: McpClient) -> Result<PreparedMcpServer, McpError> {
-    prepare_connected(name, client, None, DEFAULT_CALL_TIMEOUT).await
+/// Startup of an MCP peer failed during `phase` (`initialize` or `tools/list`).
+#[derive(Debug, thiserror::Error)]
+#[error("{phase}: {error}")]
+pub struct McpStartupError {
+    pub phase: &'static str,
+    pub error: McpError,
+}
+
+pub async fn prepare_peer(
+    name: String,
+    client: McpClient,
+) -> Result<PreparedMcpServer, McpStartupError> {
+    prepare_phased(name, client, None, DEFAULT_CALL_TIMEOUT).await
 }
 
 async fn prepare_connected(
@@ -203,7 +214,19 @@ async fn prepare_connected(
     guard: Option<ChildGuard>,
     timeout: Duration,
 ) -> Result<PreparedMcpServer, McpError> {
-    let init = client.initialize().await?;
+    prepare_phased(name, client, guard, timeout)
+        .await
+        .map_err(|e| e.error)
+}
+
+async fn prepare_phased(
+    name: String,
+    client: McpClient,
+    guard: Option<ChildGuard>,
+    timeout: Duration,
+) -> Result<PreparedMcpServer, McpStartupError> {
+    let at = |phase| move |error| McpStartupError { phase, error };
+    let init = client.initialize().await.map_err(at("initialize"))?;
     let instructions = init
         .get("instructions")
         .and_then(Value::as_str)
@@ -212,10 +235,14 @@ async fn prepare_connected(
         .map(str::to_owned);
     client
         .notify("notifications/initialized", json!({}))
-        .await?;
-    let val = client.call("tools/list", json!({}), timeout).await?;
+        .await
+        .map_err(at("initialize"))?;
+    let val = client
+        .call("tools/list", json!({}), timeout)
+        .await
+        .map_err(at("tools/list"))?;
     let listed: ToolsListResult =
-        serde_json::from_value(val).map_err(|e| McpError::Json(e.to_string()))?;
+        serde_json::from_value(val).map_err(|e| at("tools/list")(McpError::Json(e.to_string())))?;
     let tools = listed
         .tools
         .into_iter()
