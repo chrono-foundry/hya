@@ -189,12 +189,20 @@ async fn measure(
     }))
 }
 fn last_round(proj: &Projection) -> Option<u64> {
+    // Usage from before the latest compaction measured the uncompacted context: count a message
+    // only if it, or a part it streamed (ids are UUIDv7), is newer than the marker.
+    let since = head_marker(compacted_messages(proj)).map(|m| m.id.as_uuid());
+    let fresh = |m: &MessageProjection| {
+        since.is_none_or(|s| {
+            m.id.as_uuid() > s || m.parts.last().is_some_and(|p| p.id().as_uuid() > s)
+        })
+    };
     let l = proj
         .session
         .messages
         .iter()
         .rev()
-        .filter(|m| m.role == Role::Assistant)
+        .filter(|m| m.role == Role::Assistant && fresh(m))
         .find_map(|m| m.usage.as_ref())?
         .last_round;
     Some(l.prompt().saturating_add(l.output))
@@ -621,7 +629,8 @@ mod tests {
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
-        AgentName, Envelope, EventSeq, ModelRef, PartId, TodoItem, TodoStatus, ToolCallId, ToolName,
+        AgentName, Envelope, EventSeq, ModelRef, PartId, TodoItem, TodoStatus, TokenUsage,
+        ToolCallId, ToolName, UsagePurpose,
     };
     use serde_json::json;
     use std::path::Path;
@@ -949,5 +958,77 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, Event::ContextCompacted { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn pre_compaction_round_usage_does_not_floor_later_pressure() {
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let (_, a2) = seed_two_turns(session, &log);
+        let model = ModelRef::new("p/m");
+        log.push(Event::UsageRecorded {
+            session,
+            message: Some(a2),
+            step: None,
+            model: model.clone(),
+            purpose: UsagePurpose::Turn,
+            tokens: TokenUsage {
+                input: 8_500,
+                ..TokenUsage::default()
+            },
+        });
+        let transcript = MemTranscript(model.clone());
+        let summarizer = FakeSummarizer(Some("handoff".into()));
+        let proj = log.snap();
+        let window = ModelWindow {
+            max_context: 10_000,
+            usage_reporting: true,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        };
+        let cx = RewriteCtx {
+            log: &log,
+            transcript: &transcript,
+            session,
+            message: a2,
+            model: &model,
+            workdir: Path::new("/w"),
+            projection: &proj,
+            pressure: None,
+            window: Some(window),
+            overhead_tokens: 0,
+            token_accounting: TokenAccountingMode::Auto,
+            hooks: None,
+            models: Some(&summarizer),
+            todo_offered: false,
+        };
+        assert!(
+            measure(&cx, &proj, false, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .over()
+        );
+        assert!(rewrite_now(cx, &[]).await.unwrap());
+        let a3 = MessageId::new();
+        log.push(Event::MessageStarted {
+            session,
+            message: a3,
+            role: Role::Assistant,
+            agent: None,
+            model: None,
+        });
+        let after = log.snap();
+        let cx = RewriteCtx {
+            message: a3,
+            projection: &after,
+            ..cx
+        };
+        let p = measure(&cx, &after, false, None).await.unwrap().unwrap();
+        assert!(
+            !p.over(),
+            "stale pre-compaction usage floors pressure: {p:?}"
+        );
+        assert!(recorded_pressure(&after, Some(10_000)).is_none());
     }
 }
