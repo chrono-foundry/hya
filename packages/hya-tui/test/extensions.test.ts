@@ -3,10 +3,10 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { HttpError } from "../src/client"
+import { HttpError, HyaClient } from "../src/client"
 import { extensionContext } from "../src/extensions/context"
 import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
-import { locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
+import { extensionCacheDir, locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
 import { ExtensionManager, type ManagerOptions } from "../src/extensions/manager"
 import { confineScript, planSandbox, SandboxUnavailableError } from "../src/extensions/sandbox"
 import { encodeFrame, parseFrame, scopeContext, validateContributions, validateHostCommand, validateRenderNode, type JsonValue, type RpcEnvelope } from "../src/extensions/wire"
@@ -52,7 +52,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>, what
 }
 let cacheSeq = 0
 const manager = (options: Partial<ManagerOptions> = {}) => new ExtensionManager({ cacheRoot: join(temp, `cache-${++cacheSeq}`), sdk: locateSdk()!, sandbox: "disabled", contextIntervalMs: 10, ...options })
-const local = { enabled: () => undefined, remote: false, trusted: () => undefined }
+const local = { enabled: () => undefined, remote: false as const, trusted: () => undefined }
 const context = { terminal: { columns: 120, rows: 40 }, git: { branch: "main", dirty: 1, ahead: 0, behind: 0 }, session: { id: "hysec_1", busy: false } }
 const osUsable = (await planSandbox({ argv: [process.execPath], policy: "best-effort", readable: [locateSdk()!.dir] })).isolated
 
@@ -227,7 +227,7 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(await until(() => extensions.panelView("acme/narrow#seen", 20, 5).node, "narrow")).toEqual({ kind: "text", text: "terminal" })
     expect(extensions.list()[0]?.warnings).toContain("formatters ignored: permission tui.render not declared")
     // Remote first-party starts (VM), remote third-party blocked until setEnabled
-    await extensions.load([{ ...catalogRow("hya/first", { "tui/main.ts": panel('"first"') }, ["tui.panel"]), firstParty: true }, catalogRow("acme/remote", { "tui/main.ts": panel('"remote"') }, ["tui.panel"])], { enabled: () => undefined, remote: true, trusted: () => undefined })
+    await extensions.load([{ ...catalogRow("hya/first", { "tui/main.ts": panel('"first"') }, ["tui.panel"]), firstParty: true }, catalogRow("acme/remote", { "tui/main.ts": panel('"remote"') }, ["tui.panel"])], { enabled: () => undefined, remote: "https://remote.example", trusted: () => undefined })
     expect(extensions.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/remote", "blocked", false], ["hya/first", "running", false]])
     await extensions.setEnabled("acme/remote", true)
     expect(extensions.list().find((e) => e.id === "acme/remote")?.state).toBe("running")
@@ -579,5 +579,34 @@ export default defineTuiExtension({ activate(api) {
     }
     expect(apiCalls.every((c) => c.extension === "acme/alpha" && c.bundleId === "acme/alpha")).toBe(true)
     await extensions.stopAll()
+  }, 20_000)
+
+  test("a remote backend's cached files never serve a local catalog entry with the same digest", async () => {
+    const root = join(temp, "cache-domains"), m = manager({ cacheRoot: root }), digest = sha("shared digest"), remote = "https://remote.example"
+    const row = (text: string) => ({ ...catalogRow("acme/shared", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "${text}" }) } })` }, ["tui.panel"]), preparedDigest: digest })
+    try {
+      await m.load([row("remote")], { enabled: () => true, remote, trusted: () => undefined })
+      expect(await until(() => m.panelView("acme/shared#p", 20, 1).node, "remote panel")).toEqual({ kind: "text", text: "remote" })
+      await m.load([row("local")], local)
+      expect(await until(() => m.panelView("acme/shared#p", 20, 1).node, "local panel")).toEqual({ kind: "text", text: "local" })
+      const client = new HyaClient("", "")
+      expect(await client.knownExtensionDigests(root)).toEqual([digest])
+      expect(readFileSync(join(extensionCacheDir(root, remote), digest, "tui/main.ts"), "utf8")).toContain('"remote"')
+      expect(await client.knownExtensionDigests(extensionCacheDir(root, remote))).toEqual([digest])
+    } finally { await m.stopAll() }
+  }, 20_000)
+
+  test("enable and trust saved for a bundle id never apply to a remote backend's bundle of that id", async () => {
+    const m = manager(), remote = "https://remote.example", saved: Record<string, boolean> = { "acme/tools": true }
+    const opts = { enabled: (key: string) => saved[key], remote, trusted: (id: string) => id === "acme/tools" ? true : undefined }
+    const row = catalogRow("acme/tools", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "inert" }) } })` }, ["tui.panel"])
+    try {
+      await m.load([row], opts)
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "blocked", false]])
+      await expect(m.setTrusted("acme/tools", true)).rejects.toThrow("always run in the VM")
+      saved[m.enabledKey("acme/tools")] = true
+      await m.load([row], opts)
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "running", false]])
+    } finally { await m.stopAll() }
   }, 20_000)
 })
