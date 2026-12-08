@@ -23,6 +23,8 @@ Install hya and its runtimes from a release, then install a bundle profile.
   --registry URL     registry or file:// mirror (HYA_REGISTRY_URL)
   -h, --help         show this help
 HYA_INSTALL_SKIP_PROFILE=1 skips registry installation for hya update.
+HYA_SHA256SUMS_FILE names a local, already verified SHA256SUMS to use instead of
+downloading it (hya update passes the Sigstore-verified file).
 HYA_BUN_PATH and HYA_BUN_RELEASES_URL override pinned Bun 1.4.2 provisioning.
 HYA_OPENTUI_PATH and HYA_OPENTUI_TARBALL_URL override pinned @opentui/core 0.5.12 provisioning.
 USAGE
@@ -334,7 +336,8 @@ trap 'exit 143' TERM
 
 if [ -n "$version" ]; then sums_url=$releases/download/v$version/SHA256SUMS; label=v$version
 else sums_url=$releases/latest/download/SHA256SUMS; label=latest; fi
-download "$sums_url" "$tmp/SHA256SUMS" || die "no hya release $label at $sums_url"
+if [ -n "${HYA_SHA256SUMS_FILE:-}" ]; then cp "$HYA_SHA256SUMS_FILE" "$tmp/SHA256SUMS"
+else download "$sums_url" "$tmp/SHA256SUMS" || die "no hya release $label at $sums_url"; fi
 
 xz_archive=""; xz_expected=""
 gz_archive=""; gz_expected=""

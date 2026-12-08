@@ -4,8 +4,11 @@ use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use sha2::{Digest as _, Sha256};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -16,12 +19,14 @@ use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
     ArtifactTarget, RegistryConfig, source_build::BuildOptions, stage_native_replacement,
 };
+use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::ReleaseInstallArgs;
 
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
 const PROCEED: u8 = 1;
 const STAGE_PREFIX: &str = ".hya-update-stage.";
 const SWAP_LIST: &str = "swap.list";
+const REPO: &str = "https://github.com/chrono-foundry/hya";
 
 fn exists_kind(p: &Path, dir: bool) -> Result<bool> {
     match fs::symlink_metadata(p) {
@@ -247,7 +252,75 @@ fn opentui_lib_rel(target: &str) -> Option<&'static str> {
     }
 }
 
-fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
+/// The requested release's SHA256SUMS from the official origin, verified against the keyless
+/// Sigstore bundle that release.yml publishes beside it. A mirror (`HYA_RELEASES_URL`, `HYA_REPO`)
+/// gets `None` and stays checksum-only.
+async fn official_sums(version: Option<&str>) -> Result<Option<NamedTempFile>> {
+    let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+    // The installer's origin: HYA_RELEASES_URL, else the releases of HYA_REPO.
+    let releases = var("HYA_RELEASES_URL").unwrap_or_else(|| {
+        let repo = var("HYA_REPO");
+        format!(
+            "https://github.com/{}/releases",
+            repo.as_deref().unwrap_or("chrono-foundry/hya")
+        )
+    });
+    if releases.trim_end_matches('/') != format!("{REPO}/releases") {
+        return Ok(None);
+    }
+    let version = version.map(|v| v.strip_prefix('v').unwrap_or(v));
+    let url = match version {
+        Some(v) => format!("{REPO}/releases/download/v{v}/SHA256SUMS"),
+        None => format!("{REPO}/releases/latest/download/SHA256SUMS"),
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let sums = http
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("fetch {url}"))?
+        .bytes()
+        .await?;
+    let res = http.get(format!("{url}.sigstore.json")).send().await?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "{url} has no Sigstore signature; hya update installs only signed releases. \
+             Install this release with: curl -fsSL https://hya.ed-aisys.com/install.sh | sh{}",
+            version
+                .map(|v| format!(" -s -- --version {v}"))
+                .unwrap_or_default()
+        );
+    }
+    let bundle = res.error_for_status()?.text().await?;
+    let (verifier, _) = crate::app::bundle_registry::cached_bundle_verifier()?;
+    verify_sums(&verifier, Sha256::digest(&sums).into(), &bundle, version)
+        .with_context(|| format!("verify {url}"))?;
+    let mut f = NamedTempFile::new()?;
+    f.write_all(&sums)?;
+    Ok(Some(f))
+}
+
+fn verify_sums(
+    verifier: &BundleVerifier,
+    sha: [u8; 32],
+    bundle: &str,
+    version: Option<&str>,
+) -> Result<()> {
+    let policy = OfficialPolicy::new([REPO], format!("{REPO}/.github/workflows/release.yml"));
+    let signed = verifier.verify_artifact_bundle(sha, bundle, &policy)?;
+    // The policy accepts every release tag: pin the requested one so an older release cannot stand in.
+    if let Some(v) = version {
+        let tag = format!("refs/tags/v{v}");
+        let got = signed.extensions.source_repository_ref.unwrap_or_default();
+        ensure!(got == tag, "SHA256SUMS is signed for {got}, not {tag}");
+    }
+    Ok(())
+}
+
+fn stage_release(args: &ReleaseInstallArgs, sums: Option<&Path>) -> Result<Option<ReleaseSwap>> {
     let prefix = match &args.prefix {
         Some(p) => p.clone(),
         None => resolve_install_prefix(&std::env::current_exe()?)?,
@@ -292,6 +365,9 @@ fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
         .env("HYA_INSTALL_CURRENT_PREFIX", &staged.prefix)
         .args(["-s", "--", "--prefix"])
         .arg(&staged.dir);
+    if let Some(p) = sums {
+        cmd.env("HYA_SHA256SUMS_FILE", p);
+    }
     if std::env::var_os("HYA_REUSE_BUN_PATH")
         .filter(|v| !v.is_empty())
         .is_none()
@@ -452,7 +528,8 @@ async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
 }
 
 pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<()> {
-    let Some(mut act) = stage_release(args)? else {
+    let sums = official_sums(args.version.as_deref()).await?;
+    let Some(mut act) = stage_release(args, sums.as_ref().map(NamedTempFile::path))? else {
         // The release is installed, but an interrupted update may have left the registry behind.
         // Only this binary's ABI is known to match it, hence not with `--prefix`.
         if args.prefix.is_none()
@@ -702,5 +779,26 @@ mod tests {
             "keep"
         );
         assert!(!prefix.join("bin/extra").exists());
+    }
+
+    #[test]
+    fn release_sums_need_a_release_workflow_signature_for_the_requested_tag() {
+        // A real release.yml bundle from v0.61.1; it signs that release's x86_64 ABI SDK archive.
+        let bundle = include_str!("../tests/fixtures/release-v0.61.1-abi-sdk.sigstore.json");
+        let signed: [u8; 32] =
+            hex::decode("5a5da68b54e93bcbeebc023858a25f41740bc95a03ea387d64a542cfc32fc41c")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let (verifier, _) = crate::bundle_trust::cached_bundle_verifier(None).unwrap();
+        verify_sums(&verifier, signed, bundle, None).unwrap();
+        verify_sums(&verifier, signed, bundle, Some("0.61.1")).unwrap();
+        let tampered = Sha256::digest(b"tampered SHA256SUMS").into();
+        verify_sums(&verifier, tampered, bundle, Some("0.61.1")).unwrap_err();
+        let older = verify_sums(&verifier, signed, bundle, Some("0.61.0")).unwrap_err();
+        assert_eq!(
+            older.to_string(),
+            "SHA256SUMS is signed for refs/tags/v0.61.1, not refs/tags/v0.61.0"
+        );
     }
 }

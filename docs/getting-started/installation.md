@@ -87,6 +87,8 @@ hya update --version v1.0.0
 hya update --force
 ```
 
+Before it downloads anything else, `hya update` checks the release's `SHA256SUMS` against its keyless Sigstore signature (`SHA256SUMS.sigstore.json`, made by hya's release workflow for that version's tag), then installs only an archive that matches those checksums. It refuses releases published without that signature; install one of those with the one-line installer and `--version`. A mirror set in `HYA_RELEASES_URL` is checked against its own `SHA256SUMS` only.
+
 ## Uninstall
 
 Stop the background server first, then remove the installed binary and runtime directory:
