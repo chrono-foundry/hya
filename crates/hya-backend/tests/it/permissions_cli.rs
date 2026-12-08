@@ -73,6 +73,32 @@ fn trust_and_rule_edits_preserve_comments() -> anyhow::Result<()> {
 }
 
 #[test]
+fn trust_edits_work_with_an_unresolvable_recorded_project() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    std::fs::create_dir(home.join("config"))?;
+    std::fs::write(home.join("was-a-dir"), "")?;
+    let stale = home.join("was-a-dir/project");
+    std::fs::write(
+        home.join("config/permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.\"{}\"]\ntrust = 'none'\n",
+            stale.display()
+        ),
+    )?;
+
+    success(&home, &["trust", "set", "all", "."])?;
+    let listed = json(&home, &["trust", "list", "--json"])?;
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|rows| rows.len() == 2 && rows.iter().any(|r| r["trust"] == "all")),
+        "{listed}"
+    );
+    Ok(())
+}
+
+#[test]
 fn headless_exec_obeys_trust_and_never_saves_the_override() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();

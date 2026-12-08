@@ -441,7 +441,7 @@ models = ["qwen3-coder:30b"]
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |
 | `remembered` | `RememberedRule[]` | `[]` | Daemon-managed `"Always allow"` entries (`{rule, action, pattern?}`). |
 | `[presets.<name>]` | `table` | — | Named policy (`default_mode`, `bypass_ignores_deny`, `allow`, `ask`, `deny`, `additional_directories`) selected via `permission_preset`. |
-| `[projects."<canonical-path>"]` | `table` | — | Per-root policy with preset fields plus `trust` (`"none" \| "limited" \| "all"`), `updated_at`, and `remembered`. |
+| `[projects."<canonical-path>"]` | `table` | — | Per-root policy with preset fields plus `trust` (`"none" \| "limited" \| "all"`), `updated_at`, and `remembered`. A key that no longer resolves, or that resolves to a root another key names exactly, is kept as written, logs a warning, and applies to no Project. |
 
 Global baseline rules:
 

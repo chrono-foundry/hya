@@ -226,15 +226,31 @@ fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
         f.schema_version == 1,
         "permissions.toml requires schema_version = 1"
     );
+    let mut entries = Vec::new();
     for (k, v) in std::mem::take(&mut f.projects) {
         ensure!(
             Path::new(&k).is_absolute(),
             "expected an absolute Project root: {k}"
         );
-        let c = project_key(Path::new(&k))?;
+        // A stale recorded root must not make the whole file unusable; it stays inert.
+        let c = project_key(Path::new(&k)).unwrap_or_else(|e| {
+            tracing::warn!(project = %k, "keeping unresolvable Project root as recorded: {e:#}");
+            k.clone()
+        });
+        entries.push((k, c, v));
+    }
+    // An exact canonical key wins over other keys that now resolve to the same root.
+    entries.sort_by_key(|(k, c, _)| k != c);
+    for (k, c, v) in entries {
+        let key = if f.projects.contains_key(&c) {
+            tracing::warn!(project = %k, root = %c, "ignoring permissions table that resolves to an already recorded Project root");
+            k
+        } else {
+            c
+        };
         ensure!(
-            f.projects.insert(c.clone(), v).is_none(),
-            "multiple permissions tables resolve to Project root {c}"
+            f.projects.insert(key.clone(), v).is_none(),
+            "multiple permissions tables use Project key {key}"
         );
     }
     Ok(f)
@@ -601,12 +617,17 @@ fn scope_table<'a>(
     let Some(key) = key else { return Ok(root) };
     let inline = root.get("projects").is_some_and(Item::is_inline_table);
     let ps = ensure_child(root, "projects", false)?;
-    let ex = ps.iter().find_map(|(sp, _)| {
-        project_key(Path::new(sp))
-            .ok()
-            .filter(|c| c == key)
-            .map(|_| sp.to_owned())
-    });
+    // Prefer the exact key: `parse` makes it the active table when several resolve to `key`.
+    let ex = if ps.contains_key(key) {
+        None
+    } else {
+        ps.iter().find_map(|(sp, _)| {
+            project_key(Path::new(sp))
+                .ok()
+                .filter(|c| c == key)
+                .map(|_| sp.to_owned())
+        })
+    };
     ensure_child(ps, ex.as_deref().unwrap_or(key), inline)
 }
 
@@ -798,6 +819,43 @@ mod tests {
         let spec = effective_permission_spec(&f, Some("review"), &[canon], None)?;
         assert_eq!(spec.default_mode, PM::DontAsk);
         assert_eq!(spec.project_trust, Some(PT::All));
+        Ok(())
+    }
+
+    #[test]
+    fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::write(root.join("file"), "")?;
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop"))?;
+        let healthy = root.join("healthy");
+        fs::create_dir(&healthy)?;
+        std::os::unix::fs::symlink(&healthy, root.join("alias"))?;
+        let perms = root.join("permissions.toml");
+        for (stale, trust) in [
+            (root.join("file/sub"), "all"),
+            (root.join("loop/sub"), "all"),
+            (root.join("alias"), "none"),
+        ] {
+            fs::write(
+                &perms,
+                format!(
+                    "schema_version = 1\n[projects.\"{}\"]\ntrust = 'all'\n[projects.\"{}\"]\ntrust = '{trust}'\n",
+                    healthy.display(),
+                    stale.display()
+                ),
+            )?;
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(recorded_trust(&f, &healthy), Some(PT::All));
+            assert!(f.projects.contains_key(stale.to_str().unwrap_or_default()));
+
+            let mut env = crate::app::test_env::EnvGuard::new();
+            env.set(PERMS_ENV, &perms);
+            set_project_trust(&root.join("config.toml"), &healthy, PT::Limited)?;
+            drop(env);
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
+        }
         Ok(())
     }
 }
