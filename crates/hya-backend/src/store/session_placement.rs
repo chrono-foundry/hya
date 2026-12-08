@@ -215,6 +215,48 @@ mod tests {
     use hya_native_v3_wire::domain::{MessageId, PartId, SessionKind};
 
     #[tokio::test]
+    async fn memory_guarded_append_notifies_placement_observer() {
+        let store = SessionStore::connect(":memory:").await.unwrap();
+        let session = SessionId::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer: Arc<SessionPlacementObserver> = Arc::new(move |change| {
+            tx.send(change).unwrap();
+        });
+        store.observe_session_placements(&observer);
+        let events = vec![
+            Event::SessionCreated {
+                session,
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: SessionKind::Project,
+            },
+            Event::SessionArchived {
+                session,
+                archived: 1.into(),
+            },
+        ];
+        let (envelopes, _) = store
+            .append_guarded(crate::store::GuardedAppend {
+                events: events.into_iter().map(|event| (session, event)).collect(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionPlacementChange::Created(id, None, None)) if id == session
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionPlacementChange::Archived(id, seq, true))
+                if id == session && seq == envelopes[1].seq
+        ));
+    }
+
+    #[tokio::test]
     async fn non_canonical_json_archive_and_files_changed_are_indexed() {
         let store = SessionStore::connect(":memory:").await.unwrap();
         let project = ProjectId::new();

@@ -1349,15 +1349,6 @@ fn bind_event_insert<'q>(
         .bind(ts))
 }
 
-pub(crate) async fn insert_event_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    session: SessionId,
-    event: &Event,
-    fixed: Option<(u64, i64, &str)>,
-) -> Result<(EventSeq, i64), StoreError> {
-    insert_event_in_tx_opts(tx, session, event, fixed, true, None).await
-}
-
 pub(crate) async fn insert_event_in_tx_opts(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: SessionId,
