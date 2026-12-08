@@ -1,4 +1,6 @@
+import { Console } from "node:console"
 import path from "node:path"
+import { Writable } from "node:stream"
 import { HOOK_RUNNERS, hookRegistrationsFrom, runEventHooks } from "./hooks"
 import { buildToolRegistry, callRegisteredTool, loadExtensionContributions, type ExtensionHooks, type ExtensionToolDefinition } from "./loader"
 import { ERROR_CODES, errMsg, errorResponse, isNonEmptyString, isRecord, okResponse, type JsonRpcMessage } from "./protocol"
@@ -54,5 +56,9 @@ if (import.meta.main) {
     else if (f === "--bundle-extension" || f === "--extension") { if (!v || (!path.isAbsolute(v) && !v.startsWith("file://"))) fail(`${f} requires an absolute path`); extensions.push(v) }
     else fail(`unknown startup argument: ${f ?? ""}`)
   }
-  await runAdapter({ input: Bun.stdin.stream(), stdout: { write: (d) => writeWithDrain(process.stdout, d) }, stderr: { write: (d) => process.stderr.write(d) }, version: VERSION, extensions, pluginId, env: process.env })
+  // Extensions run in this process: only protocol frames may reach fd 1, so their console and process.stdout go to stderr.
+  const writeStdout = process.stdout.write.bind(process.stdout), protocolOut = new Writable({ write: (chunk, _enc, done) => void writeStdout(chunk, done) })
+  globalThis.console = new Console(process.stderr) as unknown as typeof console
+  process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write
+  await runAdapter({ input: Bun.stdin.stream(), stdout: { write: (d) => writeWithDrain(protocolOut, d) }, stderr: { write: (d) => process.stderr.write(d) }, version: VERSION, extensions, pluginId, env: process.env })
 }

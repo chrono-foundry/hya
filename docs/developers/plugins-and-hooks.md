@@ -57,6 +57,7 @@ export default {
 ```
 
 - `execute(input, context)` receives `{ sessionID: string, metadata({ title?, metadata? }): void }`.
+- The adapter owns `stdout` for the protocol: `console.*` and `process.stdout.write` calls in your module go to `stderr`.
 - If your TypeScript entrypoint imports local helper files, pre-bundle it into a single self-contained file before running `hya bundle pack` (managed activation loads only the declared `entry` file).
 
 ### Option 2: Language-Agnostic JSON-RPC 2.0 Process (`mode: process` or `config.toml`)
