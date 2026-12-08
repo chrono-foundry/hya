@@ -173,11 +173,11 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   const refreshExtensions = loadExtensions
     ? async (): Promise<void> => {
       try {
-        const catalog = await client.listTuiExtensions()
+        const catalog = await client.listTuiExtensions(join(configDir, "ext-cache"))
         const { extensionEnabled = {}, extensionTrusted = {} } = loadPreferences(preferencesPath).preferences
         const rejected = await extensionManager.load(catalog, {
           enabled: (id) => extensionEnabled[id],
-          remote: options.remote === true,
+          remote: options.remote === true ? client.baseUrl : false,
           trusted: (id) => extensionTrusted[id],
         })
         if (rejected.length) store.set("status", `TUI extensions rejected: ${rejected.join(" · ")}`)
@@ -220,6 +220,8 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     await controller.start()
     if (refreshExtensions) await refreshExtensions()
   }
+  // The transcript's scrollbar follows the first pass's layout, so a second pass returns a settled frame.
+  await setup.renderOnce()
   await setup.renderOnce()
 
   const frame = (): string => setup.captureCharFrame()
