@@ -2237,16 +2237,13 @@ pub mod wire {
             }
         }
 
-        pub fn input(&self) -> Result<Value, ProviderError> {
+        /// Empty arguments mean a parameterless call, unless the output was cut off.
+        #[must_use]
+        pub fn input(&self, truncated: bool) -> Value {
             match serde_json::from_slice(self.args.as_bytes()) {
-                Ok(v) => Ok(v),
-                Err(e) if self.args.is_empty() => Err(ProviderError::Decode(format!(
-                    "tool {} arguments: {e}",
-                    self.name
-                ))),
-                Err(e) => {
-                    Ok(json!({ INVALID_ARGUMENTS: {"text": self.args, "error": e.to_string()} }))
-                }
+                Ok(v) => v,
+                Err(_) if self.args.is_empty() && !truncated => json!({}),
+                Err(e) => json!({ INVALID_ARGUMENTS: {"text": self.args, "error": e.to_string()} }),
             }
         }
 
@@ -2577,16 +2574,16 @@ pub mod openai {
             }
         }
 
-        fn close(&mut self) -> Result<Vec<Event>, ProviderError> {
+        fn close(&mut self) -> Vec<Event> {
             if self.finished {
-                return Ok(Vec::new());
+                return Vec::new();
             }
             self.finished = true;
             let (session, message, mut out) = (self.session, self.message, Vec::new());
             self.end_r(&mut out);
             self.end_t(&mut out);
             for (_, e) in std::mem::take(&mut self.tools) {
-                let input = e.input()?;
+                let input = e.input(self.finish == Some(FinishReason::Length));
                 out.push(Event::ToolCallRequested {
                     session,
                     message,
@@ -2605,7 +2602,7 @@ pub mod openai {
                 tokens: (!self.usage.is_zero()).then_some(self.usage),
                 cause: None,
             });
-            Ok(out)
+            out
         }
     }
 
@@ -2959,7 +2956,7 @@ pub mod openai {
                     "stream ended without finish_reason or [DONE]".into(),
                 ));
             }
-            self.close()
+            Ok(self.close())
         }
 
         fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
@@ -2968,7 +2965,7 @@ pub mod openai {
                 return Ok(Vec::new());
             }
             if data == "[DONE]" {
-                return self.close();
+                return Ok(self.close());
             }
             let Ok(MapOnly(frame)) = serde_json::from_str::<MapOnly<ChatStreamFrame<'_>>>(data)
             else {

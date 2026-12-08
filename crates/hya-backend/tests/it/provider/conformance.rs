@@ -1081,3 +1081,29 @@ fn chat_eof_without_terminal_signal_is_interrupted() {
         );
     }
 }
+
+#[test]
+fn chat_tool_call_without_arguments_requests_an_empty_input() {
+    let empty = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_servers","arguments":""}}]}}]}"#;
+    let omitted = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_servers"}}]}}]}"#;
+    let tool_calls = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+    for call in [empty, omitted] {
+        let events = decode_with(&OpenAiChatProtocol, &[call, tool_calls, "[DONE]"]);
+        assert_eq!(
+            summarize(&events),
+            [
+                "tool_start:list_servers",
+                "tool_call:list_servers:{}",
+                "finish:ToolCalls"
+            ]
+        );
+    }
+    // Cut by the output limit, empty arguments are invalid rather than `{}`.
+    let length = r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+    let (input, finish) = requested_call(&decode_with(
+        &OpenAiChatProtocol,
+        &[empty, length, "[DONE]"],
+    ));
+    assert!(input.get("invalid_json_arguments").is_some(), "{input}");
+    assert_eq!(finish, FinishReason::Length);
+}
