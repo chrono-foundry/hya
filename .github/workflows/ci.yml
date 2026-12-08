@@ -304,10 +304,11 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo nextest run --locked --profile ci -p xtask --all-features --bin xtask
-      - name: generated v2 API drift check
+      - name: generated v2 API and relay drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
           "${RUNNER_TEMP}/ci-bins/xtask" gen-api
+          "${RUNNER_TEMP}/ci-bins/xtask" gen-relay
           git add --intent-to-add .
           git diff HEAD --exit-code
       # Fails if matrix.toml and the real tests disagree in either direction, or

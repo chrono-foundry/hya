@@ -606,6 +606,12 @@ class WorkflowTests(unittest.TestCase):
         cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
         self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
 
+    def test_generated_code_drift_check_covers_relay(self) -> None:
+        build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")
+        drift = re.search(r'(?s)"\$\{RUNNER_TEMP\}/ci-bins/xtask" gen-api\n(.*?)git diff HEAD --exit-code', build)
+        self.assertIsNotNone(drift)
+        self.assertIn('"${RUNNER_TEMP}/ci-bins/xtask" gen-relay\n', drift.group(1))
+
 
 if __name__ == "__main__":
     unittest.main()
