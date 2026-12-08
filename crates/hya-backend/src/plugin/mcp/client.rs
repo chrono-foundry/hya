@@ -309,12 +309,21 @@ impl Drop for HttpTransport {
     }
 }
 
-fn sse_response(ev: &eventsource_stream::Event) -> Option<Result<JsonRpcResponse, McpError>> {
+/// The frame as a response to one of our calls: no `method`, a numeric id, and
+/// a `result` or `error`. Server requests and notifications give `None`.
+fn response_frame(v: Value) -> Option<JsonRpcResponse> {
+    if v.get("method").is_some() || (v.get("result").is_none() && v.get("error").is_none()) {
+        return None;
+    }
+    serde_json::from_value(v).ok()
+}
+
+fn sse_response(ev: &eventsource_stream::Event) -> Option<JsonRpcResponse> {
     let data = ev.data.trim();
     if data.is_empty() || !(ev.event.is_empty() || ev.event == "message") {
         return None;
     }
-    Some(serde_json::from_slice(data.as_bytes()).map_err(|e| McpError::Json(e.to_string())))
+    response_frame(serde_json::from_str(data).ok()?)
 }
 
 impl HttpTransport {
@@ -366,7 +375,7 @@ impl HttpTransport {
                             break;
                         }
                     }
-                } else if let Some(Ok(parsed)) = sse_response(&ev)
+                } else if let Some(parsed) = sse_response(&ev)
                     && let Some(tx) = stream_pending.take(parsed.id)
                 {
                     let _ = tx.send(response_result(parsed, false));
@@ -467,11 +476,10 @@ impl HttpTransport {
                             eventsource_stream::EventStreamError::Transport(e) => http_io(e),
                             other => McpError::Io(other.to_string()),
                         })?;
-                        if let Some(res) = sse_response(&ev) {
-                            let parsed = res?;
-                            if parsed.id == id {
-                                return response_result(parsed, false);
-                            }
+                        if let Some(parsed) = sse_response(&ev)
+                            && parsed.id == id
+                        {
+                            return response_result(parsed, false);
                         }
                     }
                     Err(McpError::Closed)
