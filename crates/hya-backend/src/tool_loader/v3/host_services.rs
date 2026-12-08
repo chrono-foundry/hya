@@ -1058,6 +1058,7 @@ impl ToolScope {
     }
     async fn nested<M, O>(
         &self,
+        call: &Incoming,
         req: &mut Request<M>,
         input: w::ToolInvocation,
         reply: &mut Request<O>,
@@ -1075,11 +1076,10 @@ impl ToolScope {
             ));
         }
         super::rpc::lock(&self.permit).take();
+        let args = body(req, &input.arguments)?;
         let out = self
-            .ctx
-            .nested
-            .call(&input.tool, body(req, &input.arguments)?)
-            .await;
+            .interruptible(call, self.ctx.nested.call(&input.tool, args))
+            .await?;
         Ok(w::ToolResult {
             outcome: Some(match out {
                 Ok(v) => w::tool_result::Outcome::Output(json(reply, &v)?),
@@ -1185,7 +1185,7 @@ async fn apply_effect(
             let out = crate::tool::tool_host::with_post_write_cancel(&ctx.cancel, plane.normalize(&ctx.workdir, &canon)).await;
             O::PostWrite(h::PostWriteOutcome { modified: out.modified, warnings: out.warnings })
         },
-        E::CallNested(i) => O::Nested(scope.nested(req, i, reply).await?),
+        E::CallNested(i) => O::Nested(scope.nested(call, req, i, reply).await?),
         E::Ask(i) => {
             let qs = i.questions.into_iter().map(|q| {
                 let kind = if q.options.is_empty() { QuestionKind::FreeText { default: q.default_text } }
@@ -1212,7 +1212,7 @@ async fn apply_effect(
             let content = std::str::from_utf8(data).map_err(|e| invalid(e.to_string()))?.to_owned();
             scope.perm(call, Action::Edit, Resource::Path(i.uri.clone())).await?;
             scope.maybe_extend(call, i.uri.clone(), true).await?;
-            let val = match ctx.handles().write_uri(ctx.session, &i.uri, &content).await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? {
+            let val = match scope.interruptible(call, ctx.handles().write_uri(ctx.session, &i.uri, &content)).await?.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? {
                 crate::tool::handle::WriteHandleOutcome::Handled(v) => v,
                 crate::tool::handle::WriteHandleOutcome::LocalPath(p) => {
                     scope.authorize_path(call, &p, Action::Edit).await?;
@@ -1808,20 +1808,20 @@ rpc_impl! { tool {
             Ok(())
         })
     },
-    call_nested(_c, scope, r: w::ToolInvocation) -> w::ToolResult => {
+    call_nested(c, scope, r: w::ToolInvocation) -> w::ToolResult => {
         let inp = std::mem::take(&mut r.message);
         let mut out = Packet::default();
-        out.message = scope.nested(&mut r, inp, &mut out).await?;
+        out.message = scope.nested(c, &mut r, inp, &mut out).await?;
         Ok(out)
     },
     workspace_state(_c, scope, _r: w::Empty) -> h::WorkspaceStateResponse => ok(h::WorkspaceStateResponse { revision: scope.ctx.nested.workspace_state().await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? }),
-    run_agent(_c, scope, r: h::RunAgentRequest) -> h::RunAgentResponse => {
+    run_agent(c, scope, r: h::RunAgentRequest) -> h::RunAgentResponse => {
         super::rpc::lock(&scope.permit).take();
         let i = r.message;
-        let res = scope.ctx.nested.run_agent(NestedAgentRunRequest {
+        let res = scope.interruptible(c, scope.ctx.nested.run_agent(NestedAgentRunRequest {
             agent: i.agent, prompt: i.prompt, description: i.description,
             model: i.model.as_ref().map(|m| model_ref(m).to_string()), effort: i.model.and_then(|m| m.reasoning), timeout_secs: i.timeout_secs,
-        }).await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))?;
+        })).await?.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))?;
         let status = match res.status.as_str() { "done" => h::AgentRunState::Done, "failed" => h::AgentRunState::Failed, "cancelled" => h::AgentRunState::Cancelled, "timeout" => h::AgentRunState::Timeout, _ => return Err(err(STATUS_INTERNAL, "unknown nested run outcome")) };
         ok(h::RunAgentResponse { handle: res.handle, session: res.session, status: status as i32, report: res.report })
     },

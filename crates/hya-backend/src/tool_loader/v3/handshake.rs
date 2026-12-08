@@ -591,11 +591,11 @@ unsafe fn handshake(
         && let Some(finish) = table.finish
     {
         let ctx = table.ctx as usize;
+        // A finish that never returns leaves `quiesced` false, so the library stays loaded.
+        let (tx, rx) = std::sync::mpsc::channel();
         *quiesced = std::thread::Builder::new()
-            .spawn(move || unsafe { finish(ctx as *mut c_void) })
-            .ok()
-            .and_then(|t| t.join().ok())
-            == Some(ffi::STATUS_OK);
+            .spawn(move || tx.send(unsafe { finish(ctx as *mut c_void) }))
+            .is_ok_and(|_| rx.recv_timeout(timeout) == Ok(ffi::STATUS_OK));
     }
     res
 }

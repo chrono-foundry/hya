@@ -287,7 +287,9 @@ typedef hya_v3_status_code_t (*hya_v3_grant_fn)(void *ctx, uint64_t call_id, uin
 typedef void (*hya_v3_release_handles_fn)(void *ctx, const hya_v3_handle_t *handles, size_t len);
 /* Called after Service.Stop and terminal callbacks. OK acknowledges that no
  * bundle thread will use the host table or ctx again and disposes of bundle
- * ctx. A non-OK result leaves both contexts valid. Never call back into host. */
+ * ctx. A non-OK result leaves both contexts valid. Never call back into host.
+ * Calls still running at the host's teardown deadline skip finish and leak
+ * both contexts, as does a finish that has not returned by that deadline. */
 typedef hya_v3_status_code_t (*hya_v3_finish_fn)(void *ctx);
 
 enum {

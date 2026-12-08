@@ -92,6 +92,28 @@ async fn shutdown_drains_reverse_calls_handles_and_declined_finish() {
     registered_service_handle_is_released_after_stop().await;
 }
 
+#[tokio::test]
+async fn shutdown_leaks_a_generation_whose_call_ignores_cancel() {
+    let entered = Arc::new(Notify::new());
+    let captured = Arc::clone(&entered);
+    let loaded = load_peer(with_dispatch(Arc::new(move |call, _| {
+        let entered = Arc::clone(&captured);
+        Box::pin(async move {
+            call.export_handle(Arc::new(42u64)).unwrap();
+            entered.notify_one();
+            std::future::pending::<Reply>().await
+        })
+    })));
+    let client = loaded.client();
+    let _stuck = client
+        .invoke(options(1, ffi::ENCODING_PROTOBUF), Payload::default(), None)
+        .unwrap();
+    bounded(entered.notified()).await;
+    let report = bounded(loaded.shutdown()).await;
+    assert_eq!(report.finish_status, None);
+    assert_eq!(report.leaked_handles, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_cancel_races_unary_and_streaming() {
     c_producer_races_cancel_with_frames_and_terminal().await;
