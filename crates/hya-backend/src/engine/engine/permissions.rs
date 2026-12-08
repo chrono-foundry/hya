@@ -822,7 +822,7 @@ impl SessionEngine {
                         .active_grants
                         .values()
                         .cloned(),
-                )?;
+                );
             }
         }
         Ok(())

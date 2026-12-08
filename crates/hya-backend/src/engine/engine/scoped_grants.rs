@@ -186,11 +186,12 @@ impl ScopedGrants {
     pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SessionGrantChange> {
         self.events.subscribe()
     }
+    /// Undecodable records are skipped (fail closed): one bad record must not block the session.
     pub(super) fn restore(
         &self,
         session: SessionId,
         records: impl IntoIterator<Item = PermissionGrant>,
-    ) -> Result<(), crate::core_kernel::CoreError> {
+    ) {
         let mut entries = Vec::new();
         for rec in records {
             if rec.scope != PermissionGrantScope::Session || rec.budget == Some(0) {
@@ -199,24 +200,30 @@ impl ScopedGrants {
             let Some(binding) = rec.binding else {
                 continue;
             };
-            let inv = |w: &str, e: &dyn std::fmt::Display| {
-                crate::core_kernel::CoreError::Invalid(format!(
-                    "grant {} has an invalid {w}: {e}",
-                    rec.id
-                ))
+            let decoded = (|| -> Result<_, String> {
+                let selector = serde_json::from_value(binding.selector.clone())
+                    .map_err(|e| format!("invalid selector: {e}"))?;
+                let uuid = rec
+                    .id
+                    .parse::<PermissionRequestId>()
+                    .map_err(|e| format!("invalid ID: {e}"))?;
+                let roots = binding
+                    .roots
+                    .iter()
+                    .map(|r| {
+                        serde_json::from_value::<std::ffi::OsString>(r.clone()).map(PathBuf::from)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("invalid root: {e}"))?;
+                Ok((selector, uuid, roots))
+            })();
+            let (selector, uuid, roots) = match decoded {
+                Ok(d) => d,
+                Err(reason) => {
+                    tracing::warn!(%session, grant = %rec.id, %reason, "ignoring persisted session grant");
+                    continue;
+                }
             };
-            let selector = serde_json::from_value(binding.selector.clone())
-                .map_err(|e| inv("selector", &e))?;
-            let uuid = rec
-                .id
-                .parse::<PermissionRequestId>()
-                .map_err(|e| inv("ID", &e))?;
-            let roots = binding
-                .roots
-                .iter()
-                .map(|r| serde_json::from_value::<std::ffi::OsString>(r.clone()).map(PathBuf::from))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| inv("root", &e))?;
             entries.push(Entry {
                 id: GrantId(uuid.as_uuid().as_u128() as u64),
                 audit_id: rec.id,
@@ -237,7 +244,6 @@ impl ScopedGrants {
         let mut st = self.state();
         st.loaded.insert(session);
         st.grants.entry(session).or_default().extend(entries);
-        Ok(())
     }
     pub(super) fn begin_step(self: &Arc<Self>, session: SessionId) -> GrantLifetime {
         let lt = self.lifetime(session);
@@ -592,5 +598,39 @@ mod tests {
         assert_eq!(table.len(), 2);
         assert!(!table.contains_key(&dead));
         assert!(Arc::ptr_eq(&held, &table[&live].upgrade().unwrap()));
+    }
+
+    #[test]
+    fn restore_skips_undecodable_grants_and_loads_the_session() {
+        let grant = |id: String, selector: serde_json::Value| PermissionGrant {
+            id,
+            source: PermissionSource::User,
+            scope: PermissionGrantScope::Session,
+            pattern: "git status *".into(),
+            snapshot_generation: 1,
+            budget: None,
+            binding: Some(PermissionGrantBinding {
+                selector,
+                roots: vec![],
+                project: None,
+            }),
+        };
+        let selector = serde_json::json!({
+            "tool": "Bash", "pattern": "git status *", "effect": "process_exec",
+            "shell_prefix": true, "operation": null, "directory": null,
+        });
+        let (grants, session) = (ScopedGrants::default(), SessionId::new());
+        grants.restore(
+            session,
+            [
+                grant(PermissionRequestId::new().to_string(), "bad".into()),
+                grant("not-a-uuid".into(), selector.clone()),
+                grant(PermissionRequestId::new().to_string(), selector),
+            ],
+        );
+        assert!(grants.loaded(session));
+        let listed = grants.list(session);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.pattern, "git status *");
     }
 }
