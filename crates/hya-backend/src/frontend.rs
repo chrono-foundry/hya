@@ -621,13 +621,14 @@ pub(crate) async fn run(req: LaunchRequest) -> Result<()> {
     let log_file = req.state_dir.join("hya.log");
     let log = std::fs::create_dir_all(&req.state_dir).and_then(|()| daemon::open_log(&log_file))?;
     let mut signals = crate::headless::HangupSignals::install()?;
-    let term = Terminal::detach(&log)?;
     let launch_dir = tempfile::Builder::new().prefix("hya-launch-").tempdir()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(launch_dir.path(), std::fs::Permissions::from_mode(0o700))?;
     }
+    // Fallible setup stays above: after detach, stderr points at the log file.
+    let term = Terminal::detach(&log)?;
     let ctx = Arc::new(LaunchCtx {
         bun,
         tui,
