@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::app::runtime_reconcile::{PreparedResult, ReconcileError, SourceId, update_bytes};
-use crate::engine::hooks::{self as eh, ChatParamsHook, HostHook, HostToolHook};
+use crate::engine::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
 use crate::engine::runtime_registry::RuntimeSourceSkill;
 use crate::engine::{self as eng, HookPoint, NativeHook, RuntimeSource, RuntimeSourceExport};
 use crate::plugin::config::PluginSpec;
@@ -24,8 +24,6 @@ use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId, ToolCallId, Tool
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-const GUARD_FAILED_SAFE: &str = "guard failed safe";
 
 macro_rules! boxed_hooks {
     ($($fn_name:ident(&$self:ident $(, $a:ident : $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
