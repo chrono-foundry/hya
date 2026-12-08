@@ -149,7 +149,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
         let (k, eq) = tok
             .split_once('=')
             .map_or((tok, None), |(k, v)| (k, Some(v)));
-        if matches!(tok, "-h" | "--help") {
+        if tok == "--help" {
             (s.help, path_done) = (true, true);
             i += 1;
             continue;
@@ -234,6 +234,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                         break;
                     }
                     Some(_) => {}
+                    None if ch == 'h' => (s.help, path_done) = (true, true),
                     None => {
                         s.ambiguous = true;
                         if cs.peek().is_none() && argv.get(i + 1).is_some_and(is_global) {
@@ -338,38 +339,57 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
         }
         Ok(())
     };
-    apply(&init, false)?;
-    let (contribs, (bare, bundles, pure)) = if init.ambiguous {
-        let cand = crate::app::cli_contributions_for(false, None, init.pure)
-            .await
-            .context("load bundle CLI contributions")?;
-        let r = build_command(&cand)
-            .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
-        apply(&r, true)?;
-        if r.config != init.config
-            || r.profile != init.profile
-            || r.bare
-            || r.bundles.is_some()
-            || (r.pure && !init.pure)
-        {
-            let c = crate::app::cli_contributions_for(r.bare, r.bundles.as_deref(), r.pure)
+    let loaded = async {
+        apply(&init, false)?;
+        anyhow::Ok(if init.ambiguous {
+            let cand = crate::app::cli_contributions_for(false, None, init.pure)
                 .await
                 .context("load bundle CLI contributions")?;
-            (c, (r.bare, r.bundles, r.pure))
+            let r = build_command(&cand)
+                .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
+            apply(&r, true)?;
+            if r.config != init.config
+                || r.profile != init.profile
+                || r.bare
+                || r.bundles.is_some()
+                || (r.pure && !init.pure)
+            {
+                let c = crate::app::cli_contributions_for(r.bare, r.bundles.as_deref(), r.pure)
+                    .await
+                    .context("load bundle CLI contributions")?;
+                (c, (r.bare, r.bundles, r.pure))
+            } else {
+                (cand, (false, None, init.pure))
+            }
         } else {
-            (cand, (false, None, init.pure))
-        }
-    } else {
-        let c = crate::app::cli_contributions_for(init.bare, init.bundles.as_deref(), init.pure)
-            .await
-            .context("load bundle CLI contributions")?;
-        (c, (init.bare, init.bundles.clone(), init.pure))
+            let c =
+                crate::app::cli_contributions_for(init.bare, init.bundles.as_deref(), init.pure)
+                    .await
+                    .context("load bundle CLI contributions")?;
+            (c, (init.bare, init.bundles.clone(), init.pure))
+        })
+    }
+    .await;
+    let is_help = |e: &anyhow::Error| {
+        e.downcast_ref::<clap::Error>()
+            .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp)
+    };
+    let (contribs, (bare, bundles, pure)) = match loaded {
+        Ok(v) => v,
+        // A bad selection flag must not hide the core help the user asked for.
+        Err(e) => match Cli::try_parse_from(&argv) {
+            Err(h) if h.kind() == clap::error::ErrorKind::DisplayHelp => {
+                eprintln!("hya: {e:#}");
+                h.exit()
+            }
+            _ => return Err(e),
+        },
     };
     let mut res = parse_with(argv.clone(), &contribs, None);
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
-    if init.login_help()
-        && matches!(&res, Err(e) if e.downcast_ref::<clap::Error>()
-            .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp))
+    // The full command tree decides the help target: bundle options can look like `auth login`.
+    if matches!(&res, Err(e) if is_help(e))
+        && scan_global_flags(&argv, &build_command(&contribs)?.0).login_help()
     {
         // A bundle that fails to load must not hide the help itself.
         match crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await {
@@ -749,9 +769,24 @@ mod tests {
         ] {
             assert!(scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
         }
-        for cmd in ["hya auth --help login", "hya auth login x", "hya auth -h"] {
+        assert!(scan_global_flags(&argv("hya auth login -hh"), &root).login_help());
+        for cmd in [
+            "hya auth --help login",
+            "hya auth -hh login --help",
+            "hya auth login x",
+            "hya auth -h",
+        ] {
             assert!(!scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
         }
+        // Bundle option values that spell `auth login` do not target login help.
+        let lp = contribs(
+            "acme/loop",
+            "- { name: loop, driver: run, args: [{ id: target, long: target }, { id: until, long: until }] }",
+        );
+        let full = build_command(&lp).unwrap().0;
+        let bundle_help = argv("hya loop --target auth --until login --help");
+        assert!(!scan_global_flags(&bundle_help, &full).login_help());
+        assert!(scan_global_flags(&argv("hya auth login --help"), &full).login_help());
         // A help flag takes no value: the selector after it still counts.
         assert!(scan_global_flags(&argv("hya auth login --help --pure"), &root).pure);
         assert!(scan_global_flags(&argv("hya auth login -h --pure"), &root).pure);
