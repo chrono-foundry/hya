@@ -533,6 +533,41 @@ async fn http_error_body_is_cut_inside_a_multibyte_character_without_panicking()
     );
 }
 
+async fn streamable_http_reply_over_16_mib_is_oversized() {
+    let text = "B".repeat(17 << 20);
+    let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":text}]}});
+    // The cap counts the whole SSE response; small events keep the parser linear.
+    let progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+    for (content_type, body) in [
+        ("application/json", reply.to_string()),
+        (
+            "text/event-stream",
+            progress.repeat((17 << 20) / progress.len()),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let head = format!("200 OK\r\nContent-Type: {content_type}");
+        // The client stops reading at the cap, so the rest of the write never ends.
+        let server =
+            tokio::spawn(async move { respond_once(&listener, &head, body.as_bytes()).await });
+        let client =
+            hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+        let result = client
+            .call("tools/call", json!({}), Duration::from_secs(10))
+            .await;
+        server.abort();
+        assert!(
+            matches!(
+                result,
+                Err(hya_backend::plugin::mcp::McpError::OversizedLine)
+            ),
+            "{content_type}: {:?}",
+            result.map(|v| v.to_string().len())
+        );
+    }
+}
+
 #[tokio::test]
 async fn mcp_http_interleaved_server_messages() {
     streamable_http_skips_server_messages_before_the_response().await;
@@ -542,6 +577,7 @@ async fn mcp_http_interleaved_server_messages() {
 #[tokio::test]
 async fn mcp_http_bounded_bodies() {
     http_error_body_is_cut_inside_a_multibyte_character_without_panicking().await;
+    streamable_http_reply_over_16_mib_is_oversized().await;
 }
 
 #[tokio::test]

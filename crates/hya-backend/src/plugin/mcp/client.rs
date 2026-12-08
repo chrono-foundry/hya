@@ -11,7 +11,6 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::plugin::child_io::codec;
 use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
 use crate::plugin::child_io::{
     ChildReaper, StdioTransport, io_tasks, lock, response_result, spawn_child,
@@ -21,6 +20,8 @@ use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_BODY_BYTES: usize = 512;
+/// Holds a 10 MiB resource blob (`bridge::MAX_RESOURCE_BLOB_BYTES`) after base64.
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Error, Debug, Clone)]
 pub enum McpError {
@@ -40,7 +41,7 @@ pub enum McpError {
     Timeout { method: String },
     #[error("mcp connection closed")]
     Closed,
-    #[error("mcp line exceeded 1048576 bytes")]
+    #[error("mcp message exceeded the size limit")]
     OversizedLine,
     #[error("mcp http status {status}: {detail}")]
     Http { status: u16, detail: String },
@@ -214,7 +215,7 @@ impl McpClient {
                 .map_err(|_| McpError::Overloaded)?;
             match &self.transport {
                 Transport::Stdio(io) => {
-                    io.request_once(method, params, usize::MAX, codec::MAX_LINE_BYTES)
+                    io.request_once(method, params, usize::MAX, MAX_REPLY_BYTES)
                         .await
                 }
                 Transport::Http(t) => t.call(method, params).await,
@@ -494,10 +495,21 @@ impl HttpTransport {
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if ct.contains("text/event-stream") {
-                    let mut events = resp.bytes_stream().eventsource();
+                    let mut seen = 0;
+                    let mut events = resp
+                        .bytes_stream()
+                        .map(move |chunk| {
+                            let chunk = chunk.map_err(http_io)?;
+                            seen += chunk.len();
+                            if seen > MAX_REPLY_BYTES {
+                                return Err(McpError::OversizedLine);
+                            }
+                            Ok(chunk)
+                        })
+                        .eventsource();
                     while let Some(ev) = events.next().await {
                         let ev = ev.map_err(|e| match e {
-                            eventsource_stream::EventStreamError::Transport(e) => http_io(e),
+                            eventsource_stream::EventStreamError::Transport(e) => e,
                             other => McpError::Io(other.to_string()),
                         })?;
                         if let Some(parsed) = sse_response(&ev)
@@ -508,7 +520,10 @@ impl HttpTransport {
                     }
                     Err(McpError::Closed)
                 } else {
-                    let bytes = resp.bytes().await.map_err(http_io)?;
+                    let (bytes, cut) = read_capped(resp, MAX_REPLY_BYTES).await?;
+                    if cut {
+                        return Err(McpError::OversizedLine);
+                    }
                     response_result(
                         serde_json::from_slice(&bytes)
                             .map_err(|e| McpError::Json(e.to_string()))?,
@@ -530,6 +545,7 @@ impl HttpTransport {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::plugin::child_io::codec;
     use crate::plugin::protocol::JsonRpcRequest;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
@@ -668,6 +684,33 @@ mod tests {
         server.await.unwrap();
     }
 
+    async fn image_reply_over_one_mib_arrives() {
+        let (client_io, server_io) = duplex(1 << 16);
+        let (r, w) = tokio::io::split(client_io);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let client = McpClient::new(r, w);
+        let image =
+            json!({"content":[{"type":"image","mimeType":"image/png","data":"A".repeat(2 << 20)}]});
+        let server = tokio::spawn({
+            let image = image.clone();
+            async move {
+                let mut lines = BufReader::new(sr).lines();
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let reply = json!({"jsonrpc":"2.0","id":request.id,"result":image});
+                codec::write_frame(&mut sw, &reply).await.unwrap();
+            }
+        });
+        assert_eq!(
+            client
+                .call("tools/call", json!({}), Duration::from_secs(5))
+                .await
+                .unwrap(),
+            image
+        );
+        server.await.unwrap();
+    }
+
     async fn oversized_tail_id_fails_only_its_pipelined_mcp_call() {
         let (client_io, server_io) = duplex(8192);
         let (r, w) = tokio::io::split(client_io);
@@ -688,7 +731,9 @@ mod tests {
             sw.write_all(br#"{"jsonrpc":"2.0","result":{"id":9999,"text":""#)
                 .await
                 .unwrap();
-            sw.write_all(&vec![b'x'; 2_410_000]).await.unwrap();
+            sw.write_all(&vec![b'x'; MAX_REPLY_BYTES + 100_000])
+                .await
+                .unwrap();
             let (lb, rb) = ('{', '}');
             let _ = lb;
             let tail_bytes = format!(r#"\"id\":99"{rb},"\u0069d":{}{rb}"#, big.id);
@@ -1127,6 +1172,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_stdio_oversized_stalled_partial_and_reply_queue() {
+        image_reply_over_one_mib_arrives().await;
         oversized_tail_id_fails_only_its_pipelined_mcp_call().await;
         response_wins_over_a_stalled_batch_flush().await;
         full_reply_queue_fails_pending_calls_without_waiting_for_stdin().await;

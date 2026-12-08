@@ -126,7 +126,7 @@ reasoning = "low"
 
 ### `mcp.<server>`
 
-Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`.
+Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`. A reply from a server may be up to 16 MiB; a larger one fails that request.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
