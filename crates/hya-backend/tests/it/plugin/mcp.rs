@@ -340,7 +340,10 @@ async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
         let client = hya_backend::plugin::mcp::McpClient::connect_classic_sse(&url, &headers)
             .await
             .unwrap();
-        assert_eq!(client.initialize().await.unwrap(), json!({"ok": true}));
+        assert_eq!(
+            client.initialize(Duration::from_secs(2)).await.unwrap(),
+            json!({"ok": true})
+        );
         client.shutdown().await;
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -407,7 +410,7 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
         let client =
             hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &headers).unwrap();
         assert!(
-            matches!(client.initialize().await, Err(hya_backend::plugin::mcp::McpError::Io(message))
+            matches!(client.initialize(Duration::from_secs(2)).await, Err(hya_backend::plugin::mcp::McpError::Io(message))
             if message.contains("redirect"))
         );
     };

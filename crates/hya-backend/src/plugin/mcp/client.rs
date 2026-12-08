@@ -18,7 +18,6 @@ use crate::plugin::child_io::{
 use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_BODY_BYTES: usize = 512;
 /// Holds a 10 MiB resource blob (`bridge::MAX_RESOURCE_BLOB_BYTES`) after base64.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -181,11 +180,11 @@ impl McpClient {
         }
     }
 
-    pub async fn initialize(&self) -> Result<Value, McpError> {
+    pub async fn initialize(&self, timeout: Duration) -> Result<Value, McpError> {
         self.call(
             METHOD_INITIALIZE,
             json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "hya", "version": crate::version::BACKEND_VERSION } }),
-            INITIALIZE_TIMEOUT,
+            timeout,
         ).await
     }
 
