@@ -64,6 +64,21 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     expect(app.store.state.interactions.map((i) => i.id)).toEqual(["perm-1"])
   })
 
+  test("transcript updates while a prompt is on screen do not restart its arming delay", async () => {
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        interactions: [{ id: "perm-1", session: "s1", type: "INTERACTION_TYPE_PERMISSION", title: "Run bash command?", detail: "git status" }],
+      },
+    })
+    await app.waitForText("Run bash command?")
+    await Bun.sleep(promptArmMs)
+    app.store.setMessages("s1", [{ id: "m1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "streamed meanwhile" } }] }])
+    await app.waitForText("streamed meanwhile")
+    await app.press("1")
+    await app.waitForGone("Run bash command?")
+  })
+
   test("renders question prompt and submits chosen option", async () => {
     app = await renderApp({
       seed: {
