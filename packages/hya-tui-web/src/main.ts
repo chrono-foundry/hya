@@ -274,7 +274,14 @@ export function startHost(options: HostOptions): Host {
         conns.add(ws); ws.data.uploads = new UploadStore(uploads, ++ids)
         const queue = new PtyOutputQueue(ws, { maxPendingBytes, maxSliceBytes, backpressureBytes, onOverflow: () => stopProc(ws.data.proc) })
         ws.data.queue = queue
-        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => { queue.enqueue(b) } } })
+        let proc: Subprocess
+        try {
+          proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => { queue.enqueue(b) } } })
+        } catch (e) {
+          ws.send(encodeServerFrame({ output: new TextEncoder().encode(`hya-tui-web: could not start ${options.command[0]}: ${e instanceof Error ? e.message : String(e)}\r\n`) }))
+          ws.close(1011, "spawn failed")
+          return
+        }
         ws.data.proc = proc; procs.add(proc)
         void proc.exited.then(async (code) => {
           procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()

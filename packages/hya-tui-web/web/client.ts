@@ -16,6 +16,10 @@ const send = (t: string) => { if (socket.readyState === WebSocket.OPEN) socket.s
 let shiftEnterLf = false, uploadIds = 0
 
 socket.addEventListener("open", () => { hook.connected = true })
+socket.addEventListener("close", (ev) => {
+  hook.connected = false
+  if (hook.exitCode === null) term.write(`\r\n\x1b[2m[connection closed (${ev.code})]\x1b[0m\r\n`)
+})
 socket.addEventListener("message", (ev) => {
   const f = decodeServerFrame(String(ev.data))
   if (!f) return

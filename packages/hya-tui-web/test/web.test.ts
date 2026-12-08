@@ -288,6 +288,17 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(existsSync(first.root)).toBe(false)
   })
 
+  test("host reports a failed spawn to the client and closes with 1011", async () => {
+    const cwd = join(tmpdir(), `hya-missing-cwd-${process.pid}-${Date.now()}`)
+    host = startHost({ command: ["sh", "-c", "true"], cwd, port: 0 })
+    const ws = ptySocket(host, "cols=80&rows=24")
+    const state = collect(ws)
+    const code = await new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)))
+    expect(code).toBe(1011)
+    expect(state.text).toContain("hya-tui-web: could not start sh: ")
+    expect(state.text).toContain("ENOENT")
+  })
+
   test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {
     host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
     const ws = ptySocket(host, "cols=80&rows=24")
