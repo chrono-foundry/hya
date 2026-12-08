@@ -91,16 +91,20 @@ service Project {
   rpc InitProjectGit(InitProjectGitRequest) returns (InitProjectGitResponse);
 
   // Repository status: branch, head, and changed files.
+  // `project_untrusted` when the directory's checkout trust is `none`.
   //
   // hya.http: GET /v2/vcs
   rpc GetVcsStatus(GetVcsStatusRequest) returns (VcsStatus);
 
   // Unified diff of working-tree changes.
+  // The repository's external diff and textconv drivers are not run.
+  // `project_untrusted` when the directory's checkout trust is `none`.
   //
   // hya.http: GET /v2/vcs/diff
   rpc GetVcsDiff(GetVcsDiffRequest) returns (GetVcsDiffResponse);
 
   // Apply a unified diff patch to the working tree.
+  // `project_untrusted` when the directory's checkout trust is `none`.
   //
   // hya.http: POST /v2/vcs/apply
   rpc ApplyPatch(ApplyPatchRequest) returns (ApplyPatchResponse);

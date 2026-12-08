@@ -866,10 +866,15 @@ async fn slow_vcs_snapshot_does_not_block_health() {
         repo.join(".git/monitor-release"),
         repo.join(".git/slow-monitor"),
     );
-    std::fs::write(&hook, "#!/bin/sh\n: > .git/monitor-entered\nwhile [ ! -f .git/monitor-release ]; do sleep 0.01; done\nprintf 'token\\0/\\0'\n").unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n: > .git/monitor-entered\nwhile [ ! -f .git/monitor-release ]; do sleep 0.01; done\ncat\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    support::git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
-    std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+    support::git(
+        &repo,
+        &["config", "filter.slow.clean", hook.to_str().unwrap()],
+    );
+    std::fs::write(repo.join(".git/info/attributes"), "README.md filter=slow\n").unwrap();
+    // Same length as the committed "hello\n", so `git status` must run the clean filter.
+    std::fs::write(repo.join("README.md"), "HELLO\n").unwrap();
 
     let expired = Arc::new(AtomicBool::new(false));
     let (wd_exp, wd_rel) = (expired.clone(), release.clone());
@@ -906,6 +911,51 @@ async fn slow_vcs_snapshot_does_not_block_health() {
         (s, &reply["dirty"], &reply["files"][0]["path"]),
         (StatusCode::OK, &json!(1), &json!("README.md"))
     );
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+async fn host_git_does_not_run_repo_configured_programs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-repo-config");
+    let git_dir = repo.join(".git");
+    for key in ["core.fsmonitor", "diff.external", "diff.probe.textconv"] {
+        let script = git_dir.join(format!("{key}.sh"));
+        let marker = git_dir.join(format!("{key}.ran"));
+        let body = format!(
+            "#!/bin/sh\n: > '{}'\ncat \"$1\" 2>/dev/null\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::git(&repo, &["config", key, script.to_str().unwrap()]);
+    }
+    std::fs::write(git_dir.join("info/attributes"), "* diff=probe\n").unwrap();
+    std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    let scope = repo.to_string_lossy().into_owned();
+
+    let (s, status) = send_scoped(&app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await;
+    assert_eq!(
+        (s, &status["dirty"]),
+        (StatusCode::OK, &json!(2)),
+        "{status}"
+    );
+    let (s, diff) = send_scoped(&app, Method::GET, "/v2/vcs/diff", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{diff}");
+    let diff = diff["diff"].as_str().unwrap();
+    assert!(diff.contains("+changed") && diff.contains("+new"), "{diff}");
+    let ran: Vec<_> = std::fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".ran"))
+        .collect();
+    assert!(ran.is_empty(), "repo-configured programs ran: {ran:?}");
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -1529,6 +1579,17 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
         StatusCode::FORBIDDEN,
         "project_untrusted",
     );
+    for (method, uri, body) in [
+        (Method::GET, "/v2/vcs", Value::Null),
+        (Method::GET, "/v2/vcs/diff", Value::Null),
+        (Method::POST, "/v2/vcs/apply", json!({"patch": ""})),
+    ] {
+        assert_err(
+            send_scoped(&app, method, uri, Some("/repo"), body).await,
+            StatusCode::FORBIDDEN,
+            "project_untrusted",
+        );
+    }
     let error = grpc
         .ensure_project_for_path(pb::EnsureProjectForPathRequest {
             path: "/repo".into(),
@@ -1602,4 +1663,5 @@ async fn v2_projects_and_scope_suite_3() {
 #[tokio::test(flavor = "current_thread")]
 async fn v2_projects_and_scope_suite_4() {
     slow_vcs_snapshot_does_not_block_health().await;
+    host_git_does_not_run_repo_configured_programs().await;
 }

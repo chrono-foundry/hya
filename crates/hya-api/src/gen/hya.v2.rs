@@ -7332,6 +7332,7 @@ pub mod project_client {
             self.inner.unary(req, path, codec).await
         }
         /// Repository status: branch, head, and changed files.
+        /// `project_untrusted` when the directory's checkout trust is `none`.
         ///
         /// hya.http: GET /v2/vcs
         pub async fn get_vcs_status(
@@ -7356,6 +7357,8 @@ pub mod project_client {
             self.inner.unary(req, path, codec).await
         }
         /// Unified diff of working-tree changes.
+        /// The repository's external diff and textconv drivers are not run.
+        /// `project_untrusted` when the directory's checkout trust is `none`.
         ///
         /// hya.http: GET /v2/vcs/diff
         pub async fn get_vcs_diff(
@@ -7382,6 +7385,7 @@ pub mod project_client {
             self.inner.unary(req, path, codec).await
         }
         /// Apply a unified diff patch to the working tree.
+        /// `project_untrusted` when the directory's checkout trust is `none`.
         ///
         /// hya.http: POST /v2/vcs/apply
         pub async fn apply_patch(

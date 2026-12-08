@@ -651,10 +651,15 @@ ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
     pb::InitProjectGitResponse { initialized: true }
 });
 
+/// Host-side git in a caller-chosen directory: keep repo config from running
+/// an fsmonitor hook (diff calls also pass `--no-ext-diff --no-textconv`).
+fn git_cmd(w: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.args(["-c", "core.fsmonitor=false", "-C"]).arg(w);
+    c
+}
 fn git_run(w: &Path, args: &[&str]) -> Result<String, V2Error> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(w)
+    let out = git_cmd(w)
         .args(args)
         .output()
         .map_err(|e| V2Error::internal(format!("git spawn failed: {e}")))?;
@@ -695,9 +700,13 @@ fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>,
     Ok(items)
 }
 
-pub(super) async fn get_vcs_status(Query(q): Query<QMap>) -> V2Res<pb::VcsStatus> {
+pub(super) async fn get_vcs_status(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::VcsStatus> {
     let req: pb::GetVcsStatusRequest = query_request(&[], &q)?;
     let w = scope_directory(&req.directory)?;
+    check_trust(&st, &w.to_string_lossy())?;
     let snap = tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
         let branch = git_run(&w, &["branch", "--show-current"])
             .ok()
@@ -739,11 +748,13 @@ pub(super) async fn get_vcs_status(Query(q): Query<QMap>) -> V2Res<pb::VcsStatus
 }
 
 pub(super) async fn get_vcs_diff(
+    State(st): State<ServerState>,
     Query(q): Query<Vec<(String, String)>>,
 ) -> V2Res<pb::GetVcsDiffResponse> {
     let req: pb::GetVcsDiffRequest =
         query_request_pairs(&[], q.iter().map(|(k, v)| (k, v)), &["paths"])?;
     let w = scope_directory(&req.directory)?;
+    check_trust(&st, &w.to_string_lossy())?;
     let mut paths = Vec::new();
     for p in req.paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if Path::new(p).components().any(|c| {
@@ -765,7 +776,7 @@ pub(super) async fn get_vcs_diff(
         let specs = if paths.is_empty() { &dot[..] } else { &paths };
         let mut chunks = Vec::new();
         if git_run(&w, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-            let mut args = vec!["diff", "HEAD", "--"];
+            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"];
             args.extend(specs.iter().map(String::as_str));
             let t = git_run(&w, &args)?;
             if !t.is_empty() {
@@ -776,10 +787,15 @@ pub(super) async fn get_vcs_diff(
             if code != "??" {
                 continue;
             }
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&w)
-                .args(["diff", "--no-index", "--", "/dev/null"])
+            let out = git_cmd(&w)
+                .args([
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    "/dev/null",
+                ])
                 .arg(w.join(&file))
                 .output()
                 .map_err(|e| V2Error::internal(e.to_string()))?;
@@ -795,18 +811,18 @@ pub(super) async fn get_vcs_diff(
 }
 
 pub(super) async fn apply_patch(
+    State(st): State<ServerState>,
     Json(req): Json<pb::ApplyPatchRequest>,
 ) -> V2Res<pb::ApplyPatchResponse> {
     let w = scope_directory(&req.directory)?;
+    check_trust(&st, &w.to_string_lossy())?;
     if !git_is_repo(&w) {
         return Err(V2Error::invalid_argument(
             "patch cannot be applied: the directory is not a git repository",
         ));
     }
     let ok = (|| -> std::io::Result<bool> {
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(&w)
+        let mut child = git_cmd(&w)
             .args(["apply", "--whitespace=nowarn"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

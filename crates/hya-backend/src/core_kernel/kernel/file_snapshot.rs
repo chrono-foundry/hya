@@ -384,7 +384,8 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
 }
 async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .args(args)
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
