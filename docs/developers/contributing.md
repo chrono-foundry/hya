@@ -128,6 +128,8 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
   bun packages/hya-tui/src/main.ts --dir "$PWD"
 ```
 
+The WebUI host answers `/pty`, `/input-config`, and the built page only when the `Host` header is `127.0.0.1`, `localhost`, `[::1]`, or the `--host` name, each with the bound port; any other `Host` gets 403. The `/pty` WebSocket also requires an `Origin` that matches that `Host`. With `--host 0.0.0.0`, the host is therefore reachable only by the names above, not by a LAN address.
+
 Keep core keyboard shortcuts browser-safe: never bind an action *exclusively* to `Ctrl/Cmd+W`, `T`, `N`, `L`, `Tab`, or `Ctrl+Tab`, which browsers intercept before the WebUI sees them.
 
 ---

@@ -90,7 +90,6 @@ export interface OutputSocket {
 type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore; queue?: PtyOutputQueue }
 
 const clamp = (v: string | null, fb: number): number => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 4096 ? n : fb }
-const sameOrigin = (req: Request): boolean => { const o = req.headers.get("origin"); if (!o) return true; try { return new URL(o).host === req.headers.get("host") } catch { return false } }
 const alive = (p: Subprocess): boolean => p.exitCode === null && p.signalCode === null
 export const ptyBatchMs = 4
 export const maxFlushSliceBytes = 64 * 1024
@@ -244,7 +243,9 @@ export function startHost(options: HostOptions): Host {
     hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false,
     ...(staticAssets ? {} : { routes: { "/": devPage! } }),
     fetch(req, srv) {
-      const url = new URL(req.url)
+      const url = new URL(req.url), host = req.headers.get("host")?.toLowerCase() ?? ""
+      // DNS rebinding sends a foreign Host with a matching Origin; only loopback and the bound name are served.
+      if (!allowedHosts.has(host)) return new Response("Forbidden", { status: 403 })
       if (staticAssets && (req.method === "GET" || req.method === "HEAD")) {
         const asset = staticAssets.get(url.pathname)
         if (asset) {
@@ -257,7 +258,9 @@ export function startHost(options: HostOptions): Host {
         }
       }
       if (url.pathname !== "/input-config" && url.pathname !== "/pty") return new Response("Not found", { status: 404 })
-      if (!sameOrigin(req)) return new Response("Forbidden", { status: 403 })
+      const origin = req.headers.get("origin"), sameOrigin = origin === `http://${host}` || origin === `https://${host}`
+      // A same-origin GET carries no Origin, so /input-config refuses only a foreign one; /pty requires a matching Origin.
+      if (url.pathname === "/input-config" ? origin !== null && !sameOrigin : !sameOrigin) return new Response("Forbidden", { status: 403 })
       if (url.pathname === "/input-config") return Response.json({ shiftEnterLf: options.shiftEnterLf === true })
       return srv.upgrade(req, { data: { cols: clamp(url.searchParams.get("cols"), 80), rows: clamp(url.searchParams.get("rows"), 24) } }) ? undefined : new Response("Expected a WebSocket upgrade", { status: 400 })
     },
@@ -288,6 +291,7 @@ export function startHost(options: HostOptions): Host {
       },
     },
   })
+  const allowedHosts = new Set(["127.0.0.1", "localhost", "[::1]", server.url.hostname].map((name) => new URL(`http://${name}:${server.port}`).host))
 
   return {
     url: server.url.toString(),
