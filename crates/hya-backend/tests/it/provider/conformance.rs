@@ -1107,3 +1107,20 @@ fn chat_tool_call_without_arguments_requests_an_empty_input() {
     assert!(input.get("invalid_json_arguments").is_some(), "{input}");
     assert_eq!(finish, FinishReason::Length);
 }
+
+#[test]
+fn chat_null_usage_on_permissive_frames_is_not_a_usage_sample() {
+    // The extra field fails the strict parse, so these frames take the permissive path.
+    let events = decode_with(
+        &OpenAiChatProtocol,
+        &[
+            r#"{"choices":[{"delta":{"content":"hi"}}],"usage":null,"prompt_filter_results":[]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null,"prompt_filter_results":[]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1500,"completion_tokens_details":{"reasoning_tokens":1200}}}"#,
+            "[DONE]",
+        ],
+    );
+    let tokens = finished_tokens(&events).unwrap();
+    assert_eq!(tokens.reasoning, 1200);
+    assert!(!tokens.reasoning_unknown);
+}

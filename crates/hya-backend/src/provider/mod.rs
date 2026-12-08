@@ -2806,7 +2806,7 @@ pub mod openai {
     impl OpenAiChatDecoder {
         fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
             let v: Value = serde_json::from_slice(data.as_bytes())?;
-            if let Some(u) = v.get("usage") {
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 let u64_at =
                     |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_u64);
                 let pd = u.get("prompt_tokens_details");
