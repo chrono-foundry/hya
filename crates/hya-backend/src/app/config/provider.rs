@@ -738,11 +738,17 @@ fn missing_kind_msg(who: &str, kind: &str, kinds: &ProviderKinds) -> String {
     )
 }
 
-fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> anyhow::Result<Prep> {
-    let cred = resolve_cred(p)?;
+fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> Prep {
+    let cred = match resolve_cred(p) {
+        Ok(cred) => cred,
+        Err(e) => {
+            let r = format!("provider {}: {e:#}", p.id);
+            return Err(unsupported(p, &ProviderCred::default(), &r));
+        }
+    };
     let Some(pr) = kinds.protocol(&p.kind).cloned() else {
         let r = missing_kind_msg(&format!("provider {}", p.id), &p.kind, kinds);
-        return Ok(Err(unsupported(p, &cred, &r)));
+        return Err(unsupported(p, &cred, &r));
     };
     if let Some(ot) = &cred.oauth_type
         && kinds.auth_flow(ot).is_none()
@@ -752,9 +758,9 @@ fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> anyhow::Result
             p.id,
             unavailable_bundles(kinds)
         );
-        return Ok(Err(unsupported(p, &cred, &r)));
+        return Err(unsupported(p, &cred, &r));
     }
-    Ok(Ok((cred, pr)))
+    Ok((cred, pr))
 }
 
 fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
@@ -1893,7 +1899,7 @@ pub async fn resolve(
     }
     let (mut plans, mut pending_discovery) = (Vec::new(), Vec::new());
     for mut p in providers {
-        let (cred, pr) = match prepare_provider(&p, kinds)? {
+        let (cred, pr) = match prepare_provider(&p, kinds) {
             Ok(x) => x,
             Err(pl) => {
                 plans.push(pl);
@@ -1980,7 +1986,7 @@ pub(crate) async fn refresh_pending_catalogs(
         Vec::with_capacity(pending.len()),
     );
     for e in pending {
-        match prepare_provider(&e.provider, &e.kinds)? {
+        match prepare_provider(&e.provider, &e.kinds) {
             Ok((cred, pr)) => {
                 let cached = cache.remove(&e.provider_id).unwrap_or_default();
                 prep.push((e, cred, pr, cached));
@@ -2074,7 +2080,7 @@ pub(crate) async fn rebuild_providers(
         BTreeMap::new(),
     );
     for mut p in selected {
-        let (cred, pr) = match prepare_provider(&p, kinds)? {
+        let (cred, pr) = match prepare_provider(&p, kinds) {
             Ok(x) => x,
             Err(pl) => {
                 plans.push(pl);
@@ -2819,5 +2825,54 @@ assets:
         assert!(relay[0].contains("x-relay: on"));
         assert_eq!(r.result, PCR::Models, "{:?}", r.error);
         assert_eq!(r.rows.unwrap()[0].id, "relay-model");
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_credential_only_disables_its_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", tmp.path());
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+        std::fs::write(
+            tmp.path().join("config/models.toml"),
+            r#"schema_version = 1
+[catalog]
+discover_local = false
+models_dev = false
+[providers.anthropic]
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+models = ["m"]
+[providers.openai]
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+models = ["m"]
+"#,
+        )
+        .unwrap();
+        // A blank `expires_at` makes the openai entry fail to load.
+        std::fs::write(
+            tmp.path().join("data/auth.json"),
+            r#"{"anthropic":{"type":"api","token":"sk-ant-valid"},"openai":{"type":"oauth","oauth_type":"chatgpt-plan","access_token":"a","refresh_token":"r","expires_at":""}}"#,
+        )
+        .unwrap();
+        let kinds = Arc::new(ProviderKinds::core());
+        let resolved = resolve(parse().unwrap().unwrap(), &kinds).await.unwrap();
+
+        assert!(
+            resolved
+                .catalog
+                .models()
+                .iter()
+                .any(|m| m.provider_id == "anthropic")
+        );
+        let openai = resolved
+            .catalog
+            .providers()
+            .iter()
+            .find(|s| s.provider_id == "openai")
+            .unwrap();
+        assert_eq!(openai.result, PCR::Unsupported);
     }
 }
