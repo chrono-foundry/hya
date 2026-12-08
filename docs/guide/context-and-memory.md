@@ -48,7 +48,7 @@ You don't need to throw away a session when the `ctx` bar fills up. Whenever a c
 
 1. **Shelve old tool outputs:** Large file reads and test logs from earlier turns move into local `artifact://` storage and leave behind a short reference line. Your chat screen still shows the full output, and if Hya ever needs the exact lines again, it can read that `artifact://` link on demand. Often this alone brings context usage right back down.
 2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
-3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your original prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Every raw message and tool call remains saved in your local session log.
+3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your most recent prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Prompts are kept newest first up to about 48,000 characters in total (a single prompt longer than 8,000 characters keeps its start and end); the marker notes how many older prompts were left out. Every raw message and tool call remains saved in your local session log.
 
 ## Manual `/compact` & `/summarize`
 
