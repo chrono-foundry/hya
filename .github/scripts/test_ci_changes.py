@@ -580,6 +580,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs: release\n", job)
         self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
 
+    def test_release_build_requires_tag_on_main_with_green_ci_gate(self) -> None:
+        build = job_block(repo_text(".github/workflows/release.yml"), "build")
+        self.assertIn("      checks: read\n", build)
+        validate = build.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('compare/$GITHUB_SHA...main', validate)
+        self.assertIn("check_name=ci-gate", validate)
+
 
 if __name__ == "__main__":
     unittest.main()
