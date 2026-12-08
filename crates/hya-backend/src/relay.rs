@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,7 +20,7 @@ use crate::daemon::{self, DiscoveredRelay};
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
 use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
-use crate::relay_net::proto::{Chunk, Heartbeat, RelayErrorCode, chunk};
+use crate::relay_net::proto::RelayErrorCode;
 use crate::relay_net::proxy::ProxyLimits;
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
 use crate::relay_net::transport::ChunkTransport;
@@ -601,37 +600,31 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         }
         args.target
     };
-    let (addr, room, token, shown) =
-        if raw.starts_with("hya://") || raw.starts_with("hya+insecure://") {
-            if raw.contains('#') {
-                let l = RelayLink::parse(&raw)
-                    .map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
-                (
-                    l.address().clone(),
-                    Some(l.room_id().clone()),
-                    Some(l.open_token()),
-                    l.redacted(),
-                )
-            } else {
-                let (a, r, _) = RelayLink::parse_public(&raw)
-                    .map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
-                let sh = format!(
-                    "{}://{}{}/{r}",
-                    if a.is_secure() { "hya" } else { "hya+insecure" },
-                    a.authority(),
-                    a.prefix()
-                );
-                (a, Some(r), None, sh)
-            }
+    let (addr, link, shown) = if raw.starts_with("hya://") || raw.starts_with("hya+insecure://") {
+        if raw.contains('#') {
+            let l =
+                RelayLink::parse(&raw).map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
+            let shown = l.redacted();
+            (l.address().clone(), Some(l), shown)
         } else {
-            (
-                RelayAddress::parse_proxy_url(&raw)
-                    .map_err(|e| anyhow::anyhow!("invalid proxy url: {e}"))?,
-                None,
-                None,
-                redact_input(&raw),
-            )
-        };
+            let (a, r, _) = RelayLink::parse_public(&raw)
+                .map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
+            let sh = format!(
+                "{}://{}{}/{r}",
+                if a.is_secure() { "hya" } else { "hya+insecure" },
+                a.authority(),
+                a.prefix()
+            );
+            (a, None, sh)
+        }
+    } else {
+        (
+            RelayAddress::parse_proxy_url(&raw)
+                .map_err(|e| anyhow::anyhow!("invalid proxy url: {e}"))?,
+            None,
+            redact_input(&raw),
+        )
+    };
     let dur = Duration::from_secs(args.timeout);
     let cfg = ClientConfig {
         extra_ca_pem: args.ca,
@@ -639,7 +632,7 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         probe_timeout: dur,
         ..Default::default()
     };
-    let client = RelayClient::new(addr.clone(), cfg)
+    let client = RelayClient::new(addr.clone(), cfg.clone())
         .map_err(|e| anyhow::anyhow!("relay client configuration: {e}"))?;
     let (grpc, ws) = (
         client.probe(Binding::Grpc).await,
@@ -670,36 +663,12 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         _ => None,
     };
     let idle = if args.measure_idle {
-        let (Some(r), Some(tok)) = (room.as_ref(), token.as_ref()) else {
+        let Some(l) = link.as_ref() else {
             bail!(
-                "--measure-idle opens a stream to the room, which needs the full relay link (its open token); pass it on stdin with `-`"
+                "--measure-idle opens a tunnel to the remote backend, which needs the full relay link; pass it on stdin with `-`"
             );
         };
-        let mut tr = client
-            .open_with_token(r, tok)
-            .await
-            .map_err(|e| anyhow::anyhow!("cannot open a stream to measure idle time: {e}"))?;
-        let (mut el, mut cut) = (0u64, false);
-        while el < 130 {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            el += 5;
-            let hb = Chunk {
-                frame: Some(chunk::Frame::Heartbeat(Heartbeat {
-                    seq: 0,
-                    pong: false,
-                })),
-            };
-            if tr.send(hb).await.is_err()
-                || !matches!(
-                    timeout(Duration::from_secs(3), tr.next()).await,
-                    Ok(Some(Ok(_)))
-                )
-            {
-                cut = true;
-                break;
-            }
-        }
-        Some((cut, el))
+        Some(measure_idle(l, cfg, dur).await?)
     } else {
         None
     };
@@ -709,7 +678,7 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         Err(f) => jobj! { "ok": false, "kind": format!("{:?}", f.kind), "detail": f.detail },
     };
     if args.json {
-        let ij = idle.map(|(c, s)| jobj! { "cut": c, "after_secs": s });
+        let ij = idle.map(|(s, c)| jobj! { "survived_secs": s, "cut_secs": c });
         crate::admin::print_json(
             &jobj! { "target": shown, "secure": addr.is_secure(), "reachable": reach, "grpc": pj(&grpc), "ws": pj(&ws), "prefix_ok": prefix_ok, "recommended_transport": rec, "advice": advice, "idle": ij },
         )?;
@@ -730,16 +699,83 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
             )
         );
         advice.iter().for_each(|a| println!("advice: {a}"));
-        if let Some((cut, s)) = idle {
-            let m = if cut {
-                format!("the path cut the stream after about {s}s without heartbeats")
-            } else {
-                format!("survived {s}s without a cut (the bound)")
+        if let Some((s, cut)) = idle {
+            let m = match cut {
+                Some(c) => format!("a tunnel survived {s}s idle and was cut within {c}s idle"),
+                None => {
+                    format!("a tunnel survived {s}s idle without a cut (the longest gap tried)")
+                }
             };
             println!("idle measurement: {m}");
         }
     }
     Ok(i32::from(!reach))
+}
+
+/// Silent gaps `--measure-idle` tries, in order, on one tunnel.
+const IDLE_GAPS_SECS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+
+/// Opens a Noise tunnel to the remote backend with heartbeats off, then stays
+/// silent for growing gaps, probing `GET /v2/health` after each. Returns the
+/// longest gap survived and the first gap that cut the tunnel.
+async fn measure_idle(
+    link: &RelayLink,
+    cfg: ClientConfig,
+    probe_timeout: Duration,
+) -> Result<(u64, Option<u64>)> {
+    use http_body_util::{BodyExt as _, Empty};
+    use hyper::body::Bytes;
+    let cfg = ClientConfig {
+        heartbeat: crate::relay_net::client::HeartbeatConfig::disabled(),
+        ..cfg
+    };
+    let client = RelayClient::from_link(link, cfg)
+        .map_err(|e| anyhow::anyhow!("relay client configuration: {e}"))?;
+    let leg = client
+        .open(link.room_id())
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot open a stream to measure idle time: {e}"))?;
+    let tunnel = timeout(
+        Duration::from_secs(15),
+        NoiseStream::initiate_link(leg, link, TunnelConfig::default()),
+    )
+    .await
+    .context("the remote backend did not finish the tunnel handshake in time")?
+    .map_err(|e| anyhow::anyhow!("the tunnel to the remote backend failed: {e}"))?;
+    let (mut tx, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tunnel)).await?;
+    let conn = tokio::spawn(conn);
+    let mut healthy = async || -> Result<bool> {
+        let req = hyper::Request::get("/v2/health")
+            .header(hyper::header::HOST, "127.0.0.1")
+            .body(Empty::<Bytes>::new())?;
+        // Read the body too, so the next probe reuses this connection.
+        let answered = async {
+            let r = tx.send_request(req).await?;
+            let ok = r.status().is_success();
+            r.into_body().collect().await?;
+            Ok::<_, hyper::Error>(ok)
+        };
+        Ok(matches!(
+            timeout(probe_timeout, answered).await,
+            Ok(Ok(true))
+        ))
+    };
+    ensure!(
+        healthy().await?,
+        "the remote backend did not answer a health probe over the tunnel"
+    );
+    let (mut survived, mut cut) = (0, None);
+    for gap in IDLE_GAPS_SECS {
+        tokio::time::sleep(Duration::from_secs(gap)).await;
+        if !healthy().await? {
+            cut = Some(gap);
+            break;
+        }
+        survived = gap;
+    }
+    conn.abort();
+    Ok((survived, cut))
 }
 
 fn abs_path(p: &Path) -> Result<PathBuf> {

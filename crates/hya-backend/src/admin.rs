@@ -1963,7 +1963,7 @@ pub(crate) async fn refresh_through_backend(
     };
     let (url, client, mut done) = (
         f.url.trim_end_matches('/'),
-        reqwest::Client::new(),
+        reqwest::Client::builder().no_proxy().build()?,
         BTreeSet::new(),
     );
     for p in config::provider_declarations()? {

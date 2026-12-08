@@ -673,6 +673,11 @@ async fn routed_exec(
         info.state != pb::TurnState::Cancelled as i32,
         "run turn: the turn was cancelled on the server"
     );
+    ensure!(
+        info.state == pb::TurnState::Finished as i32,
+        "run turn: the turn did not finish on the server (state {})",
+        pb::TurnState::try_from(info.state).map_or("unknown", |s| s.as_str_name())
+    );
     Ok(())
 }
 
@@ -747,6 +752,10 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 (
                     run.time_budget.is_some(),
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
+                ),
+                (
+                    flags.yolo && (run.session.is_some() || run.continue_session),
+                    "--yolo cannot apply to an existing session on a running server",
                 ),
             ] {
                 if bad {
