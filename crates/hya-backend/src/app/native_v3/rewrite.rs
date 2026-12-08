@@ -426,7 +426,11 @@ impl PostWriteNormalizer for Normalizer {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => { op.cancel(); call.await }
-                    () = tokio::time::sleep(timeout) => { op.cancel(); call.await?; Err(crate::tool::host_runtime::HostError::Cancelled) }
+                    // The reply still counts: the bundle may have finished its write after the deadline.
+                    () = tokio::time::sleep(timeout) => {
+                        op.cancel();
+                        call.await.map(|mut r| { r.message.warnings.push("post-write normalizer exceeded its deadline".into()); r })
+                    }
                     res = &mut call => res,
                 }
             };
