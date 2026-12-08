@@ -245,8 +245,8 @@ By default, `chat.params` sends `scope: "params_only"` so system-prompt and samp
 
 | `scope` | Included fields in `request` | Frame cap |
 | --- | --- | --- |
-| `params_only` *(default)* | `model`, `system`, `temperature`, `top_p`, `max_output_tokens`, `reasoning_effort`, `extra` | 1 MiB |
+| `params_only` *(default)* | `model`, `system`, `temperature`, `max_output_tokens`, `reasoning_effort`, `extra` | 1 MiB |
 | `last_message` | Above + `messages` containing only the final message | 1 MiB |
 | `full_history` | Above + full `messages` array and `tools` schemas | 16 MiB |
 
-In managed Bun, set `"chat.params.scope": "last_message"` alongside `"chat.params"` and return the changed fields directly (e.g. `{ system: "Be concise.\n" + (request.system ?? "") }`). In a JSON-RPC process, reply with `{ "outcome": "continue", "patch": { ... } }` (omitted keys stay unchanged; `null` clears optional scalars).
+In managed Bun, set `"chat.params.scope": "last_message"` alongside `"chat.params"` and return the changed fields directly (e.g. `{ system: "Be concise.\n" + (request.system ?? "") }`). In a JSON-RPC process, reply with `{ "outcome": "continue", "patch": { ... } }` (omitted keys stay unchanged; `null` clears optional scalars). Hya does not pass `top_p` to providers, so a patch that sets `top_p` is rejected.

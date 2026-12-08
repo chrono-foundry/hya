@@ -158,7 +158,6 @@ pub(crate) mod chat_params {
         pub model: Option<ModelRef>,
         pub system: Option<Option<String>>,
         pub temperature: Option<Option<f32>>,
-        pub top_p: Option<Option<f32>>,
         pub max_output_tokens: Option<Option<u32>>,
         pub reasoning: Option<Option<ReasoningEffort>>,
         pub headers: Option<BTreeMap<String, String>>,
@@ -166,7 +165,6 @@ pub(crate) mod chat_params {
 
     pub struct ChatParamsState<'a> {
         request: &'a mut CompletionRequest,
-        pub top_p: Option<f32>,
         edits: ChatParamsEdits,
     }
     #[derive(Default)]
@@ -201,7 +199,6 @@ pub(crate) mod chat_params {
         pub fn new(request: &'a mut CompletionRequest) -> Self {
             Self {
                 request,
-                top_p: None,
                 edits: ChatParamsEdits::default(),
             }
         }
@@ -243,7 +240,6 @@ pub(crate) mod chat_params {
                 r.headers = v;
             }
             r.temperature = p.temperature.unwrap_or(r.temperature);
-            self.top_p = p.top_p.unwrap_or(self.top_p);
             r.max_output_tokens = p.max_output_tokens.unwrap_or(r.max_output_tokens);
             r.reasoning = p.reasoning.unwrap_or(r.reasoning);
         }
@@ -267,7 +263,7 @@ pub(crate) mod chat_params {
         }
         pub(super) fn scalar_params(&self) -> Map<String, Value> {
             let r = &self.request;
-            let Value::Object(m) = json!({ "model": r.model, "system": r.system, "temperature": r.temperature, "top_p": self.top_p, "max_output_tokens": r.max_output_tokens, "reasoning_effort": r.reasoning.map(ReasoningEffort::as_str), "extra": r.headers })
+            let Value::Object(m) = json!({ "model": r.model, "system": r.system, "temperature": r.temperature, "max_output_tokens": r.max_output_tokens, "reasoning_effort": r.reasoning.map(ReasoningEffort::as_str), "extra": r.headers })
             else {
                 unreachable!()
             };
@@ -302,6 +298,11 @@ pub(crate) mod chat_params {
                 ));
             };
             p.retain(|k, v| prev.get(k) != Some(v));
+            if p.contains_key("top_p") {
+                return Err(HostError::InvalidInput(
+                    "chat.params top_p is not supported".into(),
+                ));
+            }
             if scope
                 .messages(&self.request.messages)
                 .is_none_or(|m| same_slice(p.get("messages"), m))
@@ -330,7 +331,6 @@ pub(crate) mod chat_params {
                 model: take(&mut p, "model")?,
                 system: take(&mut p, "system")?,
                 temperature: take(&mut p, "temperature")?,
-                top_p: take(&mut p, "top_p")?,
                 max_output_tokens: take(&mut p, "max_output_tokens")?,
                 reasoning,
                 headers: take(&mut p, "extra")?,

@@ -484,6 +484,10 @@ impl Hook {
             {
                 return Err(bad(format!("invalid chat field projection for {pt}")));
             }
+            // Still accepted so older bundles register; the value is never projected or patched.
+            if fields.iter().any(|f| f == "top_p") {
+                tracing::warn!(hook_id = hook.id, "chat.params field top_p is unsupported");
+            }
             let history = match b::ChatHistory::try_from(row.chat_history) {
                 Ok(b::ChatHistory::ParamsOnly) => ChatParamsScope::ParamsOnly,
                 Ok(b::ChatHistory::LastMessage) => ChatParamsScope::LastMessage,

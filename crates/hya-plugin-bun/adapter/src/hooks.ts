@@ -5,7 +5,7 @@ import * as W from "./wire.gen"
 
 export const HOOK_NAMES = ["event", "command.execute.before", "experimental.text.complete", "message.user.before", "chat.params", "tool.execute.before", "tool.execute.after", "permission.ask", "permission.approve", "model.fallback"] as const satisfies readonly W.HookName[]
 const CHAT_SCOPES = ["params_only", "last_message", "full_history"] as const
-const PATCH_FIELDS = new Set(["model", "system", "messages", "tools", "temperature", "top_p", "max_output_tokens", "reasoning_effort", "extra"])
+const PATCH_FIELDS = new Set(["model", "system", "messages", "tools", "temperature", "max_output_tokens", "reasoning_effort", "extra"])
 type HookFn = (params: unknown) => unknown | Promise<unknown>
 
 const chatScope = (h: ExtensionHooks): W.ChatParamsScope => { const s = h["chat.params.scope"]; if (s === undefined) return "params_only"; if (!W.isChatParamsScope(s)) throw new Error("invalid chat.params.scope"); return s }
