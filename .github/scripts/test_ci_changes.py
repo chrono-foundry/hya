@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -594,6 +595,16 @@ class WorkflowTests(unittest.TestCase):
         pinned = set(sha256.findall(repo_text(".github/actions/setup-bun/action.yml")))
         self.assertEqual(len(pinned), 4)
         self.assertLessEqual(pinned, set(sha256.findall(repo_text("scripts/hya-install.sh"))))
+
+    def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
+        guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
+        frontend = job_block(repo_text(".github/workflows/ci.yml"), "frontend")
+        self.assertIn(guards, frontend)
+        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
+        check_changed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check_changed)
+        cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
+        self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
 
 
 if __name__ == "__main__":
