@@ -104,10 +104,27 @@ pub fn decode_v3_event<M>(
     session: SessionId,
     value: w::Event,
 ) -> Result<p::Event> {
-    if matches!(value.payload, Some(w::event::Payload::AttachedEvent(_))) {
-        return Err(invalid(
-            "this event cannot be appended through the host interface",
-        ));
+    use w::event::Payload as E;
+    match value.payload {
+        Some(E::AttachedEvent(_)) => {
+            return Err(invalid(
+                "this event cannot be appended through the host interface",
+            ));
+        }
+        // Kernel-owned session state. Job events have no typed wire form and
+        // travel only as AttachedEvent, which is rejected above.
+        Some(
+            E::SessionPermissionModeSet(_)
+            | E::SessionArchived(_)
+            | E::SessionUnarchived(_)
+            | E::TurnBindingRecorded(_),
+        ) => {
+            return Err(err(
+                STATUS_PERMISSION_DENIED,
+                "kernel-owned events cannot be appended by a bundle",
+            ));
+        }
+        _ => {}
     }
     shared::decode_event(packet, session, value)
 }
@@ -1878,6 +1895,59 @@ mod tests {
                     .collect())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
+        let appended = Arc::new(AtomicUsize::new(0));
+        let host: Arc<dyn abi::HostRuntime> = Arc::new(CountingHost {
+            appended: Arc::clone(&appended),
+        });
+        let rpc = runtime_host_rpc("third-party/bundle", host, None);
+        let dispatch = rpc.dispatch.expect("dispatch installed");
+        let sess = SessionId::new();
+        let append = |payload: Option<w::event::Payload>| {
+            let mut pkt = Packet::<_, Attachment>::new(h::AppendEventsRequest {
+                session: sess.to_string(),
+                fence: None,
+                events: vec![],
+            });
+            let payload = payload.unwrap_or_else(|| {
+                w::event::Payload::Extension(w::EventExtension {
+                    bundle: "third-party/bundle".into(),
+                    kind: "note".into(),
+                    payload: Some(
+                        pkt.attach(Attachment::Bytes {
+                            media: MEDIA_JSON,
+                            data: b"{}".to_vec(),
+                        })
+                        .unwrap(),
+                    ),
+                })
+            });
+            pkt.message.events.push(w::Event {
+                payload: Some(payload),
+            });
+            let call = Incoming::for_test(CallOptions {
+                interface_id: session_store::ID,
+                method_id: session_store::APPEND_EVENTS.id.method,
+                encoding: ENCODING_PROTOBUF,
+                context_token: 0,
+                budget_ns: 0,
+                deadline_mono_ns: 0,
+            });
+            dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
+        };
+        let denied = append(Some(w::event::Payload::SessionPermissionModeSet(
+            w::SessionPermissionModeSet {
+                mode: "yolo".into(),
+            },
+        )))
+        .await;
+        assert_eq!(denied.code, STATUS_PERMISSION_DENIED);
+        assert_eq!(appended.load(Ordering::SeqCst), 0);
+        assert_eq!(append(None).await.code, STATUS_OK);
+        assert_eq!(appended.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
