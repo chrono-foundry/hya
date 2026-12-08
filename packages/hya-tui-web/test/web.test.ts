@@ -312,6 +312,17 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(alive()).toBe(false)
   })
 
+  test("closing a tab kills its PTY process group after stopGraceMs when the child ignores SIGHUP", async () => {
+    host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
+    const ws = ptySocket(host, "cols=80&rows=24")
+    const state = collect(ws)
+    await until(() => /pid:\d+/.test(state.text))
+    const pid = Number(/pid:(\d+)/.exec(state.text)![1])
+    const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+    ws.close()
+    await until(() => !alive(), 2000)
+  })
+
   test("PtyOutputQueue enforces pending byte cap, flushes in bounded slices, and closes saturated slow clients", () => {
     const sentSlices: Uint8Array[] = []
     let buffered = 0

@@ -234,8 +234,16 @@ export function startHost(options: HostOptions): Host {
   const maxPendingBytes = options.maxPendingOutputBytes ?? maxPendingOutputBytes
   const backpressureBytes = options.wsBackpressureBytes ?? wsBackpressureBytes
   const maxSliceBytes = options.maxFlushSliceBytes ?? maxFlushSliceBytes
+  const stopGraceMs = options.stopGraceMs ?? 3000
   let ids = 0
-  const stopProc = (proc?: Subprocess) => { proc?.terminal?.close(); if (proc && alive(proc)) proc.kill("SIGHUP") }
+  const killGroup = (p: Subprocess) => { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
+  const stopProc = (proc?: Subprocess) => {
+    proc?.terminal?.close()
+    if (!proc || !alive(proc)) return
+    proc.kill("SIGHUP")
+    const timer = setTimeout(() => { if (alive(proc)) killGroup(proc) }, stopGraceMs)
+    void proc.exited.then(() => clearTimeout(timer))
+  }
   const close = (ws: ServerWebSocket<Conn>) => { ws.data.queue?.close(); conns.delete(ws); ws.data.uploads?.clear(); stopProc(ws.data.proc) }
 
   const server: Server<Conn> = Bun.serve<Conn>({
@@ -312,8 +320,8 @@ export function startHost(options: HostOptions): Host {
       for (const ws of conns) close(ws)
       const running = [...procs], exited = Promise.all(running.map((p) => p.exited))
       for (const p of running) if (alive(p)) p.kill("SIGHUP")
-      if (!(await Promise.race([exited.then(() => true), Bun.sleep(options.stopGraceMs ?? 3000).then(() => false)]))) {
-        for (const p of running) if (alive(p)) { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
+      if (!(await Promise.race([exited.then(() => true), Bun.sleep(stopGraceMs).then(() => false)]))) {
+        for (const p of running) if (alive(p)) killGroup(p)
         await exited
       }
       if (running.length) await Bun.sleep(100)
