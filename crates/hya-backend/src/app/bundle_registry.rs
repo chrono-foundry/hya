@@ -1443,8 +1443,12 @@ impl BundleRegistry {
             let old = cat
                 .get(&id.id)
                 .filter(|old| {
-                    is_native(&inc)
-                        && is_native(old)
+                    inc.runtime().is_some_and(|rt| {
+                        matches!(
+                            rt.kind,
+                            PreparedRuntimeKind::Native | PreparedRuntimeKind::Js
+                        )
+                    }) && is_native(old)
                         && old.identity().publisher == id.publisher
                         && !is_downgrade(&id.version, &old.identity().version)
                 })
@@ -3662,6 +3666,44 @@ mod tests {
         assert_eq!(version(&listed), "1.0.0");
         let (_, verified, _) = reg.verified_catalogs().await?;
         assert_eq!(listing_view(&listed), listing_view(&verified));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_abi_stage_accepts_js_successor_and_restores_native()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // stage_native_replacement offers JS successors for ABI-incompatible native bundles.
+        let (_dir, reg) = listing_registry().await;
+        let generation = reg.generation().await?;
+        let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: test/native, version: 1.1.0, publisher: test }\nruntime:\n  kind: js\n  mode: process\n  entry: dist/main.mjs\n  command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']\n  capabilities: [providers]\n";
+        let prep = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+            "test/native",
+            vec![
+                crate::bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+                crate::bundle::SourceFile::new("dist/main.mjs", b"export {};\n".as_slice()),
+            ],
+        ))?;
+        let js = BundleInstallCandidate {
+            source_digest: [9; 32],
+            prepared_digest: prep.digest().into(),
+            prepared_bytes: prep.bytes().to_vec(),
+            installed_at: 2,
+        };
+        let rollback = reg
+            .stage_native_for_abi(generation, &[], vec![(js, None)])
+            .await?
+            .commit()
+            .await?;
+        let version = |snap: BundleRegistrySnapshot| {
+            snap.bundles
+                .into_iter()
+                .find(|r| r.bundle_id == "test/native")
+                .map(|r| r.version)
+                .unwrap()
+        };
+        assert_eq!(version(reg.snapshot().await?), "1.1.0");
+        rollback.restore(&reg).await?;
+        assert_eq!(version(reg.snapshot().await?), "1.0.0");
         Ok(())
     }
 
