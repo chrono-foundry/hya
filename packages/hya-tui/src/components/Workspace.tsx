@@ -1,7 +1,7 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
-import { readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
+import { notConnectedStatus, readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
 import { historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
 import { chipRows, createQuitGuard, escapeAction, foldsPaste, imageMentionPaths, initialVimState, InputHistory, insertMention, isShellInput, maxAttachmentRows, mentionAt, pastedPaths, quitWindowMs, sanitizePaste, spacedImageMentions, vimKey, type AttachmentPreview, type ChipRow, type MentionToken, type VimResult } from "../composer/input"
@@ -11,7 +11,7 @@ import { RenderTree } from "../extensions/renderTree"
 import type { JsonValue, RenderNode } from "../extensions/wire"
 import { composerKeyBindings, isKeyDisabled, resolveBinding, resolveCommandBinding } from "../keys"
 import { createLayoutEditor, focusedPane, isSelectablePane, keyboardOwner, layoutBreakpoints, layoutEditorBack, layoutEditorChoose, layoutEditorHeading, layoutEditorHint, layoutEditorKey, layoutEditorPaste, layoutEditorPreview, layoutEditorRows, layoutRects, paneDefinitions, paneKinds, paneLeaves, paneNodes, projectsSidebarVisible, reconcileLayoutEditor, setContainerBoundary, setPaneSize, sidebarMinColumns, sidebarTooNarrowNotice, visiblePaneRoot, wrapPane, type BundledPaneKind, type LayoutDirection, type LayoutEditorOutcome, type PaneDefinition, type PaneKind, type PaneLeaf, type PaneNode, type Rect } from "../state/panes"
-import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptKey, secretMask, separator, shownServer, statusLine, statusLineShown, todoDockRows, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
+import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptArmMs, promptKey, secretMask, separator, shownServer, statusLine, statusLineShown, todoDockRows, turnActive, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
 import { attachColors, colors } from "../theme"
 import { tuiVersion } from "../version"
 import { toneColor, Transcript, useClick, useSpinner } from "./Transcript"
@@ -78,6 +78,9 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   const history = ui.composerHistory ??= new InputHistory(), quitGuard = createQuitGuard()
   const overlayOpen = () => Boolean(store.state.activeView || store.state.extensionOverlay), readOnly = () => Boolean(store.state.selected?.parent), shell = () => isShellInput(value())
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
+  // The effect reruns on every transcript or session change; only a new prompt id restarts the arming delay.
+  let promptShown: { id: string; at: number } | undefined
+  createEffect(on(() => currentPrompt(store.state)?.interaction.id, (id) => { if (id && id !== promptShown?.id) promptShown = { id, at: Date.now() } }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
   onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
   const measure = (knownText?: string) => { if (!editor || editor.isDestroyed) return; const text = knownText ?? editor.plainText; const w = Math.max(1, Math.floor(props.width) - 4); const next = text.length < w && !text.includes("\n") ? 1 : Math.max(1, Math.min(composerMaxRows, text.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0))); if (next !== rows()) setRows(next) }
@@ -113,7 +116,8 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   }
   function submit() {
     if (!editor || overlayOpen()) return; if (pendingPaste) { void pendingPaste.then(submit); return }
-    const text = editor.plainText; if (!text.trim() || controller.promptSubmissionBlocked) return
+    const text = editor.plainText, blocked = controller.promptSubmissionBlocked; if (!text.trim() || blocked === "switching") return
+    if (blocked) { store.set("status", notConnectedStatus); return }
     if (readOnly()) { store.set("status", readOnlyStatus); return }
     history.push(historyEntry(text)); closeMenu(); replace("")
     if (store.state.vim && vim.mode !== "insert") { vim = initialVimState(); store.setVimMode("insert") }
@@ -171,7 +175,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     if (open && !key.ctrl && !key.meta && !key.shift && (key.name === "tab" || key.name === "return" || key.name === "kpenter")) { consume(); const p = open.items[open.index]; if (editor && p !== undefined) { const n = insertMention(editor.plainText, open.token, p); closeMenu(); replace(n.text, n.cursor) }; return }
     if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     const shown = open ? undefined : currentPrompt(store.state)
-    if (shown) { const draft = editor?.plainText ?? value(), r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft }, key); if (r.type !== "none") { consume(); quitGuard.disarm(); if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index }); else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action); else { if (draft.trim()) { history.push(historyEntry(draft)); replace("") }; controller.answer(shown.interaction, r.choice) }; return } }
+    if (shown) { const draft = editor?.plainText ?? value(), r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft, armed: promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs }, key); if (r.type !== "none") { consume(); quitGuard.disarm(); if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index }); else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action); else { if (draft.trim()) { history.push(historyEntry(draft)); replace("") }; controller.answer(shown.interaction, r.choice) }; return } }
     if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, editor.cursorOffset) : controller.chips.tokenStartingAt(t, editor.cursorOffset); if (sp) { consume(); editor.replaceText(t.slice(0, sp.start) + t.slice(sp.end)); editor.cursorOffset = sp.start; return } }
     const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined
@@ -184,7 +188,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     const transcript = store.state.view === "chat" ? (focusedPane(store.state)?.kind === "composer" ? ui.transcript : ui.panes?.get(store.state.paneLayout.active)) : undefined
     if (action !== "refresh") consume()
     const handlers: Record<string, () => void> = {
-      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: store.state.running, subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") clearInput() },
+      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: turnActive(store.state), subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") clearInput() },
       quit: () => { const o = quitGuard.press(!value()); if (o === "quit") controller.quit("archive"); else { if (o === "clear") { closeMenu(); clearInput() }; showQuitHint() } },
       eof: controller.toBackground, cycleMode: controller.modes.cycle, reviewPending: controller.reviewPending, refresh: controller.refreshAll, toggleProjectsCapture: toggleProjectsFocus,
       toggleSidebar: () => { if (!store.state.structure.sidebar.enabled) void controller.submit("/sidebar on", "command"); else if (store.state.columns < layoutBreakpoints.sidebar) store.set("status", sidebarTooNarrowNotice); else store.toggleSidebar() },
@@ -372,7 +376,7 @@ export function PaneWorkspace() {
   const minimum = (node: PaneNode, dir: LayoutDirection): number => {
     if (node.type === "split") { const vals = node.children.map((c) => minimum(c.node, dir)), n = node.direction === dir ? vals.reduce((a, b) => a + b, 0) : Math.max(...vals); return dir === "row" && paneLeaves(node).every((p) => ["sessions", "todos", "context"].includes(p.kind)) ? Math.max(sidebarMinColumns, n) : n }
     if (dir === "row") return ["sessions", "todos", "context"].includes(node.kind) ? sidebarMinColumns : paneDefinitions[node.kind].minColumns
-    if (node.kind === "activity") return store.state.running && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
+    if (node.kind === "activity") return turnActive(store.state) && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
     void store.state.secretEntry
     return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerStatusRows() + composerDockRows()

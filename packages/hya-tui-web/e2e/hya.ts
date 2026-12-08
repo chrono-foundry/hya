@@ -325,6 +325,14 @@ async function statusRows(term: Tui): Promise<string[] | undefined> {
   return lines.slice(Math.max(0, at - 1)).map((line) => line.slice(left).replace(/│.*$/, "").replace(/(?:^|\s{2,})█\s*$/, "").trimEnd())
 }
 
+/** Mirrors `promptArmMs` in packages/hya-tui/src/state/store.ts: a prompt ignores digits and Enter for its first 400 ms on screen. */
+const promptArmMs = 400
+/** Answer the permission or question prompt already on screen with `key`, once the TUI accepts prompt keys. */
+export async function answerPrompt(term: Tui, key: string): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, promptArmMs))
+  await term.press(key)
+}
+
 /** Open the explicit metadata view (`/status`); startup can finish after the first frame. */
 export async function showStatusView(term: Tui): Promise<void> {
   await expect.poll(async () => {
