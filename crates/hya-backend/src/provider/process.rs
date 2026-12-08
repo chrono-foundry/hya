@@ -352,6 +352,17 @@ impl ProcessProviderAuthFlow {
     }
 }
 
+fn parse_callback_query(url: &reqwest::Url) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for (key, value) in url.query_pairs().into_owned() {
+        if matches!(key.as_str(), "code" | "state") && params.contains_key(&key) {
+            return Err(format!("Duplicate OAuth callback `{key}` parameter."));
+        }
+        params.insert(key, value);
+    }
+    Ok(params)
+}
+
 async fn accept_loopback_callback(
     listener: TcpListener,
     expected_path: &str,
@@ -378,10 +389,10 @@ async fn accept_loopback_callback(
         let url = target
             .filter(|t| t.starts_with(&prefix))
             .and_then(|t| reqwest::Url::parse(&format!("http://localhost{t}")).ok());
-        let mut params: BTreeMap<String, String> = url
-            .as_ref()
-            .map(|u| u.query_pairs().into_owned().collect())
-            .unwrap_or_default();
+        let (mut params, duplicate) = match url.as_ref().map(parse_callback_query).transpose() {
+            Ok(params) => (params.unwrap_or_default(), None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
         let state = params.remove("state");
         let valid_state = state.as_deref() == Some(expected_state);
         if valid_state && let Some(err) = params.remove("error") {
@@ -412,7 +423,10 @@ async fn accept_loopback_callback(
                 "OAuth callback received. You can close this tab and return to Hya.",
             )
         } else {
-            ("400 Bad Request", "Invalid OAuth callback.")
+            (
+                "400 Bad Request",
+                duplicate.as_deref().unwrap_or("Invalid OAuth callback."),
+            )
         };
         let resp = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -493,7 +507,7 @@ fn parse_manual_oauth_code(
                     .into(),
             )
         })?;
-        let mut params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        let mut params = parse_callback_query(&url).map_err(OAuthError::Protocol)?;
         if let Some(err) = params.remove("error") {
             return Err(OAuthError::Protocol(format!(
                 "OAuth authorization failed: {err}"
@@ -2533,5 +2547,59 @@ assets:
         )
         .unwrap_err();
         assert!(error.to_string().contains("access_denied"));
+    }
+    const DUPLICATE_CALLBACK_QUERIES: [(&str, &str); 4] = [
+        ("code=good&code=bogus&state=st-1", "code"),
+        ("code=bogus&code=good&state=st-1", "code"),
+        ("code=good&state=st-1&state=bogus", "state"),
+        ("code=good&state=bogus&state=st-1", "state"),
+    ];
+
+    #[test]
+    fn parse_manual_oauth_code_rejects_duplicate_callback_parameters() {
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let url = format!("http://localhost/callback?{query}");
+            let error = super::parse_manual_oauth_code(&url, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Duplicate OAuth callback `{field}` parameter."))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_oauth_rejects_duplicate_callback_parameters() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!("http://{}/callback", listener.local_addr().unwrap());
+        let accept = tokio::spawn(async move {
+            super::accept_loopback_callback(listener, "/callback", "st-1").await
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let response = client
+                .get(format!("{callback}?{query}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!("Duplicate OAuth callback `{field}` parameter."),
+            );
+        }
+        let response = client
+            .get(format!("{callback}?code=good&state=st-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            accept.await.unwrap().unwrap(),
+            ("good".into(), "st-1".into())
+        );
     }
 }

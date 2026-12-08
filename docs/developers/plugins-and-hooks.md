@@ -153,7 +153,7 @@ Each request uses the JSON-RPC 2.0 envelope `{"jsonrpc":"2.0","id":1,"method":"p
 
 `OAuthError` has the shape `{ kind: "needs_login" | "entitlement" | "network" | "protocol" | "timeout", message?: string }`. Send it inside the `result` envelope for exchange, refresh, and revoke, for example `{"jsonrpc":"2.0","id":2,"result":{"error":{"kind":"needs_login","message":"Sign in again"}}}`. Any method can also return a JSON-RPC error with `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"OAuth request failed"}}`. The JSON-RPC error object also accepts optional `data`.
 
-The host supplies `redirect_uri` for loopback and passes the verified callback `state` to exchange for both loopback and manual login. Treat `manual_code_prompt` as an optional hint. The host prompts for `code#state` or the full callback URL. Set `supports_revoke` when the bundle handles remote revocation. During registration, `default_base_url` must use HTTP or HTTPS, include a host, and omit userinfo.
+The host supplies `redirect_uri` for loopback and passes the verified callback `state` to exchange for both loopback and manual login. Callback URLs must contain exactly one `code` and one `state` for a successful authorization. Treat `manual_code_prompt` as an optional hint. The host prompts for `code#state` or the full callback URL. Set `supports_revoke` when the bundle handles remote revocation. During registration, `default_base_url` must use HTTP or HTTPS, include a host, and omit userinfo.
 
 ## Defining Custom Tools & Call Effects
 

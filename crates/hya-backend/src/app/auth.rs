@@ -17,6 +17,10 @@ pub(crate) use crate::provider::OAuthCredential;
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SignedOutCredential(String);
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthCredential {
     Api { token: String },
@@ -1393,9 +1397,9 @@ impl CachedAuth {
             };
             match &entry.credential {
                 AC::SignedOut(account) => {
-                    return Err(io_err(
+                    return Err(io::Error::new(
                         EK::PermissionDenied,
-                        account.hint(provider, entry.id),
+                        SignedOutCredential(account.hint(provider, entry.id)),
                     ));
                 }
                 AC::OAuth(_) => {

@@ -15,14 +15,15 @@ use super::{
 };
 use crate::app::{
     auth::{
-        AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, cached_auth_file,
+        AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, SignedOutCredential,
+        cached_auth_file,
     },
     model_cache::{self as mc, CachedModel},
     provider_kinds::ProviderKinds,
 };
 use crate::provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure as CF, ExposeSecret as _, HttpProvider,
-    ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, Protocol,
+    ModelCatalogSource as MCS, ModelCompat, ModelCost, ModelLimitOverride, OAuthError, Protocol,
     ProviderAccountCandidate, ProviderAuthFlow, ProviderAuthState as PAS,
     ProviderCatalogResult as PCR, ProviderCatalogSnapshot as Snap, ProviderCatalogSource as PCS,
     ProviderCatalogState, ProviderDiscoveryOutcome as PDO, ProviderError as PE, ProviderModel,
@@ -1133,8 +1134,9 @@ impl LiveAuth {
                     .as_ref()
                     .ok_or_else(|| self.expired("credential store unavailable"))?;
                 let flow = self.flow(&o.oauth_type)?;
-                let (current, credential) =
-                    refresh_saved_oauth(auth, &self.id, &account_key, flow).await?;
+                let (current, credential) = refresh_saved_oauth(auth, &self.id, &account_key, flow)
+                    .await
+                    .map_err(map_oauth_err)?;
                 Ok(ResolvedAccount {
                     account_key,
                     session_headers: self.own_proto
@@ -1402,26 +1404,14 @@ async fn refresh_saved_oauth(
     provider: &str,
     account: &str,
     flow: &dyn ProviderAuthFlow,
-) -> Result<(Arc<CachedCredential>, RouteCredential), PE> {
-    let expired = |hint| PE::AuthExpired {
-        provider: provider.into(),
-        hint,
-    };
-    let token = crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None)
-        .await
-        .map_err(map_oauth_err)?;
+) -> Result<(Arc<CachedCredential>, RouteCredential), OAuthError> {
+    let token =
+        crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None).await?;
     let entry = auth
-        .credential_for(provider, Some(account), false)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                expired(e.to_string())
-            } else {
-                PE::Http(e.to_string())
-            }
-        })?
+        .credential_for(provider, Some(account), false)?
         .filter(|entry| entry.credential().access_token() == *token.expose_secret())
         .ok_or_else(|| {
-            expired(
+            OAuthError::Protocol(
                 "the selected credential changed during request preparation; retry the request"
                     .into(),
             )
@@ -1440,22 +1430,19 @@ async fn resolve_saved_route(
     auth: &CachedAuth,
     provider: &str,
     entry: Arc<CachedCredential>,
-) -> Result<(Arc<CachedCredential>, Option<RouteCredential>), PE> {
+) -> Result<(Arc<CachedCredential>, Option<RouteCredential>), OAuthError> {
     match entry.credential() {
         AuthCredential::Api { token } => {
             let route = (!token.is_empty()).then(|| RouteCredential::new(token.clone(), None));
             Ok((entry, route))
         }
         AuthCredential::OAuth(oauth) => {
-            let flow = kinds
-                .auth_flow(&oauth.oauth_type)
-                .ok_or_else(|| PE::AuthExpired {
-                    provider: provider.into(),
-                    hint: format!(
-                        "OAuth type `{}` is unavailable in this runtime",
-                        oauth.oauth_type
-                    ),
-                })?;
+            let flow = kinds.auth_flow(&oauth.oauth_type).ok_or_else(|| {
+                OAuthError::Protocol(format!(
+                    "OAuth type `{}` is unavailable in this runtime",
+                    oauth.oauth_type
+                ))
+            })?;
             let account = entry.id().to_string();
             let (entry, route) =
                 refresh_saved_oauth(auth, provider, &account, flow.as_ref()).await?;
@@ -1482,14 +1469,36 @@ async fn discover(
         let route = match auth.credential_for(&p.id, None, false) {
             Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry)
                 .await
-                .map(|(_, route)| route)
-                .map_err(|e| e.to_string()),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e.to_string()),
+                .map(|(_, route)| route),
+            Ok(None) => {
+                return mk(
+                    PAS::AuthRequired,
+                    PCR::Unavailable,
+                    None,
+                    Some("saved credential is no longer available".into()),
+                );
+            }
+            Err(e) => Err(e.into()),
         };
         match route {
             Ok(route) => route,
-            Err(e) => return mk(PAS::AuthRequired, PCR::Unavailable, None, Some(e)),
+            Err(e) => {
+                let auth = match &e {
+                    OAuthError::NeedsLogin { .. } => PAS::AuthRequired,
+                    OAuthError::Io(e)
+                        if e.get_ref().is_some_and(|e| e.is::<SignedOutCredential>()) =>
+                    {
+                        PAS::AuthRequired
+                    }
+                    _ => cred.status(),
+                };
+                return mk(
+                    auth,
+                    PCR::Unavailable,
+                    None,
+                    Some(map_oauth_err(e).to_string()),
+                );
+            }
         }
     } else {
         cred.route()
@@ -2312,6 +2321,7 @@ pub(crate) async fn resolve_probe_target(
             Ok(Some(entry)) => {
                 let (entry, credential) = resolve_saved_route(kinds, &cache, provider, entry)
                     .await
+                    .map_err(map_oauth_err)
                     .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 let Some(base_url) = entry
                     .base_url()
@@ -2356,7 +2366,7 @@ mod tests {
     use crate::app::installed_bundle_refresh::ActiveBundles;
     use crate::app::provider_kinds::load_from_active;
     use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
-    use crate::provider::{OAuthError, OAuthHttpClient, OAuthLoginRequest, ReqwestOAuthHttpClient};
+    use crate::provider::{OAuthHttpClient, OAuthLoginRequest, ReqwestOAuthHttpClient};
 
     async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {
         let server_py = format!(
@@ -2450,6 +2460,10 @@ for line in sys.stdin:
         if params["refresh_token"] == "sk-ant-ort01-revoked":
             reply(rid, {{
                 "error": {{"kind": "needs_login", "message": "invalid_grant"}}
+            }})
+        elif params["refresh_token"] == "temporary-outage":
+            reply(rid, {{
+                "error": {{"kind": "network", "message": "token endpoint unavailable"}}
             }})
         else:
             assert params["refresh_token"] in ("sk-ant-ort01-initial", "malformed-expiry")
@@ -2673,14 +2687,30 @@ assets:
             matches!(err, OAuthError::Protocol(msg) if msg.contains("expires_at must be RFC 3339"))
         );
 
-        let mut revoked = cred.clone();
-        revoked.refresh_token = "sk-ant-ort01-revoked".into();
-        let err = oauth_kind
-            .flow
-            .refresh(&revoked, http as Arc<dyn OAuthHttpClient>)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OAuthError::NeedsLogin { .. }));
+        for (refresh_token, expected_auth, message) in [
+            (
+                "temporary-outage",
+                PAS::Credentialed,
+                "token endpoint unavailable",
+            ),
+            ("sk-ant-ort01-revoked", PAS::AuthRequired, "invalid_grant"),
+        ] {
+            let mut expired = cred.clone();
+            expired.refresh_token = refresh_token.into();
+            store
+                .save(&provider.id, &AuthCredential::OAuth(expired))
+                .unwrap();
+            let saved = ProviderCred {
+                token: Some(cred.access_token.clone()),
+                ..saved.clone()
+            };
+            let protocol = kinds.protocol(&provider.kind).unwrap().clone();
+            let outcome = discover(&kinds, &provider, &saved, protocol).await;
+            assert_eq!(outcome.auth, expected_auth);
+            assert_eq!(outcome.result, PCR::Unavailable);
+            assert!(outcome.rows.is_none());
+            assert!(outcome.error.unwrap().contains(message));
+        }
 
         for (oauth_type, token, expected_warning) in [
             ("unavailable", "unused", Some("flow was unavailable")),
