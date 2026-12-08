@@ -503,10 +503,45 @@ async fn classic_sse_skips_a_server_request_that_reuses_the_call_id() {
     assert_eq!(result.unwrap(), json!({"ok": true}));
 }
 
+async fn http_error_body_is_cut_inside_a_multibyte_character_without_panicking() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    // 'é' spans bytes 511..513, across the 512-byte cut.
+    let body = format!("{}é{}", "a".repeat(511), "服务器错误".repeat(100_000));
+    let server = respond_once(
+        &listener,
+        "500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8",
+        body.as_bytes(),
+    );
+    let client = hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+    let call = tokio::spawn(async move {
+        client
+            .call("tools/call", json!({}), Duration::from_secs(5))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap();
+    let result = call.await.expect("call task must not panic");
+    let Err(hya_backend::plugin::mcp::McpError::Http { status, detail }) = result else {
+        panic!("expected an HTTP error, got {result:?}");
+    };
+    assert_eq!(status, 500);
+    assert!(
+        detail.starts_with(&"a".repeat(511)) && detail.ends_with('…'),
+        "{detail}"
+    );
+}
+
 #[tokio::test]
 async fn mcp_http_interleaved_server_messages() {
     streamable_http_skips_server_messages_before_the_response().await;
     classic_sse_skips_a_server_request_that_reuses_the_call_id().await;
+}
+
+#[tokio::test]
+async fn mcp_http_bounded_bodies() {
+    http_error_body_is_cut_inside_a_multibyte_character_without_panicking().await;
 }
 
 #[tokio::test]

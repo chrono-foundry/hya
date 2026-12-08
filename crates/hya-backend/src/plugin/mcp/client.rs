@@ -245,6 +245,19 @@ fn http_io(e: reqwest::Error) -> McpError {
     McpError::Io(msg)
 }
 
+/// Reads at most `cap` bytes of the body; the flag is set when the body is longer.
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>, bool), McpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(http_io)? {
+        if body.len() + chunk.len() > cap {
+            body.extend_from_slice(&chunk[..cap - body.len()]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
 async fn check_http(
     sent: reqwest::Result<reqwest::Response>,
 ) -> Result<reqwest::Response, McpError> {
@@ -253,9 +266,11 @@ async fn check_http(
     if status.is_success() {
         return Ok(resp);
     }
-    let mut detail = resp.text().await.unwrap_or_default();
-    if detail.len() > MAX_ERROR_BODY_BYTES {
-        detail.truncate(MAX_ERROR_BODY_BYTES);
+    let (body, cut) = read_capped(resp, MAX_ERROR_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let mut detail = String::from_utf8_lossy(&body).into_owned();
+    if cut {
         detail.push('…');
     }
     Err(McpError::Http {
