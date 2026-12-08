@@ -1542,6 +1542,40 @@ async fn a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt() {
     )));
 }
 
+/// A user stop while a fenced turn's sidecar is still starting aborts the
+/// start and closes the prompt's answer as the user's stop.
+async fn a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting() {
+    let sidecar = Arc::new(StartingSidecar::default());
+    sidecar.release_cleanup.notify_one();
+    let (engine, child, turn) = spawn_fenced_turn(sidecar.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), sidecar.entered.notified())
+        .await
+        .unwrap();
+    assert!(engine.cancel_user_turn(child));
+    let end = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the stop aborts the sidecar start")
+        .unwrap();
+    assert!(matches!(end, Err(CoreError::Cancelled)), "{end:?}");
+    let answer = engine
+        .read_projection(child)
+        .await
+        .unwrap()
+        .session
+        .messages
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (answer.role, answer.finish, answer.cause),
+        (
+            Role::Assistant,
+            Some(FinishReason::Cancelled),
+            Some(FinishCause::UserCancel)
+        )
+    );
+}
+
 async fn stale_claim_fences_tool_and_child_mutations() {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
@@ -1919,4 +1953,5 @@ async fn turn_end_and_recovery_suite_3() {
 #[tokio::test]
 async fn turn_end_and_recovery_suite_4() {
     a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt().await;
+    a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting().await;
 }

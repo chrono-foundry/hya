@@ -1399,7 +1399,8 @@ impl SessionEngine {
         };
         // A fenced write under an invalid claim is rejected, so no answer is written.
         self.validate_actor_claim(Some(&claim)).await?;
-        let ap = admitted_prompt.is_some();
+        let (ap, caller_cancel) = (admitted_prompt.is_some(), cancel);
+        let cancel = lease.bind_cancel(&caller_cancel);
         let (tools, hooks, loss) = match self
             .ensure_fenced_sidecar(session, &binding, &agent, claim, sidecars, &cancel)
             .await
@@ -1407,15 +1408,21 @@ impl SessionEngine {
             Ok(kept) => kept.unwrap_or_else(|| (Arc::from([]), None, None)),
             Err(e) => {
                 return self
-                    .end_unstarted_turn(lease, ap, &claim, &cancel, Err(e))
+                    .end_unstarted_turn(lease, ap, &claim, &caller_cancel, Err(e))
                     .await
                     .map(DrivenTurnEnd::Finished);
             }
         };
         if loss.as_ref().is_some_and(CancellationToken::is_cancelled) {
             let end = sidecars.terminate_lost(claim).await;
-            self.end_unstarted_turn(lease, ap, &claim, &cancel, Ok(FinishReason::Cancelled))
-                .await?;
+            self.end_unstarted_turn(
+                lease,
+                ap,
+                &claim,
+                &caller_cancel,
+                Ok(FinishReason::Cancelled),
+            )
+            .await?;
             return Ok(end);
         }
         if let Some(admit) = admission {
@@ -1424,7 +1431,7 @@ impl SessionEngine {
                 Ok(None) => return Ok(DrivenTurnEnd::Skipped),
                 Err(e) => {
                     return self
-                        .end_unstarted_turn(lease, ap, &claim, &cancel, Err(e))
+                        .end_unstarted_turn(lease, ap, &claim, &caller_cancel, Err(e))
                         .await
                         .map(DrivenTurnEnd::Finished);
                 }
