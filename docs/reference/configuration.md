@@ -505,7 +505,7 @@ trust = "limited"
 | `permission_mode` | `string` | Initial TUI permission mode override. |
 | `[keys]` | `<Key> = { command = "/...", scope = "workspace" \| "conversation" }` | Declarative keyboard shortcuts (overridden if `tui-state.json` has saved `/keybind` customizations). |
 | `[startup]` | `enabled`, `resources` (`"compact" \| "full"`), `sections` (`context`, `skills`, `commands`, `mcp`, `bundles`, `extensions`), `quiet` | Startup banner visibility and resource summary. |
-| `[statusline]` | `enabled`, `placement` (`"below" \| "band"`), `segments` (`model`, `mode`, `ctx`, `connection`, `agent`, `cwd`, `git`, `tokens`, `session`) | Bottom status bar placement and ordered segments (`model`, `mode`, `ctx`, `connection` stay pinned on narrow terminals). |
+| `[statusline]` | `enabled`, `placement` (`"below" \| "band"`), `segments` (`model`, `mode`, `ctx`, `connection`, `agent`, `cwd`, `git`, `tokens`, `jobs`, `session`) | Bottom status bar placement and ordered segments (`model`, `mode`, `ctx`, `connection` stay pinned on narrow terminals). `jobs` shows the number of running background jobs and is hidden when none runs. |
 | `[composer]` | `style` (`"box" \| "band"`), `border_info` (`Segment[]`), `paste` (`collapse_lines`, `collapse_chars`, `wrap`, `image_resize`) | Prompt box framing and large-paste folding behavior. |
 | `[todos]` | `enabled` (`bool`), `max_rows` (`1..=6`) | Inline open-todo preview above the composer. |
 | `[subagents]` / `[sidebar]` | `enabled` (`bool`) | Toggle subagent bar or right session sidebar (`sidebar.enabled = true` activates tiled workspace mode). |
@@ -533,7 +533,7 @@ quiet = false
 [statusline]
 enabled = true
 placement = "below"
-segments = ["model", "mode", "cwd", "git", "ctx", "tokens"]
+segments = ["model", "mode", "cwd", "git", "ctx", "tokens", "jobs"]
 
 [composer]
 style = "box"

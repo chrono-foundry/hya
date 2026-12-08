@@ -286,6 +286,7 @@ pub struct SessionEngine {
     permission_mode_revisions: permissions::ModeRevisions,
     round_retry_waits: &'static [Duration],
     event_observers: Arc<events::EventObserverDispatcher>,
+    job_sink: Arc<std::sync::OnceLock<Arc<dyn crate::tool::jobs::JobSink>>>,
 }
 
 macro_rules! getters {
@@ -350,7 +351,16 @@ impl SessionEngine {
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
             event_observers: Arc::new(events::EventObserverDispatcher::new()),
+            job_sink: Arc::default(),
         }
+    }
+    /// Attach the sink background `bash` jobs use to record their events
+    /// and wake idle sessions. The first attachment wins.
+    pub fn attach_job_sink(&self, sink: Arc<dyn crate::tool::jobs::JobSink>) {
+        let _ = self.job_sink.set(sink);
+    }
+    pub(crate) fn job_sink(&self) -> Option<Arc<dyn crate::tool::jobs::JobSink>> {
+        self.job_sink.get().cloned()
     }
     setters! {
         with_runtime_owner(runtime_owner: OwnerRunId); with_model_categories(model_categories: Arc<CategoryRegistry>); with_pure_context(pure_context: bool);

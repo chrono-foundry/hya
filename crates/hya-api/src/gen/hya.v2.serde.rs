@@ -1146,6 +1146,22 @@ crate::protojson::impl_de_msg!(
         (reason, "reason", plain),
     ]
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BackgroundJob,
+    fields: [
+        (id, "id", plain),
+        (command, "command", plain),
+        (cwd, "cwd", plain),
+        (pgid, "pgid", num),
+        (output_path, "outputPath" | "output_path", plain),
+        (status, "status", plain),
+        (exit_code, "exitCode" | "exit_code", opt_num),
+        (started_at, "startedAt" | "started_at", opt_plain),
+        (finished_at, "finishedAt" | "finished_at", opt_plain),
+        (notified, "notified", plain),
+    ]
+);
 crate::protojson::impl_enum!(SessionGrantChange, ["SESSION_GRANT_CHANGE_UNSPECIFIED", "SESSION_GRANT_CHANGE_CREATED", "SESSION_GRANT_CHANGE_REVOKED", "SESSION_GRANT_CHANGE_EXHAUSTED", "SESSION_GRANT_CHANGE_UPDATED"]);
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
@@ -1236,7 +1252,15 @@ crate::protojson::impl_oneof_msg!(
         ("projectsUpdated" | "projects_updated") => ProjectsUpdated(plain),
         ("partDeleted" | "part_deleted") => PartDeleted(plain),
         ("sessionGrantChanged" | "session_grant_changed") => SessionGrantChanged(plain),
+        ("jobUpdated" | "job_updated") => JobUpdated(plain),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    JobUpdated,
+    fields: [
+        (job, "job", opt_plain),
+    ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
@@ -1885,6 +1909,7 @@ crate::protojson::impl_de_msg!(
         (effort_source, "effortSource" | "effort_source", enum(crate::v2::EffortSource)),
         (temp_chat, "tempChat" | "temp_chat", plain),
         (bundles_outdated, "bundlesOutdated" | "bundles_outdated", plain),
+        (jobs, "jobs", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

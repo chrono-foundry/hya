@@ -1,6 +1,7 @@
 //! Headless lead continuation loop (`exec`).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use hya_native_v3_wire::domain::{
@@ -16,6 +17,8 @@ use crate::tool::host_runtime::{HeadlessRunPhase, TurnStart};
 const MAX_IGNORED_NOTICES: u32 = 2;
 const MAX_NOTICES_WITHOUT_BUDGET: u32 = 12;
 const MAX_ANNOUNCEMENT_CHARS: usize = 400;
+/// Total time a run without a time budget waits for the lead's background jobs.
+const MAX_JOB_WAIT_WITHOUT_BUDGET: Duration = Duration::from_secs(600);
 const QUOTE_CHARS: usize = 200;
 const LEADS: &str = "now let me|now i'll|now i will|now verify|now check|now run|now write|now test|\
     next, let me|next let me|next i'll|let me |i'll now|i will now|i'll start by |i will start by |\
@@ -32,6 +35,9 @@ pub(crate) async fn run_headless_lead(
     cancel: CancellationToken,
     prompt: String,
 ) -> anyhow::Result<FinishReason> {
+    if let Some(sink) = engine.job_sink() {
+        sink.set_auto_wake(false);
+    }
     let gate = match crate::tool::deadline::current() {
         Some(_) => absent_request_paths(&prompt),
         None => Vec::new(),
@@ -61,6 +67,42 @@ pub(crate) async fn run_headless_lead(
     finish.context("run turn")
 }
 
+/// Wait for the lead's background jobs after a turn that would end the run.
+/// Returns the completion notices to deliver, or `None` when no job is
+/// running or the wait allowance (the budget before its final window, or
+/// [`MAX_JOB_WAIT_WITHOUT_BUDGET`] in total) is spent; jobs still running
+/// then are stopped by run shutdown.
+async fn await_root_jobs(
+    session: SessionId,
+    deadline: Option<&RunDeadline>,
+    cancel: &CancellationToken,
+    left_without_budget: &mut Duration,
+) -> Option<String> {
+    let hub = crate::tool::jobs::hub();
+    let start = Instant::now();
+    let out = loop {
+        if let Some(n) = hub.take_notices(session).await {
+            break Some(n);
+        }
+        if hub.running(session) == 0 || cancel.is_cancelled() {
+            break None;
+        }
+        let left = match deadline {
+            Some(d) => d.remaining().saturating_sub(d.final_window()),
+            None => left_without_budget.saturating_sub(start.elapsed()),
+        };
+        if left.is_zero() {
+            break None;
+        }
+        tokio::select! {
+            () = cancel.cancelled() => break None,
+            () = hub.changed(left.min(Duration::from_secs(1))) => {}
+        }
+    };
+    *left_without_budget = left_without_budget.saturating_sub(start.elapsed());
+    out
+}
+
 async fn run_lead(
     engine: &SessionEngine,
     session: SessionId,
@@ -73,6 +115,7 @@ async fn run_lead(
     let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
         (Some(initial_prompt), false, false);
     let deadline = crate::tool::deadline::current();
+    let mut job_wait_left = MAX_JOB_WAIT_WITHOUT_BUDGET;
     loop {
         let finish = engine
             .run_headless_lead_turn(
@@ -93,6 +136,15 @@ async fn run_lead(
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
         let narr = narration(&proj, finish);
+        if work.is_empty()
+            && narr.is_none()
+            && let Some(n) = await_root_jobs(session, deadline, &cancel, &mut job_wait_left).await
+        {
+            engine.inject_system_message(session, n).await?;
+            ignored = 0;
+            last_notice = None;
+            continue;
+        }
         if work.is_empty() && narr.is_none() {
             let has_check = proj.session.messages.iter().any(|m| {
                 m.role == Role::System

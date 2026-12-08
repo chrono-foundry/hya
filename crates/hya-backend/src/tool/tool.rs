@@ -46,6 +46,7 @@ pub struct ToolCtx {
     pub agents: Option<Arc<[crate::tool::AgentDef]>>,
     pub post_write: Option<crate::tool::PostWritePlane>,
     pub guidance: Option<Arc<str>>,
+    pub jobs: Option<Arc<dyn crate::tool::jobs::JobSink>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolOperation {
@@ -160,6 +161,7 @@ impl ToolCtx {
             agents: None,
             post_write: None,
             guidance: None,
+            jobs: None,
         }
     }
     pub fn handles(&self) -> HandleRouter {

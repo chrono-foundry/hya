@@ -13,7 +13,8 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
 | `edit` | Ask | Exact text replacement on an existing file (`hya/hashline` upgrades this to `LINE#HASH` anchor edits in full mode). |
-| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`), enforcing output caps and `--time-budget` supervision. |
+| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. |
+| `job` | Allow | List, wait for, or stop the session's background jobs (`op`: `list`, `wait`, `stop`; optional `ids`, `timeout`). |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
@@ -29,6 +30,42 @@ and `metadata.timedOut` is `true`. Results above 30,000 bytes include an excerpt
 and a path to the full output.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
+
+### Background jobs
+
+For dev servers, watchers, and long builds or test runs, `bash` can run a command as a
+background job: `{"command":"npm run dev","background":true}`. The call returns at once with
+the job id in `job_id` and in `metadata.jobId`, the process group in `metadata.pgid`, and the
+output file in `metadata.logPath`. The command's stdout and stderr go to
+`.hya/jobs/<id>.log` in the session's working directory, so `read` and `grep` can open it.
+The environment variable `HYA_JOB_ID` holds the job id.
+
+- **Lifetime.** A job runs until it exits, the model stops it, or its `timeout` passes. A
+  background call without `timeout` sets no limit. A job also stops when its session is
+  archived, when the server shuts down or restarts, and when a run's time budget ends.
+  A job started by a subagent stops when that subagent's turn ends. A session can have
+  16 running jobs at most.
+- **Completion notice.** When a job ends on its own, the model gets one notice with the
+  job id, the exit code, the runtime, the output file, and the last 20 lines of output. If the
+  session is in a turn, the notice is appended to the next tool result. If the session is idle,
+  Hya starts a turn with the notice as its prompt, for the main session only. A job that was
+  stopped on request sends no notice.
+- **`job` tool.** `{"op":"list"}` shows every job of the session with its status, runtime,
+  and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until one of the
+  jobs finishes and returns its notice; without `ids` it watches every running job. The
+  default wait is 300 seconds (at most 3,600), and the run's time budget can shorten it.
+  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `job` reaches only the
+  jobs of the calling session.
+- **Durable record.** Each job is recorded in the session log as `job_started`,
+  `job_finished`, and `job_notified` events. `SessionInfo.jobs` in the `hya.v2` API lists
+  them, and the session stream sends a `jobUpdated` event for each change. A job that was
+  still running when the server stopped without stopping it is marked `lost` at the
+  session's next turn. A job's exit `status` is `exited`, `stopped`, `timed_out`, `budget`,
+  `shutdown`, or `lost`.
+- **Undo.** File changes a background job makes after its call returns are not part of any
+  `/undo` checkpoint.
+- **TUI.** The default status bar shows how many background jobs are running (the `jobs`
+  segment), and `/jobs` lists the session's jobs.
 
 ---
 

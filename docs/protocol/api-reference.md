@@ -1747,6 +1747,17 @@ One curated projected event from the event log.
 | `projects_updated` (26) | `oneof `payload`: ProjectsUpdated` | The Project list changed: a Project was created, updated, or deleted, a Project gained or lost a session, or a Project's `busy` flag changed. Live-only and process-wide, delivered on the global stream only (also with `interactions_only`): `seq` is 0 and `session` is empty. Re-read `ListProjects`. |
 | `part_deleted` (27) | `oneof `payload`: PartDeleted` | A part was removed from a message (durable): a part deleted through `DeleteMessagePart`, or a part of a failed bare round attempt that is retried. Drop the part with this id from the message. |
 | `session_grant_changed` (28) | `oneof `payload`: SessionGrantChanged` | A process-local session grant changed (live-only). |
+| `job_updated` (29) | `oneof `payload`: JobUpdated` | A background job started, ended, or had its completion notice delivered (durable). Merge it into the job with the same id in `SessionInfo.jobs`, or append it when the id is new. |
+
+### `JobUpdated`
+
+A background job changed. A start carries every field of the job; an end
+carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+carries `id` and `notified`. Fields left unset did not change.
+
+| Field | Type | Description |
+|---|---|---|
+| `job` (1) | `BackgroundJob` | The changed fields of the job. |
 
 ### `ExtensionEvent`
 
@@ -2532,6 +2543,24 @@ One file a session revert or unrevert wrote (or could not restore).
 | `action` (2) | `string` | What happened: `restored` (content written back), `deleted` (the file did not exist at that point, so it was removed), `unchanged` (already in that state), `skipped` (its content was not kept — see `reason`), or `failed` (writing it failed — see `reason`). |
 | `reason` (3) | `string` | Why a file was `skipped` (`too_large`, `session_cap`, `snapshot_budget`, `unreadable`) or the error of a `failed` write; empty otherwise. |
 
+### `BackgroundJob`
+
+A background shell job started by the core `bash` tool
+(`background: true`). Its process belongs to the server process.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` | Job id, for example `j3fa2c1`, unique within the server process. |
+| `command` (2) | `string` | Shell command the job runs. |
+| `cwd` (3) | `string` | Absolute working directory of the command. |
+| `pgid` (4) | `uint32` | Process group id of the job's shell. |
+| `output_path` (5) | `string` | File receiving the job's combined stdout and stderr. |
+| `status` (6) | `string` | `running`, or how the job ended: `exited`, `stopped`, `timed_out`, `budget`, `shutdown`, or `lost` (the server restarted while it ran). |
+| `exit_code` (7) | `optional int32` | Exit code of the shell (128 + signal for a signal); unset while running or when the code is unknown. |
+| `started_at` (8) | `google.protobuf.Timestamp` | When the job started. |
+| `finished_at` (9) | `google.protobuf.Timestamp` | When the job ended; unset while it runs. |
+| `notified` (10) | `bool` | Whether the model received the job's completion notice. |
+
 ### `GetHealthResponse`
 
 
@@ -3103,6 +3132,7 @@ Projection summary of one session.
 | `effort_source` (23) | `EffortSource` | Precedence layer that selected effective_effort. |
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
 | `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
+| `jobs` (26) | `repeated BackgroundJob` | Background jobs the core `bash` tool started in this session with `background: true`, oldest first, running and finished. |
 
 ### `ForkSource`
 

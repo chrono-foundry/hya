@@ -976,13 +976,20 @@ impl RuntimeRegistry {
     }
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
         use crate::core_kernel::kernel::tools as kt;
-        let tools = if tools.resolve(kt::SKILL).is_none() || tools.resolve(kt::BASH).is_none() {
+        let missing_job = tools.resolve(kt::JOB).is_none();
+        let tools = if tools.resolve(kt::SKILL).is_none()
+            || tools.resolve(kt::BASH).is_none()
+            || missing_job
+        {
             let b = ToolRegistry::from_snapshot(&tools);
             if tools.resolve(kt::SKILL).is_none() {
                 kt::register_standard_tool(&b, kt::skill_tool());
             }
             if tools.resolve(kt::BASH).is_none() {
                 kt::register_standard_tool(&b, kt::bash_tool());
+            }
+            if missing_job {
+                kt::register_standard_tool(&b, kt::job_tool());
             }
             b.snapshot()
         } else {

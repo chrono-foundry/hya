@@ -326,6 +326,7 @@ pub(super) struct TurnHold {
 impl Drop for TurnHold {
     fn drop(&mut self) {
         self.gate.release(self.session, self.id);
+        crate::tool::jobs::turn_released(self.session);
     }
 }
 

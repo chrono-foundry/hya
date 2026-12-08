@@ -1,0 +1,44 @@
+import { describe, expect, test } from "bun:test"
+import { createAppStore, jobsText, mainContent, mergeJob, runningJobs, statusLine, statusLineText, toolCard } from "../src/state/store"
+import { defaultSegments } from "../src/config/tuiConfig"
+
+describe("background jobs", () => {
+  test("session jobs seed the store and job events merge by id", () => {
+    const store = createAppStore()
+    store.set("ready", true)
+    store.openSession({ id: "s1", agent: "a", workdir: "/w", jobs: [{ id: "j1", command: "npm run dev", status: "running", startedAt: "2026-01-01T00:00:00Z", outputPath: "/w/.hya/jobs/j1.log" }] })
+    expect(store.state.jobs.map((j) => j.id)).toEqual(["j1"])
+    expect(statusLineText(statusLine(store.state, defaultSegments, 120), 120)).toContain("1 bg job")
+
+    store.applyEvent({ seq: "5", session: "s1", jobUpdated: { job: { id: "j2", command: "cargo test", status: "running", startedAt: "2026-01-01T00:00:10Z", outputPath: "/w/.hya/jobs/j2.log" } } })
+    expect(runningJobs(store.state.jobs)).toBe(2)
+    expect(statusLineText(statusLine(store.state, defaultSegments, 120), 120)).toContain("2 bg jobs")
+
+    store.applyEvent({ seq: "6", session: "s1", jobUpdated: { job: { id: "j2", status: "exited", exitCode: 0, finishedAt: "2026-01-01T00:01:15Z" } } })
+    store.applyEvent({ seq: "7", session: "s1", jobUpdated: { job: { id: "j2", notified: true } } })
+    store.applyEvent({ seq: "8", session: "other", jobUpdated: { job: { id: "j9", status: "running" } } })
+    const j2 = store.state.jobs.find((j) => j.id === "j2")!
+    expect(j2).toMatchObject({ command: "cargo test", status: "exited", exitCode: 0, notified: true })
+    expect(store.state.jobs).toHaveLength(2)
+    expect(runningJobs(store.state.jobs)).toBe(1)
+
+    store.set("view", "jobs")
+    const text = mainContent(store.state)
+    expect(text).toContain("● j1  running")
+    expect(text).toContain("○ j2  exited 0  1m05s  cargo test")
+    expect(text).toContain("/w/.hya/jobs/j2.log")
+  })
+
+  test("no status segment without running jobs; merge keeps unchanged fields", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s1", agent: "a", workdir: "/w" })
+    expect(statusLineText(statusLine(store.state, ["jobs"], 120), 120)).toBe("")
+    expect(jobsText([])).toBe("No background jobs in this session.")
+    expect(mergeJob([{ id: "a", command: "x", status: "running" }], { id: "a", status: "stopped" })).toEqual([{ id: "a", command: "x", status: "stopped" }])
+  })
+
+  test("bash card names a background job", () => {
+    const card = toolCard({ tool: "bash", state: "TOOL_STATE_COMPLETED", inputJson: JSON.stringify({ command: "npm run dev", background: true }), outputJson: JSON.stringify({ output: "[background job j1 started]", metadata: { background: true, jobId: "j1" } }) })
+    expect(card.summary).toBe("npm run dev · background j1")
+  })
+})

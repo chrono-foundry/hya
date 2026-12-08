@@ -156,8 +156,32 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         project_id: opt_str(s.project.as_ref()),
         kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
         effort_source: pb::EffortSource::None as i32,
+        jobs: background_jobs(s),
         ..Default::default()
     }
+}
+
+pub(crate) fn background_jobs(
+    s: &hya_native_v3_wire::domain::SessionProjection,
+) -> Vec<pb::BackgroundJob> {
+    let mut jobs: Vec<pb::BackgroundJob> = s
+        .jobs
+        .values()
+        .map(|j| pb::BackgroundJob {
+            id: j.id.clone(),
+            command: j.command.clone(),
+            cwd: j.cwd.clone(),
+            pgid: j.pgid,
+            output_path: j.output_path.clone(),
+            status: j.reason.map_or("running", |r| r.as_str()).into(),
+            exit_code: j.exit_code,
+            started_at: timestamp(j.started_ms),
+            finished_at: j.finished_ms.and_then(timestamp),
+            notified: j.notified,
+        })
+        .collect();
+    jobs.sort_by_key(|j| j.started_at.map(|t| (t.seconds, t.nanos)));
+    jobs
 }
 
 pub(crate) fn message_text(parts: &[PartProjection]) -> String {
@@ -566,6 +590,46 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             bundle: bundle.clone(),
             kind: kind.clone(),
             payload: Some(to_pb_value(payload.clone())),
+        }),
+        Event::JobStarted {
+            id,
+            command,
+            cwd,
+            pgid,
+            output_path,
+            ..
+        } => P::JobUpdated(pb::JobUpdated {
+            job: Some(pb::BackgroundJob {
+                id: id.clone(),
+                command: command.clone(),
+                cwd: cwd.clone(),
+                pgid: *pgid,
+                output_path: output_path.clone(),
+                status: "running".into(),
+                started_at: timestamp(env.ts_millis),
+                ..Default::default()
+            }),
+        }),
+        Event::JobFinished {
+            id,
+            exit_code,
+            reason,
+            ..
+        } => P::JobUpdated(pb::JobUpdated {
+            job: Some(pb::BackgroundJob {
+                id: id.clone(),
+                status: reason.as_str().into(),
+                exit_code: *exit_code,
+                finished_at: timestamp(env.ts_millis),
+                ..Default::default()
+            }),
+        }),
+        Event::JobNotified { id, .. } => P::JobUpdated(pb::JobUpdated {
+            job: Some(pb::BackgroundJob {
+                id: id.clone(),
+                notified: true,
+                ..Default::default()
+            }),
         }),
         _ => return None,
     };

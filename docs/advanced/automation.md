@@ -55,6 +55,13 @@ time remaining in the run can shorten either limit further. See
 [Tools & Bundles](../reference/tools-and-bundles.md#core-hya-bare-tools--code-mode)
 for the tool's default and argument range.
 
+A `bash` call with `background: true` starts a
+[background job](../reference/tools-and-bundles.md#background-jobs) instead. When the lead
+would end the run while one of its background jobs is still running, `hya exec` waits for a
+job to finish and continues the run with its completion notice. With `--time-budget` it waits
+until the budget's final window begins. Without a budget it waits up to 10 minutes in total
+across the run. Jobs still running when the run ends are stopped.
+
 ### Streaming JSONL events (`--json`)
 
 Pass `--json` to `hya exec` to stream committed event envelopes as newline-delimited JSON (JSONL) on `stdout` instead of plain transcript text. In-process runs can add `--include-subagents` to include events from child and grandchild sessions in the same stream:

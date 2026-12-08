@@ -436,7 +436,7 @@ pub(crate) fn event_kind(event: &p::Event) -> &'static str {
         ToolCallRequested => "tool_call_requested", ToolResult => "tool_result", ToolError => "tool_error",
         ToolPartUpdated => "tool_part_updated", ContextCompacted => "context_compacted", SessionForked => "session_forked",
         UsageRecorded => "usage_recorded", TodosUpdated => "todos_updated", FilesChanged => "files_changed",
-        FilesObserved => "files_observed", SessionReverted => "session_reverted", SessionUnreverted => "session_unreverted",
+        FilesObserved => "files_observed", JobStarted => "job_started", JobFinished => "job_finished", JobNotified => "job_notified", SessionReverted => "session_reverted", SessionUnreverted => "session_unreverted",
         Error => "error", Extension => "extension",
     }
 }

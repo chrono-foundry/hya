@@ -46,6 +46,8 @@ pub mod event;
 pub mod hook_matcher;
 /// Strong id newtypes.
 pub mod ids;
+/// Background shell jobs started by the core `bash` tool.
+pub mod job;
 /// Model-facing `Message` / `Part` / finish and usage value types.
 pub mod message;
 /// Agent, model, and tool name newtypes plus `ToolSchema`.
@@ -75,6 +77,7 @@ pub use ids::{
     OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
     SessionId, ToolCallId,
 };
+pub use job::{JobEndReason, JobProjection};
 pub use message::{
     FinishCause, FinishReason, Message, Part, Role, TokenUsage, ToolPartState, UsagePurpose,
 };

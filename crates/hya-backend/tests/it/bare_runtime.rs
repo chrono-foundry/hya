@@ -194,7 +194,7 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
     let requests = provider.take_requests();
     assert_eq!(requests.len(), 2, "expected two exec model requests");
     let expected_tools: BTreeSet<String> = [
-        "bash", "edit", "grep", "read", "rewrite", "skill", "todo", "write",
+        "bash", "edit", "grep", "job", "read", "rewrite", "skill", "todo", "write",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -203,7 +203,7 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
         assert_eq!(
             offered_tool_names(request),
             expected_tools,
-            "bare mode must offer exactly the 8 standard bare tools"
+            "bare mode must offer exactly the 9 standard bare tools"
         );
         let system = system_prompt_text(request);
         assert!(
@@ -253,7 +253,7 @@ async fn exec_bare_pure_skips_external_context_and_skills_without_builtin_bundle
     let requests = provider.take_requests();
     assert_eq!(requests.len(), 1);
     let expected_tools: BTreeSet<String> = [
-        "bash", "edit", "grep", "read", "rewrite", "skill", "todo", "write",
+        "bash", "edit", "grep", "job", "read", "rewrite", "skill", "todo", "write",
     ]
     .into_iter()
     .map(str::to_owned)

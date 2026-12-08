@@ -451,6 +451,7 @@ pub(super) fn metadata(base: &Projection) -> Projection {
         revert,
         usage,
         todos,
+        jobs,
         todo_last_id,
         file_revision,
     } = &base.session;
@@ -485,6 +486,7 @@ pub(super) fn metadata(base: &Projection) -> Projection {
                 }),
             usage: usage.clone(),
             todos: todos.clone(),
+            jobs: jobs.clone(),
             todo_last_id: *todo_last_id,
             file_revision: *file_revision,
         },

@@ -408,6 +408,7 @@
         "cwd",
         "git",
         "tokens",
+        "jobs",
         "session"
       ]
     },

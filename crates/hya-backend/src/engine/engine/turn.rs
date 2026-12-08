@@ -1710,6 +1710,23 @@ impl SessionEngine {
         self.validate_actor_claim(actor_claim).await?;
         let router = self.provider_router();
         let mut proj = self.store.read_projection_core(session).await?;
+        let lost: Vec<Event> = proj
+            .session
+            .jobs
+            .values()
+            .filter(|j| j.running() && !crate::tool::jobs::hub().owns(session, &j.id))
+            .map(|j| Event::JobFinished {
+                session,
+                id: j.id.clone(),
+                exit_code: None,
+                reason: hya_native_v3_wire::domain::JobEndReason::Lost,
+            })
+            .collect();
+        if !lost.is_empty() {
+            self.emit_batch_for_actor(actor_claim, session, lost)
+                .await?;
+            proj = self.store.read_projection_core(session).await?;
+        }
         let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
         let user_ov = user_call.as_ref().and_then(|c| c.agent_override.clone());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {

@@ -2,6 +2,7 @@
 
 use super::process_group::{BudgetGroup, GroupOutcome};
 use super::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
+use crate::tool::jobs;
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +39,8 @@ struct Args {
     command: String,
     timeout: Option<u64>,
     cwd: Option<String>,
+    #[serde(default)]
+    background: bool,
 }
 
 pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -46,6 +49,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         command,
         timeout,
         cwd: req_cwd,
+        background,
     } = args(input)?;
     ensure!(
         timeout.is_none_or(|s| (1..=86_400).contains(&s)),
@@ -77,6 +81,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         return cap(
             json!({"title": command, "exit_code": null, "output": format!("[not started: {note}]"), "timed_out": note, "metadata": {"timedOut": true, "cwd": cwd_s, "truncated": false}}),
         );
+    }
+    if background {
+        return start_background(ctx, command, &cwd, &wd, timeout, dl).await;
     }
     let tmp = tempfile::Builder::new().prefix("hya-bash-").tempdir()?;
     let path = tmp.path().join("output");
@@ -144,6 +151,84 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("stopped: {note}")), "timed_out": note, "metadata": meta})
         }
     })
+}
+
+async fn start_background(
+    ctx: &ToolCtx,
+    command: String,
+    cwd: &Path,
+    wd: &Path,
+    timeout: Option<u64>,
+    dl: Option<&'static deadline::RunDeadline>,
+) -> Result<Value, ToolError> {
+    let session = ctx.session.ok_or_else(|| {
+        ToolError::Input("background jobs need a session; run the command in the foreground".into())
+    })?;
+    let hub = jobs::hub();
+    let id = hub.reserve_id(session).map_err(ToolError::Input)?;
+    let dir = wd.join(".hya/jobs");
+    let log = dir.join(format!("{id}.log"));
+    let file = {
+        let log = log.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&log)
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
+    let mut proc = Command::new(SHELL.as_path());
+    proc.arg("-c")
+        .arg(&command)
+        .current_dir(cwd)
+        .env("PYTHONUNBUFFERED", "1")
+        .env("HYA_JOB_ID", &id)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let lifetime = timeout.map(Duration::from_secs);
+    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime)?;
+    let cwd_s = display_path(cwd);
+    let info = hub
+        .register(jobs::NewJob {
+            session,
+            root: ctx.parent_session.is_none(),
+            id: id.clone(),
+            call: Some(ctx.operation.source_tool_call_id()),
+            command: command.clone(),
+            cwd: cwd_s.clone(),
+            pgid,
+            output_path: log.clone(),
+            stop,
+            done,
+            sink: ctx.jobs.clone(),
+        })
+        .await;
+    let limit = match lifetime {
+        Some(l) => format!("it is stopped after {l:?}"),
+        None => "it runs until it exits or is stopped".into(),
+    };
+    let wake = if ctx.parent_session.is_none() {
+        "a notice with its exit code and last output lines reaches you when it finishes, even after this turn ends"
+    } else {
+        "a notice with its exit code and last output lines reaches you when it finishes; jobs of a subagent are stopped when its turn ends"
+    };
+    let lp = display_path(&log);
+    let note = format!(
+        "[background job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
+    );
+    cap(json!({
+        "title": command,
+        "exit_code": null,
+        "job_id": info.id,
+        "output": note,
+        "metadata": {"cwd": cwd_s, "truncated": false, "background": true, "jobId": id, "pgid": pgid, "logPath": lp},
+    }))
 }
 
 fn quoted(p: &Path) -> String {

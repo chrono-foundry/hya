@@ -1809,6 +1809,7 @@ impl TurnToolGate<'_> {
                         post_write: (!ctx.binding.post_write().is_empty())
                             .then(|| ctx.binding.post_write().clone()),
                         guidance: ctx.guidance.clone(),
+                        jobs: ctx.engine.job_sink(),
                     };
                     let vis = if ctx.own_call {
                         ToolVisibilityOutcome::Preserve
@@ -2275,6 +2276,11 @@ impl TurnToolGate<'_> {
                 },
             ),
             (None, Ok(mut o)) => {
+                if !state.done
+                    && let Some(n) = crate::tool::jobs::hub().take_notices(ctx.session).await
+                {
+                    append_steer_notice(&mut o, &format!("\n\n{n}"));
+                }
                 if !state.done
                     && let Some(dl) = deadline::current()
                 {

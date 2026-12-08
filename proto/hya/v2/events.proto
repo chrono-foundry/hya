@@ -224,7 +224,19 @@ message StreamEvent {
     PartDeleted part_deleted = 27;
     // A process-local session grant changed (live-only).
     SessionGrantChanged session_grant_changed = 28;
+    // A background job started, ended, or had its completion notice
+    // delivered (durable). Merge it into the job with the same id in
+    // `SessionInfo.jobs`, or append it when the id is new.
+    JobUpdated job_updated = 29;
   }
+}
+
+// A background job changed. A start carries every field of the job; an end
+// carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+// carries `id` and `notified`. Fields left unset did not change.
+message JobUpdated {
+  // The changed fields of the job.
+  BackgroundJob job = 1;
 }
 
 // Bundle-owned extension event emitted on a session stream.

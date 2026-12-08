@@ -34,6 +34,7 @@ pub mod effects;
 pub mod handle;
 pub mod host_runtime;
 pub mod interaction;
+pub mod jobs;
 pub mod namespace;
 pub mod nested;
 pub mod path;
