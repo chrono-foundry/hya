@@ -110,7 +110,8 @@ impl BudgetGroup {
         outcome
     }
 
-    /// Start `cmd` as a supervised background job.
+    /// Start `cmd` as a supervised background job. `cmd` must lead a new
+    /// process group (`process_group(0)` or a new session).
     ///
     /// The job holds no step reservation or capture token: the call returns
     /// at once. Supervision ends when the group exits, `stop` is cancelled,
@@ -124,7 +125,7 @@ impl BudgetGroup {
         lifetime: Option<Duration>,
     ) -> Result<(u32, oneshot::Receiver<crate::tool::jobs::JobEnd>), ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
-        let child = cmd.process_group(0).spawn()?;
+        let child = cmd.spawn()?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;

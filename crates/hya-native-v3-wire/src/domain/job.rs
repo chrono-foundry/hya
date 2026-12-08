@@ -23,6 +23,8 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<JobEndReason>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] notified: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] tty: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] notify: Option<String>,
     };
 }
 

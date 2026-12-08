@@ -4308,6 +4308,15 @@ pub struct BackgroundJob {
     #[prost(bool, tag = "10")]
     #[serde(rename = "notified", skip_serializing_if = "crate::protojson::is_default")]
     pub notified: bool,
+    /// The job runs in a pseudo-terminal and accepts `job` op `input`.
+    #[prost(bool, tag = "11")]
+    #[serde(rename = "tty", skip_serializing_if = "crate::protojson::is_default")]
+    pub tty: bool,
+    /// Regex whose matching output lines reach the model as notices; unset
+    /// when the job has none.
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "notify", skip_serializing_if = "Option::is_none")]
+    pub notify: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Terminal reason of an assistant message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

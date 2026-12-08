@@ -371,4 +371,9 @@ message BackgroundJob {
   google.protobuf.Timestamp finished_at = 9;
   // Whether the model received the job's completion notice.
   bool notified = 10;
+  // The job runs in a pseudo-terminal and accepts `job` op `input`.
+  bool tty = 11;
+  // Regex whose matching output lines reach the model as notices; unset
+  // when the job has none.
+  optional string notify = 12;
 }

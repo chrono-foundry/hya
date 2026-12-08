@@ -531,6 +531,8 @@ impl Projection {
                 pgid,
                 output_path,
                 call,
+                tty,
+                notify,
                 ..
             } => {
                 self.session.jobs.insert(
@@ -547,6 +549,8 @@ impl Projection {
                         exit_code: None,
                         reason: None,
                         notified: false,
+                        tty: *tty,
+                        notify: notify.clone(),
                     },
                 );
             }

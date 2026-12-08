@@ -1196,9 +1196,11 @@ impl AppState {
     async fn drain_server(&self, deadline: Duration) -> TurnDrainReport {
         let until = tokio::time::Instant::now() + deadline;
         self.begin_shutdown();
-        crate::tool::jobs::hub()
-            .stop_all(hya_native_v3_wire::domain::JobEndReason::Shutdown)
-            .await;
+        if let Some(sink) = self.engine.job_sink() {
+            crate::tool::jobs::hub()
+                .stop_for_sink(&sink, hya_native_v3_wire::domain::JobEndReason::Shutdown)
+                .await;
+        }
         let report = self
             .engine
             .drain_turns(FinishCause::Shutdown, deadline)

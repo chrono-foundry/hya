@@ -178,6 +178,8 @@ pub(crate) fn background_jobs(
             started_at: timestamp(j.started_ms),
             finished_at: j.finished_ms.and_then(timestamp),
             notified: j.notified,
+            tty: j.tty,
+            notify: j.notify.clone(),
         })
         .collect();
     jobs.sort_by_key(|j| j.started_at.map(|t| (t.seconds, t.nanos)));
@@ -597,6 +599,8 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             cwd,
             pgid,
             output_path,
+            tty,
+            notify,
             ..
         } => P::JobUpdated(pb::JobUpdated {
             job: Some(pb::BackgroundJob {
@@ -605,6 +609,8 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
                 cwd: cwd.clone(),
                 pgid: *pgid,
                 output_path: output_path.clone(),
+                tty: *tty,
+                notify: notify.clone(),
                 status: "running".into(),
                 started_at: timestamp(env.ts_millis),
                 ..Default::default()

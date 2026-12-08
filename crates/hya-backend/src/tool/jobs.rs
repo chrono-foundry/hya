@@ -4,7 +4,7 @@
 //! `JobStarted` / `JobFinished` / `JobNotified` events folded into
 //! `SessionProjection::jobs`. The [`JobSink`] the engine attaches (passed on
 //! `ToolCtx::jobs`) records those events and wakes an idle root session when
-//! a job finishes.
+//! a job finishes or prints a line matching its `notify` pattern.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -24,6 +24,13 @@ pub const MAX_RUNNING_PER_SESSION: usize = 16;
 const NOTICE_TAIL_LINES: usize = 20;
 const NOTICE_TAIL_BYTES: u64 = 2_000;
 const WAKE_RETRY: Duration = Duration::from_secs(1);
+/// Matching lines one job holds until they are delivered; later ones are counted.
+const MAX_PENDING_MATCHES: usize = 50;
+const MAX_MATCH_LINE_CHARS: usize = 500;
+/// A partial line longer than this is matched as a line of its own.
+const MAX_LINE_BYTES: usize = 8_192;
+const WATCH_POLL: Duration = Duration::from_millis(250);
+const WATCH_CHUNK: u64 = 1 << 20;
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Outcome of [`JobSink::wake`].
@@ -65,6 +72,8 @@ pub struct JobInfo {
     pub elapsed: Duration,
     pub exit_code: Option<i32>,
     pub reason: Option<JobEndReason>,
+    pub tty: bool,
+    pub notify: Option<String>,
 }
 
 impl JobInfo {
@@ -93,6 +102,11 @@ struct Job {
     stop_reason: Option<JobEndReason>,
     end: Option<JobEnd>,
     notified: bool,
+    input: Option<Arc<std::fs::File>>,
+    tty: bool,
+    notify: Option<String>,
+    matches: Vec<String>,
+    dropped_matches: usize,
 }
 
 impl Job {
@@ -106,7 +120,49 @@ impl Job {
             elapsed: self.ended.unwrap_or_else(Instant::now) - self.started,
             exit_code: self.end.and_then(|e| e.0),
             reason: self.end.map(|e| e.1),
+            tty: self.tty,
+            notify: self.notify.clone(),
         }
+    }
+    fn pending(&self) -> bool {
+        (self.end.is_some() && !self.notified) || !self.matches.is_empty()
+    }
+}
+
+/// Notices taken from the registry for delivery.
+struct Delivery {
+    info: JobInfo,
+    finished: bool,
+    lines: Vec<String>,
+    dropped: usize,
+}
+
+impl Delivery {
+    fn text(&self) -> String {
+        let mut out = if self.finished {
+            finished_notice(&self.info)
+        } else {
+            format!(
+                "[BACKGROUND JOB {} OUTPUT MATCHED · {} · after {} · `{}`]\nFull output: {}",
+                self.info.id,
+                self.info.status(),
+                fmt_elapsed(self.info.elapsed),
+                one_line(&self.info.command),
+                self.info.output_path.display()
+            )
+        };
+        if !self.lines.is_empty() {
+            let _ = write!(
+                out,
+                "\nLines matching `{}`:\n{}",
+                self.info.notify.as_deref().unwrap_or_default(),
+                self.lines.join("\n")
+            );
+            if self.dropped > 0 {
+                let _ = write!(out, "\n({} more matching lines not shown)", self.dropped);
+            }
+        }
+        out
     }
 }
 
@@ -151,6 +207,10 @@ pub struct NewJob {
     pub done: oneshot::Receiver<JobEnd>,
     /// Host sink for this session's events and wakes, if any.
     pub sink: Option<Arc<dyn JobSink>>,
+    /// Writer to the job's terminal, for a job started with `tty: true`.
+    pub input: Option<std::fs::File>,
+    /// Pattern whose matching output lines are delivered as notices.
+    pub notify: Option<regex::Regex>,
 }
 
 impl JobHub {
@@ -207,7 +267,13 @@ impl JobHub {
             stop,
             done,
             sink,
+            input,
+            notify,
         } = job;
+        let (tty, pattern) = (
+            input.is_some(),
+            notify.as_ref().map(|r| r.as_str().to_owned()),
+        );
         let info = {
             let mut map = self.lock();
             let s = map.entry(session).or_default();
@@ -226,6 +292,11 @@ impl JobHub {
                 stop_reason: None,
                 end: None,
                 notified: false,
+                input: input.map(Arc::new),
+                tty,
+                notify: pattern.clone(),
+                matches: Vec::new(),
+                dropped_matches: 0,
             };
             let info = j.info(&id);
             s.jobs.insert(id.clone(), j);
@@ -242,9 +313,14 @@ impl JobHub {
                     pgid,
                     output_path: output_path.display().to_string(),
                     call,
+                    tty,
+                    notify: pattern,
                 },
             )
             .await;
+        }
+        if let Some(re) = notify {
+            tokio::spawn(self.watch_output(session, id.clone(), output_path, re));
         }
         tokio::spawn(async move {
             let end = done.await.unwrap_or((None, JobEndReason::Lost));
@@ -267,15 +343,15 @@ impl JobHub {
             };
             j.end = Some((code, reason));
             j.ended = Some(Instant::now());
+            j.input = None;
             // A job stopped on request (by the model, an archive, a
-            // subagent's turn end, or shutdown) needs no completion notice.
-            j.notified |= j.stop_reason.is_some();
-            let wake = s.root
-                && !j.notified
-                && !s.waking
-                && s.sink.as_ref().is_some_and(|k| k.auto_wake());
-            s.waking |= wake;
-            (reason, wake)
+            // subagent's turn end, or shutdown) needs no notice.
+            if j.stop_reason.is_some() {
+                j.notified = true;
+                j.matches.clear();
+                j.dropped_matches = 0;
+            }
+            (reason, Self::claim_wake(s))
         };
         if let Some(sink) = self.sink(session) {
             sink.record(
@@ -295,6 +371,94 @@ impl JobHub {
         }
     }
 
+    /// Whether a wake loop should start for `s`; marks it started.
+    fn claim_wake(s: &mut SessionJobs) -> bool {
+        let wake = s.root
+            && !s.waking
+            && s.jobs.values().any(Job::pending)
+            && s.sink.as_ref().is_some_and(|k| k.auto_wake());
+        s.waking |= wake;
+        wake
+    }
+
+    /// Scan the output of job `id` for lines matching `re` until it ends.
+    async fn watch_output(
+        &'static self,
+        session: SessionId,
+        id: String,
+        path: PathBuf,
+        re: regex::Regex,
+    ) {
+        let (mut off, mut partial) = (0u64, Vec::<u8>::new());
+        loop {
+            let ended = {
+                let map = self.lock();
+                match map.get(&session).and_then(|s| s.jobs.get(&id)) {
+                    Some(j) => j.end.is_some(),
+                    None => return,
+                }
+            };
+            let p = path.clone();
+            let chunk = tokio::task::spawn_blocking(move || read_from(&p, off, WATCH_CHUNK))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            off += chunk.len() as u64;
+            let full = chunk.len() as u64 == WATCH_CHUNK;
+            partial.extend_from_slice(&chunk);
+            let mut lines = Vec::new();
+            while let Some(i) = partial.iter().position(|&b| b == b'\n') {
+                let rest = partial.split_off(i + 1);
+                lines.push(std::mem::replace(&mut partial, rest));
+            }
+            if partial.len() > MAX_LINE_BYTES || (ended && !full && !partial.is_empty()) {
+                lines.push(std::mem::take(&mut partial));
+            }
+            let hits: Vec<String> = lines
+                .iter()
+                .map(|l| String::from_utf8_lossy(l))
+                .map(|l| {
+                    l.trim_end_matches(['\n', '\r'])
+                        .replace('\r', "")
+                        .to_string()
+                })
+                .filter(|l| re.is_match(l))
+                .map(|l| l.chars().take(MAX_MATCH_LINE_CHARS).collect())
+                .collect();
+            if !hits.is_empty() {
+                let wake = {
+                    let mut map = self.lock();
+                    let Some(s) = map.get_mut(&session) else {
+                        return;
+                    };
+                    let Some(j) = s.jobs.get_mut(&id) else { return };
+                    // Once a finished job's notice went out, its tail covered these.
+                    if !(j.end.is_some() && j.notified) {
+                        for h in hits {
+                            if j.matches.len() < MAX_PENDING_MATCHES {
+                                j.matches.push(h);
+                            } else {
+                                j.dropped_matches += 1;
+                            }
+                        }
+                    }
+                    Self::claim_wake(s)
+                };
+                self.changed.send_modify(|g| *g += 1);
+                if wake {
+                    tokio::spawn(self.wake_loop(session));
+                }
+            }
+            if ended && !full {
+                return;
+            }
+            if !full {
+                tokio::time::sleep(WATCH_POLL).await;
+            }
+        }
+    }
+
     async fn wake_loop(&'static self, session: SessionId) {
         let Some(sink) = self.sink(session) else {
             self.end_wake(session);
@@ -308,17 +472,18 @@ impl JobHub {
                 tokio::time::sleep(WAKE_RETRY).await;
                 continue;
             }
-            let Some((ids, text)) = self.take_pending(session) else {
+            let taken = self.take(session, None);
+            if taken.is_empty() {
                 break;
-            };
-            match sink.wake(session, text).await {
-                WakeOutcome::Ran => self.record_notified(session, ids).await,
+            }
+            match sink.wake(session, join(&taken)).await {
+                WakeOutcome::Ran => self.record_notified(session, &taken).await,
                 WakeOutcome::Busy => {
-                    self.restore_pending(session, &ids);
+                    self.restore(session, taken);
                     tokio::time::sleep(WAKE_RETRY).await;
                 }
                 WakeOutcome::Failed => {
-                    self.restore_pending(session, &ids);
+                    self.restore(session, taken);
                     break;
                 }
             }
@@ -335,58 +500,114 @@ impl JobHub {
     fn has_pending(&self, session: SessionId) -> bool {
         self.lock()
             .get(&session)
-            .is_some_and(|s| s.jobs.values().any(|j| j.end.is_some() && !j.notified))
+            .is_some_and(|s| s.jobs.values().any(Job::pending))
     }
 
-    fn take_pending(&self, session: SessionId) -> Option<(Vec<String>, String)> {
-        let infos: Vec<JobInfo> = {
-            let mut map = self.lock();
-            let s = map.get_mut(&session)?;
-            s.jobs
-                .iter_mut()
-                .filter(|(_, j)| j.end.is_some() && !j.notified)
-                .map(|(id, j)| {
-                    j.notified = true;
-                    j.info(id)
-                })
-                .collect()
+    /// Take the undelivered notices of `session` (of `only` when given).
+    fn take(&self, session: SessionId, only: Option<&[String]>) -> Vec<Delivery> {
+        let mut map = self.lock();
+        let Some(s) = map.get_mut(&session) else {
+            return Vec::new();
         };
-        if infos.is_empty() {
-            return None;
-        }
-        let text = infos
-            .iter()
-            .map(finished_notice)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Some((infos.into_iter().map(|i| i.id).collect(), text))
+        s.jobs
+            .iter_mut()
+            .filter(|(id, j)| j.pending() && only.is_none_or(|w| w.contains(id)))
+            .map(|(id, j)| {
+                let finished = j.end.is_some() && !j.notified;
+                j.notified |= finished;
+                Delivery {
+                    info: j.info(id),
+                    finished,
+                    lines: std::mem::take(&mut j.matches),
+                    dropped: std::mem::take(&mut j.dropped_matches),
+                }
+            })
+            .collect()
     }
 
-    fn restore_pending(&self, session: SessionId, ids: &[String]) {
+    fn restore(&self, session: SessionId, taken: Vec<Delivery>) {
         if let Some(s) = self.lock().get_mut(&session) {
-            for id in ids {
-                if let Some(j) = s.jobs.get_mut(id) {
-                    j.notified = false;
+            for d in taken {
+                if let Some(j) = s.jobs.get_mut(&d.info.id) {
+                    j.notified &= !d.finished;
+                    let later = std::mem::replace(&mut j.matches, d.lines);
+                    j.matches.extend(later);
+                    j.dropped_matches += d.dropped;
                 }
             }
         }
     }
 
-    async fn record_notified(&self, session: SessionId, ids: Vec<String>) {
+    async fn record_notified(&self, session: SessionId, taken: &[Delivery]) {
         if let Some(sink) = self.sink(session) {
-            for id in ids {
-                sink.record(session, Event::JobNotified { session, id })
-                    .await;
+            for d in taken.iter().filter(|d| d.finished) {
+                sink.record(
+                    session,
+                    Event::JobNotified {
+                        session,
+                        id: d.info.id.clone(),
+                    },
+                )
+                .await;
             }
         }
     }
 
-    /// Take the completion notices not yet delivered for `session` and
-    /// record them as delivered. Used to steer them into a tool result.
+    /// Take the notices (finished jobs and matching output lines) not yet
+    /// delivered for `session` and record them as delivered. Used to steer
+    /// them into a tool result.
     pub async fn take_notices(&self, session: SessionId) -> Option<String> {
-        let (ids, text) = self.take_pending(session)?;
-        self.record_notified(session, ids).await;
-        Some(text)
+        let taken = self.take(session, None);
+        if taken.is_empty() {
+            return None;
+        }
+        self.record_notified(session, &taken).await;
+        Some(join(&taken))
+    }
+
+    /// Write `text` to the terminal of running job `id` of `session`.
+    pub async fn input(&self, session: SessionId, id: &str, text: String) -> Result<(), String> {
+        let w = {
+            let map = self.lock();
+            let j = map
+                .get(&session)
+                .and_then(|s| s.jobs.get(id))
+                .ok_or_else(|| format!("unknown job id {id}"))?;
+            if j.end.is_some() {
+                return Err(format!(
+                    "job {id} is no longer running ({})",
+                    j.info(id).status()
+                ));
+            }
+            j.input.clone().ok_or_else(|| {
+                format!("job {id} has no terminal; only jobs started with `tty: true` take input")
+            })?
+        };
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            (&*w).write_all(text.as_bytes())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("writing to job {id} failed: {e}"))
+    }
+
+    /// The output file of job `id` of `session`.
+    #[must_use]
+    pub fn output_path(&self, session: SessionId, id: &str) -> Option<PathBuf> {
+        self.lock()
+            .get(&session)
+            .and_then(|s| s.jobs.get(id))
+            .map(|j| j.output_path.clone())
+    }
+
+    /// Whether job `id` of `session` is running.
+    #[must_use]
+    pub fn is_running(&self, session: SessionId, id: &str) -> bool {
+        self.lock()
+            .get(&session)
+            .and_then(|s| s.jobs.get(id))
+            .is_some_and(|j| j.end.is_none())
     }
 
     /// Jobs of `session`, oldest first.
@@ -482,23 +703,33 @@ impl JobHub {
         }
     }
 
-    /// Stop every running job of every session.
-    pub async fn stop_all(&self, reason: JobEndReason) {
-        let sessions: Vec<SessionId> = self.lock().keys().copied().collect();
+    /// Stop every running job of the sessions whose events go to `sink`,
+    /// that is, the sessions of one engine.
+    pub async fn stop_for_sink(&self, sink: &Arc<dyn JobSink>, reason: JobEndReason) {
+        let sessions: Vec<SessionId> = self
+            .lock()
+            .iter()
+            .filter(|(_, s)| {
+                s.sink
+                    .as_ref()
+                    .is_some_and(|k| std::ptr::addr_eq(Arc::as_ptr(k), Arc::as_ptr(sink)))
+            })
+            .map(|(id, _)| *id)
+            .collect();
         futures::future::join_all(sessions.into_iter().map(|s| self.stop(s, None, reason))).await;
     }
 
     /// Wait until any of `ids` (every running job for `None`) of `session`
-    /// finishes, `timeout` passes, or `cancel` fires. Returns the finished
-    /// jobs among them whose notices were not yet delivered, and marks
-    /// them delivered.
+    /// finishes or prints a line matching its `notify` pattern, `timeout`
+    /// passes, or `cancel` fires. Returns the notices among them not yet
+    /// delivered, with the finished jobs, and marks them delivered.
     pub async fn wait(
         &self,
         session: SessionId,
         ids: Option<&[String]>,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Vec<JobInfo> {
+    ) -> (Vec<String>, Vec<JobInfo>) {
         let watched: Vec<String> = {
             let map = self.lock();
             map.get(&session)
@@ -507,7 +738,7 @@ impl JobHub {
                         .iter()
                         .filter(|(id, j)| match ids {
                             Some(w) => w.contains(id),
-                            None => j.end.is_none() || !j.notified,
+                            None => j.end.is_none() || j.pending(),
                         })
                         .map(|(id, _)| id.clone())
                         .collect()
@@ -517,37 +748,27 @@ impl JobHub {
         let ready = || {
             let map = self.lock();
             map.get(&session).is_none_or(|s| {
-                watched.iter().any(|id| {
-                    s.jobs
-                        .get(id)
-                        .is_some_and(|j| j.end.is_some() && !j.notified)
-                }) || watched
+                watched
                     .iter()
-                    .all(|id| s.jobs.get(id).is_none_or(|j| j.end.is_some()))
+                    .any(|id| s.jobs.get(id).is_some_and(Job::pending))
+                    || watched
+                        .iter()
+                        .all(|id| s.jobs.get(id).is_none_or(|j| j.end.is_some()))
             })
         };
         if !watched.is_empty() {
             let _ = self.wait_until(timeout, cancel, ready).await;
         }
-        let infos: Vec<JobInfo> = {
-            let mut map = self.lock();
-            let Some(s) = map.get_mut(&session) else {
-                return Vec::new();
-            };
-            watched
-                .iter()
-                .filter_map(|id| {
-                    let j = s.jobs.get_mut(id)?;
-                    (j.end.is_some() && !j.notified).then(|| {
-                        j.notified = true;
-                        j.info(id)
-                    })
-                })
-                .collect()
-        };
-        self.record_notified(session, infos.iter().map(|i| i.id.clone()).collect())
-            .await;
-        infos
+        let taken = self.take(session, Some(&watched));
+        self.record_notified(session, &taken).await;
+        (
+            taken.iter().map(Delivery::text).collect(),
+            taken
+                .into_iter()
+                .filter(|d| d.finished)
+                .map(|d| d.info)
+                .collect(),
+        )
     }
 
     /// Wait for any change to the registry, up to `timeout`.
@@ -616,6 +837,23 @@ fn one_line(cmd: &str) -> String {
         s.push_str(" …");
     }
     s
+}
+
+fn join(taken: &[Delivery]) -> String {
+    taken
+        .iter()
+        .map(Delivery::text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Up to `max` bytes of `path` from byte `off`.
+fn read_from(path: &Path, off: u64, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(off))?;
+    let mut buf = Vec::new();
+    f.take(max).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// The completion notice for a finished job, with the end of its output.

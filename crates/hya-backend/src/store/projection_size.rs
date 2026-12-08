@@ -196,6 +196,7 @@ fn jobs_bytes(session: &SessionProjection) -> usize {
                     + job.command.capacity()
                     + job.cwd.capacity()
                     + job.output_path.capacity()
+                    + job.notify.as_ref().map_or(0, String::capacity)
             })
             .sum::<usize>()
 }

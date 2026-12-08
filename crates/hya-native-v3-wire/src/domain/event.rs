@@ -157,6 +157,8 @@ event_enum! {
         JobStarted {
             id: String, command: String, cwd: String, pgid: u32, output_path: String,
             #[serde(default, skip_serializing_if = "Option::is_none")] call: Option<ToolCallId>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")] tty: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")] notify: Option<String>,
         },
         JobFinished {
             id: String,

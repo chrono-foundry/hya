@@ -9,7 +9,7 @@ const TOOLS: [(&str, &str); 8] = [
     ("grep", "search file contents by literal text or regex"),
     (
         super::tools::JOB,
-        "list, wait for, or stop background jobs started with `bash` `background: true`",
+        "list, wait for, stop, or type into background jobs started with `bash` `background: true`",
     ),
     (
         TODO,

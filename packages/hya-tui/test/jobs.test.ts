@@ -27,6 +27,8 @@ describe("background jobs", () => {
     expect(text).toContain("● j1  running")
     expect(text).toContain("○ j2  exited 0  1m05s  cargo test")
     expect(text).toContain("/w/.hya/jobs/j2.log")
+    store.applyEvent({ seq: "9", session: "s1", jobUpdated: { job: { id: "j3", command: "npm run dev", status: "running", tty: true, notify: "ready", startedAt: "2026-01-01T00:02:00Z", outputPath: "/w/.hya/jobs/j3.log" } } })
+    expect(mainContent(store.state)).toContain("/w/.hya/jobs/j3.log  [tty · notify /ready/]")
   })
 
   test("no status segment without running jobs; merge keeps unchanged fields", () => {

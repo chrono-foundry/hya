@@ -1160,6 +1160,8 @@ crate::protojson::impl_de_msg!(
         (started_at, "startedAt" | "started_at", opt_plain),
         (finished_at, "finishedAt" | "finished_at", opt_plain),
         (notified, "notified", plain),
+        (tty, "tty", plain),
+        (notify, "notify", opt_plain),
     ]
 );
 crate::protojson::impl_enum!(SessionGrantChange, ["SESSION_GRANT_CHANGE_UNSPECIFIED", "SESSION_GRANT_CHANGE_CREATED", "SESSION_GRANT_CHANGE_REVOKED", "SESSION_GRANT_CHANGE_EXHAUSTED", "SESSION_GRANT_CHANGE_UPDATED"]);

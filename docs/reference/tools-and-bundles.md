@@ -13,8 +13,8 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
 | `edit` | Ask | Exact text replacement on an existing file (`hya/hashline` upgrades this to `LINE#HASH` anchor edits in full mode). |
-| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. |
-| `job` | Allow | List, wait for, or stop the session's background jobs (`op`: `list`, `wait`, `stop`; optional `ids`, `timeout`). |
+| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. |
+| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
@@ -45,6 +45,17 @@ The environment variable `HYA_JOB_ID` holds the job id.
   archived, when the server shuts down or restarts, and when a run's time budget ends.
   A job started by a subagent stops when that subagent's turn ends. A session can have
   16 running jobs at most.
+- **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
+  watches the job's output while it runs. Each output line that matches the regex
+  ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
+  as a notice, the same way as a completion notice: appended to the next tool result during a
+  turn, or as the prompt of a new turn when the main session is idle. Matches that arrive
+  close together are delivered in one notice. A notice holds at most 50 lines, each cut to
+  500 characters, and counts the rest. `notify` and `tty` need `background: true`.
+- **Terminal jobs (`tty`).** `{"command":"python3 -i","background":true,"tty":true}` runs the
+  job in a pseudo-terminal (40 rows, 160 columns, `TERM=dumb`). The terminal is the job's
+  stdin, stdout, stderr, and controlling terminal, and its output, including the echo of
+  typed input, goes to the job's output file. Without `tty`, a job's stdin is empty.
 - **Completion notice.** When a job ends on its own, the model gets one notice with the
   job id, the exit code, the runtime, the output file, and the last 20 lines of output. If the
   session is in a turn, the notice is appended to the next tool result. If the session is idle,
@@ -54,18 +65,25 @@ The environment variable `HYA_JOB_ID` holds the job id.
   and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until one of the
   jobs finishes and returns its notice; without `ids` it watches every running job. The
   default wait is 300 seconds (at most 3,600), and the run's time budget can shorten it.
-  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `job` reaches only the
-  jobs of the calling session.
+  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `wait` also returns
+  when a watched job prints a line that matches its `notify` regex.
+  `{"op":"input","ids":["j1a2b3c"],"text":"print(1 + 1)\n"}` writes `text` to the terminal
+  of one running `tty` job; include `\n` to press Enter and `\u0003` to send Ctrl-C. It
+  returns the output that follows, once the output has been quiet for 0.5 seconds or after
+  `timeout` seconds (default 2), at most the last 16,000 bytes. Typed text can run commands,
+  so `input` goes through the same permission check as a `bash` command, with `text` as the
+  command. `job` reaches only the jobs of the calling session.
 - **Durable record.** Each job is recorded in the session log as `job_started`,
   `job_finished`, and `job_notified` events. `SessionInfo.jobs` in the `hya.v2` API lists
   them, and the session stream sends a `jobUpdated` event for each change. A job that was
   still running when the server stopped without stopping it is marked `lost` at the
   session's next turn. A job's exit `status` is `exited`, `stopped`, `timed_out`, `budget`,
-  `shutdown`, or `lost`.
+  `shutdown`, or `lost`. `BackgroundJob.tty` and `BackgroundJob.notify` record how the job
+  was started.
 - **Undo.** File changes a background job makes after its call returns are not part of any
   `/undo` checkpoint.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
-  segment), and `/jobs` lists the session's jobs.
+  segment), and `/jobs` lists the session's jobs, tagging terminal jobs and `notify` patterns.
 
 ---
 

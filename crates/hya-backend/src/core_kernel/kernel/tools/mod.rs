@@ -6,6 +6,7 @@ mod grep;
 mod job;
 #[cfg(unix)]
 pub mod process_group;
+mod pty;
 mod read;
 
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
@@ -106,14 +107,14 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The default timeout is 120 seconds. On timeout Bash kills the process group and returns captured stdout and stderr with a timeout message. Pass an explicit `timeout` in seconds for longer commands. The run's time budget can shorten the timeout. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits. Jobs started with `&` can outlive a successful call (redirect their output to keep logs). With `background: true` the call returns at once with a job id and an output file under `.hya/jobs/`; the job keeps running, and a notice with its exit code and last output lines arrives when it finishes. Use it for dev servers, watchers, and long builds or test runs, and manage the job with `job`.",
-                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Timeout in seconds (default {}). Bash kills the process group at this limit. Set a larger value for longer commands. A background job has no limit unless `timeout` is passed.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}}),
+                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The default timeout is 120 seconds. On timeout Bash kills the process group and returns captured stdout and stderr with a timeout message. Pass an explicit `timeout` in seconds for longer commands. The run's time budget can shorten the timeout. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits. Jobs started with `&` can outlive a successful call (redirect their output to keep logs). With `background: true` the call returns at once with a job id and an output file under `.hya/jobs/`; the job keeps running, and a notice with its exit code and last output lines arrives when it finishes. Use it for dev servers, watchers, and long builds or test runs, and manage the job with `job`. `notify` (regex) adds a notice per matching output line; `tty: true` gives it a terminal for `job` `input`.",
+                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Timeout in seconds (default {}). Bash kills the process group at this limit. Set a larger value for longer commands. A background job has no limit unless `timeout` is passed.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Background only: run in a terminal (default false)"}}),
                 &["command"],
             ),
             Self::Job => closed(
                 JOB,
-                "List, wait for, or stop background jobs that `bash` started with `background: true` in this session. A finished job's notice (exit code and last output lines) reaches you on its own, so do not poll. `list` shows each job's id, status, runtime, and output file. `wait` blocks until one of `ids` (default: every running job) finishes, `timeout` passes, or the call is cancelled, and returns the finished jobs; use it only when you cannot continue without the result. `stop` kills the process groups of `ids`. Read a job's full output with `read` or `grep` on its output file.",
-                json!({"op": {"type": "string", "enum": ["list", "wait", "stop"], "description": "list, wait, or stop"}, "ids": {"type": "array", "items": {"type": "string"}, "description": "Job ids from `bash` or `list`; required for stop"}, "timeout": {"type": "integer", "minimum": 1, "maximum": job::MAX_WAIT_SECS, "description": format!("Seconds `wait` blocks at most (default {}); the run's time budget can shorten it", job::DEFAULT_WAIT_SECS)}}),
+                "Manage this session's background jobs (`bash` `background: true`). Notices for finished jobs and `notify` matches arrive on their own; do not poll. `list`: ids, status, output files. `wait`: block until one of `ids` (default: all running) finishes or matches, or `timeout`. `stop`: kill `ids`. `input`: type `text` into the one `tty` job in `ids` (\"\\n\" is Enter) and return the output that follows.",
+                json!({"op": {"type": "string", "enum": ["list", "wait", "stop", "input"], "description": "list, wait, stop, or input"}, "ids": {"type": "array", "items": {"type": "string"}, "description": "Job ids; required for stop, one for input"}, "timeout": {"type": "integer", "minimum": 1, "maximum": job::MAX_WAIT_SECS, "description": format!("Seconds `wait` blocks (default {}) or `input` waits for output (default {})", job::DEFAULT_WAIT_SECS, job::DEFAULT_INPUT_SECS)}, "text": {"type": "string", "description": "Text for `input`"}}),
                 &["op"],
             ),
             Self::Grep => closed(
@@ -235,7 +236,10 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         JOB => (
             ToolPermission::ReadOnly,
             Arc::new(|i, _| {
-                if i.get("op").and_then(Value::as_str) == Some("stop") {
+                let op = i.get("op").and_then(Value::as_str);
+                if op == Some("input") {
+                    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
+                } else if op == Some("stop") {
                     ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Concurrent)
                 } else {
                     ToolCallEffects::read_only()

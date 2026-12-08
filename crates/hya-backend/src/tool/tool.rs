@@ -316,6 +316,14 @@ impl ResolvedTool {
     }
     pub fn invocation(&self, input: &Value) -> Result<Invocation, ToolError> {
         let name = self.tool.name();
+        // Typing into a background job's terminal runs commands like `bash`.
+        if name == "job" && input.get("op").and_then(Value::as_str) == Some("input") {
+            return input
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| Invocation::command(name, t))
+                .ok_or_else(|| ToolError::Input("text must be a string".into()));
+        }
         let fb = match self.permission {
             ToolPermission::ReadOnly | ToolPermission::Task => Mode::Allow,
             ToolPermission::Tool => Mode::Ask,

@@ -58,7 +58,8 @@ for the tool's default and argument range.
 A `bash` call with `background: true` starts a
 [background job](../reference/tools-and-bundles.md#background-jobs) instead. When the lead
 would end the run while one of its background jobs is still running, `hya exec` waits for a
-job to finish and continues the run with its completion notice. With `--time-budget` it waits
+job to finish or to print a line matching its `notify` regex, and continues the run with that
+notice. With `--time-budget` it waits
 until the budget's final window begins. Without a budget it waits up to 10 minutes in total
 across the run. Jobs still running when the run ends are stopped.
 

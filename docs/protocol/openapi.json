@@ -4143,6 +4143,12 @@
           },
           "notified": {
             "type": "boolean"
+          },
+          "tty": {
+            "type": "boolean"
+          },
+          "notify": {
+            "type": "string"
           }
         }
       },

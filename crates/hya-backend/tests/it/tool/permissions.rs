@@ -677,3 +677,34 @@ async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
         assert!(asks.is_empty(), "{target:?} bypass");
     }
 }
+
+#[test]
+fn job_input_is_gated_like_a_shell_command() {
+    use hya_backend::core_kernel::kernel::tools as kt;
+    let registry = hya_backend::tool::ToolRegistry::default();
+    kt::register_standard_tool(&registry, kt::job_tool());
+    let job = registry.resolve("job").unwrap();
+    let (plane, _rx) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Default));
+    let input = job
+        .invocation(&json!({"op": "input", "ids": ["j1"], "text": "rm -rf x\n"}))
+        .unwrap();
+    assert_eq!(plane.evaluate_invocation(&input).mode, Mode::Ask);
+    let (bypass, _rx) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));
+    assert_eq!(bypass.evaluate_invocation(&input).mode, Mode::Allow);
+    for op in ["list", "wait", "stop"] {
+        let inv = job.invocation(&json!({"op": op})).unwrap();
+        assert_eq!(plane.evaluate_invocation(&inv).mode, Mode::Allow, "{op}");
+    }
+    assert!(
+        job.invocation(&json!({"op": "input", "ids": ["j1"]}))
+            .is_err()
+    );
+    let eff = job.call_effects(&json!({"op": "input"}), Path::new("/work"));
+    assert_eq!(
+        eff,
+        hya_backend::tool::effects::ToolCallEffects::new(
+            hya_backend::tool::effects::EffectClass::ProcessExec,
+            hya_backend::tool::effects::Exclusivity::Exclusive
+        )
+    );
+}

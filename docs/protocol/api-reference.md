@@ -2560,6 +2560,8 @@ A background shell job started by the core `bash` tool
 | `started_at` (8) | `google.protobuf.Timestamp` | When the job started. |
 | `finished_at` (9) | `google.protobuf.Timestamp` | When the job ended; unset while it runs. |
 | `notified` (10) | `bool` | Whether the model received the job's completion notice. |
+| `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
+| `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 
 ### `GetHealthResponse`
 
