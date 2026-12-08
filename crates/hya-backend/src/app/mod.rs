@@ -54,7 +54,7 @@ mod runtime_reconcile;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub(crate) mod startup_trace;
 #[cfg(test)]
-mod test_env;
+pub(crate) mod test_env;
 
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,

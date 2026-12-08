@@ -342,6 +342,12 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
         .split_first()
         .ok_or_else(|| invalid("check.command is empty"))?;
     let shown = chk.command.join(" ");
+    // `bun` means the Bun hya runs JS bundles with; the installer's copy is not on PATH.
+    let prog = match prog.as_str() {
+        "bun" => crate::app::plugins::find_bun()
+            .ok_or_else(|| invalid(format!("run self-check `{shown}`: Bun not found")))?,
+        p => PathBuf::from(p),
+    };
     let mut child = tokio::process::Command::new(prog)
         .args(args)
         .current_dir(root)
@@ -735,6 +741,29 @@ mod tests {
             );
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_check_bun_runs_hya_bun_not_path() {
+        use crate::bundle::{BundleSource, SourceFile, prepare};
+        let dir = tempfile::tempdir().unwrap();
+        let bun = dir.path().join("hya-bun");
+        fs::write(&bun, "#!/bin/sh\n[ \"$1\" = from-check ]\n").unwrap();
+        fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+        let empty = dir.path().join("empty-path");
+        fs::create_dir(&empty).unwrap();
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("BUN", &bun);
+        env.set("PATH", &empty);
+        let manifest = "schema_version: 2\nkind: Bundle\nidentity: { id: acme/bun-check, version: 1.0.0, publisher: acme }\ncheck: { command: [bun, from-check] }\n";
+        let prepared = prepare::prepare_package(BundleSource::new(
+            "bun-check",
+            vec![SourceFile::new("bundle.yaml", manifest.as_bytes())],
+        ))
+        .unwrap();
+        let got = run_check(dir.path(), &prepared.bundles()[0]).await.unwrap();
+        assert!(matches!(got, SelfCheck::Passed(s) if s == "bun from-check"));
+    }
+
     #[test]
     fn stage_and_inspect_in_memory_matches_digest_and_validates() {
         let src = crate::bundle::BundleSource::new(
