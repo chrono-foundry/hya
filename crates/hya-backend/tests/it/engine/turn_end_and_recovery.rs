@@ -16,9 +16,9 @@ use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{
-    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
-    RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
-    SidecarStart, TurnBinding,
+    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, DrivenTurnEnd, EventBus,
+    FencedSidecars, RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment,
+    SidecarHandle, SidecarStart, TurnBinding,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
@@ -357,6 +357,27 @@ impl SidecarHandle for StartingSidecar {
             self.release_cleanup.notified().await;
             Ok(())
         })
+    }
+}
+
+struct FailingSidecar;
+
+impl SidecarEnvironment for FailingSidecar {
+    fn factory_for(
+        &self,
+        _: &TurnBinding,
+        _: &str,
+    ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
+        Ok(Some(Arc::new(Self)))
+    }
+}
+
+impl BoundSidecarFactory for FailingSidecar {
+    fn start<'a>(
+        &'a self,
+        _: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async { Err(CoreError::Invalid("sidecar failed to start".into())) })
     }
 }
 
@@ -1454,6 +1475,73 @@ async fn take_over_fence(
     }
 }
 
+/// Spawn a fenced member turn that answers a prompt admitted on a child
+/// session, with `sidecar` as the engine's sidecar environment.
+async fn spawn_fenced_turn(
+    sidecar: Arc<dyn SidecarEnvironment>,
+) -> (
+    Arc<SessionEngine>,
+    SessionId,
+    tokio::task::JoinHandle<Result<DrivenTurnEnd, CoreError>>,
+) {
+    let (engine, agent, provider) = engine_with_script().await;
+    let root = make_session(&engine, None, "hya-main").await;
+    let child = make_session(&engine, Some(root), "hya-task").await;
+    let claim = acquire_fence(engine.store(), child).await;
+    let engine = Arc::new(next_engine(&engine, provider).with_sidecar_environment(sidecar));
+    let binding = engine
+        .bind_session_runtime(root, Path::new("/tmp"))
+        .await
+        .unwrap();
+    let agents = engine
+        .agent_roster_for_binding(&binding, "hya-task")
+        .unwrap();
+    let resources = engine
+        .agent_resource_policy_for_binding(&binding, "hya-task")
+        .unwrap();
+    let prompt = engine
+        .admit_user_prompt_with_binding(Some(&claim), child, "work".into(), &binding, "hya-task")
+        .await
+        .unwrap();
+    let e = Arc::clone(&engine);
+    let turn = tokio::spawn(async move {
+        let turn = DrivenTurn {
+            agent,
+            binding,
+            resolved: Some((agents, resources)),
+            claim: Some(claim),
+            guidance: None,
+            route: None,
+            lease: None,
+            admitted_prompt: Some(prompt),
+        };
+        e.run_driven_turn(
+            child,
+            turn,
+            &FencedSidecars::default(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    (engine, child, turn)
+}
+
+/// A fenced turn whose sidecar fails to start still answers its admitted
+/// prompt: the answer finishes with the error.
+async fn a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt() {
+    let (engine, child, turn) = spawn_fenced_turn(Arc::new(FailingSidecar)).await;
+    assert!(matches!(turn.await.unwrap(), Err(CoreError::Invalid(_))));
+    let projection = engine.read_projection(child).await.unwrap();
+    let roles: Vec<_> = projection.session.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant]);
+    let answer = projection.session.messages.last().unwrap();
+    assert_eq!(answer.finish, Some(FinishReason::Error));
+    assert!(engine.replay(child).await.unwrap().iter().any(|e| matches!(
+        e.event,
+        Event::Error { failed_message: Some(m), .. } if m == answer.id
+    )));
+}
+
 async fn stale_claim_fences_tool_and_child_mutations() {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
@@ -1826,4 +1914,9 @@ async fn turn_end_and_recovery_suite_2() {
 async fn turn_end_and_recovery_suite_3() {
     superseded_stream_fences_text_reasoning_usage_and_tool_boundaries().await;
     a_stop_that_held_only_hook_work_reports_it_took_effect().await;
+}
+
+#[tokio::test]
+async fn turn_end_and_recovery_suite_4() {
+    a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt().await;
 }

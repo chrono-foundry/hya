@@ -1397,18 +1397,37 @@ impl SessionEngine {
                 }
             },
         };
+        // A fenced write under an invalid claim is rejected, so no answer is written.
         self.validate_actor_claim(Some(&claim)).await?;
-        let kept = self
+        let ap = admitted_prompt.is_some();
+        let (tools, hooks, loss) = match self
             .ensure_fenced_sidecar(session, &binding, &agent, claim, sidecars, &cancel)
-            .await?;
-        let (tools, hooks, loss) = kept.unwrap_or_else(|| (Arc::from([]), None, None));
+            .await
+        {
+            Ok(kept) => kept.unwrap_or_else(|| (Arc::from([]), None, None)),
+            Err(e) => {
+                return self
+                    .end_unstarted_turn(lease, ap, &claim, &cancel, Err(e))
+                    .await
+                    .map(DrivenTurnEnd::Finished);
+            }
+        };
         if loss.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return Ok(sidecars.terminate_lost(claim).await);
+            let end = sidecars.terminate_lost(claim).await;
+            self.end_unstarted_turn(lease, ap, &claim, &cancel, Ok(FinishReason::Cancelled))
+                .await?;
+            return Ok(end);
         }
         if let Some(admit) = admission {
-            match admit().await? {
-                Some(p) => admitted_prompt = Some(p),
-                None => return Ok(DrivenTurnEnd::Skipped),
+            match admit().await {
+                Ok(Some(p)) => admitted_prompt = Some(p),
+                Ok(None) => return Ok(DrivenTurnEnd::Skipped),
+                Err(e) => {
+                    return self
+                        .end_unstarted_turn(lease, ap, &claim, &cancel, Err(e))
+                        .await
+                        .map(DrivenTurnEnd::Finished);
+                }
             }
         }
         let turn_cancel = cancel.child_token();
@@ -1445,6 +1464,30 @@ impl SessionEngine {
             return Ok(sidecars.terminate_lost(claim).await);
         }
         end
+    }
+
+    /// End a leased turn that failed before it started, answering its
+    /// admitted prompt (`ap`) as the closing path of a started turn would.
+    async fn end_unstarted_turn(
+        &self,
+        lease: TurnLease,
+        ap: bool,
+        claim: &ActorClaim,
+        caller_cancel: &CancellationToken,
+        outcome: Result<FinishReason, CoreError>,
+    ) -> Result<FinishReason, CoreError> {
+        let m = MessageId::new();
+        lease.set_message(m, ap);
+        self.end_leased_turn(
+            lease,
+            m,
+            Some(claim),
+            caller_cancel,
+            caller_cancel,
+            None,
+            outcome,
+        )
+        .await
     }
 
     async fn end_queued_turn(
@@ -1506,11 +1549,37 @@ impl SessionEngine {
             request.cancel.clone(),
             request.explicit_route.clone(),
         );
-        let mut outcome = scope_held_turn(
+        let outcome = scope_held_turn(
             session,
             self.run_claimed_turn(session, message, agent, activation, &lease, request),
         )
         .await;
+        self.end_leased_turn(
+            lease,
+            message,
+            actor_claim,
+            &caller_cancel,
+            &cancel,
+            explicit_route.as_ref(),
+            outcome,
+        )
+        .await
+    }
+
+    /// Close the turn's message for `outcome`, finalize its route and publish
+    /// the outcome, then release the lease.
+    #[allow(clippy::too_many_arguments)]
+    async fn end_leased_turn(
+        &self,
+        lease: TurnLease,
+        message: MessageId,
+        actor_claim: Option<&ActorClaim>,
+        caller_cancel: &CancellationToken,
+        cancel: &CancellationToken,
+        explicit_route: Option<&ExplicitTurnRoute>,
+        mut outcome: Result<FinishReason, CoreError>,
+    ) -> Result<FinishReason, CoreError> {
+        let session = lease.session();
         let cause = lock(&self.turn_gate.state)
             .active
             .get(&session)
@@ -1541,14 +1610,14 @@ impl SessionEngine {
                 }
                 Ok(_) => {}
             }
-            if let Some(route) = explicit_route.as_ref() {
+            if let Some(route) = explicit_route {
                 let f = match &outcome {
                     Ok(FinishReason::Cancelled) => Some(if cancel.is_cancelled() {
                         TurnRouteFailureClass::Cancelled
                     } else {
                         TurnRouteFailureClass::Aborted
                     }),
-                    Err(e) => Some(core_route_failure_class(e, &cancel)),
+                    Err(e) => Some(core_route_failure_class(e, cancel)),
                     Ok(_) => None,
                 };
                 if let Some(f) = f {
