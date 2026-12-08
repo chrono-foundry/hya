@@ -115,6 +115,22 @@ where
         .unwrap_or_else(|_| Err(StoreError::from(sqlx::Error::WorkerCrashed)))
 }
 
+/// SQLite gives `-wal` and `-shm` the database file's mode, so an owner-only
+/// database keeps all three private whatever the umask.
+fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(db)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) static TEST_STALL_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -512,6 +528,7 @@ impl SessionStore {
                     Some(paths.database.clone());
                 let lock = acquire_runtime_owner_lock(&paths)?;
                 let fresh = !paths.database.try_exists().map_err(sqlx::Error::Io)?;
+                restrict_database_mode(&paths.database).map_err(sqlx::Error::Io)?;
                 Ok((paths, lock, fresh))
             })
             .await?;
