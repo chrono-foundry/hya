@@ -2,7 +2,7 @@
 
 With **`@hya/tui-sdk`** (`api_version: 2`), any [`.hyabundle`](bundles.md) can add custom sidebar panels, dynamic multi-instance workspace panes, slash commands, status bar badges, and custom tool-call cards to Hya's terminal UI and browser WebUI.
 
-Third-party TUI extensions run inside an isolated **QuickJS WebAssembly VM** (64 MiB memory limit, 2-second per-call deadline, and OS Landlock/seccomp or `sandbox_init` confinement) with zero direct access to the network, shell, or environment variables. Local first-party bundles—and extensions you explicitly mark with `/extensions trust <bundle-id>`—run on JavaScriptCore's JIT inside the same OS sandbox and permission model.
+Third-party TUI extensions run inside an isolated **QuickJS WebAssembly VM** (64 MiB memory limit, 2-second per-call deadline, and OS Landlock/seccomp or `sandbox_init` confinement) with zero direct access to the network, shell, or environment variables. Local first-party bundles—and local extensions you explicitly mark with `/extensions trust <bundle-id>`—run on JavaScriptCore's JIT inside the same OS sandbox and permission model. Extensions from a remote backend always run in the VM.
 
 ## Minimal Working Extension
 
@@ -203,7 +203,7 @@ Declare only the permissions your extension uses (inspect active permissions any
 | `tui.session.control` / `tui.project.control` | `session.*` / `project.*` and `fs.complete` host commands. |
 | `fs.read` | Read-only `api.fs.{read, list, stat, watch}` strictly inside active Project roots (`<= 1 MiB` per file). |
 
-Note: extensions advertised by a **remote** backend start `blocked` until you explicitly run `/extensions enable <bundle-id>`.
+Note: extensions advertised by a **remote** backend start `blocked` until you explicitly run `/extensions enable <bundle-id>` while connected to it; that enable applies to that backend only, and `/extensions trust` does not apply to remote extensions.
 
 ## Live Browser Preview & Testing
 

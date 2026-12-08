@@ -595,4 +595,18 @@ export default defineTuiExtension({ activate(api) {
       expect(await client.knownExtensionDigests(extensionCacheDir(root, remote))).toEqual([digest])
     } finally { await m.stopAll() }
   }, 20_000)
+
+  test("enable and trust saved for a bundle id never apply to a remote backend's bundle of that id", async () => {
+    const m = manager(), remote = "https://remote.example", saved: Record<string, boolean> = { "acme/tools": true }
+    const opts = { enabled: (key: string) => saved[key], remote, trusted: (id: string) => id === "acme/tools" ? true : undefined }
+    const row = catalogRow("acme/tools", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "inert" }) } })` }, ["tui.panel"])
+    try {
+      await m.load([row], opts)
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "blocked", false]])
+      await expect(m.setTrusted("acme/tools", true)).rejects.toThrow("always run in the VM")
+      saved[m.enabledKey("acme/tools")] = true
+      await m.load([row], opts)
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "running", false]])
+    } finally { await m.stopAll() }
+  }, 20_000)
 })
