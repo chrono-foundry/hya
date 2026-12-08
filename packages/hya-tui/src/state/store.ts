@@ -711,7 +711,9 @@ export function activityText(state: AppState): string | undefined {
   }
   return lastPart?.reasoning ? "Thinking…" : lastPart?.text ? "Writing…" : "Thinking…"
 }
-export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+/** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
+export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
+export const workingLineText = (s: AppState, now: number) => { if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -838,6 +840,8 @@ export function createAppStore() {
       out.push({ ...r, ...ch }); changed = true
     }
     if (changed && out) set("sessions", out)
+    const sel = state.selected, own = sel && patches.get(sel.id), ch = own ? metaChanges(own) : {}
+    if (sel && Object.keys(ch).length) set("selected", { ...sel, ...ch })
     return { unknown: matched < patches.size }
   }
   const dropSessionRow = (sid: string) => { if (state.sessions.some((r) => r.id === sid)) set("sessions", state.sessions.filter((r) => r.id !== sid)) }
@@ -862,7 +866,7 @@ export function createAppStore() {
     applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
     applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
-    setSessionBusy: (id: string, busy: boolean) => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })) },
+    setSessionBusy: (id: string, busy: boolean) => batch(() => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })); const sel = state.selected; if (sel?.id === id && sel.busy !== busy) set("selected", { ...sel, busy }) }),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),

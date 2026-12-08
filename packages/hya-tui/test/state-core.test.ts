@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, mock, test } from "bun:test"
+import { createTurnRunner } from "../src/app/controller"
 import { HttpError, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -214,5 +215,20 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(store.waitingCallIds().size).toBe(0)
     store.setInteractions([{ id: "i1", type: "INTERACTION_TYPE_PERMISSION", session: "s1", title: "Allow?", payload: { callId: "c1" } }])
     expect(store.waitingCallIds().has("c1")).toBe(true)
+  })
+})
+
+describe("projected busy flag", () => {
+  test("a reopened busy session can be cancelled and follows the projection's busy flag", async () => {
+    const store = createAppStore(), s = { id: "reattached", agent: "hya-main", workdir: "/workspace", busy: true }
+    store.setSessions([s]); store.openSession(s)
+    const cancelTurn = mock(async () => {})
+    const runner = createTurnRunner({ store, client: { cancelTurn, createTurn: async () => { throw new Error("unexpected turn") }, createShellTurn: async () => { throw new Error("unexpected shell") } } })
+    expect(turnActive(store.state)).toBe(true)
+    await runner.cancel()
+    expect(cancelTurn).toHaveBeenCalledWith("reattached", "current")
+    store.patchSessionRows(new Map([["reattached", { busy: false }]]))
+    expect(store.state.selected?.busy).toBe(false)
+    expect(turnActive(store.state)).toBe(false)
   })
 })
