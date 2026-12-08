@@ -5,19 +5,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use futures::future::BoxFuture;
+use futures::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hya_backend::server::{AppStateBuilder, router};
+use hya_backend::server::{AppStateBuilder, build, router};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
 
 use crate::server::harness::{
-    assert_err, create_session, enc, get_json, id_str, ok_del, ok_get, ok_patch, ok_post, post,
-    run_prompt, send_raw, state_with_provider,
+    assert_err, b64_decode, b64_encode, create_session, enc, get_json, id_str, ok_del, ok_get,
+    ok_patch, ok_post, post, run_prompt, send_raw, serve_server, state_with_provider,
 };
 use crate::server::support;
 
@@ -515,6 +518,131 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+type PtySocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// Serves a fresh state over TCP and starts a `/bin/sh` PTY in a scratch dir.
+async fn served_sh_pty() -> (axum::Router, std::net::SocketAddr, String) {
+    let state = hello_state().await.build();
+    let app = router(state.clone());
+    let (addr, _task) = serve_server(&build(state), std::future::pending()).await;
+    let cwd = support::tempdir("v2-pty").to_string_lossy().into_owned();
+    let id = id_str(&ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": cwd})).await["id"]);
+    (app, addr, id)
+}
+
+/// Attaches a WebSocket to PTY `id`; `query` is appended to the ticket URL.
+async fn pty_connect(
+    app: &axum::Router,
+    addr: std::net::SocketAddr,
+    id: &str,
+    query: &str,
+) -> PtySocket {
+    let url =
+        id_str(&ok_post(app, &format!("/v2/pty/{id}/connect-token"), Value::Null).await["url"]);
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio_tungstenite::client_async(format!("ws://{addr}{url}{query}"), tcp)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn pty_input(ws: &mut PtySocket, text: &str) {
+    let frame = json!({"input": b64_encode(text.as_bytes())}).to_string();
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+}
+
+/// Output bytes up to and including `marker`; `None` when the socket ends or
+/// 10 s pass first.
+async fn pty_output_until(ws: &mut PtySocket, marker: &str) -> Option<Vec<u8>> {
+    let marker = marker.as_bytes();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut out = Vec::new();
+        while let Some(Ok(WsMessage::Text(t))) = ws.next().await {
+            let Some(b) = serde_json::from_str::<Value>(&t).unwrap()["output"]
+                .as_str()
+                .map(b64_decode)
+            else {
+                continue;
+            };
+            let tail = out.len().saturating_sub(marker.len());
+            out.extend(b);
+            if out[tail..].windows(marker.len()).any(|w| w == marker) {
+                return Some(out);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn pty_scrollback_trim_survives_multibyte_output() {
+    let (app, addr, id) = served_sh_pty().await;
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    // 3.3 MB of 3-byte chars: the first 2 MiB trim lands inside a char.
+    pty_input(
+        &mut ws,
+        "yes 中 | head -n 1100000 | tr -d '\\n'; echo; echo DONE\n",
+    )
+    .await;
+    assert!(
+        pty_output_until(&mut ws, "DONE").await.is_some(),
+        "the PTY output reader died while trimming scrollback"
+    );
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+}
+
+async fn pty_attach_rounds_a_mid_char_cursor_up() {
+    let (app, addr, id) = served_sh_pty().await;
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    pty_input(&mut ws, "printf 'h\\303\\251llo\\n'\n").await;
+    assert!(pty_output_until(&mut ws, "llo\n").await.is_some());
+    // Byte 2 is inside `é` (bytes 1..3); the replay starts at the next char.
+    let mut ws = pty_connect(&app, addr, &id, "&cursor=2").await;
+    let first = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let Ok(Some(Ok(WsMessage::Text(t)))) = first else {
+        panic!("no replay frame for a mid-char cursor: {first:?}");
+    };
+    let replay = serde_json::from_str::<Value>(&t).unwrap()["output"]
+        .as_str()
+        .map(b64_decode);
+    assert_eq!(replay.as_deref(), Some(&b"llo\n"[..]));
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+}
+
+async fn pty_delete_kills_the_shell_process_group() {
+    let (app, addr, id) = served_sh_pty().await;
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    pty_input(&mut ws, "sleep 300 & echo BG=$! END\n").await;
+    let out = pty_output_until(&mut ws, " END").await.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let pid: libc::pid_t = out
+        .split_once("BG=")
+        .and_then(|(_, r)| r.split_once(" END"))
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks process liveness.
+        while unsafe { libc::kill(pid, 0) } == 0
+            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.contains(") Z "))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    if !gone {
+        // SAFETY: the background `sleep` this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "the shell's background job {pid} survived DELETE");
+}
+
 async fn pagination_preserves_contents_and_cursors() {
     let app = router(hello_state().await.build());
     let mut session = String::new();
@@ -918,4 +1046,11 @@ async fn v2_api_core_suite_2() {
     pagination_preserves_contents_and_cursors().await;
     refresh_bundles_activates_only_the_named_session_tree().await;
     tui_hydrate_and_tail_before_message_pagination().await;
+}
+
+#[tokio::test]
+async fn v2_api_core_pty_suite() {
+    pty_scrollback_trim_survives_multibyte_output().await;
+    pty_attach_rounds_a_mid_char_cursor_up().await;
+    pty_delete_kills_the_shell_process_group().await;
 }

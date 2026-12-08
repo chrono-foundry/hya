@@ -1087,7 +1087,9 @@ impl PtyState {
             usize::try_from(from.saturating_sub(s.buf_cursor))
                 .ok()
                 .filter(|&o| o < s.buf.len())
-                .map_or_else(String::new, |o| s.buf[o..].to_owned())
+                .map_or_else(String::new, |o| {
+                    s.buf[s.buf.ceil_char_boundary(o)..].to_owned()
+                })
         };
         Some((replay, s.output.subscribe()))
     }
@@ -1118,7 +1120,7 @@ fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
                 s.cursor = s.cursor.saturating_add(chunk.len() as u64);
                 s.buf.push_str(&chunk);
                 if s.buf.len() > 2 * 1024 * 1024 {
-                    let ex = s.buf.len() - 2 * 1024 * 1024;
+                    let ex = s.buf.ceil_char_boundary(s.buf.len() - 2 * 1024 * 1024);
                     s.buf.drain(..ex);
                     s.buf_cursor = s.buf_cursor.saturating_add(ex as u64);
                 }
@@ -1179,6 +1181,7 @@ pub(super) async fn create_pty(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| V2Error::internal(e.to_string()))?;
@@ -1247,8 +1250,10 @@ ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
     rt.exited.retain(|e| e != &id);
     let s = rt.sessions.remove(&id).ok_or_else(|| pty_nf(&id))?;
     let _ = s.output.send(PtyEvent::End);
-    if s.pid > 0 {
-        tokio::spawn(async move { let _ = Command::new("kill").args(["-TERM", &s.pid.to_string()]).status().await; });
+    // A reaped shell's PID may be reused; a live one leads its own group.
+    if s.running && let Ok(pgid) = libc::pid_t::try_from(s.pid) && pgid > 0 {
+        // SAFETY: plain signal delivery to the shell's process group.
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
     }
     pb::DeletePtyResponse {}
 });

@@ -432,12 +432,15 @@ impl Binding {
         };
         let (st, (tx, rx)) = (self.state.clone(), tokio::sync::mpsc::channel(64));
         let mk = |f| Ok(pb::PtyServerFrame { frame: Some(f) });
+        let closed = st.streams.closed();
         tokio::spawn(async move {
             if !replay.is_empty() && tx.send(mk(Out::Output(replay.into_bytes()))).await.is_err() {
                 return;
             }
+            tokio::pin!(closed);
             loop {
                 tokio::select! {
+                    () = &mut closed => break,
                     frame = client.next() => {
                         let Some(Ok(frame)) = frame else { break };
                         if let Some(f) = frame.frame

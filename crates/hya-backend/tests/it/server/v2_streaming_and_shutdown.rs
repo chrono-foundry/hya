@@ -700,6 +700,45 @@ async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unav
     }
 }
 
+async fn shutdown_ends_an_open_grpc_pty_stream() {
+    let state = base_state().await.build();
+    let streams = state.streams();
+    let app = router(state.clone());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (addr, server_task) = serve_server(&build(state), async move {
+        let _ = stop_rx.await;
+        streams.close(ShutdownReason::Stop);
+    })
+    .await;
+    let cwd = support::tempdir("v2-pty-shutdown");
+    let id = id_str(&ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": cwd})).await["id"]);
+    let ch = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (frames, rx) = tokio::sync::mpsc::channel(1);
+    frames
+        .send(pb::PtyClientFrame {
+            frame: Some(pb::pty_client_frame::Frame::Attach(pb::PtyAttach {
+                id: id.clone(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let _out = pb::pty_client::PtyClient::new(ch)
+        .stream_pty(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("serve() hung on an open StreamPty")
+        .unwrap();
+    let _ = del(&app, &format!("/v2/pty/{id}")).await;
+}
+
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(
@@ -1005,6 +1044,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
 #[tokio::test]
 async fn v2_streaming_and_shutdown_suite_2() {
     shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unavailable().await;
+    shutdown_ends_an_open_grpc_pty_stream().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
