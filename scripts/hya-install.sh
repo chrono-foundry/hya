@@ -5,9 +5,6 @@ set -eu
 
 repo=${HYA_REPO:-chrono-foundry/hya}
 releases=${HYA_RELEASES_URL:-https://github.com/$repo/releases}; releases=${releases%/}
-bun_version=1.4.2
-bun_releases=${HYA_BUN_RELEASES_URL:-https://github.com/oven-sh/bun/releases/download/bun-v$bun_version}; bun_releases=${bun_releases%/}
-opentui_version=0.5.12
 version=${HYA_VERSION:-}; prefix=${HYA_INSTALL_DIR:-}
 force=0; bare=0; profile_explicit=0
 profile=${HYA_PROFILE:-default}; registry_url=${HYA_REGISTRY_URL:-}
@@ -119,6 +116,10 @@ extract_archive() {
   esac
 }
 
+# BEGIN runtime pins (shipped as lib/hya/runtime-pins.sh in each release)
+bun_version=1.4.2
+opentui_version=0.5.12
+
 bun_asset_for_target() {
   case $1 in
     x86_64-unknown-linux-gnu)
@@ -143,6 +144,29 @@ bun_asset_for_target() {
       die "no pinned Bun $bun_version archive for $1" ;;
   esac
 }
+
+opentui_asset_for_target() {
+  case $1 in
+    x86_64-unknown-linux-gnu)
+      opentui_pkg=core-linux-x64
+      opentui_lib=libopentui.so
+      opentui_url=https://registry.npmjs.org/@opentui/core-linux-x64/-/core-linux-x64-$opentui_version.tgz
+      opentui_sha256=38cd9b6be7923c076d778849b75a0ae6a82b571469c1187532022050d3f4dceb ;;
+    aarch64-unknown-linux-gnu)
+      opentui_pkg=core-linux-arm64
+      opentui_lib=libopentui.so
+      opentui_url=https://registry.npmjs.org/@opentui/core-linux-arm64/-/core-linux-arm64-$opentui_version.tgz
+      opentui_sha256=e5b57c58a1278bfc3e3d6d2b450c6ad4fef6dad599e3957ec1daee70d8914ac8 ;;
+    aarch64-apple-darwin)
+      opentui_pkg=core-darwin-arm64
+      opentui_lib=libopentui.dylib
+      opentui_url=https://registry.npmjs.org/@opentui/core-darwin-arm64/-/core-darwin-arm64-$opentui_version.tgz
+      opentui_sha256=7e84690918ea2c1c45225dcdefd5c0686422c15e9cbdf87bb6a4756b1dd3da70 ;;
+    *)
+      die "no pinned @opentui/core $opentui_version archive for $1" ;;
+  esac
+}
+# END runtime pins
 
 extract_bun_from_zip() {
   zip_file=$1; dest=$2; entry=$3
@@ -186,6 +210,7 @@ provision_bun() {
   fi
   bun_asset_for_target "$target"
   bun_expected=$bun_sha256
+  bun_releases=${HYA_BUN_RELEASES_URL:-https://github.com/oven-sh/bun/releases/download/bun-v$bun_version}; bun_releases=${bun_releases%/}
   if [ -n "${HYA_BUN_RELEASES_URL:-}" ] && [ -n "${HYA_BUN_SHA256:-}" ]; then
     bun_expected=$HYA_BUN_SHA256
   fi
@@ -202,28 +227,6 @@ provision_bun() {
 json_version_of() {
   [ -f "$1" ] || return 1
   awk -F '"' '/"version"[[:space:]]*:/ { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 2); exit } }' "$1"
-}
-
-opentui_asset_for_target() {
-  case $1 in
-    x86_64-unknown-linux-gnu)
-      opentui_pkg=core-linux-x64
-      opentui_lib=libopentui.so
-      opentui_url=https://registry.npmjs.org/@opentui/core-linux-x64/-/core-linux-x64-$opentui_version.tgz
-      opentui_sha256=38cd9b6be7923c076d778849b75a0ae6a82b571469c1187532022050d3f4dceb ;;
-    aarch64-unknown-linux-gnu)
-      opentui_pkg=core-linux-arm64
-      opentui_lib=libopentui.so
-      opentui_url=https://registry.npmjs.org/@opentui/core-linux-arm64/-/core-linux-arm64-$opentui_version.tgz
-      opentui_sha256=e5b57c58a1278bfc3e3d6d2b450c6ad4fef6dad599e3957ec1daee70d8914ac8 ;;
-    aarch64-apple-darwin)
-      opentui_pkg=core-darwin-arm64
-      opentui_lib=libopentui.dylib
-      opentui_url=https://registry.npmjs.org/@opentui/core-darwin-arm64/-/core-darwin-arm64-$opentui_version.tgz
-      opentui_sha256=7e84690918ea2c1c45225dcdefd5c0686422c15e9cbdf87bb6a4756b1dd3da70 ;;
-    *)
-      die "no pinned @opentui/core $opentui_version archive for $1" ;;
-  esac
 }
 
 copy_opentui_from() {
@@ -376,6 +379,8 @@ mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
 extract_archive "$tmp/$archive" "$stage/new"
 package_dir=$stage/new/hya-$release-$target
 [ -f "$package_dir/bin/hya" ] || die "$archive has no hya-$release-$target/bin/hya"
+# The release's own runtime pins win: hya update runs the installer of the release it replaces.
+[ ! -f "$package_dir/lib/hya/runtime-pins.sh" ] || . "$package_dir/lib/hya/runtime-pins.sh"
 for name in bun-adapter tui tui-web; do
   [ -e "$package_dir/lib/hya/$name" ] || die "$archive has no hya-$release-$target/lib/hya/$name"
 done
