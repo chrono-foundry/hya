@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use axum::Router;
+use axum::body::HttpBody as _;
 use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -237,12 +238,17 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
         }
     }
 }
+/// Only an empty body is absent; any other body must be valid JSON, so a
+/// malformed PUT is rejected instead of read as a clear.
 impl<T: DeserializeOwned, S: Send + Sync> OptionalFromRequest<S> for Json<T> {
-    type Rejection = std::convert::Infallible;
+    type Rejection = Response;
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        Ok(<Self as FromRequest<S>>::from_request(req, state)
+        if req.body().size_hint().exact() == Some(0) {
+            return Ok(None);
+        }
+        <Self as FromRequest<S>>::from_request(req, state)
             .await
-            .ok())
+            .map(Some)
     }
 }
 impl<T: Serialize> IntoResponse for Json<T> {

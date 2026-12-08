@@ -1098,11 +1098,15 @@ pub(super) async fn set_model_effort_preference(
     body: Option<Json<Value>>,
 ) -> V2Res<pb::ModelEffortPreference> {
     let ctrl = am_ctrl(&st)?;
-    let effort = body
-        .as_ref()
-        .and_then(|Json(v)| v.get("effort"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(V2Error::invalid_argument(
+                "invalid request body: `effort` must be a string",
+            ));
+        }
+    };
     ctrl.set_model_effort_preference(&pid, &mid, effort).await?;
     st.notify_catalog_updated();
     let row = ctrl

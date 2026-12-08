@@ -527,6 +527,76 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn raw_put(
+    app: &axum::Router,
+    uri: &str,
+    content_type: Option<&str>,
+    body: &'static str,
+) -> StatusCode {
+    use tower::ServiceExt as _;
+    let mut req = axum::http::Request::builder().method(Method::PUT).uri(uri);
+    if let Some(ct) = content_type {
+        req = req.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    let req = req.body(axum::body::Body::from(body)).unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+async fn optional_bodies_reject_malformed_json_instead_of_clearing() {
+    let dir = support::tempdir("agent-models-bodies");
+    let app = agent_models_app(true, &dir.join("config.toml")).await;
+    let general = "/v2/agent-models/general";
+    let remembered = async |app: &axum::Router| {
+        let list = ok_get(app, "/v2/agent-models").await;
+        list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agentId"] == "general")
+            .unwrap()["source"]
+            == json!("AGENT_MODEL_SOURCE_REMEMBERED")
+    };
+    let offline = json!({"preference": {"providerId": "hya", "modelId": "offline"}});
+    let _ = ok_put(&app, general, offline.clone()).await;
+    for (ct, body) in [
+        (
+            Some("application/json"),
+            r#"{"preference": {"providerId": "hya", "modelId": "#,
+        ),
+        (Some("text/plain"), r#"{"preference": null}"#),
+        (None, r#"{"preference": null}"#),
+    ] {
+        assert_eq!(
+            raw_put(&app, general, ct, body).await,
+            StatusCode::BAD_REQUEST,
+            "{ct:?} {body}"
+        );
+        assert!(
+            remembered(&app).await,
+            "{ct:?} {body} cleared the preference"
+        );
+    }
+    // An absent body and `{}` still clear it.
+    assert_eq!(raw_put(&app, general, None, "").await, StatusCode::OK);
+    assert!(!remembered(&app).await);
+    let _ = ok_put(&app, general, offline).await;
+    let _ = ok_put(&app, general, json!({})).await;
+    assert!(!remembered(&app).await);
+
+    let effort = "/v2/model-effort-preferences/hya/offline";
+    let _ = ok_put(&app, effort, json!({"effort": "high"})).await;
+    assert_err(
+        put(&app, effort, json!({"effort": 5})).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert_eq!(
+        ok_get(&app, "/v2/model-effort-preferences").await["preferences"][0]["effort"],
+        json!("high")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- Reasoning Effort Wire Contract ----
 
 struct EffortProvider(Arc<Mutex<Vec<CompletionRequest>>>);
@@ -792,6 +862,7 @@ async fn v2_providers_and_agents_suite_1() {
     providers_models_validation_and_test_probe().await;
     provider_rpcs_match_between_http_and_grpc().await;
     agent_models_crud_config_body_scope_and_error_codes().await;
+    optional_bodies_reject_malformed_json_instead_of_clearing().await;
 }
 
 #[tokio::test]
