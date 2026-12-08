@@ -46,6 +46,7 @@ pub struct ToolCtx {
     pub agents: Option<Arc<[crate::tool::AgentDef]>>,
     pub post_write: Option<crate::tool::PostWritePlane>,
     pub guidance: Option<Arc<str>>,
+    pub jobs: Option<Arc<dyn crate::tool::jobs::JobSink>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolOperation {
@@ -160,6 +161,7 @@ impl ToolCtx {
             agents: None,
             post_write: None,
             guidance: None,
+            jobs: None,
         }
     }
     pub fn handles(&self) -> HandleRouter {
@@ -314,6 +316,14 @@ impl ResolvedTool {
     }
     pub fn invocation(&self, input: &Value) -> Result<Invocation, ToolError> {
         let name = self.tool.name();
+        // Typing into a background job's terminal runs commands like `bash`.
+        if name == "job" && input.get("op").and_then(Value::as_str) == Some("input") {
+            return input
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| Invocation::command(name, t))
+                .ok_or_else(|| ToolError::Input("text must be a string".into()));
+        }
         let fb = match self.permission {
             ToolPermission::ReadOnly | ToolPermission::Task => Mode::Allow,
             ToolPermission::Tool => Mode::Ask,

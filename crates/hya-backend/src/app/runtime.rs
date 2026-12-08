@@ -836,6 +836,7 @@ async fn build_session_engine_inner(
     installed_refresh.attach_providers(&provider_manager);
     app_host_runtime.attach_provider_kinds(provider_manager.shared_kinds());
     app_host_runtime.attach_engine(&engine);
+    super::job_sink::AppJobSink::attach(&app_host_runtime, &engine);
     app_host_runtime.attach_sidecar_environment(sidecar_env);
     #[cfg(unix)]
     app_host_runtime.governor().attach(&engine)?;

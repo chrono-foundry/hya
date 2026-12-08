@@ -4261,6 +4261,63 @@ pub struct RevertedFile {
     #[serde(rename = "reason", skip_serializing_if = "String::is_empty")]
     pub reason: ::prost::alloc::string::String,
 }
+/// A background shell job started by the core `bash` tool
+/// (`background: true`). Its process belongs to the server process.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BackgroundJob {
+    /// Job id, for example `j3fa2c1`, unique within the server process.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    /// Shell command the job runs.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "command", skip_serializing_if = "String::is_empty")]
+    pub command: ::prost::alloc::string::String,
+    /// Absolute working directory of the command.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "cwd", skip_serializing_if = "String::is_empty")]
+    pub cwd: ::prost::alloc::string::String,
+    /// Process group id of the job's shell.
+    #[prost(uint32, tag = "4")]
+    #[serde(rename = "pgid", skip_serializing_if = "crate::protojson::is_default")]
+    pub pgid: u32,
+    /// File receiving the job's combined stdout and stderr.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "outputPath", skip_serializing_if = "String::is_empty")]
+    pub output_path: ::prost::alloc::string::String,
+    /// `running`, or how the job ended: `exited`, `stopped`, `timed_out`,
+    /// `budget`, `shutdown`, or `lost` (the server restarted while it ran).
+    #[prost(string, tag = "6")]
+    #[serde(rename = "status", skip_serializing_if = "String::is_empty")]
+    pub status: ::prost::alloc::string::String,
+    /// Exit code of the shell (128 + signal for a signal); unset while
+    /// running or when the code is unknown.
+    #[prost(int32, optional, tag = "7")]
+    #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
+    pub exit_code: ::core::option::Option<i32>,
+    /// When the job started.
+    #[prost(message, optional, tag = "8")]
+    #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
+    pub started_at: ::core::option::Option<crate::protobuf::Timestamp>,
+    /// When the job ended; unset while it runs.
+    #[prost(message, optional, tag = "9")]
+    #[serde(rename = "finishedAt", skip_serializing_if = "Option::is_none")]
+    pub finished_at: ::core::option::Option<crate::protobuf::Timestamp>,
+    /// Whether the model received the job's completion notice.
+    #[prost(bool, tag = "10")]
+    #[serde(rename = "notified", skip_serializing_if = "crate::protojson::is_default")]
+    pub notified: bool,
+    /// The job runs in a pseudo-terminal and accepts `job` op `input`.
+    #[prost(bool, tag = "11")]
+    #[serde(rename = "tty", skip_serializing_if = "crate::protojson::is_default")]
+    pub tty: bool,
+    /// Regex whose matching output lines reach the model as notices; unset
+    /// when the job has none.
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "notify", skip_serializing_if = "Option::is_none")]
+    pub notify: ::core::option::Option<::prost::alloc::string::String>,
+}
 /// Terminal reason of an assistant message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -4855,7 +4912,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -4964,7 +5021,23 @@ pub mod stream_event {
         /// A process-local session grant changed (live-only).
         #[prost(message, tag = "28")]
         SessionGrantChanged(super::SessionGrantChanged),
+        /// A background job started, ended, or had its completion notice
+        /// delivered (durable). Merge it into the job with the same id in
+        /// `SessionInfo.jobs`, or append it when the id is new.
+        #[prost(message, tag = "29")]
+        JobUpdated(super::JobUpdated),
     }
+}
+/// A background job changed. A start carries every field of the job; an end
+/// carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+/// carries `id` and `notified`. Fields left unset did not change.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JobUpdated {
+    /// The changed fields of the job.
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "job", skip_serializing_if = "Option::is_none")]
+    pub job: ::core::option::Option<BackgroundJob>,
 }
 /// Bundle-owned extension event emitted on a session stream.
 #[derive(serde::Serialize)]
@@ -7480,6 +7553,11 @@ pub struct SessionInfo {
         skip_serializing_if = "crate::protojson::is_default"
     )]
     pub bundles_outdated: bool,
+    /// Background jobs the core `bash` tool started in this session with
+    /// `background: true`, oldest first, running and finished.
+    #[prost(message, repeated, tag = "26")]
+    #[serde(rename = "jobs", skip_serializing_if = "Vec::is_empty")]
+    pub jobs: ::prost::alloc::vec::Vec<BackgroundJob>,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]

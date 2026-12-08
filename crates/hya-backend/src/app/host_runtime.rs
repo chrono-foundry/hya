@@ -355,6 +355,7 @@ impl AppHostRuntime {
         }
         for env in appended {
             if let Event::SessionArchived { session, .. } = &env.event {
+                crate::tool::jobs::stop_archived(*session);
                 self.fenced_sidecars.close_session(*session).await;
             }
         }

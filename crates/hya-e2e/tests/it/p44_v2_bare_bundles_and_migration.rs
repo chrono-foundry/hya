@@ -111,7 +111,9 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     assert!(headless.fake.title_requests().unwrap().is_empty());
     assert!(!exec_reqs.is_empty());
     let exec_tools = offered_tool_names(&exec_reqs[0]);
-    for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
+    for core_tool in [
+        "read", "write", "edit", "bash", "grep", "job", "todo", "rewrite",
+    ] {
         assert!(
             exec_tools.iter().any(|t| t == core_tool),
             "pure bare exec missing core tool `{core_tool}`: {exec_tools:?}"
@@ -192,7 +194,9 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     let serve_reqs = serve_env.fake.requests().unwrap();
     assert!(serve_env.fake.title_requests().unwrap().is_empty());
     let serve_tools = offered_tool_names(&serve_reqs[0]);
-    for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
+    for core_tool in [
+        "read", "write", "edit", "bash", "grep", "job", "todo", "rewrite",
+    ] {
         assert!(
             serve_tools.iter().any(|t| t == core_tool),
             "pure bare serve missing core tool `{core_tool}`: {serve_tools:?}"

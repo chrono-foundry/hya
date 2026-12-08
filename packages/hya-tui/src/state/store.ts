@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { HttpError, type AgentModelState, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
+import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
 import { apiOperationNames, operations, type CompletionContext } from "../commands"
 import { formatBytes, type VimMode } from "../composer/input"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
@@ -295,8 +295,12 @@ export function contextUsage(s: Pick<AppState, "liveRound" | "mergedTranscript" 
   return limit && tokens ? { percent: Math.round((tokens * 100) / limit), tokens, limit } : undefined
 }
 export const todosText = (items: { content: string; status: string }[]) => items.length ? items.map((i) => `${todoGlyphs[todoStatusText(i.status)] ?? "·"} ${i.content}`).join("\n") : "No todos for this session."
-export const mainTitle = (v: View) => ({ chat: "Chat", models: "Models", interactions: "Interactions", api: "API commands", todos: "Todos", status: "Status", config: "TUI config" })[v]
-export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" : view === "chat" ? (s.mergedTranscript.length || s.queued.length ? "" : "No messages yet. Type a prompt below.") : view === "models" ? (s.models.length ? s.models.map((m) => `${m.id}  ${m.displayName ?? ""}  ${m.auth ?? ""}`).join("\n") : "No models returned by server.") : view === "interactions" ? (s.interactions.length ? s.interactions.map((i) => `${i.type} · ${i.id}\n${i.title}\n${i.detail ?? ""}\n${(i.options ?? []).join(" | ")}`).join("\n\n") : "No pending interactions.") : view === "api" ? s.apiOutput : view === "todos" ? todosText(s.todos) : s.statusText
+export const runningJobs = (jobs: readonly BackgroundJob[]) => jobs.filter((j) => (j.status ?? "running") === "running").length
+export const mergeJob = (jobs: readonly BackgroundJob[], j: BackgroundJob): BackgroundJob[] => { const i = jobs.findIndex((r) => r.id === j.id); if (i < 0) return [...jobs, j]; const next = [...jobs]; next[i] = { ...jobs[i], ...Object.fromEntries(Object.entries(j).filter(([, v]) => v !== undefined && v !== "")) } as BackgroundJob; return next }
+const jobElapsed = (j: BackgroundJob, now: number) => { const a = Date.parse(j.startedAt ?? ""), b = j.finishedAt ? Date.parse(j.finishedAt) : now; if (!Number.isFinite(a) || !Number.isFinite(b)) return ""; const t = Math.max(0, Math.round((b - a) / 1000)); return t < 60 ? `${t}s` : t < 3600 ? `${Math.floor(t / 60)}m${String(t % 60).padStart(2, "0")}s` : `${Math.floor(t / 3600)}h${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}m` }
+export const jobsText = (jobs: readonly BackgroundJob[], now = Date.now()) => jobs.length ? jobs.map((j) => { const st = j.status ?? "running", res = st === "exited" && j.exitCode !== undefined ? `exited ${j.exitCode}` : st; const tags = [j.tty ? "tty" : "", j.notify ? `notify /${j.notify}/` : ""].filter(Boolean).join(" · "); return `${st === "running" ? "●" : "○"} ${j.id}  ${res}  ${jobElapsed(j, now)}  ${(j.command ?? "").split("\n")[0]}\n    ${j.outputPath ?? ""}${tags ? `  [${tags}]` : ""}` }).join("\n") : "No background jobs in this session."
+export const mainTitle = (v: View) => ({ chat: "Chat", models: "Models", interactions: "Interactions", api: "API commands", todos: "Todos", jobs: "Background jobs", status: "Status", config: "TUI config" })[v]
+export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" : view === "chat" ? (s.mergedTranscript.length || s.queued.length ? "" : "No messages yet. Type a prompt below.") : view === "models" ? (s.models.length ? s.models.map((m) => `${m.id}  ${m.displayName ?? ""}  ${m.auth ?? ""}`).join("\n") : "No models returned by server.") : view === "interactions" ? (s.interactions.length ? s.interactions.map((i) => `${i.type} · ${i.id}\n${i.title}\n${i.detail ?? ""}\n${(i.options ?? []).join(" | ")}`).join("\n\n") : "No pending interactions.") : view === "api" ? s.apiOutput : view === "todos" ? todosText(s.todos) : view === "jobs" ? jobsText(s.jobs) : s.statusText
 export const secretMask = (len: number) => len ? `${"•".repeat(Math.min(len, 32))}${len > 32 ? "…" : ""}  ${len} character${len === 1 ? "" : "s"}` : " "
 
 export const modelRows = (models: readonly ModelSummary[], current: string): PickerRow[] => { const base = current.split("#", 1)[0]; return models.map((m) => ({ id: m.id, label: m.displayName || m.modelId || m.id, tag: m.providerId || m.id.split("/")[0] || "", detail: m.contextLimit && m.contextLimit !== "0" ? `${Math.round(Number(m.contextLimit) / 1000)}k ctx` : "", current: m.id === base })) }
@@ -313,7 +317,7 @@ export const resumeRows = (sessions: readonly SessionInfo[], pid: string | undef
 
 export type SegmentTone = "muted" | "fg" | "accent" | "warning" | "error"
 export interface StatusPart { id: StatusSegment; text: string; tone: SegmentTone }
-export const contextWarnPercent = 80, contextAlarmPercent = 95, contextBarCells = 5, separator = " · ", elisionOrder: readonly StatusSegment[] = ["session", "tokens", "git", "cwd", "agent"]
+export const contextWarnPercent = 80, contextAlarmPercent = 95, contextBarCells = 5, separator = " · ", elisionOrder: readonly StatusSegment[] = ["session", "tokens", "git", "cwd", "agent", "jobs"]
 const tildeHome = (p: string, env: Record<string, string | undefined>) => { const d = env.HOME?.replace(/\/+$/, ""); return d && (p === d || p.startsWith(`${d}/`)) ? `~${p.slice(d.length)}` : p }
 export const contextBar = (pct: number, cells = contextBarCells) => { const c = Math.max(0, Math.min(100, pct)), f = c === 0 ? 0 : Math.max(1, Math.round((c / 100) * cells)); return "━".repeat(Math.min(cells, f)) + "─".repeat(Math.max(0, cells - f)) }
 export function statusPart(s: AppState, id: StatusSegment, env: Record<string, string | undefined> = process.env): StatusPart | undefined {
@@ -326,6 +330,7 @@ export function statusPart(s: AppState, id: StatusSegment, env: Record<string, s
   if (id === "cwd") { const p = s.projects.find((r) => r.id === s.activeProjectId); return p?.name ? { id, text: p.name, tone: "muted" } : ses?.workdir ? { id, text: truncateStart(tildeHome(ses.workdir, env), 24), tone: "muted" } : undefined }
   if (id === "git") return s.gitBranch ? { id, text: `⎇ ${s.gitBranch}`, tone: "muted" } : undefined
   if (id === "tokens") { const t = ses ? sessionTokens(ses.usage) : undefined; return t === undefined ? undefined : { id, text: `${formatTokens(t)} tok`, tone: "muted" } }
+  if (id === "jobs") { const n = ses ? runningJobs(s.jobs) : 0; return n ? { id, text: `${n} bg ${n === 1 ? "job" : "jobs"}`, tone: "accent" } : undefined }
   return ses ? { id, text: ses.title || ses.id, tone: "muted" } : undefined
 }
 export function fitStatusLine(parts: readonly StatusPart[], cols: number): { left: StatusPart[]; right?: StatusPart } {
@@ -488,7 +493,7 @@ export class TranscriptOverlay {
   private part(mid: string, pid: string) { const m = this.byId.get(mid), part = m?.parts.get(pid); return m && part ? { m, part } : undefined }
 }
 
-const builtinTools = new Set(["bash", "read", "edit", "write", "apply_patch", "grep", "glob", "ls", "lsp", "webfetch", "websearch", "skill", "ask_user", "todo__update_content", "todo", "todo__read", "todo__write", "todo__update", "todo__update_status", "todo__replace", "todo__add", "todo__remove", "todo__clear"])
+const builtinTools = new Set(["bash", "job", "read", "edit", "write", "apply_patch", "grep", "glob", "ls", "lsp", "webfetch", "websearch", "skill", "ask_user", "todo__update_content", "todo", "todo__read", "todo__write", "todo__update", "todo__update_status", "todo__replace", "todo__add", "todo__remove", "todo__clear"])
 export type ToolStatus = "pending" | "running" | "done" | "failed"
 export type Tone = "fg" | "muted" | "add" | "remove" | "hunk" | "error"
 export interface ToolLine { text: string; tone: Tone }
@@ -545,7 +550,7 @@ function describeTool(tool: string, input: Record<string, unknown>, output: unkn
   const out = rec(output), meta = rec(out.metadata), path = str(input.path) ?? str(input.filePath) ?? str(input.file_path) ?? ""
   let cachedText: string | undefined
   const getText = () => cachedText ??= outputText(output)
-  if (tool === "bash") { const text = getText(), cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), lines = flags.length ? textLines(text) : clippedTextLines(text, toolBodyLines - (cmd ? 1 : 0)), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...(flags.length ? clipLines(lines, toolBodyLines - body.length) : lines)); return { summary: `${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}`, body, ...(cmd ? { command: cmd } : {}), ...(flags.length ? { failure: [...flags, failureLine(lines)].filter(Boolean).join(" · ") } : {}) } }
+  if (tool === "bash") { const text = getText(), cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), bg = meta.background === true ? str(meta.jobId) : undefined, flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), lines = flags.length ? textLines(text) : clippedTextLines(text, toolBodyLines - (cmd ? 1 : 0)), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...(flags.length ? clipLines(lines, toolBodyLines - body.length) : lines)); return { summary: `${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}${bg ? ` · background ${bg}` : ""}`, body, ...(cmd ? { command: cmd } : {}), ...(flags.length ? { failure: [...flags, failureLine(lines)].filter(Boolean).join(" · ") } : {}) } }
   if (tool === "read") { const d = rec(meta.display), s = num(d.lineStart), e = num(d.lineEnd), t = num(d.totalLines), o = num(input.offset), lim = num(input.limit), range = s !== undefined && e !== undefined ? `lines ${s}-${e}${t !== undefined ? ` of ${t}` : ""}` : o !== undefined && lim !== undefined ? `lines ${o}-${o + lim - 1}` : o !== undefined ? `from line ${o}` : "", c = str(d.text) ?? str(out.content); return { summary: [path, range].filter(Boolean).join(" · "), body: c !== undefined && d.type !== "directory" ? clipLines((() => { const rows = splitLines(c), f = s ?? 1, w = String(f + rows.length - 1).length; return rows.map((r, i): ToolLine => ({ text: `${String(f + i).padStart(w)}  ${r}`, tone: "muted" })) })()) : clippedTextLines(c ?? getText()) } }
   if (tool === "edit") { const diff = str(meta.diff), ls = diff ? diffLines(diff) : (Array.isArray(input.edits) ? input.edits.map(rec) : [input]).flatMap((e) => Array.isArray(e.lines) ? e.lines.map((l): ToolLine => ({ text: `+ ${String(l)}`, tone: "add" })) : []); return { summary: [path, ls.length ? counted(ls) : ""].filter(Boolean).join(" · "), body: clipLines(ls) } }
   if (tool === "write") { const c = str(input.content), ls = c === undefined ? [] : splitLines(c).map((l): ToolLine => ({ text: `+ ${l}`, tone: "add" })); return { summary: [path, c === undefined ? "" : pluralCh(ls.length, "line")].filter(Boolean).join(" · "), body: clipLines(ls) } }
@@ -708,7 +713,7 @@ export function activityText(state: AppState): string | undefined {
 }
 export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
-export type View = "chat" | "models" | "interactions" | "api" | "todos" | "status" | "config"
+export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
 export interface LiveRound { message: string; model: string; usage: TokenUsage }
 export interface BackendInfo { pid?: number; db?: string; startedAt?: number; explicit?: boolean; remoteBridge?: boolean }
@@ -730,7 +735,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
-  todos: [] as TodoItem[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, draft: false,
+  todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
   modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
@@ -847,6 +852,7 @@ export function createAppStore() {
     batch(() => {
       set("selected", session); set("view", "chat"); set("cursor", fold.lastSeq); set("messages", []); set("hasOlderMessages", false); set("olderMessagesCursor", undefined)
       set("descendantIds", []); flushOverlay(); set("queued", []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined)
+      set("jobs", session?.jobs ?? [])
       if (!session) set("todos", []); else mapRow(session.id, (r) => sessionRow(r, session))
     })
   }
@@ -860,7 +866,7 @@ export function createAppStore() {
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
-    syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) set("selected", sessionRow(state.selected, row)); mapRow(row.id, (r) => sessionRow(r, row)) }),
+    syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs) } mapRow(row.id, (r) => sessionRow(r, row)) }),
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
     setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
       if (state.selected?.id !== sid) return false
@@ -881,6 +887,7 @@ export function createAppStore() {
       if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }
       if (e.compactionApplied && eff.durable) addNotice(compactionText(e.compactionApplied), `divider-${e.seq}`, e.compactionApplied.message)
       if (e.todoUpdated && eff.durable) set("todos", e.todoUpdated.items ?? [])
+      if (e.jobUpdated?.job?.id && eff.durable && (!e.session || e.session === state.selected?.id)) set("jobs", mergeJob(state.jobs, e.jobUpdated.job))
       if (e.tokensRecorded?.message && e.tokensRecorded.usage && eff.durable) set("liveRound", { message: e.tokensRecorded.message, model: e.tokensRecorded.model ?? "", usage: e.tokensRecorded.usage })
       if (e.sessionUpdated?.permissionMode && (!e.session || e.session === state.selected?.id)) applyPermissionMode(e.sessionUpdated.permissionMode)
       if (e.sessionUpdated && e.session && (e.sessionUpdated.title !== undefined || e.sessionUpdated.agent !== undefined || e.sessionUpdated.model !== undefined)) { const ch = metaChanges(e.sessionUpdated); if (Object.keys(ch).length) batch(() => { mapRow(e.session!, (r) => ({ ...r, ...ch })); if (state.selected?.id === e.session) set("selected", { ...state.selected!, ...ch }) }) }

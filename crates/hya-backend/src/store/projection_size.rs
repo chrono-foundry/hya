@@ -185,6 +185,22 @@ fn todos_bytes(todos: &Option<Vec<TodoItem>>) -> usize {
     })
 }
 
+fn jobs_bytes(session: &SessionProjection) -> usize {
+    btree_storage::<String, hya_native_v3_wire::domain::JobProjection>(session.jobs.len())
+        + session
+            .jobs
+            .iter()
+            .map(|(key, job)| {
+                key.capacity()
+                    + job.id.capacity()
+                    + job.command.capacity()
+                    + job.cwd.capacity()
+                    + job.output_path.capacity()
+                    + job.notify.as_ref().map_or(0, String::capacity)
+            })
+            .sum::<usize>()
+}
+
 fn binding_bytes(session: &SessionProjection) -> usize {
     session.agent.as_ref().map_or(0, |agent| agent.0.capacity())
         + session.model.as_ref().map_or(0, |model| model.0.capacity())
@@ -224,6 +240,7 @@ pub(crate) fn projection_bytes(projection: &Projection) -> usize {
         + permission_bytes(session)
         + optional_json(&session.metadata)
         + todos_bytes(&session.todos)
+        + jobs_bytes(session)
         + vec_bytes(&session.messages, message_bytes)
         + session.revert.as_ref().map_or(0, |revert| {
             revert_storage(revert) + revert.hidden.iter().map(message_bytes).sum::<usize>()
@@ -324,6 +341,9 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             | Event::ModelSwitched { .. } => binding_bytes(session),
             Event::SessionMetadataSet { .. } => optional_json(&session.metadata),
             Event::TodosUpdated { .. } => todos_bytes(&session.todos),
+            Event::JobStarted { .. } | Event::JobFinished { .. } | Event::JobNotified { .. } => {
+                jobs_bytes(session)
+            }
             Event::MessageStarted { .. }
             | Event::SessionReverted { .. }
             | Event::SessionUnreverted { .. } => session.revert.as_ref().map_or(0, revert_storage),

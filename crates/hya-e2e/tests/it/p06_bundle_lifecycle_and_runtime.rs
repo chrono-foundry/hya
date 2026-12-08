@@ -1170,7 +1170,7 @@ async fn example_mini_agents_replaces_builtin_task(package: &Path) {
     assert_eq!(
         offered_tools(&requests[0]),
         [
-            "bash", "edit", "grep", "read", "rewrite", "skill", "task", "todo", "write"
+            "bash", "edit", "grep", "job", "read", "rewrite", "skill", "task", "todo", "write"
         ],
         "bare offers the standard tools plus the example's `task`"
     );

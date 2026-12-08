@@ -157,6 +157,9 @@ message SessionInfo {
   bool temp_chat = 24;
   // The session tree is still using an older selection of stateless bundles.
   bool bundles_outdated = 25;
+  // Background jobs the core `bash` tool started in this session with
+  // `background: true`, oldest first, running and finished.
+  repeated BackgroundJob jobs = 26;
 }
 
 // Source of a session's effective reasoning effort.

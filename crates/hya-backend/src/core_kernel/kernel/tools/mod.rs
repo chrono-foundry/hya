@@ -1,10 +1,12 @@
-//! The kernel's seven standard tools plus `skill`.
+//! The kernel's eight standard tools plus `skill`.
 
 mod bash;
 pub mod blocking_mutation;
 mod grep;
+mod job;
 #[cfg(unix)]
 pub mod process_group;
+mod pty;
 mod read;
 
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
@@ -31,6 +33,7 @@ use std::sync::Arc;
 
 pub const REWRITE: &str = "rewrite";
 pub const BASH: &str = "bash";
+pub const JOB: &str = "job";
 pub const SKILL: &str = "skill";
 pub const SKILL_PROMPT: &str = "load a skill's instructions";
 pub(super) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
@@ -48,6 +51,7 @@ enum StdTool {
     Edit,
     Bash,
     Grep,
+    Job,
     Todo,
     Rewrite,
     Skill,
@@ -61,6 +65,7 @@ impl Tool for StdTool {
             Self::Edit => "edit",
             Self::Bash => BASH,
             Self::Grep => "grep",
+            Self::Job => JOB,
             Self::Todo => TODO,
             Self::Rewrite => REWRITE,
             Self::Skill => SKILL,
@@ -69,7 +74,9 @@ impl Tool for StdTool {
     fn result_policy(&self) -> ToolResultPolicy {
         match self {
             Self::Edit => ToolResultPolicy::CodingWithDiff,
-            Self::Read | Self::Write | Self::Bash | Self::Grep => ToolResultPolicy::Coding,
+            Self::Read | Self::Write | Self::Bash | Self::Grep | Self::Job => {
+                ToolResultPolicy::Coding
+            }
             _ => ToolResultPolicy::Default,
         }
     }
@@ -100,9 +107,15 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The default timeout is 120 seconds. On timeout Bash kills the process group and returns captured stdout and stderr with a timeout message. Pass an explicit `timeout` in seconds for longer commands. The run's time budget can shorten the timeout. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits. Jobs started with `&` can outlive a successful call (redirect their output to keep logs).",
-                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Timeout in seconds (default {}). Bash kills the process group at this limit. Set a larger value for longer commands.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}}),
+                "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The default timeout is 120 seconds. On timeout Bash kills the process group and returns captured stdout and stderr with a timeout message. Pass an explicit `timeout` in seconds for longer commands. The run's time budget can shorten the timeout. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits. Jobs started with `&` can outlive a successful call (redirect their output to keep logs). With `background: true` the call returns at once with a job id and an output file under `.hya/jobs/`; the job keeps running, and a notice with its exit code and last output lines arrives when it finishes. Use it for dev servers, watchers, and long builds or test runs, and manage the job with `job`. `notify` (regex) adds a notice per matching output line; `tty: true` gives it a terminal for `job` `input`.",
+                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Timeout in seconds (default {}). Bash kills the process group at this limit. Set a larger value for longer commands. A background job has no limit unless `timeout` is passed.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Background only: run in a terminal (default false)"}}),
                 &["command"],
+            ),
+            Self::Job => closed(
+                JOB,
+                "Manage this session's background jobs (`bash` `background: true`). Notices for finished jobs and `notify` matches arrive on their own; do not poll. `list`: ids, status, output files. `wait`: block until one of `ids` (default: all running) finishes or matches, or `timeout`. `stop`: kill `ids`. `input`: type `text` into the one `tty` job in `ids` (\"\\n\" is Enter) and return the output that follows.",
+                json!({"op": {"type": "string", "enum": ["list", "wait", "stop", "input"], "description": "list, wait, stop, or input"}, "ids": {"type": "array", "items": {"type": "string"}, "description": "Job ids; required for stop, one for input"}, "timeout": {"type": "integer", "minimum": 1, "maximum": job::MAX_WAIT_SECS, "description": format!("Seconds `wait` blocks (default {}) or `input` waits for output (default {})", job::DEFAULT_WAIT_SECS, job::DEFAULT_INPUT_SECS)}, "text": {"type": "string", "description": "Text for `input`"}}),
+                &["op"],
             ),
             Self::Grep => closed(
                 "grep",
@@ -148,6 +161,7 @@ impl Tool for StdTool {
                 Self::Edit => exec_edit(ctx, input).await,
                 Self::Bash => bash::exec(ctx, input).await,
                 Self::Grep => grep::exec(ctx, input).await,
+                Self::Job => job::exec(ctx, input).await,
                 Self::Skill => exec_skill(ctx, input).await,
                 Self::Todo | Self::Rewrite => Err(ToolError::Other(format!(
                     "{} runs only inside the kernel loop",
@@ -161,7 +175,7 @@ impl Tool for StdTool {
 #[must_use]
 pub fn builtin() -> Vec<Arc<dyn Tool>> {
     use StdTool::*;
-    [Read, Write, Edit, Bash, Grep, Todo, Rewrite]
+    [Read, Write, Edit, Bash, Grep, Job, Todo, Rewrite]
         .into_iter()
         .map(|t| Arc::new(t) as Arc<dyn Tool>)
         .collect()
@@ -169,6 +183,10 @@ pub fn builtin() -> Vec<Arc<dyn Tool>> {
 #[must_use]
 pub fn bash_tool() -> Arc<dyn Tool> {
     Arc::new(StdTool::Bash)
+}
+#[must_use]
+pub fn job_tool() -> Arc<dyn Tool> {
+    Arc::new(StdTool::Job)
 }
 #[must_use]
 pub fn skill_tool() -> Arc<dyn Tool> {
@@ -214,6 +232,19 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         BASH => (
             ToolPermission::Command,
             Arc::new(|_, _| ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)),
+        ),
+        JOB => (
+            ToolPermission::ReadOnly,
+            Arc::new(|i, _| {
+                let op = i.get("op").and_then(Value::as_str);
+                if op == Some("input") {
+                    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
+                } else if op == Some("stop") {
+                    ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Concurrent)
+                } else {
+                    ToolCallEffects::read_only()
+                }
+            }),
         ),
         n => unreachable!("no effects declaration for standard tool {n}"),
     };

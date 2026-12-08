@@ -403,6 +403,27 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly external: boolean
   readonly files: ReadonlyArray<FileStamp>
 }) |
+({ readonly type: "job_started" } & {
+  readonly session: SessionId
+  readonly id: string
+  readonly command: string
+  readonly cwd: string
+  readonly pgid: number
+  readonly output_path: string
+  readonly call?: ToolCallId | null
+  readonly tty?: boolean
+  readonly notify?: string | null
+}) |
+({ readonly type: "job_finished" } & {
+  readonly session: SessionId
+  readonly id: string
+  readonly exit_code?: number | null
+  readonly reason: JobEndReason
+}) |
+({ readonly type: "job_notified" } & {
+  readonly session: SessionId
+  readonly id: string
+}) |
 ({ readonly type: "session_reverted" } & {
   readonly session: SessionId
   readonly message: MessageId
@@ -490,6 +511,13 @@ export type HookRegistration = {
   readonly registration_id?: string | null
   readonly parallel?: boolean | null
 }
+
+export type JobEndReason = ("exited") |
+("stopped") |
+("timed_out") |
+("budget") |
+("shutdown") |
+("lost")
 
 export type MemberId = string
 
@@ -1191,6 +1219,9 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "todos_updated" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("todos" in value && (Array.isArray(value["todos"]) && value["todos"].every((item: unknown) => isTodoItem(item))))) ||
     (isRecord(value) && value["type"] === "files_changed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileChange(item))))) ||
     (isRecord(value) && value["type"] === "files_observed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("external" in value && typeof value["external"] === "boolean") && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileStamp(item))))) ||
+    (isRecord(value) && value["type"] === "job_started" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && ("command" in value && typeof value["command"] === "string") && ("cwd" in value && typeof value["cwd"] === "string") && ("pgid" in value && (typeof value["pgid"] === "number" && Number.isInteger(value["pgid"]) && value["pgid"] >= 0)) && ("output_path" in value && typeof value["output_path"] === "string") && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && (value["tty"] === undefined || typeof value["tty"] === "boolean") && (value["notify"] === undefined || (value["notify"] === null || typeof value["notify"] === "string"))) ||
+    (isRecord(value) && value["type"] === "job_finished" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string") && (value["exit_code"] === undefined || (value["exit_code"] === null || (typeof value["exit_code"] === "number" && Number.isInteger(value["exit_code"])))) && ("reason" in value && isJobEndReason(value["reason"]))) ||
+    (isRecord(value) && value["type"] === "job_notified" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("id" in value && typeof value["id"] === "string")) ||
     (isRecord(value) && value["type"] === "session_reverted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
     (isRecord(value) && value["type"] === "session_unreverted" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
     (isRecord(value) && value["type"] === "error" && isRecord(value) && ("session" in value && (value["session"] === null || isSessionId(value["session"]))) && ("code" in value && typeof value["code"] === "string") && ("message" in value && typeof value["message"] === "string") && (value["failed_message"] === undefined || (value["failed_message"] === null || isMessageId(value["failed_message"])))) ||
@@ -1252,6 +1283,15 @@ export function isHookName(value: unknown): value is HookName { return typeof va
 
 export function isHookRegistration(value: unknown): value is HookRegistration {
   return isRecord(value) && ("name" in value && isHookId(value["name"])) && (value["scope"] === undefined || isChatParamsScope(value["scope"])) && (value["mode"] === undefined || (value["mode"] === null || isHookMode(value["mode"]))) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["cache_grants"] === undefined || (value["cache_grants"] === null || typeof value["cache_grants"] === "boolean")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string")) && (value["parallel"] === undefined || (value["parallel"] === null || typeof value["parallel"] === "boolean"))
+}
+
+export function isJobEndReason(value: unknown): value is JobEndReason {
+  return (value === "exited") ||
+    (value === "stopped") ||
+    (value === "timed_out") ||
+    (value === "budget") ||
+    (value === "shutdown") ||
+    (value === "lost")
 }
 
 export function isMemberId(value: unknown): value is MemberId { return typeof value === "string" }

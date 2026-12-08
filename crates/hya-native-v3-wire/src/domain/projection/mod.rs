@@ -146,6 +146,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] revert: Option<RevertProjection>,
         #[serde(default, skip_serializing_if = "SessionUsage::is_empty")] usage: SessionUsage,
         #[serde(default, skip_serializing_if = "Option::is_none")] todos: Option<Vec<crate::domain::TodoItem>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] jobs: BTreeMap<String, crate::domain::JobProjection>,
         #[serde(skip)] todo_last_id: u64,
         #[serde(skip)] file_revision: u64,
     };
@@ -522,6 +523,51 @@ impl Projection {
                     self.session.todo_last_id = self.session.todo_last_id.max(id);
                 }
                 self.session.todos = Some(todos.clone());
+            }
+            E::JobStarted {
+                id,
+                command,
+                cwd,
+                pgid,
+                output_path,
+                call,
+                tty,
+                notify,
+                ..
+            } => {
+                self.session.jobs.insert(
+                    id.clone(),
+                    crate::domain::JobProjection {
+                        id: id.clone(),
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        pgid: *pgid,
+                        output_path: output_path.clone(),
+                        call: *call,
+                        started_ms: ts,
+                        finished_ms: None,
+                        exit_code: None,
+                        reason: None,
+                        notified: false,
+                        tty: *tty,
+                        notify: notify.clone(),
+                    },
+                );
+            }
+            E::JobFinished {
+                id,
+                exit_code,
+                reason,
+                ..
+            } => {
+                if let Some(j) = self.session.jobs.get_mut(id).filter(|j| j.running()) {
+                    (j.finished_ms, j.exit_code, j.reason) = (Some(ts), *exit_code, Some(*reason));
+                }
+            }
+            E::JobNotified { id, .. } => {
+                if let Some(j) = self.session.jobs.get_mut(id) {
+                    j.notified = true;
+                }
             }
             E::FilesObserved { files, .. } => {
                 self.session.file_revision += 1;

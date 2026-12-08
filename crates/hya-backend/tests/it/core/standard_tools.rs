@@ -1,4 +1,4 @@
-//! Unit and integration tests for all seven standard `hya-core` kernel tools:
+//! Unit and integration tests for all eight standard `hya-core` kernel tools:
 //! `read`, `write`, `edit`, `bash`, `grep`, `todo`, and `rewrite`.
 //!
 //! Covers pure-Rust `grep` (regex/literal, `.gitignore`/`.ignore`, glob,
@@ -63,7 +63,9 @@ fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert_eq!(
         names,
-        vec!["read", "write", "edit", "bash", "grep", "todo", "rewrite"]
+        vec![
+            "read", "write", "edit", "bash", "grep", "job", "todo", "rewrite"
+        ]
     );
     assert_eq!(builtin("read").result_policy(), ToolResultPolicy::Coding);
     assert_eq!(builtin("write").result_policy(), ToolResultPolicy::Coding);

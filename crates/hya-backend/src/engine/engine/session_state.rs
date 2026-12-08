@@ -107,6 +107,9 @@ impl SessionEngine {
             return Ok(false);
         };
         self.emit_interactive(session, ev).await?;
+        if archived {
+            crate::tool::jobs::stop_archived(session);
+        }
         Ok(true)
     }
     pub(crate) async fn session_lineage(

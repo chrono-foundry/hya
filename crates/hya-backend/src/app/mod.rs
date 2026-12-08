@@ -27,6 +27,7 @@ mod headless;
 mod headless_run;
 mod host_runtime;
 pub(crate) mod installed_bundle_refresh;
+mod job_sink;
 /// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
 #[cfg(unix)]

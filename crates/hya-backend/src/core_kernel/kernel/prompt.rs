@@ -1,12 +1,16 @@
 use super::tools::{REWRITE, TODO};
 use std::path::Path;
 const INTRO: &str = "You are a coding assistant running inside hya, a coding agent harness. Help users inspect files, run commands, and modify code.";
-const TOOLS: [(&str, &str); 7] = [
+const TOOLS: [(&str, &str); 8] = [
     ("read", "read a text file, directory listing, or image"),
     ("write", "create a new file or replace an entire file"),
     ("edit", "make targeted in-place edits to an existing file"),
     ("bash", "run a shell command"),
     ("grep", "search file contents by literal text or regex"),
+    (
+        super::tools::JOB,
+        "list, wait for, stop, or type into background jobs started with `bash` `background: true`",
+    ),
     (
         TODO,
         "track completion criteria as checkable end states with status; survives rewrites",

@@ -345,3 +345,35 @@ message RevertedFile {
   // empty otherwise.
   string reason = 3;
 }
+
+// A background shell job started by the core `bash` tool
+// (`background: true`). Its process belongs to the server process.
+message BackgroundJob {
+  // Job id, for example `j3fa2c1`, unique within the server process.
+  string id = 1;
+  // Shell command the job runs.
+  string command = 2;
+  // Absolute working directory of the command.
+  string cwd = 3;
+  // Process group id of the job's shell.
+  uint32 pgid = 4;
+  // File receiving the job's combined stdout and stderr.
+  string output_path = 5;
+  // `running`, or how the job ended: `exited`, `stopped`, `timed_out`,
+  // `budget`, `shutdown`, or `lost` (the server restarted while it ran).
+  string status = 6;
+  // Exit code of the shell (128 + signal for a signal); unset while
+  // running or when the code is unknown.
+  optional int32 exit_code = 7;
+  // When the job started.
+  google.protobuf.Timestamp started_at = 8;
+  // When the job ended; unset while it runs.
+  google.protobuf.Timestamp finished_at = 9;
+  // Whether the model received the job's completion notice.
+  bool notified = 10;
+  // The job runs in a pseudo-terminal and accepts `job` op `input`.
+  bool tty = 11;
+  // Regex whose matching output lines reach the model as notices; unset
+  // when the job has none.
+  optional string notify = 12;
+}

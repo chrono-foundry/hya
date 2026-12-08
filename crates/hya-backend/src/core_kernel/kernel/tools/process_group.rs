@@ -2,6 +2,7 @@
 
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
+use hya_native_v3_wire::domain::JobEndReason;
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
@@ -107,6 +108,68 @@ impl BudgetGroup {
         }
         guard.disarm();
         outcome
+    }
+
+    /// Start `cmd` as a supervised background job. `cmd` must lead a new
+    /// process group (`process_group(0)` or a new session).
+    ///
+    /// The job holds no step reservation or capture token: the call returns
+    /// at once. Supervision ends when the group exits, `stop` is cancelled,
+    /// run shutdown cancels background jobs, the run's time budget ends, or
+    /// `lifetime` passes; all but the first stop the process group. `done` resolves with the
+    /// shell's exit code (`128 + signal` for a signal) and the end reason.
+    pub fn spawn_background(
+        mut cmd: Command,
+        dl: Option<&RunDeadline>,
+        stop: CancellationToken,
+        lifetime: Option<Duration>,
+    ) -> Result<(u32, oneshot::Receiver<crate::tool::jobs::JobEnd>), ToolError> {
+        let (shutdown, reg) = deadline::register_job(dl)?;
+        let child = cmd.spawn()?;
+        let pgid = child
+            .id()
+            .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
+        let mut g = Self(child, pgid, true);
+        let now = tokio::time::Instant::now();
+        let end = dl.map(|d| now + d.remaining());
+        let life = lifetime.map(|l| now + l);
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _reg = reg;
+            let out = tokio::select! {
+                biased;
+                () = stop.cancelled() => Err(JobEndReason::Stopped),
+                () = shutdown.cancelled() => Err(JobEndReason::Shutdown),
+                () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::Budget),
+                () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::TimedOut),
+                s = async {
+                    let s = g.0.wait().await?;
+                    while signal_group(pgid, 0)? && tokio::task::spawn_blocking(move || group_live(pgid)).await.map_err(io::Error::other)? {
+                        tokio::time::sleep(POLL).await;
+                    }
+                    Ok::<_, io::Error>(s)
+                } => Ok(s),
+            };
+            let res = match out {
+                Ok(Ok(s)) => {
+                    g.detach();
+                    (
+                        s.code().or_else(|| s.signal().map(|n| 128 + n)),
+                        JobEndReason::Exited,
+                    )
+                }
+                Ok(Err(_)) => {
+                    g.detach();
+                    (None, JobEndReason::Lost)
+                }
+                Err(reason) => {
+                    let _ = g.stop(true).await;
+                    (Some(128 + libc::SIGKILL), reason)
+                }
+            };
+            let _ = tx.send(res);
+        });
+        Ok((pgid, rx))
     }
 
     async fn stop(&mut self, graceful: bool) -> io::Result<()> {

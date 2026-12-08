@@ -2776,6 +2776,18 @@
           },
           "session_grant_changed": {
             "$ref": "#/components/schemas/SessionGrantChanged"
+          },
+          "job_updated": {
+            "$ref": "#/components/schemas/JobUpdated"
+          }
+        }
+      },
+      "JobUpdated": {
+        "type": "object",
+        "description": "A background job changed. A start carries every field of the job; an end carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice carries `id` and `notified`. Fields left unset did not change.",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/BackgroundJob"
           }
         }
       },
@@ -4094,6 +4106,52 @@
           }
         }
       },
+      "BackgroundJob": {
+        "type": "object",
+        "description": "A background shell job started by the core `bash` tool (`background: true`). Its process belongs to the server process.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "pgid": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "notified": {
+            "type": "boolean"
+          },
+          "tty": {
+            "type": "boolean"
+          },
+          "notify": {
+            "type": "string"
+          }
+        }
+      },
       "GetHealthResponse": {
         "type": "object",
         "description": "",
@@ -5156,6 +5214,12 @@
           },
           "bundles_outdated": {
             "type": "boolean"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackgroundJob"
+            }
           }
         }
       },

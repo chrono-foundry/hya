@@ -1,10 +1,13 @@
 //! Standard `bash` tool for `hya-core`.
 
 use super::process_group::{BudgetGroup, GroupOutcome};
+use super::pty::Pty;
 use super::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
+use crate::tool::jobs;
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
@@ -38,6 +41,11 @@ struct Args {
     command: String,
     timeout: Option<u64>,
     cwd: Option<String>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    tty: bool,
+    notify: Option<String>,
 }
 
 pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -46,11 +54,27 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         command,
         timeout,
         cwd: req_cwd,
+        background,
+        tty,
+        notify,
     } = args(input)?;
     ensure!(
         timeout.is_none_or(|s| (1..=86_400).contains(&s)),
         "timeout must be between 1 and 86400 seconds"
     );
+    ensure!(
+        background || (!tty && notify.is_none()),
+        "`tty` and `notify` apply only with `background: true`"
+    );
+    let notify = match notify.as_deref().filter(|n| !n.is_empty()) {
+        Some(n) => Some(
+            regex::RegexBuilder::new(n)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| ToolError::Input(format!("invalid `notify` regex: {e}")))?,
+        ),
+        None => None,
+    };
     tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -77,6 +101,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         return cap(
             json!({"title": command, "exit_code": null, "output": format!("[not started: {note}]"), "timed_out": note, "metadata": {"timedOut": true, "cwd": cwd_s, "truncated": false}}),
         );
+    }
+    if background {
+        let opts = Background {
+            timeout,
+            tty,
+            notify,
+        };
+        return start_background(ctx, command, &cwd, &wd, opts, dl).await;
     }
     let tmp = tempfile::Builder::new().prefix("hya-bash-").tempdir()?;
     let path = tmp.path().join("output");
@@ -144,6 +176,116 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("stopped: {note}")), "timed_out": note, "metadata": meta})
         }
     })
+}
+
+struct Background {
+    timeout: Option<u64>,
+    tty: bool,
+    notify: Option<regex::Regex>,
+}
+
+async fn start_background(
+    ctx: &ToolCtx,
+    command: String,
+    cwd: &Path,
+    wd: &Path,
+    Background {
+        timeout,
+        tty,
+        notify,
+    }: Background,
+    dl: Option<&'static deadline::RunDeadline>,
+) -> Result<Value, ToolError> {
+    let session = ctx.session.ok_or_else(|| {
+        ToolError::Input("background jobs need a session; run the command in the foreground".into())
+    })?;
+    let hub = jobs::hub();
+    let id = hub.reserve_id(session).map_err(ToolError::Input)?;
+    let dir = wd.join(".hya/jobs");
+    let log = dir.join(format!("{id}.log"));
+    let file = {
+        let log = log.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&log)
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
+    let mut proc = Command::new(SHELL.as_path());
+    proc.arg("-c")
+        .arg(&command)
+        .current_dir(cwd)
+        .env("PYTHONUNBUFFERED", "1")
+        .env("HYA_JOB_ID", &id);
+    let pty = if tty {
+        drop(file);
+        Some(Pty::attach(&mut proc)?)
+    } else {
+        proc.process_group(0)
+            .stdin(Stdio::null())
+            .stdout(file.try_clone()?)
+            .stderr(file);
+        None
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let lifetime = timeout.map(Duration::from_secs);
+    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime)?;
+    let input = pty.map(|p| p.pump(&log)).transpose()?;
+    let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
+    let cwd_s = display_path(cwd);
+    let info = hub
+        .register(jobs::NewJob {
+            session,
+            root: ctx.parent_session.is_none(),
+            id: id.clone(),
+            call: Some(ctx.operation.source_tool_call_id()),
+            command: command.clone(),
+            cwd: cwd_s.clone(),
+            pgid,
+            output_path: log.clone(),
+            stop,
+            done,
+            sink: ctx.jobs.clone(),
+            input,
+            notify,
+        })
+        .await;
+    let limit = match lifetime {
+        Some(l) => format!("it is stopped after {l:?}"),
+        None => "it runs until it exits or is stopped".into(),
+    };
+    let wake = if ctx.parent_session.is_none() {
+        "a notice with its exit code and last output lines reaches you when it finishes, even after this turn ends"
+    } else {
+        "a notice with its exit code and last output lines reaches you when it finishes; jobs of a subagent are stopped when its turn ends"
+    };
+    let lp = display_path(&log);
+    let mut note = format!(
+        "[background job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
+    );
+    if let Some(p) = &pattern {
+        let _ = write!(
+            note,
+            "\nOutput lines matching `{p}` also reach you as notices while it runs."
+        );
+    }
+    if tty {
+        note.push_str(
+            "\nIt runs in a terminal (TERM=dumb); send it keystrokes with `job` op `input`.",
+        );
+    }
+    cap(json!({
+        "title": command,
+        "exit_code": null,
+        "job_id": info.id,
+        "output": note,
+        "metadata": {"cwd": cwd_s, "truncated": false, "background": true, "jobId": id, "pgid": pgid, "logPath": lp, "tty": tty, "notify": pattern},
+    }))
 }
 
 fn quoted(p: &Path) -> String {

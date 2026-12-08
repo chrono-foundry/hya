@@ -2325,6 +2325,434 @@ async fn bash_timeout_kills_group_and_returns_partial_output() {
     }
 }
 
+struct StoreJobSink {
+    store: SessionStore,
+    busy: bool,
+    wakes: Arc<Mutex<Vec<String>>>,
+}
+
+impl hya_backend::tool::jobs::JobSink for StoreJobSink {
+    fn record(&self, session: SessionId, event: Event) -> BoxFuture<'static, ()> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            store.append_events(session, vec![event]).await.unwrap();
+        })
+    }
+    fn busy(&self, _: SessionId) -> BoxFuture<'static, bool> {
+        let busy = self.busy;
+        Box::pin(async move { busy })
+    }
+    fn wake(
+        &self,
+        _: SessionId,
+        prompt: String,
+    ) -> BoxFuture<'static, hya_backend::tool::jobs::WakeOutcome> {
+        self.wakes.lock().unwrap().push(prompt);
+        Box::pin(async { hya_backend::tool::jobs::WakeOutcome::Ran })
+    }
+}
+
+fn job_events(log: &[Event]) -> Vec<&Event> {
+    log.iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::JobStarted { .. } | Event::JobFinished { .. } | Event::JobNotified { .. }
+            )
+        })
+        .collect()
+}
+
+async fn bash_background_job_list_wait_and_notice() {
+    // A background job returns at once, `job` lists and waits for it, and a
+    // finished job's notice is spliced into the next tool result exactly once.
+    let fx = fixture(
+        "bash-bg-job",
+        FakeProvider::scripted_turns(vec![
+            call(
+                "bash",
+                json!({"command": "echo started; sleep 0.4; echo finished; exit 4", "background": true}),
+            ),
+            call("job", json!({"op": "list"})),
+            call("job", json!({"op": "wait", "timeout": 20})),
+            call("bash", json!({"command": "sleep 0.3", "background": true})),
+            call("bash", json!({"command": "sleep 1; echo next"})),
+            call("bash", json!({"command": "echo again"})),
+            text("ok"),
+        ]),
+    )
+    .await;
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    fx.engine().await.attach_job_sink(Arc::new(StoreJobSink {
+        store: fx.store.clone(),
+        busy: true,
+        wakes: wakes.clone(),
+    }));
+    let finish = tokio::time::timeout(
+        Duration::from_secs(30),
+        fx.turn("run", &CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finish.unwrap(), FinishReason::Stop);
+    let log = fx.log().await;
+    assert_paired(&log);
+    assert!(tool_errors(&log).is_empty(), "{:?}", tool_errors(&log));
+    let results: Vec<&Value> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 6);
+    let id = results[0]["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(results[0]["metadata"]["background"], true);
+    assert_eq!(results[0]["metadata"]["jobId"], id.as_str());
+    let log_path = PathBuf::from(results[0]["metadata"]["logPath"].as_str().unwrap());
+    assert!(
+        log_path.starts_with(fx.dir.join(".hya/jobs")),
+        "{log_path:?}"
+    );
+    assert!(tool_result_text(results[0]).contains(&format!("background job {id} started")));
+    let list = tool_result_text(results[1]);
+    assert!(list.contains(&id) && list.contains("running"), "{list}");
+    let waited = tool_result_text(results[2]);
+    assert!(
+        waited.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 4")),
+        "{waited}"
+    );
+    assert!(waited.contains("started\nfinished"), "{waited}");
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "started\nfinished\n"
+    );
+    let second = results[3]["job_id"].as_str().unwrap().to_owned();
+    let steered = tool_result_text(results[4]);
+    assert!(steered.starts_with("next\n[exit code: 0]"), "{steered}");
+    assert!(
+        steered.contains(&format!("[BACKGROUND JOB {second} FINISHED · exited 0")),
+        "{steered}"
+    );
+    assert!(!tool_result_text(results[5]).contains("BACKGROUND JOB"));
+    assert!(wakes.lock().unwrap().is_empty());
+    let jobs = job_events(&log);
+    let started = jobs
+        .iter()
+        .filter(|e| matches!(e, Event::JobStarted { .. }))
+        .count();
+    assert_eq!(started, 2);
+    assert!(jobs.iter().any(|e| matches!(e, Event::JobFinished { id: j, exit_code: Some(4), reason: hya_native_v3_wire::domain::JobEndReason::Exited, .. } if *j == id)));
+    for j in [&id, &second] {
+        let notified = jobs
+            .iter()
+            .filter(|e| matches!(e, Event::JobNotified { id: n, .. } if n == j))
+            .count();
+        assert_eq!(notified, 1, "{j}");
+    }
+    let mut proj = Projection::default();
+    for env in fx.store.replay(fx.session).await.unwrap() {
+        proj.apply(&env);
+    }
+    let pj = &proj.session.jobs[&id];
+    assert_eq!(
+        (pj.exit_code, pj.notified, pj.running()),
+        (Some(4), true, false)
+    );
+}
+
+async fn bash_background_job_stop_wake_and_subagent_turn_end() {
+    use hya_backend::tool::jobs;
+    let dir = super::support::TestDir::new("bash-bg-stop");
+    let store = SessionStore::connect_memory().await.unwrap();
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn jobs::JobSink> = Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: false,
+        wakes: wakes.clone(),
+    });
+    let session = SessionId::new();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    ctx.session = Some(session);
+    ctx.jobs = Some(sink.clone());
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "echo $$ > pgid; sleep 30", "background": true}),
+        )
+        .await
+        .unwrap();
+    let id = out["job_id"].as_str().unwrap().to_owned();
+    let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
+    let stopped = job
+        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
+        .await
+        .unwrap();
+    assert!(
+        tool_result_text(&stopped).contains(&format!("stopped {id}  stopped")),
+        "{stopped}"
+    );
+    // SAFETY: probes the process group the test started.
+    assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0, "group was killed");
+    let err = job
+        .execute(&ctx, json!({"op": "stop", "ids": ["nope"]}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown job id"), "{err}");
+
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "echo hi; exit 2", "background": true}),
+        )
+        .await
+        .unwrap();
+    let done = out["job_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while wakes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("idle root session was woken");
+    let wake = wakes.lock().unwrap()[0].clone();
+    assert!(
+        wake.contains(&format!("[BACKGROUND JOB {done} FINISHED · exited 2")),
+        "{wake}"
+    );
+    assert!(wake.contains("Last lines:\nhi"), "{wake}");
+    let log: Vec<Event> = store
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.event)
+        .collect();
+    assert!(log.iter().any(|e| matches!(e, Event::JobFinished { id: j, reason: hya_native_v3_wire::domain::JobEndReason::Stopped, .. } if *j == id)));
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, Event::JobNotified { id: j, .. } if *j == done))
+    );
+    assert_eq!(
+        wakes.lock().unwrap().len(),
+        1,
+        "a stopped job sends no notice"
+    );
+
+    let child = SessionId::new();
+    let mut cctx = ctx.clone();
+    cctx.session = Some(child);
+    cctx.parent_session = Some(session);
+    let out = bash
+        .execute(&cctx, json!({"command": "sleep 30", "background": true}))
+        .await
+        .unwrap();
+    assert!(tool_result_text(&out).contains("stopped when its turn ends"));
+    assert_eq!(jobs::hub().running(child), 1);
+    jobs::turn_released(child);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while jobs::hub().running(child) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("subagent job stopped at turn end");
+    assert_eq!(wakes.lock().unwrap().len(), 1);
+}
+
+async fn bash_background_job_tty_input_and_notify() {
+    use hya_backend::tool::jobs;
+    let dir = super::support::TestDir::new("bash-bg-tty");
+    let store = SessionStore::connect_memory().await.unwrap();
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    // The terminal part runs in a busy session so `wait` sees the notice.
+    let busy_session = SessionId::new();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    ctx.session = Some(busy_session);
+    ctx.jobs = Some(Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: true,
+        wakes: wakes.clone(),
+    }));
+    let session = busy_session;
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+
+    // A terminal job takes keystrokes and `input` returns what follows.
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "[ -t 0 ] && echo is-tty; read -r a; echo \"got:$a\"; read -r b; echo \"bye:$b\"", "background": true, "tty": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["metadata"]["tty"], true);
+    assert!(tool_result_text(&out).contains("`job` op `input`"));
+    let id = out["job_id"].as_str().unwrap().to_owned();
+    let typed = job
+        .execute(
+            &ctx,
+            json!({"op": "input", "ids": [id], "text": "one\n", "timeout": 10}),
+        )
+        .await
+        .unwrap();
+    let t = tool_result_text(&typed);
+    assert!(t.contains("got:one"), "{t}");
+    assert!(!t.contains("bye:"), "{t}");
+    job.execute(
+        &ctx,
+        json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10}),
+    )
+    .await
+    .unwrap();
+    let (notices, finished) = jobs::hub()
+        .wait(
+            session,
+            Some(std::slice::from_ref(&id)),
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(finished.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 0")),
+        "{notices:?}"
+    );
+    let log = std::fs::read_to_string(dir.path().join(format!(".hya/jobs/{id}.log"))).unwrap();
+    assert!(log.contains("is-tty") && log.contains("bye:two"), "{log}");
+    let err = job
+        .execute(&ctx, json!({"op": "input", "ids": [id], "text": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no longer running"), "{err}");
+
+    // Input needs a terminal job; `tty`/`notify` need `background`.
+    let plain = bash
+        .execute(&ctx, json!({"command": "sleep 30", "background": true}))
+        .await
+        .unwrap();
+    let pid = plain["job_id"].as_str().unwrap().to_owned();
+    let err = job
+        .execute(&ctx, json!({"op": "input", "ids": [pid], "text": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("tty: true"), "{err}");
+    job.execute(&ctx, json!({"op": "stop", "ids": [pid]}))
+        .await
+        .unwrap();
+    let err = bash
+        .execute(&ctx, json!({"command": "true", "notify": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("background: true"), "{err}");
+    let err = bash
+        .execute(
+            &ctx,
+            json!({"command": "true", "background": true, "notify": "("}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid `notify` regex"), "{err}");
+
+    // Matching output lines arrive as notices while the job runs, and wake
+    // an idle root session.
+    let session = SessionId::new();
+    ctx.session = Some(session);
+    ctx.jobs = Some(Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: false,
+        wakes: wakes.clone(),
+    }));
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "echo boot; echo 'server READY on 8080'; echo noise; sleep 30", "background": true, "notify": "READY|ERROR"}),
+        )
+        .await
+        .unwrap();
+    let nid = out["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(out["metadata"]["notify"], "READY|ERROR");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while wakes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a matching line woke the idle root session");
+    let wake = wakes.lock().unwrap()[0].clone();
+    assert!(
+        wake.contains(&format!("[BACKGROUND JOB {nid} OUTPUT MATCHED · running")),
+        "{wake}"
+    );
+    assert!(
+        wake.contains("Lines matching `READY|ERROR`:\nserver READY on 8080"),
+        "{wake}"
+    );
+    let lines = wake.split_once("Lines matching").unwrap().1;
+    assert!(
+        !lines.contains("noise") && !lines.contains("boot"),
+        "{wake}"
+    );
+    assert!(jobs::hub().is_running(session, &nid));
+    job.execute(&ctx, json!({"op": "stop", "ids": [nid]}))
+        .await
+        .unwrap();
+    let fold = |events: Vec<_>| {
+        let mut proj = Projection::default();
+        for env in events {
+            proj.apply(&env);
+        }
+        proj
+    };
+    assert!(fold(store.replay(busy_session).await.unwrap()).session.jobs[&id].tty);
+    let proj = fold(store.replay(session).await.unwrap());
+    assert_eq!(
+        proj.session.jobs[&nid].notify.as_deref(),
+        Some("READY|ERROR")
+    );
+    assert!(!proj.session.jobs[&nid].tty);
+    assert_eq!(
+        wakes.lock().unwrap().len(),
+        1,
+        "stopped jobs send no notice"
+    );
+}
+
+async fn bash_background_job_wait_returns_on_match() {
+    let dir = super::support::TestDir::new("bash-bg-wait-match");
+    let session = SessionId::new();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    ctx.session = Some(session);
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "notify": "listening"}),
+        )
+        .await
+        .unwrap();
+    let id = out["job_id"].as_str().unwrap().to_owned();
+    let t0 = std::time::Instant::now();
+    let waited = job
+        .execute(&ctx, json!({"op": "wait", "ids": [id], "timeout": 20}))
+        .await
+        .unwrap();
+    let text = tool_result_text(&waited);
+    assert!(t0.elapsed() < Duration::from_secs(10), "{text}");
+    assert!(
+        text.contains("OUTPUT MATCHED") && text.contains("listening"),
+        "{text}"
+    );
+    assert!(text.contains("Still running:"), "{text}");
+    job.execute(&ctx, json!({"op": "stop", "ids": [id]}))
+        .await
+        .unwrap();
+}
+
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
     let fx = fixture(
         "bash-bg-daemon",
@@ -4956,6 +5384,10 @@ async fn kernel_suite_4() {
     bash_background_and_timeout_validation().await;
     bash_timeout_kills_group_and_returns_partial_output().await;
     bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown().await;
+    bash_background_job_list_wait_and_notice().await;
+    bash_background_job_stop_wake_and_subagent_turn_end().await;
+    bash_background_job_tty_input_and_notify().await;
+    bash_background_job_wait_returns_on_match().await;
 }
 
 #[tokio::test]
