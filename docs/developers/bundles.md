@@ -201,6 +201,8 @@ hya bundle pack ./my-bundle ./acme-my-bundle-1.0.0.hyabundle
 hya bundle verify --strict ./acme-my-bundle-1.0.0.hyabundle
 ```
 
+A version names one content. Reinstalling a repacked archive with the same version and different content fails with `BUNDLE_CONTENT_CONFLICT`. In user scope, bump the version or run `hya bundle remove <publisher/name>` before installing again; `--overwrite` does not replace a user-scope version's content. In `--scope project`, `--overwrite` replaces it.
+
 Name portable archives `<publisher>-<name>-<version>.hyabundle` and native archives `<publisher>-<name>-<version>-<target-triple>.hyabundle`. Pre-bundle multi-file TypeScript modules into a single file before packing `mode: managed` JS bundles.
 
 ### Importing Claude Code Plugins

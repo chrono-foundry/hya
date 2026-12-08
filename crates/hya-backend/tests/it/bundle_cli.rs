@@ -739,3 +739,41 @@ fn bundle_verify_warns_and_strict_fails_on_tool_arrays_without_items() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn user_scope_content_conflict_hint_points_to_remove_not_overwrite() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-content-conflict")?;
+    let root = &scratch.0;
+    let pkg = |name: &str, body: &str| {
+        let skill = format!("---\nname: s\ndescription: Skill.\n---\n{body}\n");
+        write_pkg(
+            root,
+            name,
+            vec![
+                (
+                    "bundle.yaml",
+                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/same, version: 1.0.0, publisher: acme }\nresources:\n  skills:\n    - { id: s, path: skills/s/SKILL.md }\n",
+                ),
+                ("skills/s/SKILL.md", skill.as_bytes()),
+            ],
+        )
+    };
+    let (a, b) = (pkg("a", "One.")?, pkg("b", "Two.")?);
+    let (a, b) = (a.to_str().ok_or("a")?, b.to_str().ok_or("b")?);
+    ok("install a", root, &["install", "-y", a])?;
+
+    let out = run(root, &["install", "-y", "--overwrite", b])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("BUNDLE_CONTENT_CONFLICT"), "{stderr}");
+    assert!(stderr.contains("hya bundle remove acme/same"), "{stderr}");
+    assert!(!stderr.contains("--overwrite"), "{stderr}");
+
+    ok("remove a", root, &["remove", "-y", "acme/same"])?;
+    let installed = ok("install b", root, &["install", "-y", b])?;
+    assert!(
+        installed.contains("installed acme/same 1.0.0"),
+        "{installed}"
+    );
+    Ok(())
+}
