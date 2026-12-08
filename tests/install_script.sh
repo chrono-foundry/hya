@@ -147,6 +147,7 @@ fi
 # The installer probes the installed TUI and WebUI host entry points.
 if [[ "${2:-}" == "--help" && "${1:-}" == */src/main.ts ]]; then
   test -f "$1"
+  [[ -z "${HYA_BUN_CWD_LOG:-}" ]] || printf '%s %s\n' "$(ls -ld . | cut -c1-10)" "$PWD" >>"$HYA_BUN_CWD_LOG"
   exit 0
 fi
 exit 1
@@ -174,7 +175,15 @@ mkdir -p "$install_root/bundles"
 printf 'unrelated\n' >"$install_root/bundles/other.txt"
 mkdir -p "$install_root/bin"
 printf 'legacy-binary\n' >"$install_root/bin/hya-backend"
-run_install "$install_root" env >/dev/null
+mkdir -p "$fixture/tmp"
+run_install "$install_root" env TMPDIR="$fixture/tmp" HYA_BUN_CWD_LOG="$fixture/bun-cwd" >/dev/null
+# Bun runs the installed programs from a fresh private directory, removed afterwards.
+while read -r mode dir; do
+  [[ "$mode" == drwx------ ]] || fail "Bun verification ran in $dir with mode $mode"
+  [[ "$dir" == "$fixture/tmp/"* ]] || fail "Bun verification ran outside TMPDIR: $dir"
+  [[ ! -e "$dir" ]] || fail "installer left its verification directory: $dir"
+done <"$fixture/bun-cwd"
+[[ $(wc -l <"$fixture/bun-cwd") -eq 2 ]] || fail "expected two Bun verification runs"
 [[ -x "$install_root/bin/hya" ]] || fail "missing installed binary: hya"
 [[ ! -e "$install_root/bin/hya-migration" ]] || fail "installer created retired hya-migration link"
 [[ ! -e "$install_root/bin/hya-backend" ]] || fail "installer kept the legacy hya-backend executable"
