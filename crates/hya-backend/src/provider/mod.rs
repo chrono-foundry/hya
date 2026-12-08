@@ -450,6 +450,25 @@ pub mod compat {
         pub cache_write: Option<f64>,
     }
 
+    impl ModelCost {
+        /// Cost from untrusted prices: only finite, non-negative prices are kept,
+        /// and there is no cost without valid input and output prices.
+        pub fn checked(
+            input: f64,
+            output: f64,
+            cache_read: Option<f64>,
+            cache_write: Option<f64>,
+        ) -> Option<Self> {
+            let ok = |v: &f64| v.is_finite() && *v >= 0.0;
+            (ok(&input) && ok(&output)).then(|| Self {
+                input,
+                output,
+                cache_read: cache_read.filter(ok),
+                cache_write: cache_write.filter(ok),
+            })
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ReasoningField {
@@ -1368,8 +1387,9 @@ pub mod catalog_discovery {
             });
             let cost = obj
                 .get("cost")
-                .and_then(|c| serde_json::from_value(c.clone()).ok())
-                .or_else(|| {
+                .and_then(|c| serde_json::from_value::<ModelCost>(c.clone()).ok())
+                .map(|c| ModelCost::checked(c.input, c.output, c.cache_read, c.cache_write))
+                .unwrap_or_else(|| {
                     let p = obj.get("pricing")?;
                     let pm = |k| {
                         p.get(k)?
@@ -1378,12 +1398,12 @@ pub mod catalog_discovery {
                             .ok()
                             .map(|v| v * 1_000_000.0)
                     };
-                    Some(ModelCost {
-                        input: pm("prompt")?,
-                        output: pm("completion")?,
-                        cache_read: pm("input_cache_read"),
-                        cache_write: pm("input_cache_write"),
-                    })
+                    ModelCost::checked(
+                        pm("prompt")?,
+                        pm("completion")?,
+                        pm("input_cache_read"),
+                        pm("input_cache_write"),
+                    )
                 });
             models.push(DiscoveredModel {
                 id: id.into(),
@@ -1904,15 +1924,8 @@ pub mod registry {
             cache_read: Option<f64>,
             cache_write: Option<f64>,
         }
-        let ok = |v: f64| v.is_finite() && v >= 0.0;
-        Ok(Option::<R>::deserialize(de)?.and_then(|r| {
-            (ok(r.input) && ok(r.output)).then(|| ModelCost {
-                input: r.input,
-                output: r.output,
-                cache_read: r.cache_read.filter(|v| ok(*v)),
-                cache_write: r.cache_write.filter(|v| ok(*v)),
-            })
-        }))
+        Ok(Option::<R>::deserialize(de)?
+            .and_then(|r| ModelCost::checked(r.input, r.output, r.cache_read, r.cache_write)))
     }
 
     pub fn parse_models_dev_json(raw: &str) -> Result<ModelRegistry, serde_json::Error> {

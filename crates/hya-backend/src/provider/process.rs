@@ -1468,12 +1468,9 @@ fn map_discovered_model(m: ProviderDiscoveredModelWire) -> DiscoveredModel {
         output_limit: m.output_limit,
         tools: m.tools,
         image_input: m.image_input,
-        cost: m.cost.map(|c| ModelCost {
-            input: c.input,
-            output: c.output,
-            cache_read: c.cache_read,
-            cache_write: c.cache_write,
-        }),
+        cost: m
+            .cost
+            .and_then(|c| ModelCost::checked(c.input, c.output, c.cache_read, c.cache_write)),
     }
 }
 
