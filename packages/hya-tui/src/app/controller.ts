@@ -220,6 +220,8 @@ export function createReconnector({ url, generation, probe, reconnect, find, swi
   }
 }
 
+const retryHint = "/reconnect to try again"
+export const notConnectedStatus = `Not sent · the backend is not connected · ${retryHint}`
 export const bridgeExitedStatus = (local: boolean) => `/connect-remote <link> connects again${local ? " · /disconnect-remote goes back to the local backend" : ""}`
 const requireCompatible = (v: string | undefined) => { const err = backendVersionError(v ?? ""); if (err) throw new Error(err) }
 export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
@@ -273,11 +275,12 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     replacementScope ??= client.directory; projectOpeningBlocked = true; stopGlobalStream(); stopSessionStream(); store.set("connected", false); client.setBaseUrl(next.url); store.set("serverUrl", next.url)
     try {
       const global = await bootstrapGlobal(), scope = replacementScope, pid = store.state.selected?.projectId ?? store.state.activeProjectId
-      const project = pid ? await client.getProject(pid) : undefined, resolved = scope ? await client.resolveProject(scope) : undefined
+      // A project deleted while the backend was away is not part of the replacement's scope.
+      const project = pid ? await client.getProject(pid).catch((e: unknown) => { if (e instanceof HttpError && e.status === 404) return undefined; throw e }) : undefined, resolved = scope ? await client.resolveProject(scope) : undefined
       const roots = [...new Set([scope, store.state.selected?.workdir ?? "", ...(project?.roots ?? []), ...(resolved?.roots ?? [])].filter(Boolean))]
-      if (roots.length && !await allowProject(roots, false)) return false
+      if (roots.length && !await allowProject(roots, false)) { status(`${store.state.status} · ${retryHint}`); return false }
       client.setDirectory(scope); store.applyBootstrap(scope ? await client.bootstrap() : global); replacementScope = undefined; projectOpeningBlocked = false
-    } catch (e) { client.setDirectory(""); status(`Connection failed: ${String(e)}`); return false }
+    } catch (e) { client.setDirectory(""); status(`Connection failed: ${String(e)} · ${retryHint}`); return false }
     await refresh().catch((e: unknown) => status(`Refresh failed: ${String(e)}`)); void onScopeChanged?.(); startGlobalStream()
     const sel = store.state.selected
     if (sel) {
@@ -959,7 +962,8 @@ export function createController({ client, store, directory, remote: startedRemo
     ...actions, sessionViews, openRootSession, hostCommand, invokeBundleApi, readExtensionState, paneCommand, focusProjects, registry, submit, chips, fileExists, commandEntries, modes, pickerKey, choosePickerRow, closePicker, secretKey, ui, loadOlderMessages, start: backend.start, dispose,
     openSessionContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("session", id, pt), openProjectContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("project", id, pt),
     attachComposer: (a: ComposerAccess) => { composer = a; return () => { if (composer === a) composer = undefined } },
-    get promptSubmissionBlocked() { return !backend.starting && (backend.projectOpeningBlocked || backend.reconnectSwitching()) },
+    /** Why a prompt cannot be sent now: a backend switch is under way, or the last one failed and left the composer disconnected. */
+    get promptSubmissionBlocked(): "switching" | "disconnected" | undefined { return backend.starting ? undefined : backend.reconnectSwitching() ? "switching" : backend.projectOpeningBlocked ? "disconnected" : undefined },
     returnToParent: () => void (async () => { const p = store.state.selected?.parent; if (p && await openSession(p)) status("Back to the parent session") })().catch((e: unknown) => status(`Open failed: ${String(e)}`)),
     reviewPending: () => void reviewPending().catch((e: unknown) => status(`Review failed: ${String(e)}`)),
     cancelTurn: () => void turns.cancel().catch((e: unknown) => status(`Cancel failed: ${String(e)}`)),

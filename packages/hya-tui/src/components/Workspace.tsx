@@ -1,7 +1,7 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
-import { readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
+import { notConnectedStatus, readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
 import { historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
 import { chipRows, createQuitGuard, escapeAction, foldsPaste, imageMentionPaths, initialVimState, InputHistory, insertMention, isShellInput, maxAttachmentRows, mentionAt, pastedPaths, quitWindowMs, sanitizePaste, spacedImageMentions, vimKey, type AttachmentPreview, type ChipRow, type MentionToken, type VimResult } from "../composer/input"
@@ -115,7 +115,8 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   }
   function submit() {
     if (!editor || overlayOpen()) return; if (pendingPaste) { void pendingPaste.then(submit); return }
-    const text = editor.plainText; if (!text.trim() || controller.promptSubmissionBlocked) return
+    const text = editor.plainText, blocked = controller.promptSubmissionBlocked; if (!text.trim() || blocked === "switching") return
+    if (blocked) { store.set("status", notConnectedStatus); return }
     if (readOnly()) { store.set("status", readOnlyStatus); return }
     history.push(historyEntry(text)); closeMenu(); replace("")
     if (store.state.vim && vim.mode !== "insert") { vim = initialVimState(); store.setVimMode("insert") }
