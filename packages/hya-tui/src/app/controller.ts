@@ -434,7 +434,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (folded && eff.changed) { if (ev.partStarted?.kind === "tool_call") activeTools.set(ev.partStarted.part, fp); if (ev.toolStateChanged) { const { part, state: st } = ev.toolStateChanged; if (st === "TOOL_EXECUTION_STATE_PENDING" || st === "TOOL_EXECUTION_STATE_RUNNING") activeTools.set(part, fp); else if (st) activeTools.delete(part) } }
     if (eff.durable && ev.partDeleted) activeTools.delete(ev.partDeleted.part)
     // Publish the finished message with the turn end below: its final re-render replaces the reply's text renderables, and a click before the next frame would miss them.
-    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs(); if (store.state.selected) store.setSessionBusy(store.state.selected.id, false) }
+    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs() }
     if (boundary) quietRefreshDue = true
     if (quietRefreshDue && (boundary || eff.changed)) { if (activeTools.size) quietRefresh.cancel(); else quietRefresh.schedule() }
     turns.observe(eff)

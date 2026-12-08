@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
-import { promptArmMs, statusLineShown } from "../src/state/store"
+import { promptArmMs, statusLineShown, turnActive } from "../src/state/store"
 import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -28,6 +28,26 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitFor(() => app!.store.state.selected?.kind === "SESSION_KIND_TEMPORARY", "temp session")
     await runCmd(app, "/open s1")
     await app.waitFor(() => app!.store.state.selected?.id === "s1", "open s1")
+  })
+
+  test("a reopened turn stays busy through tool calls until the session becomes idle", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true }] } })
+    expect(turnActive(app.store.state)).toBe(true)
+
+    app.backend.emitSession("s1", { messageStarted: { message: "a1", role: "ROLE_ASSISTANT" } })
+    app.backend.emitSession("s1", { messageFinished: { message: "a1", finish: "FINISH_REASON_TOOL_CALLS" } })
+    await app.waitFor(() => app!.store.state.mergedTranscript.some((m) => m.id === "a1" && m.finish === "FINISH_REASON_TOOL_CALLS"), "tool-call message finished")
+    expect(turnActive(app.store.state)).toBe(true)
+    await app.waitForText("Esc to interrupt")
+
+    app.backend.emitSession("s1", { messageStarted: { message: "a2", role: "ROLE_ASSISTANT" } })
+    app.backend.emitSession("s1", { messageFinished: { message: "a2", finish: "FINISH_REASON_STOP" } })
+    await app.waitFor(() => app!.store.state.mergedTranscript.some((m) => m.id === "a2" && m.finish === "FINISH_REASON_STOP"), "final assistant message finished")
+    expect(turnActive(app.store.state)).toBe(true)
+
+    app.backend.emitGlobal({ session: "s1", sessionUpdated: { busy: false } })
+    await app.waitForGone("Esc to interrupt")
+    expect(turnActive(app.store.state)).toBe(false)
   })
 
   test("renders permission prompt and approves via keyboard shortcut", async () => {
