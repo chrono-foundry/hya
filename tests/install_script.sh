@@ -241,6 +241,18 @@ if run_install "$rollback_root" env HYA_INSTALL_SMOKE_FAIL=hya >/dev/null 2>&1; 
 fi
 assert_previous_install "$rollback_root" "a post-placement rollback"
 
+# A prefix that is not on PATH keeps the verified install and only warns.
+off_path_root="$fixture/off-path"
+seed_previous_install "$off_path_root"
+off_path_err=$(PATH="$fake_bin:$PATH" CARGO_TARGET_DIR="$target" \
+  HYA_BUN_PREFLIGHT_MARKER="$fixture/bun-ready" \
+  bash ./install.sh --prefix "$off_path_root" --profile debug 2>&1 >/dev/null) ||
+  fail "installer failed because its prefix is not on PATH"
+contains "$off_path_err" "hya is not first on PATH. Add this to your shell profile: export PATH=\"$off_path_root/bin:\$PATH\""
+[[ $(<"$off_path_root/bin/hya") != old-binary ]] || fail "installer rolled back the binary of an off-PATH prefix"
+[[ ! -e "$off_path_root/lib/hya/bun-adapter/marker" ]] || fail "installer rolled back the Bun adapter of an off-PATH prefix"
+no_leftovers "$off_path_root" || fail "installer left temporary or backup paths for an off-PATH prefix"
+
 # Run the installed adapter from outside the checkout when a real Bun exists.
 # This verifies the installed runtime does not depend on HYA_BUN_ADAPTER_DIR.
 if real_bun=$(command -v bun); then
