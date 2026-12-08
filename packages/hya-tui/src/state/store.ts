@@ -825,7 +825,6 @@ export function createAppStore() {
   const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
   const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
   const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
-  const patchSessionRow = (sid: string, patch: SessionMetaPatch) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
   const patchSessionRows = (patches: ReadonlyMap<string, SessionMetaPatch>) => {
     if (!patches.size) return { unknown: false }
     const rows = state.sessions
@@ -861,10 +860,10 @@ export function createAppStore() {
     })
   }
   return {
-    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, patchSessionRows, dropSessionRow, waitingCallIds,
+    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
     applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
-    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
+    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
     setSessionBusy: (id: string, busy: boolean) => batch(() => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })); const sel = state.selected; if (sel?.id === id && sel.busy !== busy) set("selected", { ...sel, busy }) }),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },

@@ -153,7 +153,7 @@ export class SessionViews {
               : this.client.listMessages(id).then((messages) => ({ messages, hasMore: false as boolean, nextCursor: undefined as string | undefined })),
           ])
           if (!alive()) return
-          store.set("selected", session)
+          const cur = store.state.selected; store.set("selected", cur ? sessionRow(cur, session) : session)
           if (ticket === currentEpoch()) {
             store.setMessages(id, msgRes.messages, { hasOlder: msgRes.hasMore, olderCursor: msgRes.nextCursor })
           }

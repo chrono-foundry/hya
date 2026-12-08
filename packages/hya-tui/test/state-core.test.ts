@@ -232,3 +232,13 @@ describe("projected busy flag", () => {
     expect(turnActive(store.state)).toBe(false)
   })
 })
+
+describe("selected session sync", () => {
+  test("a stale catalog row does not overwrite the newer selected session", () => {
+    const store = createAppStore(), a = { id: "a", agent: "hya-main", workdir: "/workspace", title: "Original", lastSeq: "1" }
+    store.openSession(a)
+    store.syncSession({ ...a, lastSeq: "2", permissionMode: "bypass" })
+    store.applyCatalog({ sessions: [a], interactions: [], models: [], providers: [], commands: [] })
+    expect({ lastSeq: store.state.selected?.lastSeq, mode: store.state.selected?.permissionMode }).toEqual({ lastSeq: "2", mode: "bypass" })
+  })
+})
