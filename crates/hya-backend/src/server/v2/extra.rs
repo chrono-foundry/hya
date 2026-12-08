@@ -1181,6 +1181,7 @@ pub(super) async fn create_pty(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| V2Error::internal(e.to_string()))?;
@@ -1249,8 +1250,10 @@ ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
     rt.exited.retain(|e| e != &id);
     let s = rt.sessions.remove(&id).ok_or_else(|| pty_nf(&id))?;
     let _ = s.output.send(PtyEvent::End);
-    if s.pid > 0 {
-        tokio::spawn(async move { let _ = Command::new("kill").args(["-TERM", &s.pid.to_string()]).status().await; });
+    // A reaped shell's PID may be reused; a live one leads its own group.
+    if s.running && let Ok(pgid) = libc::pid_t::try_from(s.pid) && pgid > 0 {
+        // SAFETY: plain signal delivery to the shell's process group.
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
     }
     pb::DeletePtyResponse {}
 });

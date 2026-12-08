@@ -611,6 +611,38 @@ async fn pty_attach_rounds_a_mid_char_cursor_up() {
     let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
 }
 
+async fn pty_delete_kills_the_shell_process_group() {
+    let (app, addr, id) = served_sh_pty().await;
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    pty_input(&mut ws, "sleep 300 & echo BG=$! END\n").await;
+    let out = pty_output_until(&mut ws, " END").await.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let pid: libc::pid_t = out
+        .split_once("BG=")
+        .and_then(|(_, r)| r.split_once(" END"))
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks process liveness.
+        while unsafe { libc::kill(pid, 0) } == 0
+            && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.contains(") Z "))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    if !gone {
+        // SAFETY: the background `sleep` this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "the shell's background job {pid} survived DELETE");
+}
+
 async fn pagination_preserves_contents_and_cursors() {
     let app = router(hello_state().await.build());
     let mut session = String::new();
@@ -1020,4 +1052,5 @@ async fn v2_api_core_suite_2() {
 async fn v2_api_core_pty_suite() {
     pty_scrollback_trim_survives_multibyte_output().await;
     pty_attach_rounds_a_mid_char_cursor_up().await;
+    pty_delete_kills_the_shell_process_group().await;
 }
