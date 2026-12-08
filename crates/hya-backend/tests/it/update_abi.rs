@@ -1070,3 +1070,17 @@ async fn update_keeps_the_new_release_when_the_preflight_fails_after_the_registr
     );
     assert!(env.stage_dirs().is_empty());
 }
+
+#[tokio::test]
+async fn update_removes_stale_stage_dirs_that_never_started_a_swap() {
+    let env = UpdateEnv::new();
+    release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(env.update("9.9.1"));
+    write(
+        &env.prefix.join(".hya-update-stage.1/previous/bin/hya"),
+        "stale",
+    );
+
+    succeeded(env.update("9.9.1"));
+    assert!(env.stage_dirs().is_empty());
+}

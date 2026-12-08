@@ -200,10 +200,11 @@ impl ReleaseSwap {
 
 /// Settle the stage `dir` of an update that did not finish (killed, crashed, power loss): a swap
 /// that moved every journaled path live is kept, a partial one is undone; then `dir` is removed.
+/// Without a journal no swap started.
 fn recover(prefix: &Path, dir: PathBuf, lock: &File) -> Result<()> {
     let list = match fs::read(dir.join(SWAP_LIST)) {
         Ok(l) => l,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
     let present = |p: PathBuf| match fs::symlink_metadata(p) {
@@ -277,7 +278,8 @@ fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
         use std::os::unix::fs::DirBuilderExt as _;
         b.mode(0o700);
     }
-    b.create(&dir)?;
+    b.create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
     let staged = ReleaseSwap {
         prefix,
         dir,
