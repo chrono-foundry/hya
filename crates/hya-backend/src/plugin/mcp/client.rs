@@ -104,8 +104,17 @@ impl McpClient {
         w: W,
     ) -> Self {
         let io = StdioTransport::new(r, w, |bytes, pri, closer| {
-            let val: Value =
-                serde_json::from_slice(bytes).map_err(|e| McpError::Json(e.to_string()))?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let val: Value = match serde_json::from_slice(bytes) {
+                Ok(val) => val,
+                Err(e) => {
+                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+                    tracing::warn!(error = %e, line = %head, "mcp stdio: skipping non-JSON line");
+                    return Ok(None);
+                }
+            };
             if let Some(method) = val.get("method") {
                 if let Some(id) = val.get("id") {
                     if !id.is_string() && !id.is_i64() && !id.is_u64() {
@@ -120,9 +129,9 @@ impl McpClient {
                 }
                 return Ok(None);
             }
-            let r: JsonRpcResponse =
-                serde_json::from_value(val).map_err(|e| McpError::Json(e.to_string()))?;
-            closer.complete(r, false);
+            if let Some(r) = response_frame(val) {
+                closer.complete(r, false);
+            }
             Ok(None)
         });
         Self::wrap(Transport::Stdio(io))
@@ -609,6 +618,41 @@ mod tests {
         server.await.unwrap();
     }
 
+    async fn stray_lines_do_not_disconnect() {
+        let (client_io, server_io) = duplex(4096);
+        let (r, w) = tokio::io::split(client_io);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let client = McpClient::new(r, w);
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            for _ in 0..2 {
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                sw.write_all(
+                    format!(
+                        "\nINFO: server listening on stdio\n{}\n{}\n{}\n",
+                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+                        json!({"jsonrpc":"2.0","id":"abc","result":{}}),
+                        json!({"jsonrpc":"2.0","id":request.id,"result":true})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .call("test", json!({}), Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+                json!(true)
+            );
+        }
+        server.await.unwrap();
+    }
+
     async fn oversized_tail_id_fails_only_its_pipelined_mcp_call() {
         let (client_io, server_io) = duplex(8192);
         let (r, w) = tokio::io::split(client_io);
@@ -1060,6 +1104,7 @@ mod tests {
         demuxes_responses_by_id_during_server_requests().await;
         notify_sends_notification_without_id().await;
         notifications_do_not_disconnect().await;
+        stray_lines_do_not_disconnect().await;
         notifications_preserve_broken_pipe_errors().await;
         returns_timeout_errors().await;
         dropping_guard_closes_child_stdout().await;
