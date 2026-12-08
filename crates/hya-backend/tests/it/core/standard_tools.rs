@@ -1186,6 +1186,49 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
     assert!(output.ends_with("TAIL\n[exit code: 0]"));
 }
 
+#[cfg(unix)]
+async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let spills = root.join(".hya/tool-output");
+    std::fs::create_dir_all(&spills).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let (old, recent, artifact) = (
+        spills.join("tool_1000_1_0.txt"),
+        spills.join(format!("tool_{now_ms}_1_0.txt")),
+        spills.join("1000-1-0"),
+    );
+    for f in [&old, &recent, &artifact] {
+        std::fs::write(f, "x").unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let result = builtin("bash")
+        .execute(
+            &ctx,
+            json!({"command": "yes | head -c 70000000; sleep 30", "timeout": 20}),
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    assert_eq!(result["exit_code"], Value::Null);
+    assert_eq!(result["metadata"]["truncated"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+    let path = Path::new(result["metadata"]["outputPath"].as_str().unwrap());
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+    assert!(!old.exists());
+    assert!(recent.exists() && artifact.exists());
+}
+
 // ---------------------------------------------------------------------------
 // 4. Generic HandleRouter: artifact://, skill://, local://, & custom DynamicUriHandler
 // ---------------------------------------------------------------------------
@@ -1539,5 +1582,6 @@ async fn standard_tools_suite_5() {
     bash_budgeted_completion_follows_shell_exit().await;
     bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
     bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
+    bash_stops_at_the_capture_cap_and_prunes_old_spills().await;
     handle_router_supports_internal_handles_and_custom_uri_schema_handlers().await;
 }

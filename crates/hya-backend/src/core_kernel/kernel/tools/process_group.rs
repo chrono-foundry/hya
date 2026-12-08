@@ -48,7 +48,7 @@ impl BudgetGroup {
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
-        timer: tokio::time::Sleep,
+        timer: impl Future<Output = ()> + Send + 'static,
     ) -> Result<GroupOutcome, ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {

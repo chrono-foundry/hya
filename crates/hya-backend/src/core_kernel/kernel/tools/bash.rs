@@ -24,6 +24,11 @@ pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_OUT: u64 = 30_000;
 const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
+/// Foreground output kept on disk; a command that writes more is stopped.
+const MAX_CAPTURE: u64 = 64 << 20;
+const CAPTURE_POLL: Duration = Duration::from_millis(20);
+/// Spill files older than this are removed when a new one is written.
+const SPILL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
     std::env::var_os("PATH")
         .and_then(|p| {
@@ -116,6 +121,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .append(true)
         .create_new(true)
         .open(&path)?;
+    let size = file.try_clone()?;
     let mut proc = Command::new(SHELL.as_path());
     proc.arg("-c")
         .arg(&command)
@@ -126,11 +132,22 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .stderr(file);
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
-    let outcome = BudgetGroup::run(proc, dl, &cancel, tokio::time::sleep(limit)).await?;
-    let (output, spilled, trunc) = tokio::task::spawn_blocking(move || {
+    let timer = async move {
+        tokio::select! {
+            () = tokio::time::sleep(limit) => {}
+            () = async {
+                while !size.metadata().is_ok_and(|m| m.len() > MAX_CAPTURE) {
+                    tokio::time::sleep(CAPTURE_POLL).await;
+                }
+            } => {}
+        }
+    };
+    let outcome = BudgetGroup::run(proc, dl, &cancel, timer).await?;
+    let (output, spilled, capped) = tokio::task::spawn_blocking(move || {
         let n = std::fs::metadata(&path)?.len();
-        let sp = if n > MAX_OUT {
-            Some(spill_output(&path, &wd, n).unwrap_or_else(|_| {
+        let len = n.min(MAX_CAPTURE);
+        let sp = if len > MAX_OUT {
+            Some(spill_output(&path, &wd, len).unwrap_or_else(|_| {
                 let _ = tmp.keep();
                 path.clone()
             }))
@@ -138,9 +155,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             None
         };
         Ok::<_, io::Error>((
-            read_output(sp.as_deref().unwrap_or(&path), n)?,
+            read_output(sp.as_deref().unwrap_or(&path), len, n > len)?,
             sp,
-            n > MAX_OUT,
+            n > len,
         ))
     })
     .await
@@ -152,7 +169,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         }
         format!("{o}[{st}]")
     };
-    let mut meta = json!({"cwd": cwd_s, "truncated": trunc});
+    let mut meta = json!({"cwd": cwd_s, "truncated": spilled.is_some()});
     if let Some(sp) = spilled {
         meta["outputPath"] = json!(display_path(&sp));
     }
@@ -161,6 +178,12 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             let code = json!(st.code().or_else(|| st.signal().map(|s| 128 + s)));
             meta["exit"] = code.clone();
             json!({"title": command, "exit_code": code, "output": fmt_out(output, &format!("exit code: {code}")), "metadata": meta})
+        }
+        GroupOutcome::Stopped if capped => {
+            let note = format!(
+                "stopped: The command wrote more than {MAX_CAPTURE} bytes of output, so Bash killed its process group and kept the first {MAX_CAPTURE} bytes. Redirect large output to a file and search it with `grep`."
+            );
+            json!({"title": command, "exit_code": null, "output": fmt_out(output, &note), "metadata": meta})
         }
         GroupOutcome::Stopped => {
             let note = if limit < requested {
@@ -292,7 +315,8 @@ fn quoted(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
 }
 
-fn read_output(path: &Path, len: u64) -> io::Result<String> {
+/// `capped`: the command wrote more than the `len` bytes kept.
+fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
     let (mut f, mut buf) = (File::open(path)?, Vec::new());
     if len <= MAX_OUT {
         f.take(len).read_to_end(&mut buf)?;
@@ -304,8 +328,9 @@ fn read_output(path: &Path, len: u64) -> io::Result<String> {
     f.seek(SeekFrom::Start(len - TAIL_OUT))?;
     f.take(TAIL_OUT).read_to_end(&mut buf)?;
     Ok(format!(
-        "{head}\n[… {} bytes omitted here. All {len} bytes are in {}. Search it with `grep`, or print a part with `sed -n` or `tail -c`.]\n{}",
+        "{head}\n[… {} bytes omitted here. {} {len} bytes are in {}. Search it with `grep`, or print a part with `sed -n` or `tail -c`.]\n{}",
         len - MAX_OUT,
+        if capped { "The first" } else { "All" },
         quoted(path),
         String::from_utf8_lossy(&buf)
     ))
@@ -336,5 +361,28 @@ fn spill_output(src: &Path, wd: &Path, len: u64) -> io::Result<PathBuf> {
         let _ = std::fs::remove_file(&tmp_p);
         return Err(e);
     }
+    if let Err(e) = prune_spills(&root, ms) {
+        tracing::warn!("removing old bash output in {}: {e}", root.display());
+    }
     Ok(pub_p)
+}
+
+/// Removes `tool_<ms>_*.txt` spill files older than `SPILL_RETENTION`.
+fn prune_spills(root: &Path, now_ms: u128) -> io::Result<()> {
+    let cutoff = now_ms.saturating_sub(SPILL_RETENTION.as_millis());
+    for e in std::fs::read_dir(root)? {
+        let e = e?;
+        let ms = e.file_name().to_str().and_then(|n| {
+            n.strip_prefix("tool_")?
+                .strip_suffix(".txt")?
+                .split('_')
+                .next()?
+                .parse::<u128>()
+                .ok()
+        });
+        if ms.is_some_and(|ms| ms < cutoff) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }

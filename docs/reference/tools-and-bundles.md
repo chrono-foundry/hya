@@ -27,7 +27,10 @@ The built-in `bash` tool defaults to a 120-second timeout. To allow a longer com
 command's process group and returns the stdout and stderr captured so far with a timeout
 message. In tool results, `exit_code` is `null`, `timed_out` contains the explanation,
 and `metadata.timedOut` is `true`. Results above 30,000 bytes include an excerpt
-and a path to the full output.
+and a path to the full output in `.hya/tool-output/`. Bash removes these output files
+after 7 days. A foreground command that writes more than 64 MiB (67,108,864 bytes) of
+output is stopped: Bash kills its process group, keeps the first 64 MiB, and `exit_code`
+is `null`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
