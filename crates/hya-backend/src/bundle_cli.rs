@@ -102,8 +102,17 @@ pub(crate) struct FlagScan {
     bundles: Option<String>,
     pure: bool,
     ambiguous: bool,
-    /// Subcommands the scan descended into: `hya help auth login` → `[auth, login]`.
+    /// Subcommands named before any `-h`/`--help`: the command a help request targets.
     path: Vec<String>,
+    /// A `-h`/`--help` flag or a `help` subcommand was given.
+    help: bool,
+}
+
+impl FlagScan {
+    /// Help for `hya auth login`, whose `--oauth` lists the types enabled bundles provide.
+    fn login_help(&self) -> bool {
+        self.help && self.path == ["auth", "login"]
+    }
 }
 
 fn is_global(t: &OsString) -> bool {
@@ -127,6 +136,8 @@ fn find_arg<'a>(st: &[&'a ClapCommand], pred: impl Fn(&Arg) -> bool) -> Option<&
 
 fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
     let (mut s, mut act, mut i) = (FlagScan::default(), vec![root], 1);
+    // Clap prints help for the command that owns the first help flag; names after it are ignored.
+    let mut path_done = false;
     while i < argv.len() {
         let Some(tok) = argv[i].to_str() else {
             i += 1;
@@ -138,6 +149,11 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
         let (k, eq) = tok
             .split_once('=')
             .map_or((tok, None), |(k, v)| (k, Some(v)));
+        if matches!(tok, "-h" | "--help") {
+            (s.help, path_done) = (true, true);
+            i += 1;
+            continue;
+        }
         if matches!((k, eq), ("--bare" | "--pure", None)) {
             if k == "--bare" {
                 s.bare = true;
@@ -233,8 +249,12 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 c.get_subcommands()
                     .find(|x| x.get_name() == tok || x.get_all_aliases().any(|a| a == tok))
             }) {
-                s.path.push(sub.get_name().to_owned());
+                if !path_done {
+                    s.path.push(sub.get_name().to_owned());
+                }
                 act.push(sub);
+            } else if tok == "help" && act.last().is_some_and(|c| c.has_subcommands()) {
+                s.help = true;
             }
             i += 1;
         }
@@ -295,7 +315,7 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
                 let mut root = Cli::command();
                 root.build();
                 let core = scan_global_flags(argv, &root);
-                if core.bare && !core.ambiguous {
+                if core.bare && !core.ambiguous && !init.login_help() {
                     e.exit();
                 }
             }
@@ -347,14 +367,18 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
     };
     let mut res = parse_with(argv.clone(), &contribs, None);
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
-    if init.path == ["auth", "login"]
+    if init.login_help()
         && matches!(&res, Err(e) if e.downcast_ref::<clap::Error>()
             .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp))
     {
-        let kinds =
-            crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await?;
-        let types: Vec<_> = kinds.oauth_types().collect();
-        res = parse_with(argv, &contribs, Some(&types));
+        // A bundle that fails to load must not hide the help itself.
+        match crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await {
+            Ok(kinds) => {
+                let types: Vec<_> = kinds.oauth_types().collect();
+                res = parse_with(argv, &contribs, Some(&types));
+            }
+            Err(e) => eprintln!("hya: cannot list OAuth types: {e:#}"),
+        }
     }
     res.map_err(|e| match e.downcast::<clap::Error>() {
         Ok(c) => c.exit(),
@@ -719,14 +743,18 @@ mod tests {
         for cmd in [
             "hya auth login --help",
             "hya help auth login",
+            "hya auth help login",
             "hya --profile p auth login x -h",
+            "hya --bare auth login --help",
         ] {
-            assert_eq!(
-                scan_global_flags(&argv(cmd), &root).path,
-                ["auth", "login"],
-                "{cmd}"
-            );
+            assert!(scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
         }
+        for cmd in ["hya auth --help login", "hya auth login x", "hya auth -h"] {
+            assert!(!scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
+        }
+        // A help flag takes no value: the selector after it still counts.
+        assert!(scan_global_flags(&argv("hya auth login --help --pure"), &root).pure);
+        assert!(scan_global_flags(&argv("hya auth login -h --pure"), &root).pure);
         let help = |t| {
             let e = parse_with(argv("hya auth login --help"), &[], Some(t))
                 .err()
