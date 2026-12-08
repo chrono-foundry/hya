@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 enum Script {
     PartialText,
     Write,
+    WriteThree,
     Hang,
     Tool,
 }
@@ -120,6 +121,17 @@ impl Provider for ScriptProvider {
                 .into_iter()
                 .map(Ok),
             ))),
+            Some(Script::WriteThree) => {
+                let mut steps: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+                    .map(|path| FakeStep::ToolCall {
+                        name: "write".into(),
+                        input: json!({"path": path, "content": "new"}),
+                    })
+                    .into();
+                steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+                let events = FakeProvider::materialize(&steps, session, message);
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+            }
             Some(Script::PartialText) => {
                 let (part, reasoning) = (PartId::new(), PartId::new());
                 Ok(Box::pin(
@@ -265,6 +277,36 @@ impl Tool for WriteAndCancel {
             tokio::fs::write(ctx.workdir.join("partial.txt"), "saved").await?;
             ctx.cancel.cancel();
             Ok(json!({"output": "completed"}))
+        })
+    }
+}
+
+/// Writes its `path`, then waits for the other calls of the batch so that
+/// all of them finish, and commit, together.
+struct BatchedWrite(tokio::sync::Barrier);
+
+impl Tool for BatchedWrite {
+    fn name(&self) -> &str {
+        "write"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("write"),
+            description: "write in a batch".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            let path = ctx.workdir.join(input["path"].as_str().unwrap());
+            tokio::fs::write(path, input["content"].as_str().unwrap()).await?;
+            self.0.wait().await;
+            Ok(json!({"output": "written"}))
         })
     }
 }
@@ -1319,6 +1361,93 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     assert!(files_pos < finish_pos);
 }
 
+/// A call of a batch whose file capture fails does not discard the results
+/// and file changes of the calls that ran with it.
+async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
+    let provider = Arc::new(ScriptProvider::default());
+    let tools = Arc::new(support::stand_in_registry());
+    tools.remove("write");
+    // Writes to distinct paths run concurrently, as the `write` bundle tool declares.
+    let effects: hya_backend::tool::effects::EffectsFn = Arc::new(|input, wd| {
+        use hya_backend::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+        ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent).with_path(
+            wd,
+            input["path"].as_str(),
+            false,
+            true,
+        )
+    });
+    let write = Arc::new(BatchedWrite(tokio::sync::Barrier::new(3)));
+    tools
+        .register_resolved(
+            hya_backend::tool::ResolvedTool::new(write, hya_backend::tool::ToolPermission::Tool)
+                .with_effects(effects),
+            &[],
+            None,
+        )
+        .unwrap();
+    let dir = support::TestDir::new("batch-capture-failure");
+    let db = dir.path().join("sessions.db");
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        support::test_runtime(tools),
+        perm,
+        EventBus::default(),
+    )
+    .with_runtime_owner(owner);
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("c.txt"), "old").unwrap();
+    let mut agent = support::agent_spec("hya-task", "hya/offline", &work);
+    agent.system_prompt = "x".into();
+    let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
+    provider.script(session, Script::WriteThree);
+    engine
+        .admit_user_prompt(session, "write three".into())
+        .await
+        .unwrap();
+    // Keeping the prior content of the overwritten `c.txt` now fails.
+    use sqlx::Connection as _;
+    let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE file_blob")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .expect("the batch finishes");
+    assert!(res.is_err(), "{res:?}");
+    let events = engine.replay(session).await.unwrap();
+    let results = events
+        .iter()
+        .filter(|e| matches!(e.event, Event::ToolResult { .. }))
+        .count();
+    assert_eq!(results, 2);
+    let mut changed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::FilesChanged { files, .. } => Some(files.iter().map(|f| f.path.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    changed.sort();
+    assert_eq!(
+        changed,
+        ["a.txt", "b.txt"].map(|f| work.join(f).to_string_lossy().into_owned())
+    );
+}
+
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
@@ -1954,4 +2083,5 @@ async fn turn_end_and_recovery_suite_3() {
 async fn turn_end_and_recovery_suite_4() {
     a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt().await;
     a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting().await;
+    a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch().await;
 }

@@ -367,7 +367,6 @@ impl PendingBashCapture {
                     Vec::new(),
                     Vec::new(),
                     comp,
-                    &cancel,
                 ),
             )
             .await?;
@@ -1029,7 +1028,6 @@ impl CommitAcc {
                 std::mem::take(&mut self.callbacks),
                 std::mem::take(&mut self.reservations),
                 comp,
-                &tc.cancel,
             )
             .await?;
         (self.has_staged, self.budget, self.cp_file) = (false, BatchBlobBudget::default(), None);
@@ -2078,9 +2076,12 @@ impl TurnToolGate<'_> {
         checkpoint: bool,
     ) -> Result<(bool, Option<String>), CoreError> {
         ctx.validate().await?;
+        // Calls that ran commit their results even after a stop; the other
+        // holders of this lock are bounded by the turn's cancellation.
+        let uncancelled = CancellationToken::new();
         let mut comp = ctx
             .engine
-            .lock_tool_completion(ctx.session, &ctx.cancel)
+            .lock_tool_completion(ctx.session, &uncancelled)
             .await?;
         let mut acc = CommitAcc::new(calls.len());
         for call in calls {
@@ -2088,7 +2089,7 @@ impl TurnToolGate<'_> {
                 acc.publish(&ctx, comp).await?;
                 comp = ctx
                     .engine
-                    .lock_tool_completion(ctx.session, &ctx.cancel)
+                    .lock_tool_completion(ctx.session, &uncancelled)
                     .await?;
             }
             match call {
@@ -2104,7 +2105,11 @@ impl TurnToolGate<'_> {
                     acc.outcome = (false, Some(msg));
                 }
                 DoneCall::Ran(c) => {
-                    Self::finish_call(ctx, state, *c, audit.as_deref_mut(), &mut acc).await?;
+                    if let Err(e) =
+                        Self::finish_call(ctx, state, *c, audit.as_deref_mut(), &mut acc).await
+                    {
+                        acc.failure.get_or_insert(e);
+                    }
                 }
             }
         }
