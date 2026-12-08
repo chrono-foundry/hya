@@ -1396,7 +1396,12 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
                 persist: sel.as_ref() == "always",
             })
         }
-    } else if elicit {
+    } else if elicit
+        // The form elicits one answer; an ask with more questions is rejected.
+        && serde_json::to_value(&ask.payload).unwrap_or_default()["questions"]
+            .as_array()
+            .is_none_or(|qs| qs.len() <= 1)
+    {
         let mut fld = StringPropertySchema::new().title(&*ask.title);
         if !ask.detail.is_empty() {
             fld = fld.description(&*ask.detail);
@@ -1428,11 +1433,12 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
         R::Question(pb::QuestionResponse {
             rejected: ans.is_none(),
             answer: ans.unwrap_or_default(),
+            ..Default::default()
         })
     } else {
         R::Question(pb::QuestionResponse {
             rejected: true,
-            answer: String::new(),
+            ..Default::default()
         })
     };
     let r = match resp {

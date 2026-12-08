@@ -138,11 +138,18 @@ pub(super) async fn respond_interaction(
             Some(R::Question(q)) => {
                 let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
-                    st.question_requests.reject(s, &id).await
+                    st.question_requests.reject(s, &id).await?
                 } else {
-                    st.question_requests
-                        .reply(s, &id, vec![vec![q.answer]])
-                        .await
+                    let answers = match (q.answer, q.answers) {
+                        (a, v) if v.is_empty() => vec![vec![a]],
+                        (a, v) if a.is_empty() => v.into_iter().map(|a| a.labels).collect(),
+                        _ => {
+                            return Err(V2Error::invalid_argument(
+                                "set either `answer` or `answers`, not both",
+                            ));
+                        }
+                    };
+                    st.question_requests.reply(s, &id, answers).await?
                 };
                 (ok, false)
             }

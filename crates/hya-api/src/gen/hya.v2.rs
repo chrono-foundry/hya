@@ -3030,6 +3030,11 @@ pub struct Interaction {
     /// `messageId`, `callId`, `tool` (tool name), and `input` (the call's
     /// parsed arguments object exactly as recorded on the tool part: e.g.
     /// `command` for bash; the path and old/new text or patch for edit tools).
+    /// For a question request: `questions`, every question of the request in
+    /// order, each with `question`, `header`, `options` (`label`,
+    /// `description`), `multiple` when true, and `custom` (whether a custom
+    /// answer is accepted) when known. `title`, `detail` and `options` above
+    /// describe only the first question.
     #[prost(message, optional, tag = "7")]
     #[serde(rename = "payload", skip_serializing_if = "Option::is_none")]
     pub payload: ::core::option::Option<crate::protobuf::Struct>,
@@ -3091,11 +3096,26 @@ pub struct PermissionResponse {
     #[serde(rename = "persist", skip_serializing_if = "crate::protojson::is_default")]
     pub persist: bool,
 }
-/// Response to a question request.
+/// Answer to one question of a question request.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionAnswer {
+    /// Chosen option labels. A label that matches no option is a custom answer,
+    /// allowed only as the sole label of a question that accepts custom
+    /// answers. A free-text question takes at most one entry, its text; none
+    /// takes the question's default.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "labels", skip_serializing_if = "Vec::is_empty")]
+    pub labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// Response to a question request. A request is answered whole: either
+/// `rejected`, `answer` for a request with one question, or `answers`.
+/// Anything else fails with `invalid_argument` and leaves the request pending.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QuestionResponse {
-    /// Chosen answer text (a free-form answer or one of `options`).
+    /// Answer to a request with exactly one question: one of its option
+    /// labels, or the free-form text. Leave empty when `answers` is set.
     #[prost(string, tag = "1")]
     #[serde(rename = "answer", skip_serializing_if = "String::is_empty")]
     pub answer: ::prost::alloc::string::String,
@@ -3103,6 +3123,11 @@ pub struct QuestionResponse {
     #[prost(bool, tag = "2")]
     #[serde(rename = "rejected", skip_serializing_if = "crate::protojson::is_default")]
     pub rejected: bool,
+    /// One answer per question, in the order of the request's
+    /// `payload.questions`.
+    #[prost(message, repeated, tag = "3")]
+    #[serde(rename = "answers", skip_serializing_if = "Vec::is_empty")]
+    pub answers: ::prost::alloc::vec::Vec<QuestionAnswer>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RespondInteractionRequest {

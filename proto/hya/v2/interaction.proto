@@ -81,6 +81,11 @@ message Interaction {
   // `messageId`, `callId`, `tool` (tool name), and `input` (the call's
   // parsed arguments object exactly as recorded on the tool part: e.g.
   // `command` for bash; the path and old/new text or patch for edit tools).
+  // For a question request: `questions`, every question of the request in
+  // order, each with `question`, `header`, `options` (`label`,
+  // `description`), `multiple` when true, and `custom` (whether a custom
+  // answer is accepted) when known. `title`, `detail` and `options` above
+  // describe only the first question.
   google.protobuf.Struct payload = 7;
   // When the request was created.
   google.protobuf.Timestamp time_created = 8;
@@ -114,12 +119,27 @@ message PermissionResponse {
   bool persist = 2;
 }
 
-// Response to a question request.
+// Answer to one question of a question request.
+message QuestionAnswer {
+  // Chosen option labels. A label that matches no option is a custom answer,
+  // allowed only as the sole label of a question that accepts custom
+  // answers. A free-text question takes at most one entry, its text; none
+  // takes the question's default.
+  repeated string labels = 1;
+}
+
+// Response to a question request. A request is answered whole: either
+// `rejected`, `answer` for a request with one question, or `answers`.
+// Anything else fails with `invalid_argument` and leaves the request pending.
 message QuestionResponse {
-  // Chosen answer text (a free-form answer or one of `options`).
+  // Answer to a request with exactly one question: one of its option
+  // labels, or the free-form text. Leave empty when `answers` is set.
   string answer = 1;
   // Reject the question instead of answering it.
   bool rejected = 2;
+  // One answer per question, in the order of the request's
+  // `payload.questions`.
+  repeated QuestionAnswer answers = 3;
 }
 
 message RespondInteractionRequest {

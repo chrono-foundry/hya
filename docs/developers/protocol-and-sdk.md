@@ -89,7 +89,14 @@ curl -sS -X POST "$base/v2/interactions/$request/respond" \
 curl -sS -X POST "$base/v2/interactions/$request/respond" \
   -H 'content-type: application/json' \
   -d '{"permissionGroup": {"decision": "PERMISSION_GROUP_DECISION_ALLOW", "scope": "APPROVAL_SCOPE_SESSION", "budget": 5}}'
+
+# Answer a question request whole: one entry per question of payload.questions, in order
+curl -sS -X POST "$base/v2/interactions/$request/respond" \
+  -H 'content-type: application/json' \
+  -d '{"question": {"answers": [{"labels": ["staging"]}, {"labels": ["ship it"]}]}}'
 ```
+
+A question request lists all its questions in `payload.questions`. `{"question": {"answer": "..."}}` answers a request that has exactly one question, and `{"question": {"rejected": true}}` rejects the whole request. A wrong number of answers, a label that is not an option of a question that takes no custom answer, or more than one entry for a free-text question fails with `400 invalid_argument` and leaves the request pending.
 
 ---
 

@@ -98,6 +98,26 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForGone("Which target?")
   })
 
+  test("asks every question of a multi-question ask and sends the answers together", async () => {
+    const questions = [{ question: "Which target?", header: "Target", options: [{ label: "Staging", description: "" }, { label: "Production", description: "" }] }, { question: "Release note?", header: "Note", options: [], custom: true }]
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        interactions: [{ id: "q-2", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which target?", detail: "Target", options: ["Staging", "Production"], payload: { questions } }],
+      },
+    })
+    await app.waitForText("Question 1/2")
+    await Bun.sleep(promptArmMs)
+    await app.press("2")
+    await app.waitForText("Note: Release note?")
+    expect(app.frame()).toContain("Question 2/2")
+    expect(app.backend.calls.some((c) => c.path.includes("/respond"))).toBe(false)
+    await app.type("ship it")
+    await app.press("RETURN")
+    await app.waitForGone("Release note?")
+    expect(app.backend.calls.find((c) => c.path.includes("/respond"))?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+  })
+
   test("renders grouped permission prompt and handles group approval", async () => {
     app = await renderApp({
       seed: {

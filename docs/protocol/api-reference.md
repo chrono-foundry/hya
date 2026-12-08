@@ -2014,7 +2014,7 @@ One pending interaction request.
 | `title` (4) | `string` | Short human-readable title (for example the tool call summary). |
 | `detail` (5) | `string` | Longer explanation body when the backend provides one. |
 | `options` (6) | `repeated string` | Selectable option labels when the request is multiple-choice. |
-| `payload` (7) | `google.protobuf.Struct` | Structured payload as a JSON object. For a permission request: `action` (permission action, e.g. `bash`, `edit`), `resource` (the pattern being decided, e.g. the command or path), `always` (patterns an "always" reply saves), and, when the ask is correlated with a tool call, `messageId`, `callId`, `tool` (tool name), and `input` (the call's parsed arguments object exactly as recorded on the tool part: e.g. `command` for bash; the path and old/new text or patch for edit tools). |
+| `payload` (7) | `google.protobuf.Struct` | Structured payload as a JSON object. For a permission request: `action` (permission action, e.g. `bash`, `edit`), `resource` (the pattern being decided, e.g. the command or path), `always` (patterns an "always" reply saves), and, when the ask is correlated with a tool call, `messageId`, `callId`, `tool` (tool name), and `input` (the call's parsed arguments object exactly as recorded on the tool part: e.g. `command` for bash; the path and old/new text or patch for edit tools). For a question request: `questions`, every question of the request in order, each with `question`, `header`, `options` (`label`, `description`), `multiple` when true, and `custom` (whether a custom answer is accepted) when known. `title`, `detail` and `options` above describe only the first question. |
 | `time_created` (8) | `google.protobuf.Timestamp` | When the request was created. |
 | `group` (9) | `PermissionGroupInfo` | Typed group details when the request supports grouped responses. |
 
@@ -2045,14 +2045,25 @@ Response to a permission request.
 | `allowed` (1) | `bool` | Whether the tool call is allowed to proceed. |
 | `persist` (2) | `bool` | Persist the decision as a saved rule for future matching calls. |
 
-### `QuestionResponse`
+### `QuestionAnswer`
 
-Response to a question request.
+Answer to one question of a question request.
 
 | Field | Type | Description |
 |---|---|---|
-| `answer` (1) | `string` | Chosen answer text (a free-form answer or one of `options`). |
+| `labels` (1) | `repeated string` | Chosen option labels. A label that matches no option is a custom answer, allowed only as the sole label of a question that accepts custom answers. A free-text question takes at most one entry, its text; none takes the question's default. |
+
+### `QuestionResponse`
+
+Response to a question request. A request is answered whole: either
+`rejected`, `answer` for a request with one question, or `answers`.
+Anything else fails with `invalid_argument` and leaves the request pending.
+
+| Field | Type | Description |
+|---|---|---|
+| `answer` (1) | `string` | Answer to a request with exactly one question: one of its option labels, or the free-form text. Leave empty when `answers` is set. |
 | `rejected` (2) | `bool` | Reject the question instead of answering it. |
+| `answers` (3) | `repeated QuestionAnswer` | One answer per question, in the order of the request's `payload.questions`. |
 
 ### `RespondInteractionRequest`
 

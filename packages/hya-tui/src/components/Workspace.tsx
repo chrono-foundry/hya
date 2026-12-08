@@ -51,7 +51,7 @@ export function Dock(props: { width: number }) {
         const view = () => shown().view, idx = () => store.promptIndex(view().id)
         return (
           <box width="100%" flexShrink={0} backgroundColor={colors.panel} flexDirection="column" paddingX={1}>
-            <text height={1} wrapMode="none" fg={colors.warning}>{`${view().kind === "question" ? "Question" : "Permission"}${view().total > 1 ? ` · ${view().position + 1} of ${view().total}` : ""}`}</text>
+            <text height={1} wrapMode="none" fg={colors.warning}>{`${view().kind === "question" ? "Question" : "Permission"}${view().step ? ` ${view().step!.index + 1}/${view().step!.count}` : ""}${view().total > 1 ? ` · ${view().position + 1} of ${view().total}` : ""}`}</text>
             <text height={1} wrapMode="none"><b style={{ fg: colors.fg }}>{view().headline}</b><Show when={view().group}>{(g) => <span style={{ fg: colors.warning }}>{` · [${g().effect}]`}</span>}</Show></text>
             <text height={1} wrapMode="none" fg={colors.muted}>{`asked by ${view().asker}`}</text>
             <Show when={view().group} fallback={<Show when={view().body.length > 0}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><For each={view().body}>{(l) => <text width="100%" height={1} wrapMode="none" fg={toneColor(l.tone)}>{l.text || " "}</text>}</For></box></Show>}>{(g) => <GroupDetails view={view()} group={g()} />}</Show>

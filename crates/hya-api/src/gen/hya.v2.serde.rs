@@ -802,10 +802,18 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    QuestionAnswer,
+    fields: [
+        (labels, "labels", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     QuestionResponse,
     fields: [
         (answer, "answer", plain),
         (rejected, "rejected", plain),
+        (answers, "answers", plain),
     ]
 );
 crate::protojson::impl_oneof_msg!(

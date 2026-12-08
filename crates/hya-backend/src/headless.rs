@@ -542,8 +542,8 @@ impl Asks {
             } else {
                 let r = if i.r#type == pb::InteractionType::Question as i32 {
                     pb::respond_interaction_request::Response::Question(pb::QuestionResponse {
-                        answer: String::new(),
                         rejected: true,
+                        ..Default::default()
                     })
                 } else {
                     pb::respond_interaction_request::Response::Permission(pb::PermissionResponse {

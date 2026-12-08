@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::server::harness::{
-    assert_err, b64_encode, base_state, collect_sse, create_session, create_session_id,
+    assert_bad, assert_err, b64_encode, base_state, collect_sse, create_session, create_session_id,
     grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch, ok_post, open_sse, patch,
     post, sse_frames_until_stream, start_turn, state_of, state_with_rules, wait_not_busy,
     wait_turn,
@@ -315,6 +315,51 @@ async fn abandoned_questions_are_pruned_and_resolved() {
     assert!(
         resolved_within(resolved).await,
         "answering did not resolve the abandoned question"
+    );
+}
+
+async fn multi_question_asks_take_one_answer_per_question() {
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_question_requests(q_rx).build());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, asker) = select_question(id, SessionId::new());
+    let note = QuestionKind::FreeText { default: None };
+    req.questions.push(QuestionPrompt::new(
+        QuestionInfo::from_prompt_kind("Release note?", &note),
+        note,
+    ));
+    q_tx.send(req).unwrap();
+    let asked = requested.await.unwrap();
+    let questions =
+        &asked.last().unwrap()["event"]["questionRequested"]["interaction"]["payload"]["questions"];
+    assert_eq!(questions[1]["question"], "Release note?");
+
+    let uri = format!("/v2/interactions/{id}/respond");
+    // The single-answer form cannot answer a two-question ask, and a label that
+    // matches no option of a non-custom select is not an empty selection.
+    for bad in [
+        json!({"answer": "main"}),
+        json!({"answers": [{"labels": ["main"]}]}),
+        json!({"answers": [{"labels": ["nope"]}, {"labels": ["x"]}]}),
+        json!({"answer": "main", "answers": [{"labels": ["main"]}, {"labels": ["x"]}]}),
+    ] {
+        assert_bad(post(&app, &uri, json!({ "question": bad })).await);
+    }
+    let r = ok_post(
+        &app,
+        &uri,
+        json!({"question": {"answers": [{"labels": ["dev"]}, {"labels": ["ship it"]}]}}),
+    )
+    .await;
+    assert_eq!(r["applied"], true);
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::FreeText("ship it".into())]
     );
 }
 
@@ -1620,6 +1665,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
 async fn v2_interactions_and_tools_suite_1() {
     permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc().await;
     abandoned_questions_are_pruned_and_resolved().await;
+    multi_question_asks_take_one_answer_per_question().await;
     stream_filtering_descendant_questions_interactions_only_and_catalog_notices().await;
     permission_modes_list_update_replay_and_yolo_approves_tree_asks().await;
     bypass_rechecks_pending_and_late_asks_against_explicit_denies().await;

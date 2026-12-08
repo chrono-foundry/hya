@@ -83,7 +83,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/rules` | Inspect saved rules and active session grants (`/` filter, `r` refresh, `d` revoke grant or delete rule). |
 | `/interactions` | List waiting permission or question prompts across all sessions. |
 | `/pending` | Jump straight to the oldest waiting prompt in another session. |
-| `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Answer a pending permission or question interaction by ID from the command bar. |
+| `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Answer a pending permission or question interaction by ID from the command bar. A question interaction with several questions shows them one at a time; each `/answer` answers the next one, and the answers are sent together after the last. |
 
 ### Subagents, Workflows, Skills & Extensions
 

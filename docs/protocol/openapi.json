@@ -3245,15 +3245,33 @@
           }
         }
       },
+      "QuestionAnswer": {
+        "type": "object",
+        "description": "Answer to one question of a question request.",
+        "properties": {
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "QuestionResponse": {
         "type": "object",
-        "description": "Response to a question request.",
+        "description": "Response to a question request. A request is answered whole: either `rejected`, `answer` for a request with one question, or `answers`. Anything else fails with `invalid_argument` and leaves the request pending.",
         "properties": {
           "answer": {
             "type": "string"
           },
           "rejected": {
             "type": "boolean"
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestionAnswer"
+            }
           }
         }
       },

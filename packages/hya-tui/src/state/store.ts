@@ -114,13 +114,17 @@ export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
 export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
 export interface PromptOption { label: string; digit?: number; detail?: string; choice: PromptChoice }
-export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number }
-export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[] }
-export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true } }
+export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number; step?: { index: number; count: number } }
+export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[]; questionAnswers?: QuestionAnswers }
+/** Answers given so far to the leading questions of a multi-question ask; they are sent together after the last one. */
+export type QuestionAnswers = { id: string; answers: string[] }
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { answers: { labels: string[] }[] } | { rejected: true } }
 export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
 export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
 export const isQuestion = (i: Interaction) => i.type?.includes("QUESTION") ?? false
+export const questionsOf = (i: Interaction): unknown[] => { const qs = i.payload?.questions; return Array.isArray(qs) ? qs : [] }
+const optionLabels = (v: unknown) => (Array.isArray(v) ? v : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x))
 const clipBody = (lines: ToolLine[], max = promptBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail, hidden = lines.slice(head, lines.length - tail).reduce((n, l) => { const m = l.tone === "muted" ? /^… (\d+) lines hidden$/.exec(l.text) : null; return n + (m ? Number(m[1]) : 1) }, 0); return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
 const partChildIdsCache = new WeakMap<MessagePart, { raw: string; ids: readonly string[] }>()
 const emptyIds: readonly string[] = []
@@ -203,13 +207,14 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   const label = ["child session", listed?.agent || (session === sel?.id ? sel.agent : "")].filter(Boolean).join(" ")
   const base = { id: interaction.id, session, asker: isRoot ? (sel!.agent || "agent") : (listed?.title ? `${label} · ${listed.title}` : label), child: !isRoot, position, total }
   if (isQuestion(interaction)) {
+    const qs = questionsOf(interaction), step = ctx.questionAnswers?.id === interaction.id ? ctx.questionAnswers.answers.length : 0, q = step ? rec(qs[step]) : undefined
     let fb: { header?: string; options: string[] } | undefined
-    if (!interaction.options?.length) outer: for (let i = ctx.messages.length - 1; i >= 0; i--) for (const p of ctx.messages[i]!.parts ?? []) {
+    if (!q && !interaction.options?.length) outer: for (let i = ctx.messages.length - 1; i >= 0; i--) for (const p of ctx.messages[i]!.parts ?? []) {
       const c = p.toolCall; if (!c || c.tool !== "ask_user" || c.state === "TOOL_EXECUTION_STATE_OK" || c.state === "TOOL_EXECUTION_STATE_ERROR") continue
-      try { const q = rec((rec(JSON.parse(c.inputJson ?? "")).questions as unknown[] | undefined)?.[0]); if (str(q.question) === interaction.title) { fb = { ...(str(q.header) ? { header: str(q.header) } : {}), options: (Array.isArray(q.options) ? q.options : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x)) }; break outer } } catch {}
+      try { const q = rec((rec(JSON.parse(c.inputJson ?? "")).questions as unknown[] | undefined)?.[0]); if (str(q.question) === interaction.title) { fb = { ...(str(q.header) ? { header: str(q.header) } : {}), options: optionLabels(q.options) }; break outer } } catch {}
     }
-    const labels = interaction.options?.length ? interaction.options : fb?.options ?? [], header = interaction.detail || fb?.header, title = interaction.title || "Question"
-    return { ...base, kind: "question", title, headline: header ? `${header}: ${title}` : title, ...(header ? { header } : {}), body: [], options: [...labels.map((l): PromptOption => ({ label: l, choice: { kind: "answer", answer: l } })), { label: "Other…", detail: "type the answer in the input, Enter sends", choice: { kind: "other" } }, { label: "Reject", choice: { kind: "reject" } }] }
+    const labels = q ? optionLabels(q.options) : interaction.options?.length ? interaction.options : fb?.options ?? [], header = q ? str(q.header) : interaction.detail || fb?.header, title = (q ? str(q.question) : interaction.title) || "Question"
+    return { ...base, ...(qs.length > 1 ? { step: { index: step, count: qs.length } } : {}), kind: "question", title, headline: header ? `${header}: ${title}` : title, ...(header ? { header } : {}), body: [], options: [...labels.map((l): PromptOption => ({ label: l, choice: { kind: "answer", answer: l } })), { label: "Other…", detail: "type the answer in the input, Enter sends", choice: { kind: "other" } }, { label: "Reject", choice: { kind: "reject" } }] }
   }
   const payload = rec(interaction.payload), action = str(payload.action) ?? "", resource = str(payload.resource) ?? "", tool = str(payload.tool), title = interaction.title || [action, resource].filter(Boolean).join(" ") || "permission"
   if (interaction.group) {
@@ -237,7 +242,7 @@ export function promptKey(view: PromptView, { index, draft, armed }: { index: nu
   if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
 }
-export const respondBody = (c: PromptChoice): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
+export const respondBody = (c: PromptChoice, prior: readonly string[] = []): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: prior.length ? { answers: [...prior, c.answer].map((a) => ({ labels: [a] })) } : { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
 export function currentPrompt(state: PromptContext & { interactions: readonly Interaction[]; promptMemberPage?: PromptMemberPage }): { interaction: Interaction; view: PromptView } | undefined {
   const queue = promptQueue(state.interactions, state), interaction = queue[0]; if (!interaction) return undefined
   const view = promptView(interaction, state, 0, queue.length), page = state.promptMemberPage
@@ -740,7 +745,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
-  todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, draft: false,
+  todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: undefined as QuestionAnswers | undefined, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
   modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
