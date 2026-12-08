@@ -23,16 +23,16 @@ env:
 
 jobs:
   soak:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-bun
       - uses: ./.github/actions/setup-rust
-      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
-        with:
-          tool: nextest
+      - uses: ./.github/actions/setup-nextest
+      # Self-hosted runners share ~/.cargo between concurrent jobs; skip rust-cache there.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: runner.environment == 'github-hosted'
         with:
           cache-on-failure: true
       - name: build hya binary

@@ -39,11 +39,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
     env:
       TARGET: ${{ matrix.target }}
     permissions:
@@ -64,16 +64,17 @@ jobs:
           fi
           version="${BASH_REMATCH[1]}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      # Reuses Bun 1.4.2 already in ~/.bun/bin on self-hosted runners.
       - name: Install Bun 1.4.2
         if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.2"
-          test "$("$HOME/.bun/bin/bun" --version)" = "1.4.2"
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-bun
       - name: Install pinned Rust toolchain and release target
         run: rustup target add "$TARGET"
+      # Self-hosted runners share one ~/.cargo between concurrent jobs, which
+      # rust-cache's restore and registry pruning would race with; they keep
+      # their own caches instead, so only tag builds run there.
       - id: cache
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}
@@ -97,7 +98,7 @@ jobs:
           first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
           test "$first_heading" = "# $VERSION"
       - name: Configure release build flags
-        if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
+        if: github.ref_type == 'tag' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -122,7 +123,7 @@ jobs:
           echo "RELEASE_CFLAGS=$release_cflags" >> "$GITHUB_ENV"
           echo "RELEASE_RUSTFLAGS=$release_rustflags" >> "$GITHUB_ENV"
       - name: Build release inputs
-        if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
+        if: github.ref_type == 'tag' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -288,11 +289,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

@@ -25,11 +25,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ${{ vars.CI_RUNNER || 'ubuntu-22.04' }}
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
     env:
       TAG: ${{ github.event.release.tag_name || inputs.version }}
       INSTALL_URL: https://hya.ed-aisys.com/install.sh
