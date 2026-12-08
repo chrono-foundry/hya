@@ -218,6 +218,7 @@ dto! {
     #[derive(Eq)] struct NativeProviderAttemptObservation { session: SessionId, root_session: SessionId, agent: Option<AgentName>, provider: String, model: String, account_id: String, outcome: String, http_status: Option<u32>, retry_after_secs: Option<u64>, latency_ms: u64, input_tokens: Option<u64>, output_tokens: Option<u64>, error_class: Option<String>, attempt_id: String }
     #[derive(Eq)] struct ProviderAccountProbeResult { ok: bool, http_status: Option<u32>, latency_ms: u64, error: Option<String> }
     #[derive(Eq)] struct NativeHeadlessRunInput { session: SessionId, phase: HeadlessRunPhase } #[derive(Eq, Default)] struct DriverReport { stdout: String, stderr: String, exit_code: i32 }
+    /// A host model-plane call. `json_schema` is rejected (no structured-output support yet); `purpose` is accepted but not recorded, as this path records no usage.
     struct ModelCallRequest { model: Option<ModelRef>, system: Option<String>, messages: Vec<Message>, tools: Vec<ToolSchema>, temperature: Option<f32>, max_tokens: Option<u32>, reasoning_effort: Option<String>, json_schema: Option<Value>, purpose: Option<UsagePurpose> }
     struct ModelToolCall { id: ToolCallId, name: ToolName, arguments: Value }
     struct ModelCallResponse { model: ModelRef, text: String, reasoning: Option<String>, tool_calls: Vec<ModelToolCall>, finish_reason: FinishReason, usage: Option<TokenUsage> }
