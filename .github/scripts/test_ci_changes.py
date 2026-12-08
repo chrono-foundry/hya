@@ -554,5 +554,32 @@ class CheckWebHelpersTests(unittest.TestCase):
         )
 
 
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def repo_text(rel: str) -> str:
+    return (REPO / rel).read_text(encoding="utf-8")
+
+
+def job_block(workflow: str, job: str) -> str:
+    match = re.search(rf"(?m)^  {re.escape(job)}:\n((?:(?:    .*)?\n)*)", workflow)
+    assert match is not None, f"job {job} not found"
+    return match.group(1)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_release_calls_install_smoke_after_publishing(self) -> None:
+        # A release published with GITHUB_TOKEN fires no `release` event, so
+        # release.yml calls the smoke itself.
+        smoke = repo_text(".github/workflows/install-smoke.yml")
+        self.assertRegex(smoke, r"(?m)^  workflow_call:$")
+        self.assertNotRegex(smoke, r"(?m)^  release:")
+        # Release archives ship no bundles; the profile lands in the registry.
+        self.assertIn('test ! -d "$prefix/bundles"', smoke)
+        job = job_block(repo_text(".github/workflows/release.yml"), "install-smoke")
+        self.assertIn("needs: release\n", job)
+        self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
+
+
 if __name__ == "__main__":
     unittest.main()
