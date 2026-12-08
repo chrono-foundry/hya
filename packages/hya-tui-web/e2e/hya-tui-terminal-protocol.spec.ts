@@ -84,7 +84,8 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
     await prompt(term, "run command", { blur: true })
     await expect.poll(() => osc9Payloads(term), { timeout: 20_000, intervals: pollIntervals }).toEqual(["Permission needed: bash echo notified"])
     await expect.poll(() => lastTitle(term), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^\? /)
-    await term.focus(true); await term.press("1")
+    // The TUI ignores prompt digits for its first 400 ms on screen (promptArmMs).
+    await term.focus(true); await new Promise((r) => setTimeout(r, 400)); await term.press("1")
     await term.waitForText("Ran notified.", 20_000)
   })
 })

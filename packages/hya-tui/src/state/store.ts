@@ -223,11 +223,14 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   const covers = (Array.isArray(payload.always) ? payload.always : []).filter((x): x is string => typeof x === "string" && x !== "").join(", ")
   return { ...base, kind: "permission", title, headline: tool && card?.summary ? `${tool}  ${card.summary}` : title, ...(card?.summary ? { summary: card.summary } : {}), ...(tool ? { tool } : {}), body: clipBody(body), options: [{ label: "Allow once", choice: { kind: "allowOnce" } }, ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []), { label: "Deny", choice: { kind: "deny" } }] }
 }
-export function promptKey(view: PromptView, { index, draft }: { index: number; draft: string }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
+/** How long a prompt is on screen before a digit or Enter answers it, so a key meant for the composer does not. */
+export const promptArmMs = 400
+export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
   if (key.ctrl || key.meta || key.shift) return { type: "none" }
   const text = draft.trim(); if (text) return view.kind === "question" && isEnter(key) && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
   if (view.group) { if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }; if (key.sequence === "x") return { type: "subjects", action: "next" } }
   const count = view.options.length, digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
+  if (!armed && (digit !== undefined || isEnter(key))) return { type: "none" }
   if (digit !== undefined) { const opt = view.group ? view.options.find((r) => r.digit === digit) : view.options[digit - 1]; return view.group && !opt && digit <= 6 ? { type: "move", index } : opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   const up = key.name === "up" || (view.group && key.sequence === "k"), down = key.name === "down" || (view.group && key.sequence === "j")
   if (up || down) return { type: "move", index: (((index + (up ? -1 : 1)) % count) + count) % count }
