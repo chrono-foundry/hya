@@ -889,7 +889,7 @@ impl SessionStore {
                     .await
             })
             .await?;
-        queue.finish_fold(session, snapshot, prepared, p, u).await
+        Ok(queue.finish_fold(session, snapshot, prepared, p, u).await)
     }
 
     /// Fold through the cache: cached base (in-process, else the durable
@@ -939,8 +939,9 @@ impl SessionStore {
                 let (folded, p, u, _) = self
                     .projections
                     .advance_async(session, prepared, p, u, std::iter::empty(), None, || true)
-                    .await?;
-                (folded.into_base(p, u), p, u, true)
+                    .await;
+                let allow_snapshot = !folded.degraded;
+                (folded.into_base(p, u), p, u, allow_snapshot)
             }
             Some(queue) => {
                 let outcome = match self.fold_once_with_queue(queue, session, None, None).await {
@@ -950,6 +951,10 @@ impl SessionStore {
                         persisted_seq,
                         unpersisted,
                     }) => {
+                        // A degraded fold must not seed a fold that may be cached.
+                        if folded.degraded {
+                            return Ok(folded.into_base(persisted_seq, unpersisted));
+                        }
                         let first = folded.into_base(persisted_seq, unpersisted);
                         match self
                             .fold_once_with_queue(

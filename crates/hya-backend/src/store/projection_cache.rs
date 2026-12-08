@@ -33,7 +33,7 @@ mod transcript;
 
 pub use transcript::{TranscriptChange, TranscriptChanges};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -430,7 +430,8 @@ impl PreparedFold {
             let projection = Arc::make_mut(&mut self.projection);
             let mut bytes = projection_size::projection_bytes(projection);
             let refs: Vec<&Envelope> = self.tail.iter().collect();
-            let tail_dirty = apply_stateful_tail_async(
+            // This fold is never cached, so a failed owner only degrades it.
+            let (tail_dirty, _) = apply_stateful_tail_async(
                 session,
                 projection,
                 &mut bytes,
@@ -439,7 +440,7 @@ impl PreparedFold {
                 &refs,
                 None,
             )
-            .await?;
+            .await;
             dirty |= tail_dirty;
         }
         if !dirty {
@@ -474,6 +475,7 @@ impl PreparedFold {
             projection: self.projection,
             applied: self.applied,
             rebuilt: self.rebuilt,
+            degraded: false,
         }
     }
 }
@@ -487,6 +489,9 @@ pub(crate) struct Folded {
     pub(crate) applied: u64,
     /// The base was absent or its anchor was gone: the whole log was folded.
     pub(crate) rebuilt: bool,
+    /// A bundle reducer failed and its state is absent: never cache or
+    /// snapshot this fold.
+    pub(crate) degraded: bool,
 }
 
 impl Folded {
@@ -1402,7 +1407,7 @@ impl ProjectionCache {
                 } else {
                     projection_size::projection_bytes(projection)
                 };
-                let dirty = match apply_stateful_tail(
+                let (dirty, failed) = apply_stateful_tail(
                     session,
                     projection,
                     &mut bytes,
@@ -1410,13 +1415,11 @@ impl ProjectionCache {
                     registry,
                     tail[start..end].iter().copied(),
                     changes.as_mut(),
-                ) {
-                    Ok(dirty) => dirty,
-                    Err(error) => {
-                        tracing::warn!(%session, %error, "cached reducer batch failed");
-                        return false;
-                    }
-                };
+                );
+                if failed {
+                    // The taken entry is dropped: a degraded fold is never cached.
+                    return false;
+                }
                 if dirty {
                     entry.rendered_clean = false;
                 }
@@ -1480,7 +1483,7 @@ impl ProjectionCache {
                 } else {
                     projection_size::projection_bytes(projection)
                 };
-                let dirty = match apply_stateful_tail_async(
+                let (dirty, failed) = apply_stateful_tail_async(
                     session,
                     projection,
                     &mut bytes,
@@ -1489,14 +1492,11 @@ impl ProjectionCache {
                     &tail[start..end],
                     changes.as_mut(),
                 )
-                .await
-                {
-                    Ok(dirty) => dirty,
-                    Err(error) => {
-                        tracing::warn!(%session, %error, "cached reducer batch failed");
-                        return false;
-                    }
-                };
+                .await;
+                if failed {
+                    // The taken entry is dropped: a degraded fold is never cached.
+                    return false;
+                }
                 if dirty {
                     entry.rendered_clean = false;
                 }
@@ -1564,8 +1564,7 @@ impl ProjectionCache {
         tail: impl Iterator<Item = &'a Envelope>,
         committed_seq: Option<u64>,
         can_publish: impl Fn() -> bool + Send + 'a,
-    ) -> impl std::future::Future<Output = Result<(Folded, u64, u64, bool), StoreError>> + Send + 'a
-    {
+    ) -> impl std::future::Future<Output = (Folded, u64, u64, bool)> + Send + 'a {
         let extra_tail: Vec<&'a Envelope> = tail.collect();
         async move {
             let generation = prepared.generation;
@@ -1581,6 +1580,7 @@ impl ProjectionCache {
                 rendered_clean = true;
             }
             let mut transcript_changes = None;
+            let mut degraded = false;
             if !prepared.tail.is_empty() || !extra_tail.is_empty() {
                 {
                     let mut entries = self.entries();
@@ -1614,7 +1614,8 @@ impl ProjectionCache {
                     events.extend(prepared.tail.iter());
                     events.extend(extra_tail.iter().copied());
                     unpersisted += events.len() as u64;
-                    let dirty = apply_stateful_tail_async(
+                    let dirty;
+                    (dirty, degraded) = apply_stateful_tail_async(
                         session,
                         current,
                         &mut bytes,
@@ -1623,7 +1624,7 @@ impl ProjectionCache {
                         &events,
                         transcript_changes.as_mut(),
                     )
-                    .await?;
+                    .await;
                     if dirty {
                         rendered_clean = false;
                     }
@@ -1649,10 +1650,14 @@ impl ProjectionCache {
                 rendered_clean,
                 applied: prepared.applied,
                 rebuilt: prepared.rebuilt,
+                degraded,
             };
             let mut entries = self.entries();
-            if generation.is_some_and(|epoch| self.reducers_epoch() != epoch) || !can_publish() {
-                return Ok((folded, persisted_seq, unpersisted, false));
+            if degraded
+                || generation.is_some_and(|epoch| self.reducers_epoch() != epoch)
+                || !can_publish()
+            {
+                return (folded, persisted_seq, unpersisted, false);
             }
             if let Some(anchor) = prepared.missing_anchor
                 && entries
@@ -1667,7 +1672,7 @@ impl ProjectionCache {
                 if entries.get(session).is_none() {
                     entries.set_pinned_bytes(session, 0);
                 }
-                return Ok((folded, persisted_seq, unpersisted, true));
+                return (folded, persisted_seq, unpersisted, true);
             }
             if let Some(existing) = entries.get(session)
                 && existing.last_seq() >= folded.projection.last_seq
@@ -1683,7 +1688,7 @@ impl ProjectionCache {
                 folded.rendered_clean = base.rendered_clean;
                 folded.applied = 0;
                 folded.rebuilt = false;
-                return Ok((folded, base.persisted_seq, base.unpersisted, true));
+                return (folded, base.persisted_seq, base.unpersisted, true);
             }
             if let Some(journal) = entries.transcript_journals.get_mut(&session) {
                 if let Some(changes) = transcript_changes {
@@ -1710,7 +1715,7 @@ impl ProjectionCache {
                     bytes: bytes + charged_sidecar_bytes,
                 },
             );
-            Ok((folded, persisted_seq, unpersisted, true))
+            (folded, persisted_seq, unpersisted, true)
         }
     }
 
@@ -1795,7 +1800,18 @@ pub(crate) async fn load_base(
     let sidecar = if registry.is_empty() {
         None
     } else {
-        Sidecar::new(States::restore_async(registry, session, &mut projection).await?)
+        match States::restore_async(registry, session, &mut projection).await {
+            Ok(states) => Sidecar::new(states),
+            // The full refold isolates a failing reducer.
+            Err(error) => {
+                tracing::warn!(
+                    %session,
+                    %error,
+                    "reducer snapshot not restored; refolding the log"
+                );
+                return Ok(None);
+            }
+        }
     };
     Ok(Some(Base {
         sidecar,
@@ -1971,6 +1987,7 @@ pub(crate) async fn persist_snapshot(
     Ok(result.rows_affected() != 0)
 }
 
+/// Returns whether a bundle view changed and whether a reducer failed.
 #[allow(clippy::too_many_arguments)]
 fn apply_stateful_tail<'a>(
     session: SessionId,
@@ -1980,10 +1997,11 @@ fn apply_stateful_tail<'a>(
     stateful: &Registry,
     events: impl Iterator<Item = &'a Envelope>,
     mut journal: Option<&mut transcript::Journal>,
-) -> Result<bool, StoreError> {
+) -> (bool, bool) {
     let mut events = events.peekable();
     let mut batch = Vec::new();
     let mut any_dirty = false;
+    let mut failed = BTreeSet::new();
     while let Some(event) = events.next() {
         let from = projection.last_seq;
         if event.seq.0 <= from {
@@ -2014,7 +2032,7 @@ fn apply_stateful_tail<'a>(
                 journal.record(from, projection.last_seq, &event.event);
             }
         }
-        let (overrides, dirty) = States::apply(states, session, route, &batch)?;
+        let (overrides, dirty) = States::apply(states, session, route, &batch, &mut failed);
         any_dirty |= dirty;
         batch.clear();
         if !overrides.is_empty() {
@@ -2022,7 +2040,11 @@ fn apply_stateful_tail<'a>(
             *bytes = projection_size::projection_bytes(projection);
         }
     }
-    Ok(any_dirty)
+    // A failed owner's earlier view must not outlive its dropped generation.
+    projection
+        .extensions
+        .retain(|owner, _| !failed.contains(owner));
+    (any_dirty, !failed.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2034,9 +2056,10 @@ async fn apply_stateful_tail_async<'a>(
     stateful: &'a Registry,
     events: &'a [&'a Envelope],
     mut journal: Option<&mut transcript::Journal>,
-) -> Result<bool, StoreError> {
+) -> (bool, bool) {
     let mut i = 0;
     let mut any_dirty = false;
+    let mut failed = BTreeSet::new();
     while i < events.len() {
         let event = events[i];
         let from = projection.last_seq;
@@ -2071,7 +2094,8 @@ async fn apply_stateful_tail_async<'a>(
                 journal.record(from, projection.last_seq, &event.event);
             }
         }
-        let (overrides, dirty) = States::apply_async(states, session, route, batch).await?;
+        let (overrides, dirty) =
+            States::apply_async(states, session, route, batch, &mut failed).await;
         any_dirty |= dirty;
         if !overrides.is_empty() {
             replace_tool_outputs(projection, overrides);
@@ -2079,7 +2103,11 @@ async fn apply_stateful_tail_async<'a>(
         }
         i = end;
     }
-    Ok(any_dirty)
+    // A failed owner's earlier view must not outlive its dropped generation.
+    projection
+        .extensions
+        .retain(|owner, _| !failed.contains(owner));
+    (any_dirty, !failed.is_empty())
 }
 
 #[cfg(test)]
