@@ -67,6 +67,7 @@ Because Hya executes reads, edits, and shell commands inside its own daemon (kee
 - **Unused chats leave zero clutter:** Opening the Agent panel without sending a message creates a temporary placeholder that disappears automatically when closed.
 - **Closing a tab is safe:** Closing an editor tab cancels any active turn and stops session-scoped stdio MCP servers, while leaving your background server and saved conversation intact.
 - **Concurrent prompts wait cleanly:** If you send a message from Zed while the same session is finishing a turn in your terminal, `hya acp` waits a moment and runs your prompt next in line.
+- **Survives `hya update` and `hya server restart`:** Both replace the background daemon with one on a new port. A running `hya acp` follows it on the next request (or starts a daemon, as at launch, if none is running), open sessions keep receiving updates, and the next prompt reattaches the session's editor MCP servers—no editor or orchestrator restart needed. A prompt that was running when the daemon stopped ends with an error; send the next one to continue. The `hya acp` process itself keeps the version it started with until the editor relaunches it.
 
 ## Quick troubleshooting
 
