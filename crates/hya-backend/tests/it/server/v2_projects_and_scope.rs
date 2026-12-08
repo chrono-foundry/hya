@@ -876,41 +876,54 @@ async fn slow_vcs_snapshot_does_not_block_health() {
     // Same length as the committed "hello\n", so `git status` must run the clean filter.
     std::fs::write(repo.join("README.md"), "HELLO\n").unwrap();
 
-    let expired = Arc::new(AtomicBool::new(false));
-    let (wd_exp, wd_rel) = (expired.clone(), release.clone());
-    let watchdog = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !wd_rel.exists() {
-            if Instant::now() >= deadline {
-                wd_exp.store(true, Ordering::SeqCst);
-                let _ = std::fs::write(&wd_rel, "r");
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-    let vcs_app = app.clone();
     let scope = repo.to_string_lossy().into_owned();
-    let vcs = tokio::spawn(async move {
-        send_scoped(&vcs_app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !marker.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for uri in ["/v2/vcs", "/v2/vcs/diff"] {
+        let expired = Arc::new(AtomicBool::new(false));
+        let (wd_exp, wd_rel) = (expired.clone(), release.clone());
+        let watchdog = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !wd_rel.exists() {
+                if Instant::now() >= deadline {
+                    wd_exp.store(true, Ordering::SeqCst);
+                    let _ = std::fs::write(&wd_rel, "r");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let vcs_app = app.clone();
+        let scope = scope.clone();
+        let vcs = tokio::spawn(async move {
+            send_scoped(&vcs_app, Method::GET, uri, Some(&scope), Value::Null).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (status, _) = get_json(&app, "/v2/health").await;
+        std::fs::write(&release, "r").unwrap();
+        watchdog.join().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(!expired.load(Ordering::SeqCst));
+        let (s, reply) = vcs.await.unwrap();
+        assert_eq!(s, StatusCode::OK, "{uri}: {reply}");
+        if uri == "/v2/vcs" {
+            assert_eq!(
+                (&reply["dirty"], &reply["files"][0]["path"]),
+                (&json!(1), &json!("README.md"))
+            );
+        } else {
+            assert!(
+                reply["diff"].as_str().unwrap().contains("+HELLO"),
+                "{reply}"
+            );
         }
-    })
-    .await
-    .unwrap();
-    let (status, _) = get_json(&app, "/v2/health").await;
-    std::fs::write(&release, "r").unwrap();
-    watchdog.join().unwrap();
-    assert_eq!(status, StatusCode::OK);
-    assert!(!expired.load(Ordering::SeqCst));
-    let (s, reply) = vcs.await.unwrap();
-    assert_eq!(
-        (s, &reply["dirty"], &reply["files"][0]["path"]),
-        (StatusCode::OK, &json!(1), &json!("README.md"))
-    );
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(&release).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -956,6 +969,41 @@ async fn host_git_does_not_run_repo_configured_programs() {
         .filter(|n| n.ends_with(".ran"))
         .collect();
     assert!(ran.is_empty(), "repo-configured programs ran: {ran:?}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+// Linux only: other unix filesystems (APFS) refuse non-UTF-8 file names.
+#[cfg(target_os = "linux")]
+async fn vcs_tolerates_non_utf8_files() {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-latin1");
+    std::fs::write(repo.join("README.md"), b"caf\xe9\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), b"na\xefve\n").unwrap();
+    let latin1_name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::write(repo.join(latin1_name), "x\n").unwrap();
+    let scope = repo.to_string_lossy().into_owned();
+
+    let (s, status) = send_scoped(&app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    let files: Vec<_> = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["README.md", "caf\u{FFFD}.txt", "notes.txt"]);
+    let (s, diff) = send_scoped(&app, Method::GET, "/v2/vcs/diff", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{diff}");
+    let diff = diff["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("+caf\u{FFFD}\n") && diff.contains("+na\u{FFFD}ve\n"),
+        "{diff}"
+    );
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -1664,4 +1712,6 @@ async fn v2_projects_and_scope_suite_3() {
 async fn v2_projects_and_scope_suite_4() {
     slow_vcs_snapshot_does_not_block_health().await;
     host_git_does_not_run_repo_configured_programs().await;
+    #[cfg(target_os = "linux")]
+    vcs_tolerates_non_utf8_files().await;
 }

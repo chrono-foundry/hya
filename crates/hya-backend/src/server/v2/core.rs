@@ -646,9 +646,11 @@ ep!(path list_project_directories(st, id) -> pb::ListProjectDirectoriesResponse 
 ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
     let p = load_project(&st, parse_project(&id)?).await?;
     let w = p.roots.first().map(PathBuf::from).ok_or_else(|| V2Error::internal("project has no roots"))?;
-    if git_is_repo(&w) { return Ok(Json(pb::InitProjectGitResponse { initialized: false })); }
-    tokio::task::spawn_blocking(move || git_run(&w, &["init"])).await.map_err(|e| V2Error::internal(e.to_string()))??;
-    pb::InitProjectGitResponse { initialized: true }
+    let initialized = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
+        if git_is_repo(&w) { return Ok(false); }
+        git_run(&w, &["init"]).map(|_| true)
+    }).await.map_err(|e| V2Error::internal(e.to_string()))??;
+    pb::InitProjectGitResponse { initialized }
 });
 
 /// Host-side git in a caller-chosen directory: keep repo config from running
@@ -672,8 +674,7 @@ fn git_run(w: &Path, args: &[&str]) -> Result<String, V2Error> {
             format!("git {args:?} failed: {d}")
         }));
     }
-    String::from_utf8(out.stdout)
-        .map_err(|e| V2Error::internal(format!("git output not UTF-8: {e}")))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 fn git_is_repo(w: &Path) -> bool {
     w.exists()
@@ -769,44 +770,48 @@ pub(super) async fn get_vcs_diff(
         }
         paths.push(p.to_owned());
     }
-    let diff = if !git_is_repo(&w) {
-        String::new()
-    } else {
-        let dot = [".".to_owned()];
-        let specs = if paths.is_empty() { &dot[..] } else { &paths };
-        let mut chunks = Vec::new();
-        if git_run(&w, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"];
-            args.extend(specs.iter().map(String::as_str));
-            let t = git_run(&w, &args)?;
-            if !t.is_empty() {
-                chunks.push(t);
+    let diff = tokio::task::spawn_blocking(move || -> Result<String, V2Error> {
+        Ok(if !git_is_repo(&w) {
+            String::new()
+        } else {
+            let dot = [".".to_owned()];
+            let specs = if paths.is_empty() { &dot[..] } else { &paths };
+            let mut chunks = Vec::new();
+            if git_run(&w, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"];
+                args.extend(specs.iter().map(String::as_str));
+                let t = git_run(&w, &args)?;
+                if !t.is_empty() {
+                    chunks.push(t);
+                }
             }
-        }
-        for (file, code) in git_status_items(&w, specs)? {
-            if code != "??" {
-                continue;
+            for (file, code) in git_status_items(&w, specs)? {
+                // Lossy decoding mangles a non-UTF-8 name; such a file cannot be named here.
+                if code != "??" || !w.join(&file).exists() {
+                    continue;
+                }
+                let out = git_cmd(&w)
+                    .args([
+                        "diff",
+                        "--no-index",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--",
+                        "/dev/null",
+                    ])
+                    .arg(w.join(&file))
+                    .output()
+                    .map_err(|e| V2Error::internal(e.to_string()))?;
+                if !matches!(out.status.code(), Some(0 | 1)) {
+                    return Err(V2Error::internal("git diff --no-index failed"));
+                }
+                chunks.push(String::from_utf8_lossy(&out.stdout).into_owned());
             }
-            let out = git_cmd(&w)
-                .args([
-                    "diff",
-                    "--no-index",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--",
-                    "/dev/null",
-                ])
-                .arg(w.join(&file))
-                .output()
-                .map_err(|e| V2Error::internal(e.to_string()))?;
-            if !matches!(out.status.code(), Some(0 | 1)) {
-                return Err(V2Error::internal("git diff --no-index failed"));
-            }
-            chunks
-                .push(String::from_utf8(out.stdout).map_err(|e| V2Error::internal(e.to_string()))?);
-        }
-        chunks.join("\n")
-    };
+            chunks.join("\n")
+        })
+    })
+    .await
+    .map_err(|e| V2Error::internal(format!("read VCS diff: {e}")))??;
     Ok(Json(pb::GetVcsDiffResponse { diff }))
 }
 
@@ -816,24 +821,28 @@ pub(super) async fn apply_patch(
 ) -> V2Res<pb::ApplyPatchResponse> {
     let w = scope_directory(&req.directory)?;
     check_trust(&st, &w.to_string_lossy())?;
-    if !git_is_repo(&w) {
-        return Err(V2Error::invalid_argument(
-            "patch cannot be applied: the directory is not a git repository",
-        ));
-    }
-    let ok = (|| -> std::io::Result<bool> {
-        let mut child = git_cmd(&w)
-            .args(["apply", "--whitespace=nowarn"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(req.patch.as_bytes())?;
+    let ok = tokio::task::spawn_blocking(move || -> Result<bool, V2Error> {
+        if !git_is_repo(&w) {
+            return Err(V2Error::invalid_argument(
+                "patch cannot be applied: the directory is not a git repository",
+            ));
         }
-        Ok(child.wait_with_output()?.status.success())
-    })()
-    .unwrap_or(false);
+        Ok((|| -> std::io::Result<bool> {
+            let mut child = git_cmd(&w)
+                .args(["apply", "--whitespace=nowarn"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(req.patch.as_bytes())?;
+            }
+            Ok(child.wait_with_output()?.status.success())
+        })()
+        .unwrap_or(false))
+    })
+    .await
+    .map_err(|e| V2Error::internal(format!("apply patch: {e}")))??;
     if ok {
         Ok(Json(pb::ApplyPatchResponse {
             applied: true,
