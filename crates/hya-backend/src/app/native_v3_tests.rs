@@ -442,6 +442,43 @@ async fn deferred_start_failure_replaces_the_published_generation() {
 }
 
 #[tokio::test]
+async fn failed_lazy_load_is_retried_on_next_use() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    assert!(native.loaded.get_if_loaded().is_none());
+    let reducer = native.reducer.clone().unwrap();
+
+    let (lazy, r, root) = (Arc::clone(&native.loaded), Arc::clone(&reducer), f.root);
+    std::thread::Builder::new()
+        .name("fail-v3-entry".into())
+        .spawn(move || {
+            assert!(lazy.get_or_load_sync().is_err());
+            assert!(r.create_initial(root).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    native.loaded.get_or_load_async().await.unwrap();
+    reducer.create_initial_async(f.root).await.unwrap();
+}
+
+#[tokio::test]
 async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;

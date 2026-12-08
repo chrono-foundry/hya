@@ -28,14 +28,14 @@ type Result<T> = std::result::Result<T, HostError>;
 
 pub(super) mod observe {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::tool_loader::{Conduit, Slab};
     use hya_native_v3_wire::domain::SessionId;
     use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
     use serde::Serialize;
 
-    use crate::app::native_v3::LazyLoaded;
+    use crate::app::native_v3::{LazyLoaded, lock};
 
     struct Resolved {
         conduit: Conduit,
@@ -44,11 +44,8 @@ pub(super) mod observe {
     }
     enum Target {
         Eager(Resolved),
-        Lazy(
-            Arc<LazyLoaded>,
-            String,
-            OnceLock<std::result::Result<Resolved, String>>,
-        ),
+        /// The cell is set only once the conduit is taken; the gate makes that happen once.
+        Lazy(Arc<LazyLoaded>, String, OnceLock<Resolved>, Mutex<()>),
     }
 
     pub(in crate::app::native_v3) struct ObservationSink {
@@ -74,40 +71,43 @@ pub(super) mod observe {
 
         pub(in crate::app::native_v3) fn lazy(loaded: Arc<LazyLoaded>, name: String) -> Self {
             Self {
-                target: Target::Lazy(loaded, name, OnceLock::new()),
+                target: Target::Lazy(loaded, name, OnceLock::new(), Mutex::new(())),
                 key: AtomicU64::new(1),
                 dropped: AtomicU64::new(0),
             }
         }
 
-        fn resolve(&self) -> std::result::Result<&Resolved, &str> {
-            match &self.target {
-                Target::Eager(r) => Ok(r),
-                Target::Lazy(loaded, name, cell) => cell
-                    .get_or_init(|| {
-                        let raw = loaded.get_or_load_sync()?;
-                        let id = raw
-                            .conduits
-                            .iter()
-                            .find(|g| g.name == *name)
-                            .and_then(|g| g.conduit.as_ref())
-                            .ok_or_else(|| format!("missing observe conduit {name:?}"))?
-                            .id;
-                        let conduit = raw
-                            .client()
-                            .take_conduit(id)
-                            .map_err(|c| format!("take observe conduit {name:?}: status {c}"))?;
-                        let max_bytes = conduit.config().session_byte_cap as usize
-                            - size_of::<ConduitRecordHeader>();
-                        Ok(Resolved {
-                            conduit,
-                            encoding: raw.encoding as u32,
-                            max_bytes,
-                        })
-                    })
-                    .as_ref()
-                    .map_err(String::as_str),
+        fn resolve(&self) -> std::result::Result<&Resolved, String> {
+            let (loaded, name, cell, gate) = match &self.target {
+                Target::Eager(r) => return Ok(r),
+                Target::Lazy(loaded, name, cell, gate) => (loaded, name, cell, gate),
+            };
+            if let Some(r) = cell.get() {
+                return Ok(r);
             }
+            let _gate = lock(gate);
+            if let Some(r) = cell.get() {
+                return Ok(r);
+            }
+            let raw = loaded.get_or_load_sync()?;
+            let id = raw
+                .conduits
+                .iter()
+                .find(|g| g.name == *name)
+                .and_then(|g| g.conduit.as_ref())
+                .ok_or_else(|| format!("missing observe conduit {name:?}"))?
+                .id;
+            let conduit = raw
+                .client()
+                .take_conduit(id)
+                .map_err(|c| format!("take observe conduit {name:?}: status {c}"))?;
+            let max_bytes =
+                conduit.config().session_byte_cap as usize - size_of::<ConduitRecordHeader>();
+            Ok(cell.get_or_init(|| Resolved {
+                conduit,
+                encoding: raw.encoding as u32,
+                max_bytes,
+            }))
         }
 
         pub(super) fn next_key(&self) -> u64 {

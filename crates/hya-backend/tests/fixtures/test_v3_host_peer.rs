@@ -140,6 +140,15 @@ pub unsafe extern "C" fn hya_v3_entry(
     host: *const HostTable,
     bundle: *mut BundleTable,
 ) -> StatusCode {
+    // Tests fail one load by running it on a thread with this OS name (this library has its
+    // own std, so `std::thread::current().name()` does not see the name).
+    let mut name = [0; 16];
+    if unsafe {
+        libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) == 0
+            && std::ffi::CStr::from_ptr(name.as_ptr()).to_bytes() == b"fail-v3-entry"
+    } {
+        return STATUS_UNAVAILABLE;
+    }
     let observer = Arc::new(Observer::default());
     let dispatch_observer = observer.clone();
     let status = unsafe {

@@ -180,7 +180,9 @@ pub(crate) struct LazyLoaded {
     granted_interfaces: Vec<u32>,
     oauth: Arc<model_provider::Flows>,
     runtime: Arc<OnceLock<HostRpc>>,
-    loaded: OnceLock<Result<Arc<LoadedV3>, String>>,
+    loaded: OnceLock<Arc<LoadedV3>>,
+    // Serialises loads; a failed load is not cached, so the next use retries it.
+    load_gate: Mutex<()>,
     services_ready: OnceLock<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -196,7 +198,7 @@ impl LazyLoaded {
     ) -> Self {
         let loaded = OnceLock::new();
         if let Some(raw) = eager {
-            let _ = loaded.set(Ok(raw));
+            let _ = loaded.set(raw);
         }
         Self {
             description,
@@ -206,6 +208,7 @@ impl LazyLoaded {
             oauth,
             runtime,
             loaded,
+            load_gate: Mutex::new(()),
             services_ready: OnceLock::new(),
         }
     }
@@ -223,22 +226,22 @@ impl LazyLoaded {
     }
 
     pub(crate) fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
-        self.loaded.get().and_then(|r| r.as_ref().ok())
+        self.loaded.get()
     }
 
     pub(crate) fn get_or_load_sync(&self) -> Result<Arc<LoadedV3>, String> {
-        self.loaded
-            .get_or_init(|| {
-                load_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
+        let _gate = lock(&self.load_gate);
+        if let Some(l) = self.loaded.get() {
+            return Ok(Arc::clone(l));
+        }
+        let raw = load_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 
     pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
-        if let Some(r) = self.loaded.get() {
-            return r.clone();
+        if let Some(l) = self.loaded.get() {
+            return Ok(Arc::clone(l));
         }
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || this.get_or_load_sync())
