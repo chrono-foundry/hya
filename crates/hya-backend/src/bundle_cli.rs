@@ -102,6 +102,8 @@ pub(crate) struct FlagScan {
     bundles: Option<String>,
     pure: bool,
     ambiguous: bool,
+    /// Subcommands the scan descended into: `hya help auth login` → `[auth, login]`.
+    path: Vec<String>,
 }
 
 fn is_global(t: &OsString) -> bool {
@@ -231,6 +233,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 c.get_subcommands()
                     .find(|x| x.get_name() == tok || x.get_all_aliases().any(|a| a == tok))
             }) {
+                s.path.push(sub.get_name().to_owned());
                 act.push(sub);
             }
             i += 1;
@@ -316,7 +319,7 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
         Ok(())
     };
     apply(&init, false)?;
-    let contribs = if init.ambiguous {
+    let (contribs, (bare, bundles, pure)) = if init.ambiguous {
         let cand = crate::app::cli_contributions_for(false, None, init.pure)
             .await
             .context("load bundle CLI contributions")?;
@@ -329,21 +332,42 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
             || r.bundles.is_some()
             || (r.pure && !init.pure)
         {
-            crate::app::cli_contributions_for(r.bare, r.bundles.as_deref(), r.pure)
+            let c = crate::app::cli_contributions_for(r.bare, r.bundles.as_deref(), r.pure)
                 .await
-                .context("load bundle CLI contributions")?
+                .context("load bundle CLI contributions")?;
+            (c, (r.bare, r.bundles, r.pure))
         } else {
-            cand
+            (cand, (false, None, init.pure))
         }
     } else {
-        crate::app::cli_contributions_for(init.bare, init.bundles.as_deref(), init.pure)
+        let c = crate::app::cli_contributions_for(init.bare, init.bundles.as_deref(), init.pure)
             .await
-            .context("load bundle CLI contributions")?
+            .context("load bundle CLI contributions")?;
+        (c, (init.bare, init.bundles.clone(), init.pure))
     };
-    parse_with(argv, &contribs).map_err(|e| match e.downcast::<clap::Error>() {
+    let mut res = parse_with(argv.clone(), &contribs, None);
+    // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
+    if init.path == ["auth", "login"]
+        && matches!(&res, Err(e) if e.downcast_ref::<clap::Error>()
+            .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp))
+    {
+        let kinds =
+            crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await?;
+        let types: Vec<_> = kinds.oauth_types().collect();
+        res = parse_with(argv, &contribs, Some(&types));
+    }
+    res.map_err(|e| match e.downcast::<clap::Error>() {
         Ok(c) => c.exit(),
         Err(e) => e,
     })
+}
+
+fn oauth_help(types: &[&str]) -> String {
+    if types.is_empty() {
+        "OAuth type (no enabled bundle provides one)".into()
+    } else {
+        format!("OAuth type [available: {}]", types.join(", "))
+    }
 }
 
 type MountedMap<'a> = BTreeMap<Vec<String>, &'a CliContribution>;
@@ -462,8 +486,19 @@ fn build_command<'a>(contribs: &'a [CliContribution]) -> Result<(ClapCommand, Mo
     Ok((cmd, mounted))
 }
 
-fn parse_with(argv: Vec<OsString>, contribs: &[CliContribution]) -> Result<Parsed> {
-    let (cmd, mounted) = build_command(contribs)?;
+fn parse_with(
+    argv: Vec<OsString>,
+    contribs: &[CliContribution],
+    oauth_types: Option<&[&str]>,
+) -> Result<Parsed> {
+    let (mut cmd, mounted) = build_command(contribs)?;
+    if let Some(t) = oauth_types {
+        cmd = cmd.mut_subcommand("auth", |a| {
+            a.mut_subcommand("login", |l| {
+                l.mut_arg("oauth_type", |o| o.help(oauth_help(t)))
+            })
+        });
+    }
     let scan = scan_global_flags(&argv, &cmd);
     let mut matches = cmd.try_get_matches_from(argv)?;
     let (mut path, mut cur, mut deepest) = (Vec::new(), &matches, None);
@@ -647,7 +682,12 @@ mod tests {
             route,
             args,
             label,
-        } = parse_with(argv("hya session sum --session hysec_1 --db /tmp/s.db"), &c).unwrap()
+        } = parse_with(
+            argv("hya session sum --session hysec_1 --db /tmp/s.db"),
+            &c,
+            None,
+        )
+        .unwrap()
         else {
             panic!()
         };
@@ -671,5 +711,31 @@ mod tests {
         }
         assert!(!scan_global_flags(&argv("hya -p --bare"), &cmd).bare);
         assert!(scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()).bare);
+    }
+
+    #[test]
+    fn auth_login_help_lists_oauth_types() {
+        let root = Cli::command();
+        for cmd in [
+            "hya auth login --help",
+            "hya help auth login",
+            "hya --profile p auth login x -h",
+        ] {
+            assert_eq!(
+                scan_global_flags(&argv(cmd), &root).path,
+                ["auth", "login"],
+                "{cmd}"
+            );
+        }
+        let help = |t| {
+            let e = parse_with(argv("hya auth login --help"), &[], Some(t))
+                .err()
+                .unwrap();
+            let e = e.downcast::<clap::Error>().unwrap();
+            assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp);
+            e.render().to_string()
+        };
+        assert!(help(&["claude-plan", "codex"]).contains("[available: claude-plan, codex]"));
+        assert!(help(&[]).contains("no enabled bundle provides one"));
     }
 }

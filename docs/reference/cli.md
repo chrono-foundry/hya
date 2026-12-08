@@ -265,7 +265,7 @@ See [Models & Auth](../guide/models-and-auth.md) for provider setup details.
 | Command | Description |
 | --- | --- |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. |
-| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). |
+| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). `hya auth login --help` lists the OAuth types the enabled bundles provide. |
 | `hya auth logout <PROVIDER> [<ACCOUNT>] [--forget]` | Clear saved tokens for an account and attempt remote revocation when the OAuth flow supports it. `--forget` also deletes saved OAuth client registration. |
 | `hya auth use <PROVIDER> <ACCOUNT>` | Switch the active signed-in account for `<PROVIDER>` and sync any running daemon. |
 | `hya auth list [<PROVIDER>] [--json]` | List saved accounts, active marker, sign-in state, auth type, and expiry (`hya auth status` is an alias). |
