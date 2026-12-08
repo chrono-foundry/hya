@@ -1087,7 +1087,9 @@ impl PtyState {
             usize::try_from(from.saturating_sub(s.buf_cursor))
                 .ok()
                 .filter(|&o| o < s.buf.len())
-                .map_or_else(String::new, |o| s.buf[o..].to_owned())
+                .map_or_else(String::new, |o| {
+                    s.buf[s.buf.ceil_char_boundary(o)..].to_owned()
+                })
         };
         Some((replay, s.output.subscribe()))
     }

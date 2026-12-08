@@ -593,6 +593,24 @@ async fn pty_scrollback_trim_survives_multibyte_output() {
     let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
 }
 
+async fn pty_attach_rounds_a_mid_char_cursor_up() {
+    let (app, addr, id) = served_sh_pty().await;
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    pty_input(&mut ws, "printf 'h\\303\\251llo\\n'\n").await;
+    assert!(pty_output_until(&mut ws, "llo\n").await.is_some());
+    // Byte 2 is inside `é` (bytes 1..3); the replay starts at the next char.
+    let mut ws = pty_connect(&app, addr, &id, "&cursor=2").await;
+    let first = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let Ok(Some(Ok(WsMessage::Text(t)))) = first else {
+        panic!("no replay frame for a mid-char cursor: {first:?}");
+    };
+    let replay = serde_json::from_str::<Value>(&t).unwrap()["output"]
+        .as_str()
+        .map(b64_decode);
+    assert_eq!(replay.as_deref(), Some(&b"llo\n"[..]));
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+}
+
 async fn pagination_preserves_contents_and_cursors() {
     let app = router(hello_state().await.build());
     let mut session = String::new();
@@ -1001,4 +1019,5 @@ async fn v2_api_core_suite_2() {
 #[tokio::test]
 async fn v2_api_core_pty_suite() {
     pty_scrollback_trim_survives_multibyte_output().await;
+    pty_attach_rounds_a_mid_char_cursor_up().await;
 }
