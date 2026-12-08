@@ -34,6 +34,8 @@ const CLIENT_SHARDS: usize = 16;
 const STREAMS_PER_SHARD: usize = 80;
 const ROUTE_REQUESTS: usize = CLIENT_SHARDS * STREAMS_PER_SHARD;
 const MAX_STREAM_BYTES: u32 = 1024 * 1024;
+/// Far above the compacted output of any context window.
+const MAX_COMPACT_BYTES: usize = 64 * 1024 * 1024;
 static UPSTREAM_REQUESTS: Semaphore = Semaphore::const_new(2048);
 
 type BoxRes<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send>>;
@@ -1328,13 +1330,27 @@ impl Provider for HttpProvider {
             )
             .await?
         };
-        let bytes = resp
-            .bytes()
+        let (mut bytes, mut chunks) = (Vec::new(), resp.bytes_stream());
+        while let Some(chunk) = timeout(self.stream_idle_timeout, chunks.next())
             .await
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
+            .map_err(|_| {
+                ProviderError::Transport(format!(
+                    "stalled compaction body: no read within {:#?}",
+                    self.stream_idle_timeout
+                ))
+            })?
+        {
+            let chunk = chunk.map_err(|e| ProviderError::Http(e.to_string()))?;
+            if bytes.len() + chunk.len() > MAX_COMPACT_BYTES {
+                return Err(ProviderError::Http(format!(
+                    "compaction body exceeds {MAX_COMPACT_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         drop(slot);
         let items = match &self.host_codec {
-            Some(c) => c.compact_reply(bytes.to_vec()).await?,
+            Some(c) => c.compact_reply(bytes).await?,
             None => self
                 .protocol
                 .compaction()

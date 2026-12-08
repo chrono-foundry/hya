@@ -838,6 +838,66 @@ async fn compact_responses_uses_protocol_compact_wire() {
     assert_eq!(conns.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test]
+async fn compact_responses_bounds_the_body_read() {
+    // A body that stalls after its headers ends at the idle timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n{\"kept\":[")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let provider = HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()])
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(100));
+    let result = timeout(
+        Duration::from_secs(10),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .expect("the stalled body read is bounded");
+    assert!(
+        matches!(result, Err(ProviderError::Transport(_))),
+        "{result:?}"
+    );
+    server.abort();
+
+    // A body over the size cap fails instead of buffering without bound.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
+            .await;
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..=64 {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let provider =
+        HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()]).unwrap();
+    let result = timeout(
+        Duration::from_secs(30),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result, Err(ProviderError::Http(m)) if m.contains("exceeds")),
+        "{result:?}"
+    );
+    server.abort();
+}
+
 // ---- mock HTTP test servers ----
 
 async fn read_request_head(socket: &mut TcpStream) {
