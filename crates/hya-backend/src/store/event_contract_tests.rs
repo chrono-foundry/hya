@@ -44,12 +44,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
     let dir = std::env::temp_dir().join(format!("hya-tree-{}", SessionId::new()));
     std::fs::create_dir(&dir)?;
     let db = dir.join("tree.db");
-    let store = SessionStore::connect_with_timeouts(
-        db.to_str().ok_or("invalid db path")?,
-        Duration::from_millis(100),
-        Duration::from_secs(2),
-    )
-    .await?;
+    let store = SessionStore::connect(db.to_str().ok_or("invalid db path")?).await?;
     let (root, child, grandchild, other) = (
         SessionId::new(),
         SessionId::new(),
@@ -69,9 +64,18 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
     store.append_event(other, &created(other, None)).await?;
     let held = store.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
     let queued_root = SessionId::new();
-    store
-        .append_event(queued_root, &created(queued_root, None))
-        .await?;
+    // Use production timeouts so degraded `replay_tree` gets the real 2s
+    // degraded-read bound (even with a cold `read_pool`), while pausing Tokio
+    // time across the first blocked append so degradation auto-advances past
+    // `WRITE_TIMEOUT` without burning 2s of wall time under `file_store_test_lock()`.
+    tokio::time::pause();
+    let first = tokio::time::timeout(
+        WRITE_TIMEOUT + Duration::from_millis(50),
+        store.append_event(queued_root, &created(queued_root, None)),
+    )
+    .await;
+    tokio::time::resume();
+    first??;
     for (session, parent) in [
         (child, root),
         (grandchild, child),
