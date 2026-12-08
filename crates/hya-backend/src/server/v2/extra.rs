@@ -1118,7 +1118,7 @@ fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
                 s.cursor = s.cursor.saturating_add(chunk.len() as u64);
                 s.buf.push_str(&chunk);
                 if s.buf.len() > 2 * 1024 * 1024 {
-                    let ex = s.buf.len() - 2 * 1024 * 1024;
+                    let ex = s.buf.ceil_char_boundary(s.buf.len() - 2 * 1024 * 1024);
                     s.buf.drain(..ex);
                     s.buf_cursor = s.buf_cursor.saturating_add(ex as u64);
                 }
