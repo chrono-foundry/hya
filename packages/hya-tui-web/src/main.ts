@@ -164,7 +164,7 @@ export class PtyOutputQueue {
       const slice = this.takeSlice(this.maxSliceBytes)
       if (!slice) return
       const sent = this.ws.send(encodeServerFrame({ output: slice }))
-      if (sent === 0) { this.clear(); return }
+      if (sent === 0) { this.closed = true; this.clear(); this.ws.close(1011, "output dropped"); return }
       if (!force && (sent === -1 || this.ws.getBufferedAmount() > this.backpressureBytes)) {
         if (this.pending > 0) this.timer = setTimeout(() => this.flush(false), 16)
         return
@@ -265,7 +265,9 @@ export function startHost(options: HostOptions): Host {
     },
     websocket: {
       maxPayloadLength: maxFrameBytes,
-      backpressureLimit: backpressureBytes,
+      // Bun drops a send when buffered > limit. The forced exit flush sends while buffered <= backpressure + pending,
+      // so its last output frame can leave one encoded slice more before the exit frame.
+      backpressureLimit: backpressureBytes + maxPendingBytes + Math.ceil(maxSliceBytes / 3) * 4 + 64,
       close,
       drain(ws) { ws.data.queue?.drain() },
       open(ws) {
@@ -278,7 +280,10 @@ export function startHost(options: HostOptions): Host {
           procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()
           if (queue.isClosed || ws.readyState !== WebSocket.OPEN) return
           queue.flush(true)
-          if (!queue.isClosed && ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
+          if (!queue.isClosed && ws.readyState === WebSocket.OPEN) {
+            if (ws.send(encodeServerFrame({ exit: code })) === 0) ws.close(1011, "exit frame dropped")
+            else ws.close(1000, "process exited")
+          }
         })
       },
       message(ws, text) {

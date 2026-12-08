@@ -356,6 +356,33 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(q.enqueue(new Uint8Array(16))).toBe(false)
   })
 
+  test("PtyOutputQueue forced flush closes the socket with 1011 when the transport drops a send, and sends everything when it only reports backpressure", () => {
+    // Bun send(): -1 = queued under backpressure, 0 = dropped (buffered amount above backpressureLimit).
+    const run = (dropAbove: number) => {
+      const delivered: number[] = []
+      let buffered = 16, closeCode: number | undefined
+      const socket: OutputSocket = {
+        get readyState() { return closeCode === undefined ? WebSocket.OPEN : WebSocket.CLOSED },
+        getBufferedAmount: () => buffered,
+        send(frame) {
+          if (buffered > dropAbove) return 0
+          const parsed = decodeServerFrame(String(frame))
+          if (parsed && "output" in parsed) delivered.push(...parsed.output)
+          buffered += String(frame).length
+          return -1
+        },
+        close(code) { closeCode = code },
+      }
+      const q = new PtyOutputQueue(socket, { backpressureBytes: 16, maxPendingBytes: 64, maxSliceBytes: 1 })
+      q.enqueue(Uint8Array.of(1)); q.enqueue(Uint8Array.of(2)); q.enqueue(Uint8Array.of(3))
+      expect({ delivered, pending: q.pendingBytes }).toEqual({ delivered: [1], pending: 2 })
+      q.flush(true)
+      return { delivered, pending: q.pendingBytes, closed: q.isClosed, closeCode }
+    }
+    expect(run(16)).toEqual({ delivered: [1], pending: 0, closed: true, closeCode: 1011 })
+    expect(run(16 + 64 + 64)).toEqual({ delivered: [1, 2, 3], pending: 0, closed: false, closeCode: undefined })
+  })
+
   test("host closes slow WebSocket client and terminates PTY when output queue saturates", async () => {
     const pidFile = join(tmpdir(), `hya-slow-pty-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`)
     host = startHost({
