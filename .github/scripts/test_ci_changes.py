@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest import mock
 
@@ -611,6 +612,17 @@ class WorkflowTests(unittest.TestCase):
         drift = re.search(r'(?s)"\$\{RUNNER_TEMP\}/ci-bins/xtask" gen-api\n(.*?)git diff HEAD --exit-code', build)
         self.assertIsNotNone(drift)
         self.assertIn('"${RUNNER_TEMP}/ci-bins/xtask" gen-relay\n', drift.group(1))
+
+    def test_workflow_cargo_packages_exist_in_the_workspace(self) -> None:
+        workspace = tomllib.loads(repo_text("Cargo.toml"))["workspace"]
+        manifests = [m for pattern in workspace["members"] for m in REPO.glob(f"{pattern}/Cargo.toml")]
+        packages = {tomllib.loads(m.read_text(encoding="utf-8"))["package"]["name"] for m in manifests}
+        for path in REPO.glob(".github/workflows/*.yml"):
+            text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+            for line in text.splitlines():
+                if "cargo " in line:
+                    for package in re.findall(r"\s-p\s+([\w-]+)", line):
+                        self.assertIn(package, packages, f"{path.name}: {line.strip()}")
 
 
 if __name__ == "__main__":
