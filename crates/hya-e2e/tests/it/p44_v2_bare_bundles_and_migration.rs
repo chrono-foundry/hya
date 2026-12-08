@@ -234,3 +234,32 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         "bare serve events missing reply"
     );
 }
+
+/// A server that inherits a stale `HYA_READY_FD` (one a parent `hya server`
+/// leaked into its commands) keeps its own files open and drops the
+/// variable before running commands. Before the fix, it closed whatever
+/// descriptor the number named (its WAL) and aborted on the next close.
+#[tokio::test]
+async fn stale_ready_fd_neither_closes_server_files_nor_reaches_commands() {
+    let env = E2eEnvBuilder::new()
+        .bare(true)
+        .agent("hya-bare")
+        .backend_env("HYA_READY_FD", "11")
+        .scripts(vec![
+            tool_step(
+                "bash",
+                json!({"command": "echo \"ready_fd=${HYA_READY_FD-unset}\""}),
+            ),
+            text_step("STALE_READY_FD_OK"),
+        ])
+        .build()
+        .await
+        .expect("bare serve env with a stale HYA_READY_FD");
+    let session = env.create_session().await.unwrap();
+    let turn = env.prompt(session, "print the ready fd").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    assert_eq!(turn.state, pb::TurnState::Finished as i32);
+    let events = serde_json::to_string(&env.events(session, None).await.unwrap()).unwrap();
+    assert!(events.contains("ready_fd=unset"), "{events}");
+    assert!(events.contains("STALE_READY_FD_OK"), "{events}");
+}

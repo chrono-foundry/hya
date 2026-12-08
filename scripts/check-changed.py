@@ -11,6 +11,7 @@ CI runs the full suite.
 """
 
 import argparse
+import os
 import subprocess
 import sys
 
@@ -20,6 +21,11 @@ BUN = {
     "packages/hya-tui-sdk": "bun run typecheck && bun test",
     "packages/hya-tui": "bun run typecheck && bun test",
     "packages/hya-tui-web": "bun run typecheck && bun test ./test",
+}
+# Bun packages whose tests run another package's sources, which then need
+# that package's dependencies installed (as CI installs them).
+BUN_TEST_DEPS = {
+    "packages/hya-tui": ["packages/hya-tui-sdk"],
 }
 
 
@@ -36,7 +42,9 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for pkg, cmd in BUN.items():
         if any(f.startswith(pkg + "/") for f in files):
-            out.append((pkg, f"bun install --frozen-lockfile && {cmd}"))
+            deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile) && "
+                           for d in BUN_TEST_DEPS.get(pkg, []))
+            out.append((pkg, f"{deps}bun install --frozen-lockfile && {cmd}"))
     if any(f.startswith("proto/hya/v2/") for f in files):
         out.append((".", "cargo run -p xtask -- gen-api"))
     if "crates/hya-e2e/matrix.toml" in files:
