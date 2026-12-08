@@ -978,6 +978,46 @@ async fn read_preserves_valid_utf8_with_nul_bytes() {
     assert_eq!(page["metadata"]["totalLines"], 2);
 }
 
+#[cfg(unix)]
+async fn read_refuses_special_files_and_bounds_newline_free_files() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let read = builtin("read");
+
+    let fifo = root.join("pipe");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c is a NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // Releases a reader blocked in open(2), so a regression fails instead of hanging.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+    });
+    let started = std::time::Instant::now();
+    let err = read
+        .execute(&ctx, json!({"path": "pipe"}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Input(_)), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    let big = std::fs::File::create(root.join("sparse.bin")).unwrap();
+    big.set_len(64 * 1024 * 1024).unwrap();
+    let res = read
+        .execute(&ctx, json!({"path": "sparse.bin", "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(res["metadata"]["totalLines"], 1);
+    assert_eq!(res["metadata"]["truncated"], true);
+    assert!(serde_json::to_vec(&res["output"]).unwrap().len() <= 50 * 1024);
+}
+
 async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1489,6 +1529,8 @@ async fn standard_tools_suite_4() {
     read_write_edit_bash_enforce_permissions_scope_and_coding_caps().await;
     read_large_text_counts_all_lines_and_validates_the_unselected_tail().await;
     read_preserves_valid_utf8_with_nul_bytes().await;
+    #[cfg(unix)]
+    read_refuses_special_files_and_bounds_newline_free_files().await;
     read_directory_sorts_and_pages_with_directory_suffixes().await;
 }
 

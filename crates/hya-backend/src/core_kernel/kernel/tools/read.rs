@@ -14,7 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read as _};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -148,7 +148,25 @@ fn read_path(
     if meta.is_dir() {
         return read_dir(path, title, offset, limit, cancel);
     }
-    let mut rdr = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let not_regular = || ToolError::Input(format!("{title} is not a regular file"));
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    // O_NONBLOCK: a FIFO swapped in after the check must not block open(2).
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut rdr = BufReader::with_capacity(64 * 1024, file);
     let b = rdr.fill_buf()?;
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
@@ -184,21 +202,48 @@ fn read_path(
     }
     let start = offset.unwrap_or(1) - 1;
     let end = start.saturating_add(limit.unwrap_or(usize::MAX));
-    let (mut kept, mut total, mut line) = (String::new(), 0usize, String::new());
+    // Read in chunks, not lines: a newline-free file must not be buffered whole.
+    // `buf[..carry]` holds a UTF-8 sequence split by the previous chunk.
+    let (mut kept, mut total, mut open_line) = (String::new(), 0usize, false);
+    let (mut buf, mut carry) = (vec![0u8; 64 * 1024], 0usize);
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    };
     loop {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        line.clear();
-        if rdr.read_line(&mut line)? == 0 {
+        let n = carry + rdr.read(&mut buf[carry..])?;
+        if n == carry {
+            if carry > 0 {
+                return Err(invalid().into());
+            }
             break;
         }
-        if total >= start && total < end && kept.len() < MAX_OUT + 4 {
-            let rem = (MAX_OUT + 4) - kept.len();
-            kept.push_str(&line[..line.floor_char_boundary(rem.min(line.len()))]);
+        let text = match std::str::from_utf8(&buf[..n]) {
+            Ok(t) => t,
+            Err(e) if e.error_len().is_none() => {
+                // SAFETY: from_utf8 validated `..valid_up_to()`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..e.valid_up_to()]) }
+            }
+            Err(_) => return Err(invalid().into()),
+        };
+        for seg in text.split_inclusive('\n') {
+            if total >= start && total < end && kept.len() < MAX_OUT + 4 {
+                let rem = (MAX_OUT + 4) - kept.len();
+                kept.push_str(&seg[..seg.floor_char_boundary(rem.min(seg.len()))]);
+            }
+            open_line = !seg.ends_with('\n');
+            total += usize::from(!open_line);
         }
-        total += 1;
+        let done = text.len();
+        buf.copy_within(done..n, 0);
+        carry = n - done;
     }
+    total += usize::from(open_line);
     format_text(title, &display_path(path), &kept, total, offset, limit)
 }
 
