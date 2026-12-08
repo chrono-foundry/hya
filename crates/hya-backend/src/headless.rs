@@ -673,6 +673,11 @@ async fn routed_exec(
         info.state != pb::TurnState::Cancelled as i32,
         "run turn: the turn was cancelled on the server"
     );
+    ensure!(
+        info.state == pb::TurnState::Finished as i32,
+        "run turn: the turn did not finish on the server (state {})",
+        pb::TurnState::try_from(info.state).map_or("unknown", |s| s.as_str_name())
+    );
     Ok(())
 }
 
