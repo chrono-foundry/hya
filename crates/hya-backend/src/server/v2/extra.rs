@@ -759,16 +759,28 @@ async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, V2Erro
         .iter()
         .map(|h| (h.name.clone(), h.value.clone()))
         .collect();
-    let conn = match peer.transport.as_str() {
-        "" | "http" => McpClient::connect_streamable_http(peer.url.clone(), &hdrs),
-        "sse" => McpClient::connect_classic_sse(&peer.url, &hdrs).await,
-        other => {
-            return Err(V2Error::invalid_argument(format!(
-                "unknown MCP transport `{other}`"
-            )));
+    let invalid = |e| V2Error::invalid_argument(format!("MCP server `{}`: {e}", peer.name));
+    match peer.transport.as_str() {
+        "" | "http" => McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid),
+        "sse" => {
+            // A streamable client checks the url and headers without connecting,
+            // so a failed SSE connect below is a startup failure, not bad input.
+            McpClient::connect_streamable_http(peer.url.clone(), &hdrs).map_err(invalid)?;
+            McpClient::connect_classic_sse(&peer.url, &hdrs)
+                .await
+                .map_err(|e| mcp_startup_failed(&peer.name, "connect", &e))
         }
-    };
-    conn.map_err(|e| V2Error::invalid_argument(format!("MCP server `{}`: {e}", peer.name)))
+        other => Err(V2Error::invalid_argument(format!(
+            "unknown MCP transport `{other}`"
+        ))),
+    }
+}
+
+/// A valid MCP peer that could not start. Clients may show only this message,
+/// so it names the server and the failing phase. It never includes the url or
+/// header values, which can carry credentials.
+fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> V2Error {
+    V2Error::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
 pub(super) async fn open_mcp_session(
     st: ServerState,
@@ -797,12 +809,7 @@ pub(super) async fn open_mcp_session(
         let client = connect_mcp_peer(&peer).await?;
         let prep = manager::prepare_peer(peer.name.clone(), client)
             .await
-            .map_err(|e| {
-                V2Error::invalid_argument(format!(
-                    "MCP server `{}` discovery failed: {e}",
-                    peer.name
-                ))
-            })?;
+            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
         let exports = prep
             .tools()
             .into_iter()
