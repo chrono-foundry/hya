@@ -381,7 +381,7 @@ typedef hya_v3_status_code_t (*hya_v3_conduit_drain_fn)(void *ctx,
 typedef hya_v3_status_code_t (*hya_v3_conduit_close_fn)(void *ctx,
     hya_v3_handle_t id, hya_v3_conduit_close_result_t *out_result);
 /* For batch conduits, schedule work and return without blocking. READABLE
- * follows empty -> nonempty. WRITABLE follows an armed push that can make
+ * follows a session going empty -> nonempty. WRITABLE follows an armed push that can make
  * progress. CLOSED supersedes pending edges. Callbacks are asynchronous,
  * coalesced, serialized per conduit, and drained before finish. */
 typedef void (*hya_v3_conduit_notify_fn)(void *ctx, hya_v3_handle_t id,

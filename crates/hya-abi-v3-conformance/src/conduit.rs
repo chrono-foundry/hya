@@ -472,13 +472,9 @@ impl ConduitQueue {
         if let Err(code) = self.check(&st, dir) {
             return code;
         }
-        let was_empty = st.records == 0;
         match push(&mut st) {
             Ok(res) => {
                 *out = res;
-                if dir == HOST_TO_BUNDLE && was_empty && st.records != 0 {
-                    self.edge(&mut st);
-                }
                 STATUS_OK
             }
             Err(code) => code,
@@ -538,8 +534,14 @@ impl ConduitQueue {
             if released {
                 self.capacity_edge(st);
             }
-        } else if released {
-            self.changed.notify_waiters();
+        } else {
+            // READABLE follows a session going empty -> nonempty.
+            if became_ready {
+                self.edge(st);
+            }
+            if released {
+                self.changed.notify_waiters();
+            }
         }
         res
     }

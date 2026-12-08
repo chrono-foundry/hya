@@ -410,3 +410,33 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
     }
     edges.shutdown(&conduits).await;
 }
+
+// A HOST_TO_BUNDLE record for session 2 raises READABLE while session 1 still
+// holds an undrained record, so a parked per-session reader wakes.
+#[tokio::test]
+async fn readable_edge_follows_each_session_becoming_nonempty() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let id = conduits
+        .open(
+            config(HOST_TO_BUNDLE, 8, 16),
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+    let writer = conduits.take(id).unwrap();
+    assert_eq!(
+        writer.push_batch(&mut VecDeque::from([item(1, 1)])).0,
+        STATUS_OK
+    );
+    edges.wait(CONDUIT_READABLE, 1).await;
+    // The session-2 reader drains nothing and parks for an edge.
+    assert!(writer.queue.drain(HOST_TO_BUNDLE, 2, 4).unwrap().is_empty());
+    assert_eq!(
+        writer.push_batch(&mut VecDeque::from([item(2, 1)])).0,
+        STATUS_OK
+    );
+    edges.wait(CONDUIT_READABLE, 2).await;
+    assert_eq!(writer.queue.drain(HOST_TO_BUNDLE, 2, 4).unwrap().len(), 1);
+    writer.close();
+    edges.shutdown(&conduits).await;
+}
