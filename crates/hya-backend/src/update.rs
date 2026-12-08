@@ -1,6 +1,7 @@
 //! `hya update` & `hya update-preflight`: release staging, atomic swap/rollback, and ABI preflight.
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
@@ -19,6 +20,8 @@ use crate::cli_args::ReleaseInstallArgs;
 
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
 const PROCEED: u8 = 1;
+const STAGE_PREFIX: &str = ".hya-update-stage.";
+const SWAP_LIST: &str = "swap.list";
 
 fn exists_kind(p: &Path, dir: bool) -> Result<bool> {
     match fs::symlink_metadata(p) {
@@ -109,10 +112,11 @@ impl ReleaseSwap {
             names.push(ent.file_name());
         }
         names.sort_unstable();
+        let mut rels = Vec::new();
         for name in names {
             let rel = PathBuf::from("bin").join(name);
             let has = exists_kind(&prefix.join(&rel), false)?;
-            self.swap_one(rel, has)?;
+            rels.push((rel, has));
         }
         for tree in ["lib/hya", "bundles"] {
             let (live, inc) = (prefix.join(tree), stage.join(tree));
@@ -150,7 +154,19 @@ impl ReleaseSwap {
             if tree == "lib/hya" {
                 fs::create_dir_all(prefix.join("lib"))?;
             }
-            self.swap_one(PathBuf::from(tree), has)?;
+            rels.push((PathBuf::from(tree), has));
+        }
+        // Journal for `recover`: every listed path is still staged until its swap moves it live.
+        let mut list = Vec::new();
+        for (rel, _) in &rels {
+            list.extend_from_slice(rel.as_os_str().as_bytes());
+            list.push(b'\n');
+        }
+        let mut f = File::create(stage.join(SWAP_LIST))?;
+        f.write_all(&list)?;
+        f.sync_all()?;
+        for (rel, has) in rels {
+            self.swap_one(rel, has)?;
         }
         Ok(())
     }
@@ -182,6 +198,39 @@ impl ReleaseSwap {
     }
 }
 
+/// Settle the stage `dir` of an update that did not finish (killed, crashed, power loss): a swap
+/// that moved every journaled path live is kept, a partial one is undone; then `dir` is removed.
+fn recover(prefix: &Path, dir: PathBuf, lock: &File) -> Result<()> {
+    let list = match fs::read(dir.join(SWAP_LIST)) {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let present = |p: PathBuf| match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let mut swaps = Vec::new();
+    for rel in list.split(|&b| b == b'\n').filter(|r| !r.is_empty()) {
+        let rel = PathBuf::from(std::ffi::OsString::from_vec(rel.to_vec()));
+        let act = !present(dir.join(&rel))?;
+        let bak = present(dir.join("previous").join(&rel))?;
+        swaps.push((rel, bak, act));
+    }
+    if swaps.iter().all(|s| s.2) {
+        swaps.clear();
+    }
+    ReleaseSwap {
+        prefix: prefix.to_path_buf(),
+        dir,
+        _lock: lock.try_clone()?,
+        swaps,
+        clean_up: true,
+    }
+    .rollback()
+}
+
 fn opentui_lib_rel(target: &str) -> Option<&'static str> {
     match target {
         "x86_64-unknown-linux-gnu" => {
@@ -210,7 +259,18 @@ fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
         .truncate(false)
         .open(prefix.join(".hya-update.lock"))?;
     lock.try_lock().context("lock .hya-update.lock")?;
-    let dir = prefix.join(format!(".hya-update-stage.{}", std::process::id()));
+    // Holding the lock proves no other update owns a stage left in the prefix.
+    for ent in fs::read_dir(&prefix)? {
+        let dir = ent?.path();
+        if dir
+            .file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(STAGE_PREFIX.as_bytes()))
+        {
+            recover(&prefix, dir.clone(), &lock)
+                .with_context(|| format!("recover interrupted update in {}", dir.display()))?;
+        }
+    }
+    let dir = prefix.join(format!("{STAGE_PREFIX}{}", std::process::id()));
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -391,6 +451,15 @@ async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
 
 pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<()> {
     let Some(mut act) = stage_release(args)? else {
+        // The release is installed, but an interrupted update may have left the registry behind.
+        // Only this binary's ABI is known to match it, hence not with `--prefix`.
+        if args.prefix.is_none()
+            && let Some(r) = admin::existing_registry().await?
+            && let Some(reps) = prepare_native(args, &r, r.snapshot_with_catalogs().await?).await?
+        {
+            // No release swap to undo, so the registry rollback is not kept.
+            let _ = reps.commit().await?;
+        }
         return Ok(());
     };
     let tmp = tempfile::tempdir()?;
