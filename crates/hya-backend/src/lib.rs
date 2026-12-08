@@ -190,6 +190,7 @@ fn build_rt(multi: bool) -> Result<tokio::runtime::Runtime> {
 
 /// Runs the `hya` command line; the binary's `main` only calls this.
 pub fn cli_main() -> Result<()> {
+    daemon::take_ready_fd();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);

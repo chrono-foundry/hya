@@ -21,6 +21,9 @@ use crate::store::DatabasePaths;
 
 pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 pub(crate) const READY_FD_ENV: &str = "HYA_READY_FD";
+/// The readiness pipe a spawning `hya server start` passed in
+/// [`READY_FD_ENV`], taken by [`take_ready_fd`] at process start.
+static READY_FD: std::sync::Mutex<Option<OwnedFd>> = std::sync::Mutex::new(None);
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
@@ -510,6 +513,54 @@ fn spawn(spec: &DaemonSpec, r: &RelayFlags, log: &Path) -> Result<(Child, OwnedF
     Ok((ch, rd))
 }
 
+/// Take the readiness pipe named by [`READY_FD_ENV`] and remove the
+/// variable, so the processes this one starts inherit neither. The pipe is
+/// marked close-on-exec and kept for the server's readiness write.
+///
+/// The variable is honored only when it names the write end of a pipe: a
+/// copy inherited by an unrelated process names a descriptor that is not
+/// this process's readiness pipe, and taking it would close a file the
+/// process opens later (such as its database WAL).
+///
+/// Call it before the process starts any thread.
+pub(crate) fn take_ready_fd() {
+    let Some(v) = std::env::var_os(READY_FD_ENV) else {
+        return;
+    };
+    // SAFETY: `cli_main` calls this first, while the process has one thread.
+    unsafe { std::env::remove_var(READY_FD_ENV) };
+    let Some(fd) = v
+        .to_str()
+        .and_then(|s| s.trim().parse::<RawFd>().ok())
+        .filter(|&fd| fd > libc::STDERR_FILENO)
+    else {
+        return;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` only writes the buffer; an invalid `fd` fails with EBADF.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return;
+    }
+    // SAFETY: `fstat` succeeded, so it initialized `st`.
+    let mode = unsafe { st.assume_init() }.st_mode;
+    // SAFETY: `fd` is open (`fstat` succeeded); F_GETFL only reads its flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if mode & libc::S_IFMT != libc::S_IFIFO
+        || flags == -1
+        || flags & libc::O_ACCMODE != libc::O_WRONLY
+    {
+        return;
+    }
+    // SAFETY: `fd` is the open write end of the pipe the spawning daemon
+    // handed over; nothing else in this process owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `fd` is open; F_SETFD only changes its descriptor flags.
+    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    *READY_FD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fd);
+}
+
 fn log_tail(log: &Path) -> String {
     let Ok(t) = std::fs::read_to_string(log) else {
         return String::new();
@@ -775,12 +826,11 @@ pub(crate) async fn cmd_serve(
         println!("hya grpc listening on {eu}");
     }
     crate::app::startup_trace::mark("backend_listen", Some(&url));
-    if let Ok(fd) = std::env::var(READY_FD_ENV).and_then(|s| {
-        s.trim()
-            .parse::<RawFd>()
-            .map_err(|_| std::env::VarError::NotPresent)
-    }) && fd > libc::STDERR_FILENO
-    {
+    let ready = READY_FD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(fd) = ready {
         let body = lock
             .as_ref()
             .and_then(|l| std::fs::read(&l.paths.discovery).ok())
@@ -797,7 +847,7 @@ pub(crate) async fn cmd_serve(
                 })
                 .unwrap_or_default()
             });
-        let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut f = std::fs::File::from(fd);
         if !body.is_empty() {
             let _ = f.write_all(&body);
             if !body.ends_with(b"\n") {
