@@ -63,6 +63,8 @@ hya auth list
 
 Add `--browser` to open the login URL automatically. For headless sign-in, use `--no-browser` with a provider that supports manual login, such as `claude-plan`. Paste the complete `code#state` value or the full callback URL with both `code` and `state` from the current login. Hya requires the returned state to match the login it started. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
 
+An OAuth login adds `[providers.<id>]` to `models.toml` when it is missing and never changes an existing entry. If that entry points at another `base_url`, the OAuth account stores the login's endpoint as its own `base_url`; if its `kind` differs from the login's protocol, Hya prints a warning.
+
 ## Multiple accounts per provider
 
 You can store multiple API-key or OAuth accounts under a single provider—each with an optional human-readable label (`[a-z0-9][a-z0-9_-]*`, not all digits) and optional relay `base_url`:

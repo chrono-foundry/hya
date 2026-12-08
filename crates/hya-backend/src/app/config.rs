@@ -1395,14 +1395,26 @@ fn edit_models<R>(
     edit_models_at(&path, f)
 }
 
-pub(crate) fn upsert_oauth_provider(
+/// Creates `[providers.<id>]` for an OAuth login when it is missing and leaves an
+/// existing entry untouched. Returns the entry's `kind` and `base_url`.
+pub fn ensure_oauth_provider(
     cfg: &Path,
     id: &str,
     kind: &str,
     url: &str,
-) -> anyhow::Result<()> {
-    upsert_provider_entry(cfg, id, kind, url)?;
-    Ok(())
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    Ok(edit_models(cfg, |doc| {
+        let ps = table_at(doc.as_table_mut(), "providers")?;
+        if let Some(p) = ps.get(id).and_then(Item::as_table_like) {
+            let field = |k| p.get(k).and_then(Item::as_str).map(str::to_owned);
+            return Ok((false, (field("kind"), field("base_url"))));
+        }
+        let p = table_at(ps, id)?;
+        set_value(p, "kind", kind);
+        set_value(p, "base_url", url);
+        p.insert("models", value(Array::new()));
+        Ok((true, (Some(kind.to_owned()), Some(url.to_owned()))))
+    })?)
 }
 
 pub fn upsert_provider_entry(

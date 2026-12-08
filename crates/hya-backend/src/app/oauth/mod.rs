@@ -192,6 +192,22 @@ pub(crate) async fn login(
     };
     let cred = flow.login(req, default_oauth_http()?).await?;
     let auth_cred = AuthCredential::OAuth(cred.clone());
+    let kind = protocol.kind().to_owned();
+    let base_url = opts
+        .base_url
+        .clone()
+        .unwrap_or_else(|| flow.default_base_url().into());
+    let config_path = opts
+        .config_path
+        .unwrap_or_else(config::expected_config_path);
+    // Runs before the credential is saved so a models.toml error saves nothing.
+    let (cfg_kind, cfg_base_url) = config::ensure_oauth_provider(&config_path, p, &kind, &base_url)
+        .map_err(|e| OAuthError::Config(e.to_string()))?;
+    if let Some(k) = cfg_kind.filter(|k| *k != kind) {
+        eprintln!(
+            "hya: provider `{p}` in models.toml has kind `{k}`; OAuth login uses `{kind}`. The provider entry was left unchanged"
+        );
+    }
     let account = match selected {
         Some(a) => {
             if let Some(was) = identity {
@@ -233,13 +249,20 @@ pub(crate) async fn login(
             },
         )?,
     };
-    let base_url = opts
-        .base_url
-        .unwrap_or_else(|| flow.default_base_url().into());
+    // An account without its own endpoint uses the provider's; point it at the
+    // OAuth endpoint when the provider entry points elsewhere.
+    if cfg_base_url.as_deref() != Some(base_url.as_str())
+        && store
+            .accounts(p)?
+            .iter()
+            .any(|a| a.id == account && a.base_url.is_none())
+        && !store.replace_account_with_meta(p, account, &auth_cred, None, Some(base_url.clone()))?
+    {
+        return Err(OAuthError::Protocol(format!(
+            "account {account} of `{p}` was removed during login"
+        )));
+    }
     let preferred = opts.model.unwrap_or_else(|| flow.default_model().into());
-    let config_path = opts
-        .config_path
-        .unwrap_or_else(config::expected_config_path);
     let rc = Some(
         crate::provider::RouteCredential::new(cred.access_token.clone(), cred.account_id.clone())
             .with_oauth_type(Some(cred.oauth_type.clone())),
@@ -265,12 +288,7 @@ pub(crate) async fn login(
             (Vec::new(), false)
         }
     };
-    let (model, kind) = (
-        models.first().cloned().unwrap_or(preferred),
-        protocol.kind().to_owned(),
-    );
-    config::upsert_oauth_provider(&config_path, p, &kind, &base_url)
-        .map_err(|e| OAuthError::Config(e.to_string()))?;
+    let model = models.first().cloned().unwrap_or(preferred);
     Ok(OAuthLoginResult {
         provider: p.into(),
         oauth_type: flow.oauth_type().into(),
