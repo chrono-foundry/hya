@@ -311,6 +311,45 @@ fn fixture_library(mode: u32) -> usize {
     pinned_library(&payload, Sha256::digest(&payload).into()).unwrap()
 }
 
+#[test]
+fn host_log_emits_on_the_calling_thread_in_order() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let w = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || w.clone())
+        .finish();
+    let (lease, _inbound, _) = Anchor::open("test/host-log", host_log).unwrap();
+    let ctx = std::ptr::from_ref(lease.get()).cast_mut().cast::<c_void>();
+    let b = |s: &str| ffi::Bytes {
+        ptr: s.as_ptr(),
+        len: s.len(),
+    };
+    const N: usize = 200;
+    tracing::subscriber::with_default(subscriber, || {
+        for i in 0..N {
+            let msg = format!("seq={i};");
+            unsafe { host_log(ctx, ffi::LOG_INFO, b("t"), b(&msg), b("{}")) };
+        }
+    });
+    let seen: Vec<usize> = String::from_utf8_lossy(&buf.0.lock().unwrap())
+        .lines()
+        .filter_map(|l| l.split("seq=").nth(1)?.split(';').next()?.parse().ok())
+        .collect();
+    assert_eq!(seen, (0..N).collect::<Vec<_>>());
+}
+
 #[path = "tests/isolated.rs"]
 mod isolated;
 #[path = "tests/rpc.rs"]

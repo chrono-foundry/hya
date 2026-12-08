@@ -325,40 +325,32 @@ unsafe extern "C" fn host_log(
 ) {
     let a = unsafe { &*ctx.cast::<Anchor>() };
     let bid = a.bundle_id.as_str();
-    let read = |b: ffi::Bytes| {
-        unsafe { slice(b.ptr, b.len) }.map(|s| String::from_utf8_lossy(s).into_owned())
-    };
+    let read = |b: ffi::Bytes| unsafe { slice(b.ptr, b.len) }.map(String::from_utf8_lossy);
+    // Emit on the calling thread: records from one bundle thread keep their order.
     if let Err(m) = contain(bid, || {
         let (Some(target), Some(msg), Some(fields)) = (read(target), read(msg), read(fields))
         else {
             return;
         };
-        let bid = bid.to_owned();
-        a.runtime.spawn_blocking(move || {
-            if let Err(m) = contain(&bid, || {
-                macro_rules! log {
-                    ($lvl:ident) => {
-                        tracing::event!(
-                            tracing::Level::$lvl,
-                            bundle_id = bid.as_str(),
-                            native_target = target,
-                            fields_json = fields,
-                            "{msg}"
-                        )
-                    };
-                }
-                match level {
-                    ffi::LOG_TRACE => log!(TRACE),
-                    ffi::LOG_DEBUG => log!(DEBUG),
-                    ffi::LOG_INFO => log!(INFO),
-                    ffi::LOG_WARN => log!(WARN),
-                    ffi::LOG_ERROR => log!(ERROR),
-                    _ => {}
-                }
-            }) {
-                report_panic(&bid, &m);
-            }
-        });
+        macro_rules! log {
+            ($lvl:ident) => {
+                tracing::event!(
+                    tracing::Level::$lvl,
+                    bundle_id = bid,
+                    native_target = target.as_ref(),
+                    fields_json = fields.as_ref(),
+                    "{msg}"
+                )
+            };
+        }
+        match level {
+            ffi::LOG_TRACE => log!(TRACE),
+            ffi::LOG_DEBUG => log!(DEBUG),
+            ffi::LOG_INFO => log!(INFO),
+            ffi::LOG_WARN => log!(WARN),
+            ffi::LOG_ERROR => log!(ERROR),
+            _ => {}
+        }
     }) {
         report_panic(bid, &m);
     }
