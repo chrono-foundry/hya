@@ -319,6 +319,8 @@ pub(crate) async fn load(
 pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
     let mut native_specs = Vec::new();
     let mut process_specs = Vec::new();
+    // A bundle that fails to load is skipped and reported as unavailable.
+    let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
     let resolver =
         BundleConfigResolver::new(crate::app::config::active_config_path(), BTreeMap::new());
     for cat in &active.installed {
@@ -335,21 +337,30 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
             let id = b.identity().id.clone();
             match rt.kind {
                 PreparedRuntimeKind::Native => {
-                    crate::bundle::require_native_abi(&id, rt.abi_version)?;
-                    let off = crate::bundle::BundleCatalog::from_verified_catalogs(&[cat])?
-                        .is_official(&id);
-                    native_specs.push((id, b.clone(), off));
+                    let off = crate::bundle::require_native_abi(&id, rt.abi_version)
+                        .and_then(|()| crate::bundle::BundleCatalog::from_verified_catalogs(&[cat]))
+                        .map(|c| c.is_official(&id));
+                    match off {
+                        Ok(off) => native_specs.push((id, b.clone(), off)),
+                        Err(e) => failed.push((id, e.into())),
+                    }
                 }
                 PreparedRuntimeKind::Js if rt.mode == Some(PreparedJsRuntimeMode::Process) => {
-                    let proc = cat.bundle_process(&id).cloned().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "{id}: JS process provider bundle is missing process command"
-                        )
-                    })?;
-                    let loc = resolver.location(&id)?;
-                    let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
-                    let official = cat.trust_tier == crate::bundle::TrustTier::Official;
-                    process_specs.push((id, b.clone(), proc, cfg, official));
+                    let Some(proc) = cat.bundle_process(&id).cloned() else {
+                        let e = anyhow::anyhow!(
+                            "JS process provider bundle is missing process command"
+                        );
+                        failed.push((id, e));
+                        continue;
+                    };
+                    match resolver.location(&id) {
+                        Ok(loc) => {
+                            let cfg = BundleRuntimeConfig::capture(b, Some(&proc), loc);
+                            let official = cat.trust_tier == crate::bundle::TrustTier::Official;
+                            process_specs.push((id, b.clone(), proc, cfg, official));
+                        }
+                        Err(e) => failed.push((id, e)),
+                    }
                 }
                 _ => {}
             }
@@ -360,30 +371,35 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     {
         let mut misses = Vec::new();
         for (id, b, off) in native_specs {
-            match Negotiated::try_load_cached(&b, off)
-                .map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?
-            {
-                Some(neg) => {
+            match Negotiated::try_load_cached(&b, off) {
+                Ok(Some(neg)) => {
                     bundles.insert(
                         id,
                         Arc::new(BundleKinds::negotiated(&b, off, Arc::new(neg))),
                     );
                 }
-                None => misses.push((id, b, off)),
+                Ok(None) => misses.push((id, b, off)),
+                Err(e) => failed.push((id, e)),
             }
         }
         if !misses.is_empty() {
             let tasks = misses.into_iter().map(|(id, b, off)| {
                 tokio::task::spawn_blocking(move || {
-                    let res = Negotiated::load_eager_with_pending(&b, off)
-                        .map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?;
-                    Ok::<_, anyhow::Error>((id, b, off, res))
+                    let res = Negotiated::load_eager_with_pending(&b, off);
+                    (id, b, off, res)
                 })
             });
             let mut pending = Vec::new();
             for j in futures::future::join_all(tasks).await {
-                let (id, b, off, (neg, ent)) =
-                    j.map_err(|e| anyhow::anyhow!("join provider bundle load task: {e}"))??;
+                let (id, b, off, res) =
+                    j.map_err(|e| anyhow::anyhow!("join provider bundle load task: {e}"))?;
+                let (neg, ent) = match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        failed.push((id, e));
+                        continue;
+                    }
+                };
                 if let Some(ent) = ent {
                     pending.push(ent);
                 }
@@ -397,26 +413,35 @@ pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<A
     }
     #[cfg(not(unix))]
     for (id, b, off) in native_specs {
-        bundles.insert(
-            id,
-            Arc::new(BundleKinds::load(&b, off).map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?),
-        );
+        match BundleKinds::load(&b, off) {
+            Ok(k) => {
+                bundles.insert(id, Arc::new(k));
+            }
+            Err(e) => failed.push((id, anyhow::anyhow!("{e:#}"))),
+        }
     }
     if !process_specs.is_empty() {
         let tasks = process_specs
             .into_iter()
             .map(|(id, b, proc, cfg, official)| async move {
-                let host = start_process_provider_host(&b, &proc, &cfg, official, None)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
-                Ok::<_, anyhow::Error>((id, b, host))
+                let host = start_process_provider_host(&b, &proc, &cfg, official, None).await;
+                (id, b, host)
             });
-        for res in futures::future::join_all(tasks).await {
-            let (id, b, host) = res?;
-            bundles.insert(id, Arc::new(BundleKinds::process(&b, host)));
+        for (id, b, host) in futures::future::join_all(tasks).await {
+            match host {
+                Ok(host) => {
+                    bundles.insert(id, Arc::new(BundleKinds::process(&b, host)));
+                }
+                Err(e) => failed.push((id, anyhow::anyhow!("{e}"))),
+            }
         }
     }
-    Ok(Arc::new(ProviderKinds::from_bundles(bundles)?))
+    let mut kinds = ProviderKinds::from_bundles(bundles)?;
+    for (id, e) in failed {
+        eprintln!("hya: provider bundle {id} not loaded: {e:#}");
+        kinds.kinds.mark_unavailable(&id, format!("{e:#}"));
+    }
+    Ok(Arc::new(kinds))
 }
 
 pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
@@ -430,3 +455,7 @@ pub(crate) async fn load_for_selection(
 ) -> anyhow::Result<Arc<ProviderKinds>> {
     load(&crate::app::builtin_selection_for(bare, bundles)?, pure).await
 }
+
+#[cfg(test)]
+#[path = "provider_kinds_tests.rs"]
+mod tests;
