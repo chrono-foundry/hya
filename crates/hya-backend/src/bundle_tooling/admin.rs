@@ -87,10 +87,11 @@ pub(crate) fn store_error(e: BundleRegistryError) -> BundleControlError {
                 "BUNDLE_DOWNGRADE_REQUIRED: {bundle_id} at {installed_version}; use --overwrite for {incoming_version}"
             ),
         ),
+        // A user-scope version names one content, so `--overwrite` cannot replace it.
         BundleRegistryError::BundleContentConflict { bundle_id, version } => err(
             BUNDLE_CONFLICT,
             format!(
-                "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} differs; bump version or use --overwrite"
+                "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} is installed with different content; bump the version, or run `hya bundle remove {bundle_id}` first"
             ),
         ),
         e @ BundleRegistryError::BundleNotFound { .. } => err(BUNDLE_NOT_FOUND, e),
@@ -100,6 +101,15 @@ pub(crate) fn store_error(e: BundleRegistryError) -> BundleControlError {
 }
 pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
     match e {
+        ProjectBundleError::Registry(BundleRegistryError::BundleContentConflict {
+            bundle_id,
+            version,
+        }) => err(
+            BUNDLE_CONFLICT,
+            format!(
+                "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} differs; bump the version or use --overwrite"
+            ),
+        ),
         ProjectBundleError::Registry(e) => store_error(e),
         ProjectBundleError::Bundle(e) => invalid(e),
         e @ ProjectBundleError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
@@ -684,6 +694,19 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use sha2::{Digest as _, Sha256};
+    #[test]
+    fn content_conflict_hint_offers_overwrite_only_in_project_scope() {
+        let conflict = || BundleRegistryError::BundleContentConflict {
+            bundle_id: "acme/same".into(),
+            version: "1.0.0".into(),
+        };
+        let user = store_error(conflict()).to_string();
+        assert!(user.contains("hya bundle remove acme/same"), "{user}");
+        assert!(!user.contains("--overwrite"), "{user}");
+        let project = project_error(ProjectBundleError::Registry(conflict())).to_string();
+        assert!(project.contains("use --overwrite"), "{project}");
+    }
+
     #[tokio::test]
     async fn self_check_bounded_tail_and_private_permissions() {
         let mut payload = vec![b'A'; CHECK_MAX_CAPTURE * 3];
