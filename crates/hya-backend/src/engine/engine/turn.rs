@@ -2976,7 +2976,8 @@ impl EngineHarness<'_> {
         if let Some(sh) = sc_hooks {
             hooks.extend(sh.entries().iter().cloned());
         }
-        let hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
+        let hooks = (!hooks.is_empty())
+            .then(|| Arc::new(HookChain::new(hooks).with_scope_pin(fresh.scope_pin())));
         let agents = self
             .tc
             .engine
