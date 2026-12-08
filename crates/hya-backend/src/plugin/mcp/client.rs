@@ -366,13 +366,18 @@ impl HttpTransport {
         let base =
             reqwest::Url::parse(url).map_err(|e| McpError::Io(format!("invalid SSE url: {e}")))?;
         let http = http_client(&base, headers)?;
-        let resp = check_http(
-            http.get(base.clone())
-                .header("Accept", "text/event-stream")
-                .send()
-                .await,
-        )
-        .await?;
+        // One deadline covers the GET's response headers and the endpoint event.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let timed_out = |_| McpError::Timeout {
+            method: "sse endpoint".into(),
+        };
+        let get = http
+            .get(base.clone())
+            .header("Accept", "text/event-stream")
+            .send();
+        let resp = tokio::time::timeout_at(deadline, async { check_http(get.await).await })
+            .await
+            .map_err(timed_out)??;
         let (pending, (ep_tx, ep_rx)) = (Arc::new(PendingReplies::default()), oneshot::channel());
         let (resp_url, stream_pending) = (resp.url().clone(), pending.clone());
         let reader_task = io_tasks::spawn(async move {
@@ -416,11 +421,9 @@ impl HttpTransport {
                 reader_task: Mutex::new(Some(reader_task)),
             },
         };
-        t.url = tokio::time::timeout(Duration::from_secs(10), ep_rx)
+        t.url = tokio::time::timeout_at(deadline, ep_rx)
             .await
-            .map_err(|_| McpError::Timeout {
-                method: "sse endpoint".into(),
-            })?
+            .map_err(timed_out)?
             .map_err(|_| McpError::Closed)??;
         Ok(t)
     }

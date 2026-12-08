@@ -233,9 +233,14 @@ async fn prepare_phased(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    client
-        .notify("notifications/initialized", json!({}))
+    let initialized = "notifications/initialized";
+    tokio::time::timeout(timeout, client.notify(initialized, json!({})))
         .await
+        .unwrap_or_else(|_| {
+            Err(McpError::Timeout {
+                method: initialized.into(),
+            })
+        })
         .map_err(at("initialize"))?;
     let val = client
         .call("tools/list", json!({}), timeout)
