@@ -17,6 +17,10 @@ pub(crate) use crate::provider::OAuthCredential;
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SignedOutCredential(String);
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthCredential {
     Api { token: String },
@@ -759,21 +763,6 @@ impl JsonFileCredentialStore {
             .transpose()
     }
 
-    pub(crate) fn load_usable(&self, p: &str) -> io::Result<Option<AC>> {
-        self.read_provider(p, |s| {
-            let Some(s) = s else { return Ok(None) };
-            let cred = s.map[&s.active].to_cred()?;
-            match &cred {
-                AC::SignedOut(a) => Err(io_err(EK::PermissionDenied, a.hint(p, s.active))),
-                AC::OAuth(_) => {
-                    self.check_logout(p, s.active)?;
-                    Ok(Some(cred))
-                }
-                AC::Api { .. } => Ok(Some(cred)),
-            }
-        })
-    }
-
     fn save_account_into(
         cur: &mut Option<Accts>,
         p: &str,
@@ -1408,9 +1397,9 @@ impl CachedAuth {
             };
             match &entry.credential {
                 AC::SignedOut(account) => {
-                    return Err(io_err(
+                    return Err(io::Error::new(
                         EK::PermissionDenied,
-                        account.hint(provider, entry.id),
+                        SignedOutCredential(account.hint(provider, entry.id)),
                     ));
                 }
                 AC::OAuth(_) => {

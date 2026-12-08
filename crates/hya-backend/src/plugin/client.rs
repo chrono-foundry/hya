@@ -20,12 +20,16 @@ use crate::plugin::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, FULL_HISTORY_FRAME_BYTES,
     HostCapabilityParams, HostInfo, InitializeParams, InitializeResult, METHOD_API_REQUEST,
     METHOD_HOST_CAPABILITY, METHOD_INITIALIZE, METHOD_PROVIDER_MODELS,
-    METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END, METHOD_PROVIDER_STREAM_EVENT,
-    METHOD_PROVIDER_STREAM_START, METHOD_SHUTDOWN, METHOD_TOOL_CALL, PROTOCOL_VERSION,
-    PROVIDER_NOTIFICATION_FRAME_BYTES, PROVIDER_REQUEST_FRAME_BYTES, ProviderModelsParams,
-    ProviderModelsResult, ProviderStreamCancelParams, ProviderStreamEndParams,
-    ProviderStreamEventParams, ProviderStreamStartParams, ProviderStreamStartResult,
-    ProviderWireError, ToolCallParams, ToolCallReply,
+    METHOD_PROVIDER_OAUTH_EXCHANGE, METHOD_PROVIDER_OAUTH_REFRESH, METHOD_PROVIDER_OAUTH_REVOKE,
+    METHOD_PROVIDER_OAUTH_START, METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END,
+    METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START, METHOD_SHUTDOWN, METHOD_TOOL_CALL,
+    PROTOCOL_VERSION, PROVIDER_NOTIFICATION_FRAME_BYTES, PROVIDER_REQUEST_FRAME_BYTES,
+    ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
+    ProviderOAuthRefreshParams, ProviderOAuthResult, ProviderOAuthRevokeParams,
+    ProviderOAuthRevokeResult, ProviderOAuthStartParams, ProviderOAuthStartResult,
+    ProviderStreamCancelParams, ProviderStreamEndParams, ProviderStreamEventParams,
+    ProviderStreamStartParams, ProviderStreamStartResult, ProviderWireError, ToolCallParams,
+    ToolCallReply,
 };
 use crate::plugin::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
@@ -530,6 +534,82 @@ impl PluginClient {
                 timeout,
                 MAX_LINE_BYTES,
                 FULL_HISTORY_FRAME_BYTES,
+                false,
+            )
+            .await?;
+        from_json(val)
+    }
+
+    pub async fn call_provider_oauth_start(
+        &self,
+        params: ProviderOAuthStartParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthStartResult, PluginError> {
+        let val = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_OAUTH_START,
+                to_json(params)?,
+                timeout,
+                MAX_LINE_BYTES,
+                MAX_LINE_BYTES,
+                false,
+            )
+            .await?;
+        from_json(val)
+    }
+
+    pub async fn call_provider_oauth_exchange(
+        &self,
+        params: ProviderOAuthExchangeParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthResult, PluginError> {
+        let val = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_OAUTH_EXCHANGE,
+                to_json(params)?,
+                timeout,
+                MAX_LINE_BYTES,
+                MAX_LINE_BYTES,
+                false,
+            )
+            .await?;
+        from_json(val)
+    }
+
+    pub async fn call_provider_oauth_refresh(
+        &self,
+        params: ProviderOAuthRefreshParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthResult, PluginError> {
+        let val = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_OAUTH_REFRESH,
+                to_json(params)?,
+                timeout,
+                MAX_LINE_BYTES,
+                MAX_LINE_BYTES,
+                false,
+            )
+            .await?;
+        from_json(val)
+    }
+
+    pub async fn call_provider_oauth_revoke(
+        &self,
+        params: ProviderOAuthRevokeParams,
+        timeout: Duration,
+    ) -> Result<ProviderOAuthRevokeResult, PluginError> {
+        let val = self
+            .io
+            .call_with_limits(
+                METHOD_PROVIDER_OAUTH_REVOKE,
+                to_json(params)?,
+                timeout,
+                MAX_LINE_BYTES,
+                MAX_LINE_BYTES,
                 false,
             )
             .await?;

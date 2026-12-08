@@ -24,6 +24,10 @@ pub const METHOD_PROVIDER_STREAM_START: &str = "provider/stream_start";
 pub const METHOD_PROVIDER_STREAM_EVENT: &str = "provider/stream_event";
 pub const METHOD_PROVIDER_STREAM_END: &str = "provider/stream_end";
 pub const METHOD_PROVIDER_STREAM_CANCEL: &str = "provider/stream_cancel";
+pub const METHOD_PROVIDER_OAUTH_START: &str = "provider/oauth_start";
+pub const METHOD_PROVIDER_OAUTH_EXCHANGE: &str = "provider/oauth_exchange";
+pub const METHOD_PROVIDER_OAUTH_REFRESH: &str = "provider/oauth_refresh";
+pub const METHOD_PROVIDER_OAUTH_REVOKE: &str = "provider/oauth_revoke";
 pub const HOOK_METHOD_PREFIX: &str = "hook/";
 pub const MAX_SKILL_ID_BYTES: usize = 256;
 pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
@@ -293,6 +297,95 @@ impl PluginContributionSet {
                         "provider",
                         &p.kind,
                         format!("invalid reasoning variant label `{label}`"),
+                    ));
+                }
+            }
+            if let Some(oauth) = &p.oauth {
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.oauth_type",
+                    &oauth.oauth_type,
+                    MAX_SKILL_ID_BYTES,
+                )?;
+                if oauth.oauth_type.trim() != oauth.oauth_type {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.oauth_type must not have leading or trailing whitespace".into(),
+                    ));
+                }
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.default_base_url",
+                    &oauth.default_base_url,
+                    2048,
+                )?;
+                let authority = oauth
+                    .default_base_url
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.split(['/', '\\', '?', '#']).next());
+                if !authority.is_some_and(|a| !a.is_empty() && !a.contains('@'))
+                    || !reqwest::Url::parse(&oauth.default_base_url).is_ok_and(|url| {
+                        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                    })
+                {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.default_base_url must be an HTTP(S) URL with a host and no userinfo"
+                            .into(),
+                    ));
+                }
+                txt(
+                    "provider",
+                    &p.kind,
+                    "oauth.default_model",
+                    &oauth.default_model,
+                    MAX_SKILL_ID_BYTES,
+                )?;
+                if !oauth.supports_loopback && !oauth.supports_manual_code {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth must support loopback or manual code login".into(),
+                    ));
+                }
+                if oauth.authorize_origins.is_empty() {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.authorize_origins must not be empty".into(),
+                    ));
+                }
+                for origin in &oauth.authorize_origins {
+                    let parsed = reqwest::Url::parse(origin).map_err(|_| {
+                        inv(
+                            "provider",
+                            &p.kind,
+                            format!("invalid oauth.authorize_origins entry `{origin}`"),
+                        )
+                    })?;
+                    if parsed.scheme() != "https"
+                        || parsed.origin().ascii_serialization() != *origin
+                    {
+                        return Err(inv(
+                            "provider",
+                            &p.kind,
+                            format!(
+                                "oauth.authorize_origins entry `{origin}` must be an https origin"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(path) = &oauth.loopback_path
+                    && (!path.starts_with('/') || path.contains('?') || path.contains('#'))
+                {
+                    return Err(inv(
+                        "provider",
+                        &p.kind,
+                        "oauth.loopback_path must be a URL path starting with `/`".into(),
                     ));
                 }
             }
@@ -766,6 +859,24 @@ pub enum ReasoningReplayWire {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProviderOAuthInfo {
+    pub oauth_type: String,
+    pub default_base_url: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub supports_loopback: bool,
+    #[serde(default)]
+    pub supports_manual_code: bool,
+    #[serde(default)]
+    pub supports_revoke: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorize_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderKindInfo {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -783,13 +894,27 @@ pub struct ProviderKindInfo {
     pub reasoning_variant_labels: Vec<String>,
     #[serde(default)]
     pub supports_subscription_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<ProviderOAuthInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCredentialWire {
     pub token: String,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_type: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderCredentialWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderCredentialWire")
+            .field("token", &"[REDACTED]")
+            .field("account_id", &self.account_id)
+            .field("oauth_type", &self.oauth_type)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -945,4 +1070,242 @@ pub struct ProviderStreamEndParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStreamCancelParams {
     pub stream_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthStartParams {
+    pub oauth_type: String,
+    #[serde(default)]
+    pub loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthStartResult {
+    pub flow_id: String,
+    pub authorize_url: String,
+    pub state: String,
+    #[serde(default)]
+    pub loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_code_prompt: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthExchangeParams {
+    pub oauth_type: String,
+    pub flow_id: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthExchangeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthExchangeParams")
+            .field("oauth_type", &self.oauth_type)
+            .field("flow_id", &self.flow_id)
+            .field("code", &"[REDACTED]")
+            .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRefreshParams {
+    pub oauth_type: String,
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthRefreshParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthRefreshParams")
+            .field("oauth_type", &self.oauth_type)
+            .field("refresh_token", &"[REDACTED]")
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRevokeParams {
+    pub oauth_type: String,
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthRevokeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthRevokeParams")
+            .field("oauth_type", &self.oauth_type)
+            .field("refresh_token", &"[REDACTED]")
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderOAuthErrorKindWire {
+    NeedsLogin,
+    Entitlement,
+    Network,
+    Protocol,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthErrorWire {
+    pub kind: ProviderOAuthErrorKindWire,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthCredentialWire {
+    pub oauth_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderOAuthCredentialWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderOAuthCredentialWire")
+            .field("oauth_type", &self.oauth_type)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthResult {
+    #[serde(default)]
+    pub credential: Option<ProviderOAuthCredentialWire>,
+    #[serde(default)]
+    pub error: Option<ProviderOAuthErrorWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOAuthRevokeResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<ProviderOAuthErrorWire>,
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_registration_requires_http_base_url_without_userinfo() {
+        let mut contributions: PluginContributionSet = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "kind": "test",
+                "description": "Test OAuth provider",
+                "oauth": {
+                    "oauth_type": "test",
+                    "default_base_url": "https://example.com/v1",
+                    "default_model": "test-model",
+                    "supports_manual_code": true,
+                    "authorize_origins": ["https://example.com"]
+                }
+            }]
+        }))
+        .unwrap();
+        contributions.validate("test").unwrap();
+        for url in [
+            "not a URL",
+            "https://",
+            "https:example.com/v1",
+            "https:///example.com/v1",
+            "ftp://example.com/v1",
+            "https://@example.com/v1",
+            "https://alice@example.com/v1",
+            "https://:secret@example.com/v1",
+        ] {
+            contributions.providers[0]
+                .oauth
+                .as_mut()
+                .unwrap()
+                .default_base_url = url.into();
+            assert!(matches!(
+                contributions.validate("test"),
+                Err(PluginError::InvalidContribution { detail, .. }) if detail.contains("oauth.default_base_url"),
+            ));
+        }
+    }
+
+    #[test]
+    fn provider_wire_debug_redacts_secrets() {
+        const TOKEN: &str = "sentinel-api-key";
+        const CODE: &str = "sentinel-authorization-code";
+        const STATE: &str = "sentinel-oauth-state";
+        const REFRESH: &str = "sentinel-refresh-token";
+        const ACCESS: &str = "sentinel-access-token";
+        const ID_TOKEN: &str = "sentinel-id-token";
+        let credential = ProviderCredentialWire {
+            token: TOKEN.into(),
+            account_id: None,
+            oauth_type: None,
+        };
+        let exchange = ProviderOAuthExchangeParams {
+            oauth_type: "test".into(),
+            flow_id: "flow".into(),
+            code: CODE.into(),
+            state: Some(STATE.into()),
+        };
+        let refresh = ProviderOAuthRefreshParams {
+            oauth_type: "test".into(),
+            refresh_token: REFRESH.into(),
+            client_id: None,
+        };
+        let revoke = ProviderOAuthRevokeParams {
+            oauth_type: "test".into(),
+            refresh_token: REFRESH.into(),
+            client_id: None,
+        };
+        let oauth = ProviderOAuthCredentialWire {
+            oauth_type: "test".into(),
+            client_id: None,
+            access_token: ACCESS.into(),
+            refresh_token: REFRESH.into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            account_id: None,
+            id_token: Some(ID_TOKEN.into()),
+        };
+        for output in [
+            format!("{credential:?}"),
+            format!("{exchange:?}"),
+            format!("{refresh:?}"),
+            format!("{revoke:?}"),
+            format!("{oauth:?}"),
+        ] {
+            assert!(output.contains("[REDACTED]"));
+            for secret in [TOKEN, CODE, STATE, REFRESH, ACCESS, ID_TOKEN] {
+                assert!(!output.contains(secret));
+            }
+        }
+    }
 }

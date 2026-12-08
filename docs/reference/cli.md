@@ -265,10 +265,14 @@ See [Models & Auth](../guide/models-and-auth.md) for provider setup details.
 | Command | Description |
 | --- | --- |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save an API key for `<PROVIDER>` in `auth.json` (`0600`). Prompts with hidden echo on a TTY, or reads `stdin` with `--api-key-stdin`. |
-| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (for ChatGPT subscription sign-in, enable `hya/openai-oauth` and run `hya auth login chatgpt --oauth chatgpt-plan`). |
-| `hya auth logout <PROVIDER> [<ACCOUNT>] [--forget]` | Revoke and clear tokens for an account (`--forget` also deletes saved OAuth client registration). |
+| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <MODEL_ID>] [--base-url <URL>]` | Sign in via OAuth (e.g. `hya auth login anthropic --oauth claude-plan` with `hya/provider-anthropic`, or `hya auth login chatgpt --oauth chatgpt-plan` with `hya/openai-oauth`). |
+| `hya auth logout <PROVIDER> [<ACCOUNT>] [--forget]` | Clear saved tokens for an account and attempt remote revocation when the OAuth flow supports it. `--forget` also deletes saved OAuth client registration. |
 | `hya auth use <PROVIDER> <ACCOUNT>` | Switch the active signed-in account for `<PROVIDER>` and sync any running daemon. |
 | `hya auth list [<PROVIDER>] [--json]` | List saved accounts, active marker, sign-in state, auth type, and expiry (`hya auth status` is an alias). |
+
+For manual process-provider OAuth login, use `--no-browser` and paste `code#state` or the full callback URL containing the code and matching state.
+
+Logout with `claude-plan` clears local credentials only. Hya warns if it cannot load the OAuth flow or if a remote revocation attempt fails. To disconnect ChatGPT when remote revocation is unavailable or unconfirmed, use ChatGPT Settings.
 
 ### `hya provider`
 

@@ -2,21 +2,28 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::stream;
 use hya_native_v3_wire::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
-use tokio::time::{sleep, timeout};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::plugin::messages::{
     ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
     ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
-    ProviderModelsResult, ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind,
-    ReasoningReplayWire,
+    ProviderModelsResult, ProviderOAuthErrorKindWire, ProviderOAuthErrorWire,
+    ProviderOAuthExchangeParams, ProviderOAuthInfo, ProviderOAuthRefreshParams,
+    ProviderOAuthResult, ProviderOAuthRevokeParams, ProviderOAuthStartParams,
+    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
 };
 use crate::plugin::{PluginConn, PluginError, ProviderStreamFrame, ProviderStreamHandle};
 use crate::provider::http::{
@@ -26,12 +33,14 @@ use crate::provider::http::{
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
     AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
-    EventStream, ModelCatalogSource, ModelCompat, ModelCost, Protocol, Provider,
-    ProviderAccountCandidate, ProviderDiscoveryOutcome, ProviderError, ProviderModel,
-    ReasoningEffort, ReasoningReplayPolicy, RouteCredential,
+    EventStream, ModelCatalogSource, ModelCompat, ModelCost, OAuthCredential, OAuthError,
+    OAuthHttpClient, OAuthLoginRequest, Protocol, Provider, ProviderAccountCandidate,
+    ProviderAuthFlow, ProviderDiscoveryOutcome, ProviderError, ProviderModel, ReasoningEffort,
+    ReasoningReplayPolicy, RouteCredential,
 };
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const OAUTH_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STREAM_START_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -101,6 +110,17 @@ impl ProcessProviderKind {
         Arc::new(ProcessFacts(Arc::clone(self)))
     }
 
+    #[must_use]
+    pub fn auth_flow(&self) -> Option<Arc<dyn ProviderAuthFlow>> {
+        self.info.oauth.clone().map(|info| {
+            Arc::new(ProcessProviderAuthFlow {
+                conn: Arc::clone(&self.conn),
+                _owner: self._owner.clone(),
+                info,
+            }) as Arc<dyn ProviderAuthFlow>
+        })
+    }
+
     pub(crate) async fn call_models(
         &self,
         provider_id: &str,
@@ -118,6 +138,7 @@ impl ProcessProviderKind {
                 ProviderCredentialWire {
                     token: c.token().to_owned(),
                     account_id: c.account_id,
+                    oauth_type: c.oauth_type,
                 }
             }),
             headers: headers.clone(),
@@ -152,6 +173,467 @@ impl ProcessProviderKind {
             Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
         classify_discovery_result(res)
+    }
+}
+
+struct ProcessProviderAuthFlow {
+    conn: Arc<PluginConn>,
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    info: ProviderOAuthInfo,
+}
+
+impl ProcessProviderAuthFlow {
+    fn map_plugin_err(err: PluginError) -> OAuthError {
+        match err {
+            PluginError::Timeout { .. } => OAuthError::Timeout(err.to_string()),
+            other => OAuthError::Protocol(other.to_string()),
+        }
+    }
+
+    fn map_oauth_result(&self, res: ProviderOAuthResult) -> Result<OAuthCredential, OAuthError> {
+        if let Some(err) = res.error {
+            return Err(self.map_wire_error(err));
+        }
+        let cred = res
+            .credential
+            .ok_or_else(|| OAuthError::Protocol("process OAuth returned no credential".into()))?;
+        if cred.oauth_type != self.info.oauth_type {
+            return Err(OAuthError::Protocol(format!(
+                "process OAuth returned unexpected oauth_type `{}` (expected `{}`)",
+                cred.oauth_type, self.info.oauth_type
+            )));
+        }
+        if cred.access_token.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth returned an empty access_token".into(),
+            ));
+        }
+        chrono::DateTime::parse_from_rfc3339(&cred.expires_at).map_err(|_| {
+            OAuthError::Protocol("process OAuth expires_at must be RFC 3339".into())
+        })?;
+        Ok(OAuthCredential {
+            oauth_type: cred.oauth_type,
+            client_id: cred.client_id,
+            access_token: cred.access_token,
+            refresh_token: cred.refresh_token,
+            expires_at: cred.expires_at,
+            account_id: cred.account_id,
+            id_token: cred.id_token,
+        })
+    }
+
+    fn map_wire_error(&self, err: ProviderOAuthErrorWire) -> OAuthError {
+        let msg = if err.message.trim().is_empty() {
+            "OAuth request failed".to_owned()
+        } else {
+            err.message
+        };
+        match err.kind {
+            ProviderOAuthErrorKindWire::NeedsLogin => {
+                OAuthError::needs_login("", &self.info.oauth_type, msg)
+            }
+            ProviderOAuthErrorKindWire::Entitlement => OAuthError::Entitlement {
+                provider: String::new(),
+                detail: msg,
+            },
+            ProviderOAuthErrorKindWire::Network => OAuthError::Network(msg),
+            ProviderOAuthErrorKindWire::Protocol => OAuthError::Protocol(msg),
+            ProviderOAuthErrorKindWire::Timeout => OAuthError::Timeout(msg),
+        }
+    }
+
+    fn validate_authorize_url(&self, raw: &str) -> Result<reqwest::Url, OAuthError> {
+        let url = reqwest::Url::parse(raw)
+            .map_err(|_| OAuthError::Protocol("invalid OAuth authorize URL".into()))?;
+        let origin = url.origin().ascii_serialization();
+        if url.scheme() != "https"
+            || !self.info.authorize_origins.contains(&origin)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(OAuthError::Protocol("unsafe OAuth authorize URL".into()));
+        }
+        Ok(url)
+    }
+
+    async fn run_login(
+        &self,
+        req: OAuthLoginRequest,
+        deadline: Instant,
+    ) -> Result<OAuthCredential, OAuthError> {
+        let use_loopback = if req.loopback {
+            true
+        } else if self.info.supports_loopback && self.info.supports_manual_code {
+            req.browser != Some(false)
+        } else {
+            self.info.supports_loopback
+        };
+
+        let loopback_path = self.info.loopback_path.as_deref().unwrap_or("/callback");
+        let (listener, redirect_uri) = if use_loopback {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            (
+                Some(listener),
+                Some(format!("http://localhost:{port}{loopback_path}")),
+            )
+        } else {
+            (None, None)
+        };
+
+        let start = self
+            .conn
+            .call_provider_oauth_start(
+                ProviderOAuthStartParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    loopback: use_loopback,
+                    redirect_uri,
+                    client_id: req.client_id,
+                    login_hint: req.login_hint,
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+
+        if start.flow_id.trim().is_empty() || start.state.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth start returned empty flow_id or state".into(),
+            ));
+        }
+        let authorize_url = self.validate_authorize_url(&start.authorize_url)?;
+        eprintln!("Open {authorize_url}");
+        if req.browser.unwrap_or(start.loopback) {
+            let cmd = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let s = authorize_url.as_str().to_owned();
+            tokio::spawn(async move {
+                let _ = tokio::process::Command::new(cmd)
+                    .arg(s)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            });
+        }
+
+        let (code, state) = if start.loopback {
+            let l = listener
+                .ok_or_else(|| OAuthError::Protocol("unexpected OAuth loopback callback".into()))?;
+            accept_loopback_callback(l, loopback_path, &start.state).await?
+        } else {
+            if let Some(prompt) = &start.manual_code_prompt {
+                eprintln!("{prompt}");
+            }
+            eprint!("Paste code#state or the full callback URL: ");
+            let _ = io::stderr().flush();
+            let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+            let raw = read_manual_oauth_line(input, deadline).await?;
+            parse_manual_oauth_code(&raw, &start.state)?
+        };
+
+        let exchanged = self
+            .conn
+            .call_provider_oauth_exchange(
+                ProviderOAuthExchangeParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    flow_id: start.flow_id,
+                    code,
+                    state: Some(state),
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+        self.map_oauth_result(exchanged)
+    }
+}
+
+fn parse_callback_query(url: &reqwest::Url) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for (key, value) in url.query_pairs().into_owned() {
+        if matches!(key.as_str(), "code" | "state") && params.contains_key(&key) {
+            return Err(format!("Duplicate OAuth callback `{key}` parameter."));
+        }
+        params.insert(key, value);
+    }
+    Ok(params)
+}
+
+async fn accept_loopback_callback(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut bytes = Vec::new();
+        let read = timeout(
+            Duration::from_secs(5),
+            BufReader::new(&mut stream)
+                .take(8192)
+                .read_until(b'\n', &mut bytes),
+        )
+        .await;
+        let line = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| matches!(read, Ok(Ok(_))) && bytes.ends_with(b"\n"));
+        let target = line
+            .and_then(|l| l.strip_prefix("GET "))
+            .and_then(|l| l.split_once(' '))
+            .map(|(t, _)| t);
+        let prefix = format!("{expected_path}?");
+        let url = target
+            .filter(|t| t.starts_with(&prefix))
+            .and_then(|t| reqwest::Url::parse(&format!("http://localhost{t}")).ok());
+        let (mut params, duplicate) = match url.as_ref().map(parse_callback_query).transpose() {
+            Ok(params) => (params.unwrap_or_default(), None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
+        let state = params.remove("state");
+        let valid_state = state.as_deref() == Some(expected_state);
+        if valid_state && let Some(err) = params.remove("error") {
+            let desc = params.remove("error_description");
+            let body = "Authorization was denied. You can close this tab and return to Hya.";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let detail = match desc {
+                Some(d) if !d.is_empty() => format!("{err}: {d}"),
+                _ => err,
+            };
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {detail}"
+            )));
+        }
+        let code = if valid_state {
+            params.remove("code").filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let (status, body) = if code.is_some() {
+            (
+                "200 OK",
+                "OAuth callback received. You can close this tab and return to Hya.",
+            )
+        } else {
+            (
+                "400 Bad Request",
+                duplicate.as_deref().unwrap_or("Invalid OAuth callback."),
+            )
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        if let Some(code) = code {
+            return Ok((code, expected_state.to_owned()));
+        }
+    }
+}
+
+async fn read_manual_oauth_line(
+    mut input: std::fs::File,
+    deadline: Instant,
+) -> Result<String, OAuthError> {
+    tokio::task::spawn_blocking(move || {
+        let mut line = Vec::new();
+        let mut byte = [0];
+        let mut fd = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OAuthError::Timeout("process OAuth login".into()));
+            }
+            let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+            // Poll before each read, including when a pipe supplies only part of a line.
+            // The owned file keeps the descriptor valid for the whole poll.
+            let ready = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            match input.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => line.push(byte[0]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        String::from_utf8(line)
+            .map_err(|_| OAuthError::Protocol("authorization input must be UTF-8".into()))
+    })
+    .await
+    .map_err(|e| OAuthError::Protocol(format!("failed reading authorization code: {e}")))?
+}
+
+fn parse_manual_oauth_code(
+    raw: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    let invalid_response = || {
+        OAuthError::Protocol(
+            "OAuth response must include a code and matching state. Paste code#state or the full callback URL from this login.".into(),
+        )
+    };
+    let trimmed = raw.trim();
+    let (code, state) = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = reqwest::Url::parse(trimmed).map_err(|_| {
+            OAuthError::Protocol(
+                "invalid callback URL. Paste code#state or the full callback URL from this login."
+                    .into(),
+            )
+        })?;
+        let mut params = parse_callback_query(&url).map_err(OAuthError::Protocol)?;
+        if let Some(err) = params.remove("error") {
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {err}"
+            )));
+        }
+        (
+            params.remove("code").ok_or_else(invalid_response)?,
+            params.remove("state").ok_or_else(invalid_response)?,
+        )
+    } else {
+        let (code, state) = trimmed.split_once('#').ok_or_else(invalid_response)?;
+        (code.trim().to_owned(), state.to_owned())
+    };
+    if code.is_empty() || state.is_empty() || state != expected_state {
+        return Err(invalid_response());
+    }
+    Ok((code, state))
+}
+
+impl ProviderAuthFlow for ProcessProviderAuthFlow {
+    fn oauth_type(&self) -> &str {
+        &self.info.oauth_type
+    }
+
+    fn default_base_url(&self) -> &str {
+        &self.info.default_base_url
+    }
+
+    fn default_model(&self) -> &str {
+        &self.info.default_model
+    }
+
+    fn supports_loopback(&self) -> bool {
+        self.info.supports_loopback
+    }
+
+    fn supports_revoke(&self) -> bool {
+        self.info.supports_revoke
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        cred: &'a OAuthCredential,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<(), OAuthError>> {
+        Box::pin(async move {
+            if !self.info.supports_revoke || cred.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth revocation is unsupported".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_revoke(
+                    ProviderOAuthRevokeParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: cred.refresh_token.clone(),
+                        client_id: cred.client_id.clone(),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            if let Some(err) = res.error {
+                return Err(self.map_wire_error(err));
+            }
+            if !res.ok {
+                return Err(OAuthError::Protocol("OAuth revocation failed".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn login<'a>(
+        &'a self,
+        request: OAuthLoginRequest,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            let deadline = Instant::now() + request.timeout;
+            timeout_at(deadline.into(), self.run_login(request, deadline))
+                .await
+                .map_err(|_| OAuthError::Timeout("process OAuth login".into()))?
+        })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
+        _http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            if credential.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth credential type does not match the flow".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_refresh(
+                    ProviderOAuthRefreshParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: credential.refresh_token.clone(),
+                        client_id: credential.client_id.clone(),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            let mut refreshed = self.map_oauth_result(res)?;
+            if refreshed.refresh_token.is_empty() {
+                refreshed
+                    .refresh_token
+                    .clone_from(&credential.refresh_token);
+            }
+            if refreshed.account_id.is_none() {
+                refreshed.account_id.clone_from(&credential.account_id);
+            }
+            if refreshed.client_id.is_none() {
+                refreshed.client_id.clone_from(&credential.client_id);
+            }
+            if refreshed.id_token.is_none() {
+                refreshed.id_token.clone_from(&credential.id_token);
+            }
+            Ok(refreshed)
+        })
     }
 }
 
@@ -603,6 +1085,7 @@ impl ProcessProvider {
                 .map(|c| ProviderCredentialWire {
                     token: c.token().to_owned(),
                     account_id: c.account_id.clone(),
+                    oauth_type: c.oauth_type.clone(),
                 });
             let params = ProviderStreamStartParams {
                 stream_id: Uuid::new_v4().to_string(),
@@ -2016,5 +2499,107 @@ assets:
             run("auth_required_only").await,
             ProviderDiscoveryOutcome::AuthRequired
         ));
+    }
+
+    #[test]
+    fn parse_manual_oauth_code_accepts_hash_and_callback_with_matching_state() {
+        use super::parse_manual_oauth_code;
+
+        for (raw, code) in [
+            ("abc123#st-1\n", "abc123"),
+            (
+                "http://localhost:53692/callback?code=urlcode&state=st-1",
+                "urlcode",
+            ),
+        ] {
+            assert_eq!(
+                parse_manual_oauth_code(raw, "st-1").unwrap(),
+                (code.into(), "st-1".into()),
+            );
+        }
+    }
+
+    #[test]
+    fn parse_manual_oauth_code_rejects_missing_empty_and_mismatched_state() {
+        use super::parse_manual_oauth_code;
+
+        for raw in [
+            "   ",
+            "abc123",
+            "abc123#",
+            "#st-1",
+            "abc123#wrong",
+            "http://localhost/callback?code=urlcode",
+            "http://localhost/callback?code=urlcode&state=",
+            "http://localhost/callback?code=urlcode&state=wrong",
+        ] {
+            let error = parse_manual_oauth_code(raw, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Paste code#state or the full callback URL")
+            );
+        }
+
+        let error = parse_manual_oauth_code(
+            "http://localhost/callback?error=access_denied&state=st-1",
+            "st-1",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("access_denied"));
+    }
+    const DUPLICATE_CALLBACK_QUERIES: [(&str, &str); 4] = [
+        ("code=good&code=bogus&state=st-1", "code"),
+        ("code=bogus&code=good&state=st-1", "code"),
+        ("code=good&state=st-1&state=bogus", "state"),
+        ("code=good&state=bogus&state=st-1", "state"),
+    ];
+
+    #[test]
+    fn parse_manual_oauth_code_rejects_duplicate_callback_parameters() {
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let url = format!("http://localhost/callback?{query}");
+            let error = super::parse_manual_oauth_code(&url, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Duplicate OAuth callback `{field}` parameter."))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_oauth_rejects_duplicate_callback_parameters() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!("http://{}/callback", listener.local_addr().unwrap());
+        let accept = tokio::spawn(async move {
+            super::accept_loopback_callback(listener, "/callback", "st-1").await
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let response = client
+                .get(format!("{callback}?{query}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!("Duplicate OAuth callback `{field}` parameter."),
+            );
+        }
+        let response = client
+            .get(format!("{callback}?code=good&state=st-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            accept.await.unwrap().unwrap(),
+            ("good".into(), "st-1".into())
+        );
     }
 }

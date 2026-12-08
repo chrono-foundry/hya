@@ -346,6 +346,7 @@ async fn account_resolution_switches_base_url_bearer_and_extra_headers() {
                         credential: Some(RouteCredential {
                             token: SecretString::from("token-a".to_owned()),
                             account_id: None,
+                            oauth_type: None,
                         }),
                         session_headers: true,
                         base_url_override: Some(url_a),
@@ -356,6 +357,7 @@ async fn account_resolution_switches_base_url_bearer_and_extra_headers() {
                         credential: Some(RouteCredential {
                             token: SecretString::from("token-b".to_owned()),
                             account_id: None,
+                            oauth_type: None,
                         }),
                         session_headers: true,
                         base_url_override: Some(url_b),
@@ -535,6 +537,7 @@ async fn skip_transient_retry_returns_429_immediately_and_still_refreshes_401() 
                     credential: Some(RouteCredential {
                         token: SecretString::from(token),
                         account_id: None,
+                        oauth_type: None,
                     }),
                     session_headers: true,
                     base_url_override: None,

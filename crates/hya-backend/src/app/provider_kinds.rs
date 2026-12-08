@@ -134,7 +134,7 @@ impl ProviderKinds {
         }
         let entry = ProviderKindEntry {
             protocol: k.protocol_facts(),
-            auth_flow: None,
+            auth_flow: k.auth_flow(),
         };
         self.register(src, entry)?;
         self.aliases
