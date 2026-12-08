@@ -916,7 +916,7 @@ pub fn load_effective_config(
     roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
     let mut r = load_existing_layers(cfg, roots)?;
-    if r.shared_project_preset().is_some() {
+    if r.project_selected_preset().is_some() {
         let path = permissions_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
         r.validate_project_permission_preset(&PermissionsStore::open(path)?.snapshot())?;
     }
@@ -1177,28 +1177,28 @@ fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Re
 }
 
 impl EffectiveConfigReport {
-    fn shared_project_preset(&self) -> Option<&str> {
+    /// The permission preset, when it comes from a profile that a Project file selected.
+    fn project_selected_preset(&self) -> Option<&str> {
+        let src = |k: &str| self.provenance.get(&vec![k.into()]).and_then(|s| s.last());
         self.settings.file.permission_preset.as_deref().filter(|_| {
             matches!(
-                self.provenance
-                    .get(&vec!["profile".into()])
-                    .and_then(|s| s.last()),
-                Some(CS::ProjectShared(_))
-            )
+                src("profile"),
+                Some(CS::ProjectShared(_) | CS::ProjectLocal(_))
+            ) && matches!(src("permission_preset"), Some(CS::Profile { .. }))
         })
     }
     pub(crate) fn validate_project_permission_preset(
         &self,
         f: &PermissionsFile,
     ) -> anyhow::Result<()> {
-        if let Some(name) = self.shared_project_preset() {
+        if let Some(name) = self.project_selected_preset() {
             let p = f
                 .presets
                 .get(name)
                 .with_context(|| format!("unknown permission preset {name:?}"))?;
             ensure!(
                 p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
-                "shared project configuration cannot select profile {:?} with a bypass permission preset",
+                "project configuration cannot select profile {:?} with a bypass permission preset",
                 self.settings.active_profile()
             );
         }
