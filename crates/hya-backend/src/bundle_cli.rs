@@ -234,7 +234,11 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                         break;
                     }
                     Some(_) => {}
-                    None if ch == 'h' => (s.help, path_done) = (true, true),
+                    // Clap renders help at `h`; the rest of the cluster is never parsed.
+                    None if ch == 'h' => {
+                        (s.help, path_done) = (true, true);
+                        break;
+                    }
                     None => {
                         s.ambiguous = true;
                         if cs.peek().is_none() && argv.get(i + 1).is_some_and(is_global) {
@@ -790,6 +794,7 @@ mod tests {
         // A help flag takes no value: the selector after it still counts.
         assert!(scan_global_flags(&argv("hya auth login --help --pure"), &root).pure);
         assert!(scan_global_flags(&argv("hya auth login -h --pure"), &root).pure);
+        assert!(scan_global_flags(&argv("hya auth login -hm --pure"), &root).pure);
         let help = |t| {
             let e = parse_with(argv("hya auth login --help"), &[], Some(t))
                 .err()
