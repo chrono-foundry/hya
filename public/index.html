@@ -1,9 +1,8 @@
 <!doctype html>
-<html lang="zh-CN" data-lang="zh">
+<html lang="en" data-lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="text-scale" content="scale">
 <meta name="color-scheme" content="light dark">
 <title>Hya · Agent built for the long horizon</title>
 <meta name="description" content="Agent built for the long horizon — verified at every step, modular by design, work in swarm. 专为长程工程任务设计的开源多智能体编码运行时。">
@@ -16,6 +15,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="assets/hya-social-preview.png">
 <script>
+  // language and theme are set before first paint; main.js wires the toggles
   (() => {
     const r = document.documentElement;
     let lang = '';
@@ -28,27 +28,23 @@
     r.dataset.lang = lang; r.lang = lang === 'zh' ? 'zh-CN' : 'en';
     let theme = null;
     try { theme = localStorage.getItem('hya:theme'); } catch {}
-    if (theme === 'light' || theme === 'dark') r.dataset.theme = theme;
-    // the intro plays the slogan's rewrite; main.js starts it once the page has loaded
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) r.dataset.intro = 'hold';
+    if (theme !== 'light' && theme !== 'dark') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    if (theme === 'dark') r.dataset.theme = 'dark';
   })();
 </script>
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/hya-mark.png">
-<meta name="theme-color" content="#070b12" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111116" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f8f8fa" media="(prefers-color-scheme: light)">
 <script type="speculationrules">
   { "prefetch": [{ "tag": "hya-docs-prefetch", "where": { "href_matches": "/*docs/*" }, "eagerness": "moderate" }] }
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500&display=swap">
 <link rel="stylesheet" href="style.css">
 <script src="main.js" defer></script>
-<script src="gpu.js" defer></script>
-<script src="scene.js" defer></script>
-<script src="pager.js" defer></script>
 </head>
 <body>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -56,258 +52,552 @@
     <linearGradient id="crest" x1="64" y1="36" x2="192" y2="211" gradientUnits="userSpaceOnUse">
       <stop offset="0" style="stop-color: var(--crest-top)"/><stop offset="1" style="stop-color: var(--crest-bot)"/>
     </linearGradient>
-    <symbol id="mark" viewBox="0 0 256 256">
+    <symbol id="mark" viewBox="40 33 177 181">
       <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest)"/>
       <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="var(--sym-main)"/>
       <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="var(--sym-mod)" stroke-width="11.5"/>
     </symbol>
-    <symbol id="lockup" viewBox="0 0 448 202">
-      <g transform="translate(-12.7 7.1) scale(.76)">
-        <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest)"/>
-        <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="var(--sym-main)"/>
-        <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="var(--sym-mod)" stroke-width="11.5"/>
-      </g>
-      <g transform="translate(173.2 42)" fill="var(--wordmark)">
-        <path d="M0 0h13.6v13.6h-13.6ZM60.3 0h13.6v13.6h-13.6ZM0 15.1h13.6v13.6h-13.6ZM60.3 15.1h13.6v13.6h-13.6ZM0 30.1h13.6v13.6h-13.6ZM60.3 30.1h13.6v13.6h-13.6ZM0 45.2h13.6v13.6h-13.6ZM15.1 45.2h13.6v13.6h-13.6ZM30.1 45.2h13.6v13.6h-13.6ZM45.2 45.2h13.6v13.6h-13.6ZM60.3 45.2h13.6v13.6h-13.6ZM0 60.3h13.6v13.6h-13.6ZM60.3 60.3h13.6v13.6h-13.6ZM0 75.3h13.6v13.6h-13.6ZM60.3 75.3h13.6v13.6h-13.6ZM0 90.4h13.6v13.6h-13.6ZM60.3 90.4h13.6v13.6h-13.6ZM90.4 30.1h13.6v13.6h-13.6ZM150.7 30.1h13.6v13.6h-13.6ZM90.4 45.2h13.6v13.6h-13.6ZM150.7 45.2h13.6v13.6h-13.6ZM90.4 60.3h13.6v13.6h-13.6ZM135.6 60.3h13.6v13.6h-13.6ZM150.7 60.3h13.6v13.6h-13.6ZM105.5 75.3h13.6v13.6h-13.6ZM120.6 75.3h13.6v13.6h-13.6ZM150.7 75.3h13.6v13.6h-13.6ZM150.7 90.4h13.6v13.6h-13.6ZM90.4 105.5h13.6v13.6h-13.6ZM150.7 105.5h13.6v13.6h-13.6ZM105.5 120.6h13.6v13.6h-13.6ZM120.6 120.6h13.6v13.6h-13.6ZM135.6 120.6h13.6v13.6h-13.6ZM195.9 30.1h13.6v13.6h-13.6ZM211 30.1h13.6v13.6h-13.6ZM226 30.1h13.6v13.6h-13.6ZM241.1 45.2h13.6v13.6h-13.6ZM195.9 60.3h13.6v13.6h-13.6ZM211 60.3h13.6v13.6h-13.6ZM226 60.3h13.6v13.6h-13.6ZM241.1 60.3h13.6v13.6h-13.6ZM180.8 75.3h13.6v13.6h-13.6ZM241.1 75.3h13.6v13.6h-13.6ZM195.9 90.4h13.6v13.6h-13.6ZM211 90.4h13.6v13.6h-13.6ZM226 90.4h13.6v13.6h-13.6ZM241.1 90.4h13.6v13.6h-13.6Z"/>
-      </g>
-    </symbol>
   </defs>
 </svg>
 
-<a class="skip" href="#main"><span data-zh>跳至正文</span><span data-en>Skip to content</span></a>
+<!-- Header -->
+  <header class="site-header">
+    <a href="#top" class="brand-link" aria-label="Hya home">
+      <svg class="brand-mark" role="img" aria-label="Hya"><use href="#mark"/></svg>
+    </a>
 
-<header class="nav">
-  <div class="wrap nav-in">
-    <a class="logo" href="#top" aria-label="Hya"><svg viewBox="0 0 448 202"><use href="#lockup"/></svg></a>
-    <nav aria-label="Primary">
-      <ul>
-        <li><a href="#horizon"><span data-zh>长程</span><span data-en>Long horizon</span></a></li>
-        <li><a href="#verified"><span data-zh>可验证</span><span data-en>Verified</span></a></li>
-        <li><a href="#modular"><span data-zh>模块化</span><span data-en>Modular</span></a></li>
-        <li><a href="#swarm">Swarm</a></li>
-        <li><a href="docs/"><span data-zh>文档</span><span data-en>Docs</span></a></li>
-        <li><a href="https://github.com/chrono-foundry/hya">GitHub</a></li>
-      </ul>
+    <nav class="nav-right" aria-label="Primary navigation">
+      <div class="nav-links">
+        <a href="#long-horizon"><span data-en>Long horizon</span><span data-zh>长程</span></a>
+        <a href="#verified"><span data-en>Verified</span><span data-zh>可验证</span></a>
+        <a href="#modular"><span data-en>Modular</span><span data-zh>模块化</span></a>
+        <a href="#swarm">Swarm</a>
+        <a href="docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub</a>
+      </div>
+
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" class="lang-btn" data-lang="en">EN</button>
+        <button type="button" class="lang-btn" data-lang="zh">中</button>
+      </div>
+
+      <button type="button" class="theme-toggle" id="themeToggle" aria-label="Toggle light and dark theme">
+        <span class="theme-knob"></span>
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="2" x2="12" y2="4"></line>
+          <line x1="12" y1="20" x2="12" y2="22"></line>
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+          <line x1="2" y1="12" x2="4" y2="12"></line>
+          <line x1="20" y1="12" x2="22" y2="12"></line>
+          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+        </svg>
+      </button>
+
+      <a href="#install" class="btn-install"><span data-en>Install</span><span data-zh>安装</span></a>
     </nav>
-    <div class="nav-tools">
-      <button class="icon" type="button" id="lang" aria-label="Switch language"><span data-zh>EN</span><span data-en>中</span></button>
-      <button class="icon" type="button" id="theme" aria-label="Toggle theme"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg></button>
-      <a class="btn lit" href="#install"><span data-zh>安装</span><span data-en>Install</span></a>
-    </div>
-  </div>
-</header>
+  </header>
 
-<main id="main">
-  <!-- Hero: a 3D floor running to the horizon, the swarm at work on it (WebGPU, Canvas 2D fallback) -->
-  <section class="hero" id="top" aria-labelledby="slogan">
-    <canvas id="runway-gpu" aria-hidden="true"></canvas>
-    <canvas id="runway" aria-hidden="true"></canvas>
-    <button type="button" class="skip-intro" id="skip-intro"><span data-zh>跳过</span><span data-en>Skip</span> ›</button>
-    <div class="wrap hero-copy">
-      <!-- .rw: a word the intro rewrites; .was is the strawman agent's word, .now ours and the only one in the layout;
-           data-fail is the failure (main.js intro.fails) that lights it -->
-      <h1 id="slogan" lang="en">
-        <span class="s1">Agent <span class="rw" data-fail="0"><span class="was" aria-hidden="true">adrift&nbsp;in</span><span class="now">built&nbsp;for</span></span> the <em>long&nbsp;horizon</em>&nbsp;—</span>
-        <span class="s2"><span class="ph"><em class="rw" data-fail="1"><span class="was" aria-hidden="true">flooded</span><span class="now">verified</span></em> at every step,</span> <span class="ph"><em class="rw" data-fail="2"><span class="was" aria-hidden="true">reckless</span><span class="now">modular</span></em> by design,</span> <span class="ph"><span class="rw" data-fail="3"><span class="was" aria-hidden="true">burn</span><span class="now">work</span></span> in <em>swarm</em>.</span></span>
+  <main>
+    <!-- Hero -->
+    <section class="hero col" id="top">
+      <h1 class="hero-title">
+        <span class="reveal-line"><span><svg class="hero-wordmark" viewBox="0.075 0.075 21.85 10.85" role="img" aria-label="Hya"><path d="M0.075 0.075h0.85v0.85h-0.85ZM1.075 0.075h0.85v0.85h-0.85ZM4.075 0.075h0.85v0.85h-0.85ZM5.075 0.075h0.85v0.85h-0.85ZM0.075 1.075h0.85v0.85h-0.85ZM1.075 1.075h0.85v0.85h-0.85ZM4.075 1.075h0.85v0.85h-0.85ZM5.075 1.075h0.85v0.85h-0.85ZM0.075 2.075h0.85v0.85h-0.85ZM1.075 2.075h0.85v0.85h-0.85ZM4.075 2.075h0.85v0.85h-0.85ZM5.075 2.075h0.85v0.85h-0.85ZM0.075 3.075h0.85v0.85h-0.85ZM1.075 3.075h0.85v0.85h-0.85ZM4.075 3.075h0.85v0.85h-0.85ZM5.075 3.075h0.85v0.85h-0.85ZM0.075 4.075h0.85v0.85h-0.85ZM1.075 4.075h0.85v0.85h-0.85ZM2.075 4.075h0.85v0.85h-0.85ZM3.075 4.075h0.85v0.85h-0.85ZM4.075 4.075h0.85v0.85h-0.85ZM5.075 4.075h0.85v0.85h-0.85ZM0.075 5.075h0.85v0.85h-0.85ZM1.075 5.075h0.85v0.85h-0.85ZM4.075 5.075h0.85v0.85h-0.85ZM5.075 5.075h0.85v0.85h-0.85ZM0.075 6.075h0.85v0.85h-0.85ZM1.075 6.075h0.85v0.85h-0.85ZM4.075 6.075h0.85v0.85h-0.85ZM5.075 6.075h0.85v0.85h-0.85ZM0.075 7.075h0.85v0.85h-0.85ZM1.075 7.075h0.85v0.85h-0.85ZM4.075 7.075h0.85v0.85h-0.85ZM5.075 7.075h0.85v0.85h-0.85ZM0.075 8.075h0.85v0.85h-0.85ZM1.075 8.075h0.85v0.85h-0.85ZM4.075 8.075h0.85v0.85h-0.85ZM5.075 8.075h0.85v0.85h-0.85ZM8.075 3.075h0.85v0.85h-0.85ZM9.075 3.075h0.85v0.85h-0.85ZM12.075 3.075h0.85v0.85h-0.85ZM13.075 3.075h0.85v0.85h-0.85ZM8.075 4.075h0.85v0.85h-0.85ZM9.075 4.075h0.85v0.85h-0.85ZM12.075 4.075h0.85v0.85h-0.85ZM13.075 4.075h0.85v0.85h-0.85ZM8.075 5.075h0.85v0.85h-0.85ZM9.075 5.075h0.85v0.85h-0.85ZM12.075 5.075h0.85v0.85h-0.85ZM13.075 5.075h0.85v0.85h-0.85ZM8.075 6.075h0.85v0.85h-0.85ZM9.075 6.075h0.85v0.85h-0.85ZM12.075 6.075h0.85v0.85h-0.85ZM13.075 6.075h0.85v0.85h-0.85ZM9.075 7.075h0.85v0.85h-0.85ZM10.075 7.075h0.85v0.85h-0.85ZM11.075 7.075h0.85v0.85h-0.85ZM12.075 7.075h0.85v0.85h-0.85ZM13.075 7.075h0.85v0.85h-0.85ZM12.075 8.075h0.85v0.85h-0.85ZM13.075 8.075h0.85v0.85h-0.85ZM12.075 9.075h0.85v0.85h-0.85ZM13.075 9.075h0.85v0.85h-0.85ZM9.075 10.075h0.85v0.85h-0.85ZM10.075 10.075h0.85v0.85h-0.85ZM11.075 10.075h0.85v0.85h-0.85ZM12.075 10.075h0.85v0.85h-0.85ZM17.075 3.075h0.85v0.85h-0.85ZM18.075 3.075h0.85v0.85h-0.85ZM19.075 3.075h0.85v0.85h-0.85ZM20.075 3.075h0.85v0.85h-0.85ZM20.075 4.075h0.85v0.85h-0.85ZM21.075 4.075h0.85v0.85h-0.85ZM17.075 5.075h0.85v0.85h-0.85ZM18.075 5.075h0.85v0.85h-0.85ZM19.075 5.075h0.85v0.85h-0.85ZM20.075 5.075h0.85v0.85h-0.85ZM21.075 5.075h0.85v0.85h-0.85ZM16.075 6.075h0.85v0.85h-0.85ZM17.075 6.075h0.85v0.85h-0.85ZM20.075 6.075h0.85v0.85h-0.85ZM21.075 6.075h0.85v0.85h-0.85ZM16.075 7.075h0.85v0.85h-0.85ZM17.075 7.075h0.85v0.85h-0.85ZM20.075 7.075h0.85v0.85h-0.85ZM21.075 7.075h0.85v0.85h-0.85ZM17.075 8.075h0.85v0.85h-0.85ZM18.075 8.075h0.85v0.85h-0.85ZM19.075 8.075h0.85v0.85h-0.85ZM20.075 8.075h0.85v0.85h-0.85ZM21.075 8.075h0.85v0.85h-0.85Z"/></svg></span></span>
       </h1>
-      <div class="install" data-tabs>
-        <div class="tabs" role="tablist" aria-label="Install">
-          <button role="tab" aria-selected="true" data-tab="0">macOS · Linux</button>
-          <button role="tab" aria-selected="false" data-tab="1"><span data-zh>源码安装</span><span data-en>From source</span></button>
-          <button role="tab" aria-selected="false" data-tab="2"><span data-zh>升级</span><span data-en>Update</span></button>
+
+      <p class="hero-tagline" lang="en">
+        Agent built for the long horizon — verified at every step, modular by design,<br />work in swarm.
+      </p>
+
+      <p class="hero-desc">
+        <span data-en>Open-source, local-first runtime for multi-agent coding that runs in the terminal, browser, and code editor.</span>
+        <span data-zh>开源、本地优先的多智能体编码运行时，运行在终端、浏览器和代码编辑器里。</span>
+      </p>
+
+      <div class="install-wrap">
+        <div class="install-tabs" role="tablist" aria-label="Install method">
+          <button type="button" class="install-tab active" role="tab" aria-selected="true" data-cmd="curl -fsSL https://hya.ed-aisys.com/install.sh | sh">macOS · Linux</button>
+          <button type="button" class="install-tab" role="tab" aria-selected="false" data-cmd='git clone https://github.com/chrono-foundry/hya &amp;&amp; cd hya &amp;&amp; ./install.sh --prefix "$HOME/.local"'><span data-en>From source</span><span data-zh>源码安装</span></button>
+          <button type="button" class="install-tab" role="tab" aria-selected="false" data-cmd="hya update"><span data-en>Update</span><span data-zh>升级</span></button>
         </div>
-        <div class="cmd">
-          <code data-panel="0">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</code>
-          <code data-panel="1" hidden>git clone https://github.com/chrono-foundry/hya &amp;&amp; cd hya &amp;&amp; ./install.sh --prefix "$HOME/.local"</code>
-          <code data-panel="2" hidden>hya update</code>
-          <button type="button" class="copy" data-copy><span data-zh>复制</span><span data-en>Copy</span></button>
+
+        <div class="copy-box">
+          <span class="copy-cmd" id="heroCmd">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</span>
+          <button type="button" class="copy-btn" data-copy-target="heroCmd">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span class="copy-label"><span data-en>Copy</span><span data-zh>复制</span></span>
+          </button>
         </div>
       </div>
-    </div>
-    <ol class="clauses wrap" aria-label="Chapters">
-      <li><a href="#horizon"><b>01</b><span data-zh>长程</span><span data-en>Long horizon</span></a></li>
-      <li><a href="#verified"><b>02</b><span data-zh>每一步可验证</span><span data-en>Verified at every step</span></a></li>
-      <li><a href="#modular"><b>03</b><span data-zh>模块化设计</span><span data-en>Modular by design</span></a></li>
-      <li><a href="#swarm"><b>04</b><span data-zh>协同作战</span><span data-en>Work in swarm</span></a></li>
-      <li class="pause-li"><button type="button" class="pause" id="pause" aria-pressed="false"><span data-zh>暂停动效</span><span data-en>Pause motion</span></button></li>
-    </ol>
-  </section>
 
-  <!-- 01 · Long horizon: context is (m, g, w); compaction only spills what is spent from m -->
-  <section class="chapter horizon" id="horizon" aria-labelledby="h-horizon">
-    <div class="pin">
-      <div class="wrap split">
+    </section>
+
+    <!-- Chapter 01: Long horizon -->
+    <section class="chapter col observe-section" id="long-horizon">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <div class="chapter-grid">
         <div>
-          <p class="label"><b>01</b> Long horizon</p>
-          <h2 id="h-horizon"><span data-zh>只清用过的，<br>不碰要紧的。</span><span data-en>Compaction drops what's spent.<br>Never what matters.</span></h2>
-          <ol class="steps">
-            <li data-step="0"><span data-zh>上下文分三份：<b class="cm">m</b> 是对话记录，<b class="cg">g</b> 是完成标准（待办清单），<b class="cw">w</b> 是工作区文件观察。三份分开存，各管各的。</span><span data-en>Context is three parts: <b class="cm">m</b>, the transcript; <b class="cg">g</b>, the completion criteria (your todo list); <b class="cw">w</b>, what happened to files on disk. Each is kept on its own.</span></li>
-            <li data-step="1"><span data-zh><b class="cm">m</b> 逼近 80% 时，工具调用和执行 trace 被清出窗口，转存到 <code>artifact://</code>，需要时还能读回；留下的是一份压缩后的状态，和你的 prompt 原文。</span><span data-en>When <b class="cm">m</b> nears 80%, tool calls and their traces leave the window, spilled to <code>artifact://</code> and readable on demand. What stays is a compacted state and your prompts, word for word.</span></li>
-            <li data-step="2"><span data-zh><b class="cg">g</b> 从不参与压缩，跨过每一次压缩原样延续；<b class="cw">w</b> 在窗口之外记账，不占一个 token。</span><span data-en><b class="cg">g</b> never enters the cut and is carried across every compaction intact; <b class="cw">w</b> is tracked outside the window and costs no tokens.</span></li>
-          </ol>
+          <div class="chapter-index">01</div>
+          <h2 class="chapter-heading"><span data-en>Long horizon</span><span data-zh>长程</span></h2>
+          <div class="chapter-text">
+            <p><span data-en>Compaction drops what's spent. Never what matters.</span><span data-zh>只清用过的，不碰要紧的。</span></p>
+            <p><span data-en>Context is three parts: <code>m</code>, the transcript; <code>g</code>, the completion criteria (your todo list); <code>w</code>, what happened to files on disk. <code>g</code> and <code>w</code> live in the session's event log, not in the transcript. When <code>m</code> nears 80%, tool calls and their traces spill to <code>artifact://</code> and stay readable on demand. In their place goes one compaction marker: a summary, the paths <code>w</code> touched, your prompts word for word, and the todo list re-rendered verbatim from <code>g</code>.</span><span data-zh>上下文分三份：<code>m</code> 是对话记录，<code>g</code> 是完成标准（待办清单），<code>w</code> 是工作区文件变化。<code>g</code> 和 <code>w</code> 存在会话的事件日志里，不在对话记录里。<code>m</code> 逼近 80% 时，工具调用和执行 trace 被清出窗口，转存到 <code>artifact://</code>，需要时还能读回。取而代之的是一条压缩标记：一份摘要、<code>w</code> 涉及的文件路径、你的 prompt 原文，以及从 <code>g</code> 逐字重新写回的待办清单。</span></p>
+          </div>
         </div>
-        <figure class="panel timeline" aria-label="Six hours of one session: the transcript m grows and is compacted, the todo list g carries through every compaction, file observations w stay outside the window">
-          <div class="panel-bar"><span>session · q3-audit · context = (m, g, w)</span><span class="live"><i></i>hya server</span></div>
-          <div class="stats">
-            <div><small><span data-zh>已运行</span><span data-en>elapsed</span></small><b id="t-elapsed">0:00:00</b></div>
-            <div><small><span data-zh>事件</span><span data-en>events</span></small><b id="t-events">0</b></div>
-            <div><small><span data-zh>压缩</span><span data-en>compactions</span></small><b id="t-shakes">0</b></div>
-            <div><small>→ artifact://</small><b id="t-spilled">0</b></div>
+
+        <div class="panel lh" role="img" aria-label="A live context window for a long session: tool calls and traces grow until 80% and spill to artifact://; the compaction marker keeps a summary, file paths, the prompts verbatim and the todo list re-rendered from session state">
+          <div class="panel-top">
+            <div class="panel-header">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="8" y1="6" x2="21" y2="6"></line>
+                <line x1="8" y1="12" x2="21" y2="12"></line>
+                <line x1="8" y1="18" x2="21" y2="18"></line>
+                <line x1="3" y1="6" x2="3.01" y2="6"></line>
+                <line x1="3" y1="12" x2="3.01" y2="12"></line>
+                <line x1="3" y1="18" x2="3.01" y2="18"></line>
+              </svg>
+              <span>Context · q3-audit</span>
+            </div>
+            <div class="lh-top-right">
+              <span class="panel-badge"><span id="lh-clock">0:00:00</span> · <span id="lh-cuts">0</span> <span data-en>compactions</span><span data-zh>次压缩</span></span>
+              <button type="button" class="panel-badge lh-play" id="lh-play" aria-pressed="false"></button>
+            </div>
           </div>
-          <div class="chart-wrap">
-            <svg class="chart" viewBox="0 0 600 200" preserveAspectRatio="none" aria-hidden="true">
-              <defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="h-bg"/><line x1="0" y1="0" x2="0" y2="6" class="h-ln"/></pattern></defs>
-              <line class="thr" x1="0" x2="600" y1="40" y2="40"/>
-              <path id="a-stale" class="a-stale"/><path id="a-state" class="a-state"/><path id="a-prompt" class="a-prompt"/><path id="a-g" class="a-g"/>
-              <g id="t-marks"></g>
-              <line id="t-now" class="now" y1="0" y2="200"/>
-            </svg>
-            <span class="thr-l">80% · shake</span>
-            <div class="lane-l"><span class="cm">m</span><span class="cg">g</span></div>
+
+          <div class="lh-chart">
+            <div class="window-bar-labels">
+              <span><span data-en>Context used · whole session</span><span data-zh>上下文占用 · 整个会话</span></span>
+              <span><span class="lh-60-l">60% <span data-en>checkpoint</span><span data-zh>检查点</span></span> · <span class="lh-thr-l">80% <span data-en>compaction</span><span data-zh>压缩</span></span></span>
+            </div>
+            <div class="lh-chart-box" aria-hidden="true">
+              <svg viewBox="0 0 600 100" preserveAspectRatio="none">
+                <path id="lh-area" class="lh-area"/>
+                <g id="lh-marks"></g>
+                <line class="lh-chk" x1="0" x2="600" y1="40" y2="40"/>
+                <line class="lh-thr" x1="0" x2="600" y1="20" y2="20"/>
+                <path id="lh-line" class="lh-line"/>
+              </svg>
+              <i class="lh-now" id="lh-now"></i>
+            </div>
           </div>
-          <div class="wlane"><span class="cw">w</span><svg viewBox="0 0 600 20" preserveAspectRatio="none" aria-hidden="true"><g id="w-ticks"></g></svg><small><span data-zh>窗口外 · 0 token</span><span data-en>outside window · 0 tokens</span></small></div>
-          <div class="now-b">
-            <div class="window" aria-hidden="true"><b class="seg g" id="seg-g"></b><b class="seg p" id="seg-p"></b><b class="seg k" id="seg-k"></b><b class="seg s" id="seg-s"></b><i class="mark80"></i></div>
-            <ul class="parts">
-              <li><span class="sw g"></span><span><b class="cg">g</b> todo · <b id="p-todo">Pull Q3 feedback</b></span><span class="ok" id="p-g"><span data-zh>原样延续</span><span data-en>carried intact</span></span></li>
-              <li><span class="sw p"></span><span><b class="cm">m</b> <span data-zh>你的 prompt</span><span data-en>your prompts</span></span><span class="ok"><span data-zh>逐字保留</span><span data-en>kept verbatim</span></span></li>
-              <li><span class="sw k"></span><span><b class="cm">m</b> <span data-zh>压缩后的状态</span><span data-en>compacted state</span></span><span class="ok"><span data-zh>保留 · 每次压缩刷新</span><span data-en>kept · refreshed per compaction</span></span></li>
-              <li><span class="sw s"></span><span><b class="cm">m</b> <span data-zh>工具调用 + trace</span><span data-en>tool calls + traces</span></span><span class="mu" id="p-s">0 → artifact://</span></li>
-              <li><span class="sw w"></span><span><b class="cw">w</b> <span data-zh>文件变化</span><span data-en>file changes</span> · <b id="p-w">0</b></span><span class="mu"><span data-zh>窗口外</span><span data-en>out of window</span></span></li>
+
+          <div class="window-bar-wrap">
+            <div class="window-bar-labels">
+              <span><span data-en>Context window now</span><span data-zh>当前上下文窗口</span> · <b class="lh-used" id="lh-used">0k</b> / 200k</span>
+              <span class="lh-pct" id="lh-pct">0%</span>
+            </div>
+            <div class="lh-track">
+              <div class="window-bar-track" aria-hidden="true">
+                <div class="lh-marker" id="lh-marker">
+                  <div class="wb-seg wb-s" id="lh-seg-s"></div>
+                  <div class="wb-seg wb-f" id="lh-seg-f"></div>
+                  <div class="wb-seg wb-p" id="lh-seg-p"></div>
+                  <div class="wb-seg wb-g" id="lh-seg-g"></div>
+                </div>
+                <div class="wb-seg wb-p" id="lh-seg-q"></div>
+                <div class="wb-seg wb-t" id="lh-seg-t"></div>
+              </div>
+              <i class="lh-60" aria-hidden="true"></i>
+              <i class="lh-80" aria-hidden="true"></i>
+            </div>
+            <div class="lh-marker-l"><span class="lh-brace" id="lh-brace"></span><span><span data-en>compaction marker</span><span data-zh>压缩标记</span></span></div>
+            <ul class="lh-legend">
+              <li><i class="sw s"></i><span data-en>summary</span><span data-zh>摘要</span> <span class="n" id="lh-n-s">0k</span></li>
+              <li><i class="sw f"></i><span data-en>file paths</span><span data-zh>文件路径</span> <span class="n" id="lh-n-f">0k</span></li>
+              <li><i class="sw p"></i><span data-en>your prompts · verbatim</span><span data-zh>你的 prompt · 逐字</span> <span class="n" id="lh-n-p">0k</span></li>
+              <li><i class="sw g"></i><span data-en>todo list · verbatim</span><span data-zh>待办清单 · 逐字</span> <span class="n" id="lh-n-g">0k</span></li>
+              <li><i class="sw t"></i><span data-en>tool calls + traces</span><span data-zh>工具调用 + trace</span> <span class="n" id="lh-n-t">0k</span></li>
             </ul>
           </div>
-        </figure>
-      </div>
-    </div>
-  </section>
 
-  <!-- 02 · Verified at every step -->
-  <section class="chapter" id="verified" aria-labelledby="h-verified">
-    <div class="wrap">
-      <div class="head">
-        <div><p class="label"><b>02</b> Verified at every step</p>
-          <h2 id="h-verified"><span data-zh>工具说了才算数。</span><span data-en>Nothing counts until a tool says so.</span></h2></div>
-        <p><span data-zh>只有工具结果和你的原话算事实，模型自己说的只算计划。什么时候停，由独立的验证者决定，不让干活的自己给自己打分。</span><span data-en>Only tool output and your own words are facts; model text is just a plan. When to stop is decided by an independent verifier, never by the worker grading itself.</span></p>
-      </div>
-      <div class="verify-grid">
-        <div class="panel ledger">
-          <div class="panel-bar"><span>event_log · hysec_01j9main</span><span id="seqlabel">seq 18400</span></div>
-          <ol id="events"></ol>
-        </div>
-        <div class="panel proj">
-          <div class="panel-bar"><span>projection</span><span class="ok">deterministic</span></div>
-          <div id="proj" class="proj-b"></div>
-        </div>
-        <div class="panel gate">
-          <div class="panel-bar"><span>$ hya loop --verify "bun test"</span><span id="gate-state">…</span></div>
-          <ol id="gate" class="gate-b">
-            <li><span class="who">worker</span><span><span data-zh>修改 session.ts，宣称完成</span><span data-en>edits session.ts, claims done</span></span><span class="mu">claim</span></li>
-            <li><span class="who v">verifier</span><span>bun test auth · 2 failed</span><span class="er">✗ continue</span></li>
-            <li><span class="who">worker</span><span><span data-zh>补上重试上限和回归测试</span><span data-en>caps retry budget, adds a regression test</span></span><span class="mu">claim</span></li>
-            <li><span class="who v">verifier</span><span>bun test auth · 26 passed</span><span class="ok">✓ stop</span></li>
-          </ol>
-        </div>
-      </div>
-    </div>
-  </section>
+          <div class="lh-outside">
+            <div class="window-bar-labels"><span><span data-en>Outside the window</span><span data-zh>窗口之外</span></span><span>sessions.db · artifact://</span></div>
+            <div class="parts-grid">
+              <div class="part-card" id="lh-card-m">
+                <div class="part-head">
+                  <span class="part-key">m · traces</span>
+                  <span class="part-pill spill"><span data-en>spilled</span><span data-zh>已转存</span></span>
+                </div>
+                <div class="part-mono" id="lh-art">artifact://q3-audit/t-00</div>
+                <div class="part-sub"><span id="lh-spilled">0</span> <span data-en>traces, readable on demand</span><span data-zh>条 trace，可按需读回</span></div>
+                <div class="part-desc"><span data-en>Tool output leaves the window at 80%; the full log stays on disk.</span><span data-zh>工具输出在 80% 时离开窗口，完整记录仍在本地。</span></div>
+              </div>
 
-  <!-- 03 · Modular by design: assemble the runtime -->
-  <section class="chapter" id="modular" aria-labelledby="h-modular">
-    <div class="wrap">
-      <div class="head">
-        <div><p class="label"><b>03</b> Modular by design</p>
-          <h2 id="h-modular"><span data-zh>从内核起步，<br>其余按需拼装。</span><span data-en>Start bare.<br>Snap in the rest.</span></h2></div>
-        <p><span data-zh>hya-bare 是只有三个原语、八个工具的内核。子 Agent、规划、目标模式、联网和压缩都是 bundle，和你自己写的扩展走同一套 Native ABI v3。</span><span data-en>hya-bare is a three-primitive kernel with eight tools. Subagents, planning, goals, web access and compaction are bundles on the same Native ABI v3 your own extensions use.</span></p>
-      </div>
-      <div class="assembler">
-        <div class="board" id="board">
-          <div class="core"><svg viewBox="0 0 256 256" aria-hidden="true"><use href="#mark"/></svg><b>hya-bare</b><small>event log · engine · permissions · 8 tools</small></div>
-        </div>
-        <div class="picker">
-          <p class="picker-t"><span data-zh>选择 bundle</span><span data-en>Pick bundles</span> <span id="count" class="mu">0/21</span></p>
-          <div class="chips" id="chips"></div>
-          <div class="cmdline"><span class="ac">$</span> <code id="cmdline">hya --bare</code></div>
-          <div class="row"><button class="btn" type="button" id="all"><span data-zh>默认 profile（21 个）</span><span data-en>Default profile (21)</span></button><button class="btn ghost" type="button" id="none">--bare</button></div>
-        </div>
-      </div>
-    </div>
-  </section>
+              <div class="part-card" id="lh-card-g">
+                <div class="part-head">
+                  <span class="part-key">g · session.todos</span>
+                  <span class="part-pill intact"><span data-en>verbatim</span><span data-zh>逐字</span></span>
+                </div>
+                <div class="part-mono" id="lh-todo">◐ Pull Q3 feedback</div>
+                <div class="part-sub"><span id="lh-done">0/12</span> · <span data-en>written back</span><span data-zh>已写回</span> <span id="lh-survived">0</span>×</div>
+                <div class="part-desc"><span data-en>Kept in session state; every marker ends with it, re-rendered word for word.</span><span data-zh>存在会话状态里；每条压缩标记的末尾都逐字重新写回。</span></div>
+              </div>
 
-  <!-- 04 · Work in swarm: dozens of agents, two levels deep, talking only parent <-> child -->
-  <section class="chapter swarm" id="swarm" aria-labelledby="h-swarm">
-    <div class="wrap">
-      <div class="head">
-        <div><p class="label"><b>04</b> Work in swarm</p>
-          <h2 id="h-swarm"><span data-zh>上百个 Agent，<br>一条指挥链。</span><span data-en>A hundred agents.<br>One chain of command.</span></h2></div>
-        <p><span data-zh>hya-main 把任务分给子 Agent，每个子 Agent 还能再带一层自己的小队，成百个 Agent 同时运行。消息只在父子之间流动，干完活的 Agent 交回一段简短的交接笔记后休眠，休眠不耗一个 token。</span><span data-en>hya-main fans the job out to helpers, and each helper can run a team of its own one level down: hundreds streaming at once. Messages only flow parent ⇄ child, and a finished helper hands back a short note, then sleeps at zero tokens.</span></p>
-      </div>
-      <div class="swarm-grid">
-        <div class="panel swarm-stage">
-          <canvas id="swarmcv" aria-hidden="true"></canvas>
-          <div class="legend"><span><i class="run"></i>running</span><span><i class="done"></i>handoff</span><span><i class="sleep"></i>asleep · 0 tokens</span><span><i class="dm"></i>#DM · #announce</span></div>
-        </div>
-        <div class="swarm-side">
-          <div class="panel">
-            <div class="panel-bar"><span>/subagents</span><span id="sw-conc">1 streaming</span></div>
-            <div class="sw-stats">
-              <div><small>agents</small><b id="sw-total">1</b></div>
-              <div><small class="ac">running</small><b id="sw-run">1</b></div>
-              <div><small class="wa">asleep</small><b id="sw-sleep">0</b></div>
-              <div><small class="ok">handoffs</small><b id="sw-hand">0</b></div>
+              <div class="part-card" id="lh-card-w">
+                <div class="part-head">
+                  <span class="part-key">w · file changes</span>
+                  <span class="part-pill zero"><span data-en>paths only</span><span data-zh>只留路径</span></span>
+                </div>
+                <div class="part-mono" id="lh-file">—</div>
+                <div class="part-sub"><span id="lh-files">0</span> <span data-en>changes logged</span><span data-zh>次变化已记录</span> · <span id="lh-paths">0</span> <span data-en>paths</span><span data-zh>个路径</span></div>
+                <div class="part-desc"><span data-en>Logged as events; a marker keeps only the paths (≤100 modified, ≤50 read).</span><span data-zh>作为事件记录；压缩标记只保留路径（改过的 ≤100，读过的 ≤50）。</span></div>
+              </div>
             </div>
-            <ol class="teams" id="teams"></ol>
           </div>
-          <div class="panel">
-            <div class="panel-bar"><span><span data-zh>事件流 · 异步</span><span data-en>activity · async</span></span><span class="mu" id="feed-clock">+00:00</span></div>
-            <ol class="feed" id="feed"></ol>
+
+          <ol class="context-card lh-log" id="lh-log" aria-hidden="true"></ol>
+
+          <div class="panel-caption"><span data-en>At 60% hya asks the agent to update its todos; at 80% traces spill to artifact:// and the marker carries the summary, file paths, your prompts and the todo list.</span><span data-zh>到 60% 时 hya 提醒 Agent 更新待办；到 80% 时 trace 转存到 artifact://，压缩标记带上摘要、文件路径、你的 prompt 和待办清单。</span></div>
+        </div>
+      </div>
+    </section>
+
+  <!-- Chapter 02: Verified -->
+    <section class="chapter col observe-section" id="verified">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <div class="chapter-grid">
+        <div>
+          <div class="chapter-index">02</div>
+          <h2 class="chapter-heading"><span data-en>Verified at every step</span><span data-zh>每一步可验证</span></h2>
+          <div class="chapter-text">
+            <p><span data-en>Nothing counts until a tool says so. Only tool output and your own words are facts; model text is just a plan.</span><span data-zh>工具说了才算数。只有工具结果和你的原话算事实，模型自己说的只算计划。</span></p>
+            <p><span data-en>When to stop is decided by an independent verifier, never by the worker grading itself.</span><span data-zh>什么时候停，由独立的验证者决定，不让干活的自己给自己打分。</span></p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-top">
+            <div class="panel-header">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"></circle>
+                <circle cx="12" cy="12" r="6"></circle>
+                <circle cx="12" cy="12" r="2"></circle>
+              </svg>
+              <span><span data-en>Verification loop</span><span data-zh>验证循环</span></span>
+            </div>
+            <span class="panel-meta-pill">$ hya loop --verify "bun test"</span>
+          </div>
+
+          <div class="verify-flow">
+            <div class="vf-step">
+              <span class="vf-actor">1 · worker</span>
+              <div class="vf-detail">
+                <span data-en>Edits session.ts and claims done</span><span data-zh>修改 session.ts，宣称完成</span>
+                <span><span data-en>model text is just a plan</span><span data-zh>模型的话只算计划</span></span>
+              </div>
+              <span class="vf-outcome">unverified</span>
+            </div>
+
+            <div class="vf-step vf-fail">
+              <span class="vf-actor is-verifier">2 · verifier</span>
+              <div class="vf-detail">
+                <span data-en>Runs bun test auth</span><span data-zh>运行 bun test auth</span>
+                <span><span data-en>2 failed · independent check</span><span data-zh>2 个失败 · 独立检查</span></span>
+              </div>
+              <span class="vf-outcome out-continue">continue ↺</span>
+            </div>
+
+            <div class="vf-step">
+              <span class="vf-actor">3 · worker</span>
+              <div class="vf-detail">
+                <span data-en>Caps retry budget &amp; adds regression test</span><span data-zh>补上重试上限和回归测试</span>
+                <span><span data-en>addresses failing assertions</span><span data-zh>针对失败的断言</span></span>
+              </div>
+              <span class="vf-outcome">re-run</span>
+            </div>
+
+            <div class="vf-step vf-pass">
+              <span class="vf-actor is-verifier">4 · verifier</span>
+              <div class="vf-detail">
+                <span data-en>Runs bun test auth</span><span data-zh>运行 bun test auth</span>
+                <span><span data-en>26 passed · 0 failed</span><span data-zh>26 个通过 · 0 个失败</span></span>
+              </div>
+              <span class="vf-outcome out-stop">stop ✓</span>
+            </div>
+          </div>
+
+          <div class="figure-caption">
+            <span data-en>Only tool output is fact. An independent verifier decides when to stop.</span><span data-zh>只有工具结果算事实。何时停止由独立验证者决定。</span>
           </div>
         </div>
       </div>
-    </div>
-  </section>
+    </section>
 
-  <!-- the product -->
-  <section class="chapter" id="product" aria-labelledby="h-product">
-    <div class="wrap center">
-      <p class="label"><span data-zh>终端 · 浏览器 · 编辑器</span><span data-en>Terminal · browser · editor</span></p>
-      <h2 id="h-product"><span data-zh>同一个会话，换个窗口接着做。</span><span data-en>One session, any window.</span></h2>
-      <p class="lead"><span data-zh><code>hya</code> 同时启动终端界面和一模一样的 WebUI，背后是不随窗口关闭的守护进程；编辑器经 ACP 接入。</span><span data-en>Running <code>hya</code> opens the terminal UI and an identical WebUI, backed by a daemon that outlives the window. Editors attach over ACP.</span></p>
-      <figure class="frame" aria-label="Hya terminal UI">
-        <div class="frame-bar"><i></i><i></i><i></i><b class="win" id="win-kind">terminal</b><span id="win-title">hya · fix login timeout · ~/src/acme-api</span><span class="url" id="win-url">tty</span></div>
-        <div class="tui">
-          <div class="tui-side"><div><h3>Projects</h3><div class="hi">▸ <span class="wa">●</span> acme-api <span class="mu">(2)</span></div><div>  billing-core <span class="mu">(3)</span></div><div>  docs-site <span class="mu">(1)</span></div><div>  shared-sdk <span class="mu">(2)</span></div></div><div><h3>Sessions</h3><div class="hi">▸ fix login timeout</div><div class="mu">  q3-audit · archived</div></div></div>
-          <div class="tui-main">
-            <div class="u">Track down the intermittent login timeout, fix it, and add a regression test</div>
-            <div><span class="mu">●</span> <b class="hi">hya-main</b> <span class="mu">· openai/gpt-5.4</span></div>
-            <div class="tool"><div>task <span class="ok">✓</span> 2 subagents <span class="mu r">16ms</span></div>
-              <div class="in"><span class="ac">scout</span> · trace gateway and pool logs <span class="ok">✓ done</span></div>
-              <div class="in mu">↳ Redis reconnect loop has no upper timeout</div>
-              <div class="in"><span class="ac">builder</span> · cap reconnect timeout and add tests <span class="ok">✓ done</span></div>
-              <div class="in mu">↳ Capped retry budget · 24 passed, 0 failed</div></div>
-            <div class="u">Also check if the cache client shares that retry helper</div>
-            <div class="tool"><div>task <span class="wa">↺</span> resumed hysec_01j9scout <span class="mu r">9ms</span></div><div class="in mu">↳ same helper at src/cache/client.ts:84</div></div>
-            <div class="hi">Both <span class="ac">auth</span> and <span class="ac">cache</span> retry helpers are now capped at 3000ms; regression suite passed.</div>
-            <div class="comp">Message, !shell, or @file · / commands</div>
-          </div>
-          <div class="tui-side right">
-            <div><h3>Todos</h3><div><span class="ok">✓</span> Trace timeout</div><div><span class="ok">✓</span> Cap retry budget</div><div><span class="ok">✓</span> Regression test</div><div><span class="wa">◐</span> Check cache client</div></div>
-            <div><h3>Context</h3><div>26% · 52k/200k</div><div class="meter"><b></b></div></div>
-            <div><h3>Mode</h3><div>accept_edits · ⎇ fix/auth</div></div>
+    <!-- Chapter 03: Modular -->
+    <section class="chapter col observe-section" id="modular">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <div class="chapter-grid">
+        <div>
+          <div class="chapter-index">03</div>
+          <h2 class="chapter-heading"><span data-en>Modular by design</span><span data-zh>模块化设计</span></h2>
+          <div class="chapter-text">
+            <p><span data-en>Start bare. Snap in the rest. <code>hya-bare</code> is a three-primitive kernel with eight tools.</span><span data-zh>从内核起步，其余按需拼装。<code>hya-bare</code> 是只有三个原语、八个工具的内核。</span></p>
+            <p><span data-en>Subagents, planning, goals, web access and compaction are bundles on the same Native ABI v3 your own extensions use. The default profile has 21 bundles; <code>hya --bare</code> runs the kernel alone.</span><span data-zh>子 Agent、规划、目标模式、联网和压缩都是 bundle，和你自己写的扩展走同一套 Native ABI v3。默认 profile 含 21 个 bundle；<code>hya --bare</code> 只跑内核。</span></p>
           </div>
         </div>
+
+        <div class="panel">
+          <div class="panel-top">
+            <div class="panel-header">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+              </svg>
+              <span>hya-bare</span>
+            </div>
+            <span class="panel-meta-pill">hya --bare <span data-en>(kernel alone)</span><span data-zh>（只跑内核）</span></span>
+          </div>
+
+          <div class="kernel-wrap">
+            <div class="kernel-card">
+              <div class="kernel-col">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+                <span class="kernel-label">event log</span>
+              </div>
+              <div class="kernel-col">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+                <span class="kernel-label">engine</span>
+              </div>
+              <div class="kernel-col">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+                <span class="kernel-label">permissions</span>
+              </div>
+            </div>
+
+            <div class="kernel-tools-bar">
+              <span class="tools-chip">8 tools</span>
+              <span class="tool-token">read</span>
+              <span class="tool-token">write</span>
+              <span class="tool-token">edit</span>
+              <span class="tool-token">bash</span>
+              <span class="tool-token">todo</span>
+              <span class="tool-token">grep</span>
+              <span class="tool-token">rewrite</span>
+              <span class="tool-token">skill</span>
+            </div>
+          </div>
+
+          <div class="abi-bus">Native ABI v3 · <span data-en>21 bundles in the default profile</span><span data-zh>默认 profile 含 21 个 bundle</span></div>
+
+          <div class="bundle-grid">
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"></rect><circle cx="12" cy="5" r="2"></circle><path d="M12 7v4"></path></svg></span>
+              <span class="bundle-name">multi-agent</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg></span>
+              <span class="bundle-name">plan</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3"></circle></svg></span>
+              <span class="bundle-name">goal</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg></span>
+              <span class="bundle-name">network</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="14" y1="10" x2="21" y2="3"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg></span>
+              <span class="bundle-name">compaction</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg></span>
+              <span class="bundle-name">loop</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"></path><path d="M9 8V2"></path><path d="M15 8V2"></path><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"></path></svg></span>
+              <span class="bundle-name">workflow</span>
+            </div>
+            <div class="bundle-item">
+              <span class="bundle-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg></span>
+              <span class="bundle-name">agent-channels</span>
+            </div>
+          </div>
+
+          <div class="figure-caption">
+            <span data-en>3-primitive kernel + 8 core tools. Snap in the 21 default bundles, or your own, over Native ABI v3.</span><span data-zh>3 个原语 + 8 个核心工具。默认的 21 个 bundle 和你自己的扩展，都经 Native ABI v3 接入。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 04: Swarm -->
+    <section class="chapter col observe-section" id="swarm">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <div class="chapter-grid">
+        <div>
+          <div class="chapter-index">04</div>
+          <h2 class="chapter-heading"><span data-en>Work in swarm</span><span data-zh>协同作战</span></h2>
+          <div class="chapter-text">
+            <p><span data-en>Hundreds of agents. One chain of command. <code>hya-main</code> fans the job out to helpers, and each helper runs a team of its own one level down: two levels, hundreds streaming at once.</span><span data-zh>上百个 Agent，一条指挥链。<code>hya-main</code> 把任务分给子 Agent，每个子 Agent 再带一层自己的小队：两层下去，成百个 Agent 同时运行。</span></p>
+            <p><span data-en>Messages only flow parent ⇄ child. A finished agent hands back a short note, then sleeps at zero tokens until its parent wakes it with a follow-up.</span><span data-zh>消息只在父子之间流动。干完活的 Agent 交回一段简短的交接笔记后休眠，不耗一个 token，直到它的上级用追问把它唤醒。</span></p>
+          </div>
+        </div>
+
+        <div class="panel swarm-panel" role="img" aria-label="A live swarm: hya-main fans a job out to helpers at depth 1, each helper runs a team at depth 2; messages travel only between parent and child, and finished agents hand back a note and sleep at zero tokens">
+          <div class="panel-top">
+            <div class="panel-header">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="6" height="6" rx="1"></rect>
+                <rect x="15" y="3" width="6" height="6" rx="1"></rect>
+                <rect x="9" y="15" width="6" height="6" rx="1"></rect>
+                <path d="M6 9v3a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9"></path>
+                <line x1="12" y1="14" x2="12" y2="15"></line>
+              </svg>
+              <span>/subagents · flaky-test sweep</span>
+            </div>
+            <div class="lh-top-right">
+              <span class="panel-badge"><span data-en>parent ⇄ child only</span><span data-zh>只走父 ⇄ 子</span></span>
+              <button type="button" class="panel-badge lh-play" id="sw-play" aria-pressed="false"></button>
+            </div>
+          </div>
+
+          <div class="sw-stats" aria-hidden="true">
+            <div><small><span data-en>agents</span><span data-zh>Agent</span></small><b id="sw-total">0</b></div>
+            <div><small class="r"><span data-en>streaming</span><span data-zh>运行中</span></small><b id="sw-run">0</b></div>
+            <div><small class="z"><span data-en>asleep · 0 tokens</span><span data-zh>休眠 · 0 token</span></small><b id="sw-sleep">0</b></div>
+            <div><small class="h"><span data-en>handoffs</span><span data-zh>交接</span></small><b id="sw-hand">0</b></div>
+          </div>
+
+          <div class="sw-stage" id="sw-stage" aria-hidden="true">
+            <canvas id="sw-canvas"></canvas>
+            <span class="sw-depth" data-depth="0">depth 0 · hya-main</span>
+            <span class="sw-depth" data-depth="1">depth 1 · <b id="sw-d1">16</b> helpers</span>
+            <span class="sw-depth" data-depth="2">depth 2 · <b id="sw-d2">192</b> <span data-en>in teams</span><span data-zh>个小队成员</span></span>
+          </div>
+
+          <div class="sw-legend" aria-hidden="true">
+            <span><i class="sq r"></i><span data-en>streaming</span><span data-zh>运行中</span></span>
+            <span><i class="sq h"></i><span data-en>handoff note ↑</span><span data-zh>交接笔记 ↑</span></span>
+            <span><i class="sq z"></i><span data-en>asleep · 0 tokens</span><span data-zh>休眠 · 0 token</span></span>
+            <span><i class="sq t"></i><span data-en>task / follow-up ↓</span><span data-zh>任务 / 追问 ↓</span></span>
+          </div>
+
+          <ol class="context-card lh-log" id="sw-log" aria-hidden="true"></ol>
+
+          <div class="figure-caption">
+            <span data-en>Each line is a parent ⇄ child channel; there are no sibling links. Depth 1 and depth 2 run in their own admission pools, so a 200-agent fan-out never starves your root session.</span><span data-zh>每条连线都是一条父 ⇄ 子通道，兄弟之间没有连线。第 1 层和第 2 层各有独立的并发池，200 个 Agent 同时铺开也不会挤占你的主会话。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Runtime Block (Concrete architecture strip) -->
+    <section class="runtime-section window-section col observe-section" id="runtime">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <h2 class="runtime-heading"><span data-en>One runtime.<br />Every window.</span><span data-zh>一个运行时，<br />换个窗口接着做。</span></h2>
+
+      <div class="runtime-flow" aria-label="Hya runtime architecture">
+        <div class="runtime-nodes">
+          <div class="rt-node">
+            <div class="rt-node-top">
+              <span class="rt-badge b-log">event-log</span>
+            </div>
+            <div class="rt-title">sessions.db</div>
+            <div class="rt-sub"><span data-en>append-only event log</span><span data-zh>只追加的事件日志</span></div>
+          </div>
+
+          <span class="rt-arrow" aria-hidden="true">→</span>
+
+          <div class="rt-node rt-core">
+            <div class="rt-node-top">
+              <span class="rt-badge b-eng">engine</span>
+            </div>
+            <div class="rt-title">hya server</div>
+            <div class="rt-sub"><span data-en>outlives every window</span><span data-zh>不随窗口关闭</span></div>
+          </div>
+
+          <span class="rt-arrow" aria-hidden="true">⇄</span>
+
+          <div class="rt-surfaces">
+            <div class="rt-surface-row">
+              <span>tui</span>
+              <span><span data-en>terminal UI</span><span data-zh>终端界面</span></span>
+            </div>
+            <div class="rt-surface-row">
+              <span>webui</span>
+              <span><span data-en>browser</span><span data-zh>浏览器</span> · :3250</span>
+            </div>
+            <div class="rt-surface-row">
+              <span>editor</span>
+              <span><span data-en>attach over ACP</span><span data-zh>经 ACP 接入</span></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="figure-caption">
+          <span data-en>Running <code>hya</code> opens the terminal UI and an identical WebUI on one daemon-backed session; editors attach over ACP.</span><span data-zh>运行 <code>hya</code> 同时打开终端界面和一模一样的 WebUI，背后是同一个守护进程里的会话；编辑器经 ACP 接入。</span>
+        </div>
+      </div>
+
+      <figure class="term-window" data-surface="terminal">
+        <div class="term-bar">
+          <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="term-title term-only">hya — ~/src/acme-api</span>
+          <span class="term-url web-only">127.0.0.1:3250</span>
+          <div class="term-tabs" role="tablist" aria-label="Surface">
+            <button type="button" class="win-tab active" role="tab" aria-selected="true" data-surface="terminal"><span data-en>Terminal</span><span data-zh>终端</span></button>
+            <button type="button" class="win-tab" role="tab" aria-selected="false" data-surface="web">WebUI</button>
+          </div>
+        </div>
+        <div class="term-screen">
+          <pre class="tui" aria-hidden="true" style="--cols:164"><div><i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3">Projects</span><i class="b h" style="width:14ch;color:#405366"></i><i class="b tr" style="color:#405366"></i>                                                                                                              <i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3">Sessions</span><i class="b h" style="width:18ch;color:#405366"></i><i class="b tr" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i> <i class="g" style="color:#73c8e8">▸</i><span style="color:#73c8e8"> </span><span style="color:#e8edf3">  </span><span style="color:#73c8e8">acme-api</span><span style="color:#9caab9"> (3)</span>      <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">[Extensions]</span><span style="color:#9caab9"> hya/agent-channels, hya/basic-tui-components, hya/multi-agent, hya/plan, hya/workflow</span>           <i class="b v" style="color:#405366"></i> <i class="g" style="color:#e8edf3">▸</i><span style="color:#e8edf3"> 1. Fix login timeout</span>    <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i> <i class="b h" style="width:21ch;color:#405366"></i> <i class="b v" style="color:#405366"></i>                                                                                                              <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">   hya-main</span>               <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i> <span style="color:#73c8e8">  </span><span style="color:#e8edf3">  billing-core</span><span style="color:#9caab9"> (2)</span>  <i class="b v" style="color:#405366"></i> <i class="b V" style="color:#405366"></i>                                                                                                            <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">   </span><i class="g" style="color:#e8edf3">↳</i><span style="color:#e8edf3"> 1.1 hya-scout</span>        <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i> <i class="b h" style="width:21ch;color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b V" style="color:#405366"></i> <span style="color:#e8edf3">Logins time out every few hundred requests. Find out why, fix it, and add a regression test.</span>               <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">   </span><i class="g" style="color:#e8edf3">↳</i><span style="color:#e8edf3"> 1.2 hya-task</span>         <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i> <span style="color:#73c8e8">  </span><span style="color:#e8edf3">  docs-site</span><span style="color:#9caab9"> (1)</span>     <i class="b v" style="color:#405366"></i> <i class="b V" style="color:#405366"></i>                                                                                                            <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                              <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b tr r" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">I&#x27;ll have a scout trace it first.</span>                                                                        <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br r" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3"> todo </span><i class="b h" style="width:99ch;color:#405366"></i><i class="b tr" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="g" style="color:#a5d6a7">✓</i><span style="color:#e8edf3"> 4 todos </span><i class="g" style="color:#e8edf3">·</i><span style="color:#e8edf3"> 0 done</span>                                                                                <span style="color:#9caab9"> 300ms</span> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3"> task </span><i class="b h" style="width:99ch;color:#405366"></i><i class="b tr" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="g" style="color:#a5d6a7">✓</i><span style="color:#e8edf3"> hya-scout </span><i class="g" style="color:#e8edf3">·</i><span style="color:#e8edf3"> Trace login timeout</span>                                                                <span style="color:#9caab9"> 5m 12s</span> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b h" style="width:16ch;color:#405366"></i>                                                                                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <u style="color:#e8edf3">hya-scout </u><i class="g gu" style="color:#e8edf3">·</i><u style="color:#e8edf3"> Trace login timeout</u>                                                                        <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#9caab9">idle</span>                                                                                                   <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <u style="color:#e8edf3">click to view </u><i class="g gu" style="color:#e8edf3">·</i><u style="color:#e8edf3"> /open hysec_2</u>                                                                          <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b tr r" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">Found it: the Redis reconnect loop in </span><span style="color:#d6bb8d">src/auth/session.ts:88</span><span style="color:#e8edf3"> retries with no upper timeout. Handing the </span> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">fix to a builder.</span>                                                                                        <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br r" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3"> task </span><i class="b h" style="width:99ch;color:#405366"></i><i class="b tr" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="g" style="color:#a5d6a7">✓</i><span style="color:#e8edf3"> hya-task </span><i class="g" style="color:#e8edf3">·</i><span style="color:#e8edf3"> Cap retry budget + regression test</span>                                                 <span style="color:#9caab9"> 10m 55s</span> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b h" style="width:16ch;color:#405366"></i>                                                                                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <u style="color:#e8edf3">hya-task </u><i class="g gu" style="color:#e8edf3">·</i><u style="color:#e8edf3"> Cap retry budget + regression test</u>                                                          <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#9caab9">idle</span>                                                                                                   <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i>                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <u style="color:#e8edf3">click to view </u><i class="g gu" style="color:#e8edf3">·</i><u style="color:#e8edf3"> /open hysec_3</u>                                                                          <i class="b v" style="color:#405366"></i> <i class="b bl" style="color:#405366"></i><i class="b h" style="width:27ch;color:#405366"></i><i class="b br" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br" style="color:#405366"></i>  <span style="color:#e8edf3">Todos</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl" style="color:#405366"></i><i class="b h" style="width:1ch;color:#405366"></i><span style="color:#e8edf3"> bash </span><i class="b h" style="width:99ch;color:#405366"></i><i class="b tr" style="color:#405366"></i>  <i class="g" style="color:#a5d6a7">✓</i><span style="color:#9caab9"> Trace login timeout</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <i class="g" style="color:#a5d6a7">✓</i><span style="color:#e8edf3"> bun test auth</span>                                                                                    <span style="color:#9caab9"> 1.8s</span> <i class="b v" style="color:#405366"></i>  <i class="g" style="color:#a5d6a7">✓</i><span style="color:#9caab9"> Cap reconnect budget</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br" style="color:#405366"></i>  <i class="g" style="color:#a5d6a7">✓</i><span style="color:#9caab9"> Add regression test</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b tl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b tr r" style="color:#405366"></i>  <i class="g" style="color:#9caab9">◐</i><span style="color:#e8edf3"> Check cache client</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">Fixed. The reconnect budget is capped at 3000ms and </span><span style="color:#d6bb8d">auth/session.test.ts</span><span style="color:#e8edf3"> reproduces the stall; 26 tests </span> <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b v" style="color:#405366"></i> <span style="color:#e8edf3">pass. Now checking whether the cache client has the same loop.</span>                                           <i class="b v" style="color:#405366"></i></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="b bl r" style="color:#405366"></i><i class="b h" style="width:106ch;color:#405366"></i><i class="b br r" style="color:#405366"></i>  <span style="color:#e8edf3">Context</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <i class="g" style="color:#9caab9">●</i><span style="color:#9caab9"> hya-main </span><i class="g" style="color:#9caab9">·</i><span style="color:#9caab9"> your/model</span>                                                                                       <span style="color:#9caab9">Mode     </span><span style="color:#e8edf3">default</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Session  </span><span style="color:#e8edf3">Fix login timeout</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i> <span style="color:#9caab9">             </span>                                                                                                 <span style="color:#9caab9">Agent    </span><span style="color:#e8edf3">hya-main</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Model    </span><span style="color:#e8edf3">your/model:default</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Messages </span><span style="color:#e8edf3">5</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Tokens   </span><span style="color:#e8edf3">52k</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Dir      </span><span style="color:#e8edf3">~/src/acme-api    </span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i>                                                                                                               <span style="color:#9caab9">Branch   </span><span style="color:#e8edf3">fix/login-timeout</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i><i class="b tl" style="color:#73c8e8"></i><i class="b h" style="width:108ch;color:#73c8e8"></i><i class="b tr" style="color:#73c8e8"></i> <span style="color:#9caab9">Todos    </span><span style="color:#e8edf3">3/4</span></div><div><i class="b v" style="color:#405366"></i>                       <i class="b v" style="color:#405366"></i><i class="b v" style="color:#73c8e8"></i> <span style="color:#666666">Message, !shell, or @file </span><i class="g" style="color:#666666">·</i><span style="color:#666666"> / commands</span>                                                                     <i class="b v" style="color:#73c8e8"></i> <span style="color:#9caab9">Server   </span><span style="color:#e8edf3">127.0.0.1:3250</span></div><div><i class="b bl" style="color:#405366"></i><i class="b h" style="width:23ch;color:#405366"></i><i class="b br" style="color:#405366"></i><i class="b bl" style="color:#73c8e8"></i><i class="b h" style="width:108ch;color:#73c8e8"></i><i class="b br" style="color:#73c8e8"></i> <span style="color:#9caab9">Version  </span><span style="color:#e8edf3">0.61.1/0.61.1</span></div></pre>
+        </div>
+        <figcaption class="figure-caption"><span class="term-hint"><span data-en>Swipe sideways to see the whole screen. </span><span data-zh>左右滑动查看完整画面。</span></span><span data-en>hya's terminal UI: projects, the session with its subagent cards, the session tree, todos and context. The WebUI at :3250 shows the same screen.</span><span data-zh>hya 的终端界面：项目、带子 Agent 卡片的会话、会话树、待办和上下文。:3250 上的 WebUI 显示的是同一个画面。</span></figcaption>
       </figure>
+    </section>
+
+    <!-- Closing -->
+    <section class="closing" id="install">
+      <h2 class="closing-headline"><span data-en>Give it the long task.</span><span data-zh>把长任务交给它。</span></h2>
+
+      <div class="closing-copy-wrap">
+        <div class="copy-box">
+          <span class="copy-cmd" id="closingCmd">curl -fsSL https://hya.ed-aisys.com/install.sh | sh</span>
+          <button type="button" class="copy-btn" data-copy-target="closingCmd">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span class="copy-label"><span data-en>Copy</span><span data-zh>复制</span></span>
+          </button>
+        </div>
+      </div>
+
+      <p class="closing-note"><span data-en>macOS · Linux · ships an offline echo model, so you can try it without a key</span><span data-zh>macOS · Linux · 自带离线 echo 模型，无需密钥即可试用</span></p>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <svg class="footer-mark" aria-hidden="true"><use href="#mark"/></svg>
+        <div>
+          <div class="footer-org">Hya &amp; Contributors</div>
+          <div class="footer-meta">© 2026 · MIT / Apache-2.0</div>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <a href="docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path>
+          </svg>
+          GitHub
+        </a>
+        <a href="https://github.com/chrono-foundry/hya-bundles" target="_blank" rel="noopener">Bundles</a>
+        <a href="https://github.com/chrono-foundry/hya/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/chrono-foundry/hya/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
     </div>
-  </section>
 
-  <section class="close" id="install" aria-labelledby="h-close">
-    <svg class="close-logo" viewBox="0 0 448 202" aria-hidden="true"><use href="#lockup"/></svg>
-    <h2 id="h-close"><span data-zh>把长任务交给它。</span><span data-en>Give it the long task.</span></h2>
-    <div class="cmd solo"><code>curl -fsSL https://hya.ed-aisys.com/install.sh | sh</code><button type="button" class="copy" data-copy><span data-zh>复制</span><span data-en>Copy</span></button></div>
-    <p class="mu"><span data-zh>macOS · Linux · 自带离线 echo 模型，无需密钥即可试用</span><span data-en>macOS · Linux · ships an offline echo model, so you can try it without a key</span></p>
-    <footer><div class="wrap foot"><span><a href="https://github.com/chrono-foundry/hya">Hya</a> &amp; Contributors · © 2026 · MIT / Apache-2.0</span><span><a href="docs/"><span data-zh>文档</span><span data-en>Docs</span></a> · <a href="https://github.com/chrono-foundry/hya">GitHub</a> · <a href="https://github.com/chrono-foundry/hya-bundles">Bundles</a> · <a href="https://github.com/chrono-foundry/hya/releases">Releases</a> · <a href="https://github.com/chrono-foundry/hya/issues">Issues</a></span></div></footer>
-  </section>
-</main>
-
-
+    <div class="footer-rule" aria-hidden="true"></div>
+  </footer>
 </body>
 </html>
