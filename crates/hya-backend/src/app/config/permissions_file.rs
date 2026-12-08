@@ -498,7 +498,8 @@ fn stamp(meta: Option<fs::Metadata>, raw: &str) -> Stamp {
 pub struct PermissionsStore {
     path: PathBuf,
     preset: Option<String>,
-    state: Mutex<(Stamp, Arc<PermissionsFile>)>,
+    /// Last load error; the snapshot then stays at the last valid file.
+    state: Mutex<(Stamp, Arc<PermissionsFile>, Option<String>)>,
 }
 
 fn parse_validated(
@@ -514,7 +515,7 @@ fn parse_validated(
 }
 
 impl PermissionsStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Stamp, Arc<PermissionsFile>)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Stamp, Arc<PermissionsFile>, Option<String>)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn path(&self) -> &Path {
@@ -529,11 +530,14 @@ impl PermissionsStore {
         Ok(Self {
             path,
             preset,
-            state: Mutex::new((stamp(meta, &raw), Arc::new(snap))),
+            state: Mutex::new((stamp(meta, &raw), Arc::new(snap), None)),
         })
     }
     pub fn snapshot(&self) -> Arc<PermissionsFile> {
         self.lock().1.clone()
+    }
+    pub(crate) fn load_error(&self) -> Option<String> {
+        self.lock().2.clone()
     }
     pub(crate) fn reload_if_changed(&self) -> anyhow::Result<bool> {
         let mut st = self.lock();
@@ -547,8 +551,16 @@ impl PermissionsStore {
         if same {
             return Ok(false);
         }
-        st.1 = Arc::new(parse_validated(&raw, &self.path, self.preset.as_deref())?);
-        Ok(true)
+        match parse_validated(&raw, &self.path, self.preset.as_deref()) {
+            Ok(f) => {
+                (st.1, st.2) = (Arc::new(f), None);
+                Ok(true)
+            }
+            Err(e) => {
+                st.2 = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -856,6 +868,31 @@ mod tests {
             let f = PermissionsStore::open(perms.clone())?.snapshot();
             assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_reload_keeps_reporting_until_fixed() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let perms = tmp.path().join("permissions.toml");
+        fs::write(&perms, "schema_version = 1\n")?;
+        let store = PermissionsStore::open(perms.clone())?;
+        fs::write(
+            &perms,
+            "schema_version = 1\ndeny = ['Bash(rm *)']\ndefualt_mode = 'ask'\n",
+        )?;
+        assert!(store.reload_if_changed().is_err());
+        assert!(!store.reload_if_changed()?);
+        assert!(
+            store
+                .load_error()
+                .is_some_and(|e| e.contains("defualt_mode"))
+        );
+        assert!(store.snapshot().deny.is_empty());
+        fs::write(&perms, "schema_version = 1\ndeny = ['Bash(rm *)']\n")?;
+        assert!(store.reload_if_changed()?);
+        assert_eq!(store.load_error(), None);
+        assert_eq!(store.snapshot().deny, ["Bash(rm *)"]);
         Ok(())
     }
 }
