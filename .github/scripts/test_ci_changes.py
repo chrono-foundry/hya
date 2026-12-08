@@ -587,6 +587,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('compare/$GITHUB_SHA...main', validate)
         self.assertIn("check_name=ci-gate", validate)
 
+    def test_ci_bun_is_checksum_pinned_like_the_release_installer(self) -> None:
+        for path in [*REPO.glob(".github/workflows/*.yml"), *REPO.glob(".github/actions/*/action.yml")]:
+            self.assertNotIn("bun.sh/install", path.read_text(encoding="utf-8"), path)
+        sha256 = re.compile(r"\b[0-9a-f]{64}\b")
+        pinned = set(sha256.findall(repo_text(".github/actions/setup-bun/action.yml")))
+        self.assertEqual(len(pinned), 4)
+        self.assertLessEqual(pinned, set(sha256.findall(repo_text("scripts/hya-install.sh"))))
+
 
 if __name__ == "__main__":
     unittest.main()

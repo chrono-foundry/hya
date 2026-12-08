@@ -1,17 +1,14 @@
 name: setup-bun
-description: Install the pinned Bun, retrying transient download failures.
-inputs:
-  version:
-    description: Bun version to install (same pin as the release workflow).
-    default: "1.4.2"
+description: Install the pinned Bun from its checksum-verified release archive.
 runs:
   using: composite
   steps:
-    - name: Install Bun ${{ inputs.version }}
+    - name: Install Bun 1.4.2
       shell: bash
       env:
-        BUN_VERSION: ${{ inputs.version }}
+        BUN_VERSION: "1.4.2"
       run: |
+        set -euo pipefail
         if command -v bun >/dev/null 2>&1 && [ "$(bun --version)" = "${BUN_VERSION}" ]; then
           echo "Using preinstalled bun ${BUN_VERSION} ($(command -v bun))"
           exit 0
@@ -21,13 +18,25 @@ runs:
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
           exit 0
         fi
-        for attempt in 1 2 3 4; do
-          if curl -fsSL --retry 3 https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"; then
-            break
-          fi
-          (( attempt == 4 )) && exit 1
-          echo "Bun install attempt ${attempt} failed; retrying in $(( attempt * 10 ))s"
-          sleep $(( attempt * 10 ))
-        done
+        # Same SHA-256 pins as bun_asset_for_target in scripts/hya-install.sh.
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)
+            if grep -qiw avx2 /proc/cpuinfo; then
+              asset=bun-linux-x64 sha256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+            else
+              asset=bun-linux-x64-baseline sha256=c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f
+            fi ;;
+          Linux-aarch64) asset=bun-linux-aarch64 sha256=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7 ;;
+          Darwin-arm64) asset=bun-darwin-aarch64 sha256=90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f ;;
+          *) echo "no pinned Bun ${BUN_VERSION} archive for $(uname -sm)" >&2; exit 1 ;;
+        esac
+        scratch="$(mktemp -d)"
+        trap 'rm -rf "$scratch"' EXIT
+        curl -fsSL --retry 5 --retry-all-errors -o "$scratch/$asset.zip" \
+          "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/$asset.zip"
+        echo "$sha256  $scratch/$asset.zip" | shasum -a 256 -c -
+        python3 -m zipfile -e "$scratch/$asset.zip" "$scratch"
+        mkdir -p "$HOME/.bun/bin"
+        install -m 0755 "$scratch/$asset/bun" "$HOME/.bun/bin/bun"
         test "$("$HOME/.bun/bin/bun" --version)" = "${BUN_VERSION}"
         echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
