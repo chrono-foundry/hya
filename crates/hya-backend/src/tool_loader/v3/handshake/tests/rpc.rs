@@ -885,3 +885,129 @@ async fn revision_one_deadline_dispatch_rejects_revision_two_methods() {
         assert_eq!(error.code, ffi::STATUS_UNIMPLEMENTED);
     }
 }
+
+// A bundle may hold its own lock M across `complete` and take M in
+// `cancel_call`. The unary completion takes the outbound state lock, so the
+// host must not call `cancel_call` while holding it, and `drained` (which
+// gates `finish`) must still wait for that `cancel_call` to return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_call_runs_outside_the_outbound_state_lock() {
+    use crate::tool_loader::v3::rpc::{Inbound, Outbound};
+    use hya_abi_v3_conformance::{conduit::Conduits, payload::Slabs};
+    use hya_native_v3_wire::handles::HandleTable;
+    use std::sync::mpsc;
+
+    static M: Mutex<()> = Mutex::new(());
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static PENDING: Mutex<Option<(usize, usize, u64)>> = Mutex::new(None);
+    unsafe extern "C" fn call(
+        _: *mut c_void,
+        _: *const ffi::CallHeader,
+        _: ffi::CompleteFn,
+        _: *mut c_void,
+        _: Option<ffi::FrameFn>,
+        _: *mut ffi::Cancel,
+    ) {
+    }
+    unsafe extern "C" fn invoke(
+        _: *mut c_void,
+        header: *const ffi::CallHeader,
+        complete: ffi::CompleteFn,
+        user: *mut c_void,
+        _: Option<ffi::FrameBatchFn>,
+    ) {
+        let id = unsafe { (*header).call_id };
+        *PENDING.lock().unwrap() = Some((complete as usize, user as usize, id));
+    }
+    unsafe extern "C" fn cancel_call(_: *mut c_void, _: u64) {
+        ENTERED.store(true, Ordering::Release);
+        let _g = M.lock().unwrap();
+    }
+
+    let inbound = Inbound::new(
+        Arc::from("third-party/c-bundle"),
+        tokio::runtime::Handle::current(),
+        Arc::new(Slabs::new(1)),
+        Arc::new(HandleTable::new(1)),
+        Arc::new(Conduits::default()),
+    );
+    let table = ffi::BundleTable {
+        abi_major: 3,
+        struct_size: size_of::<ffi::BundleTable>() as u32,
+        ctx: ptr::null_mut(),
+        bootstrap_encoding: 0,
+        call: Some(call),
+        cancel: None,
+        conduit_notify: None,
+        grant: None,
+        release_handles: None,
+        finish: None,
+        invoke: Some(invoke),
+        cancel_call: Some(cancel_call),
+    };
+    let out = Arc::new(Outbound::new(table, call, &inbound));
+    let pending = out
+        .invoke(
+            options(1, ffi::ENCODING_PROTOBUF),
+            Payload::default(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    let (complete, user, id) = PENDING.lock().unwrap().take().unwrap();
+
+    // Bundle worker: once the host is inside cancel_call, completes the call
+    // while holding M, and keeps M until the test releases it.
+    let (held_tx, held_rx) = mpsc::channel();
+    let (bundle_tx, bundle_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _g = M.lock().unwrap();
+        held_tx.send(()).unwrap();
+        while !ENTERED.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let complete: ffi::CompleteFn = unsafe { std::mem::transmute(complete) };
+        let status = ffi::Status {
+            code: ffi::STATUS_OK,
+            message: ffi::Bytes {
+                ptr: ptr::null(),
+                len: 0,
+            },
+            detail: ffi::Bytes {
+                ptr: ptr::null(),
+                len: 0,
+            },
+        };
+        let empty = ffi::Bytes {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        unsafe { complete(user as *mut c_void, id, &status, empty, ptr::null()) };
+        bundle_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    held_rx.recv().unwrap();
+    // Host: the user aborts the same call concurrently.
+    let (host_tx, host_rx) = mpsc::channel();
+    let host = Arc::clone(&out);
+    std::thread::spawn(move || {
+        host.cancel(id);
+        host_tx.send(()).unwrap();
+    });
+    let completed = bundle_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    if !completed {
+        // Both threads are wedged on each other's lock; keep what they use alive.
+        std::mem::forget((pending, out, inbound));
+        panic!("cancel_call ran under the outbound state lock");
+    }
+    let mut drained = Box::pin(out.drained());
+    assert!(
+        futures::poll!(&mut drained).is_pending(),
+        "drained ignored a cancel_call still in flight"
+    );
+    release_tx.send(()).unwrap();
+    assert!(host_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+    bounded(drained).await;
+}

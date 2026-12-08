@@ -263,7 +263,9 @@ typedef void (*hya_v3_call_fn)(void *ctx, const hya_v3_call_header_t *header,
     hya_v3_complete_fn complete, void *user, hya_v3_frame_fn frame,
     hya_v3_cancel_t *out_cancel);
 /* Advisory and idempotent. Pass the opaque token returned by call.
- * Zero is not a token. Cancellation never calls complete itself. */
+ * Zero is not a token. Cancellation never calls complete itself. The host
+ * may call it while a terminal callback for the same call is blocked, so it
+ * must not wait on a lock held across complete. */
 typedef void (*hya_v3_cancel_fn)(void *ctx, hya_v3_cancel_t cancel);
 typedef hya_v3_status_code_t (*hya_v3_alloc_batch_buf_fn)(void *ctx, size_t size,
     hya_v3_handle_t *out_slab_id, uint8_t **out_ptr);
@@ -276,7 +278,9 @@ typedef void (*hya_v3_frame_batch_fn)(void *user, uint64_t call_id,
     hya_v3_bytes_t frame, const hya_v3_attachments_t *attachments, uint64_t item_count);
 typedef void (*hya_v3_invoke_fn)(void *ctx, const hya_v3_call_header_t *header,
     hya_v3_complete_fn complete, void *user, hya_v3_frame_batch_fn frame);
-/* Advisory and idempotent. Uses header->call_id, independently of legacy tokens. */
+/* Advisory and idempotent. Uses header->call_id, independently of legacy tokens.
+ * The host holds no lock that complete needs while calling it, and may call it
+ * after the terminal callback started; ignore ids that are no longer active. */
 typedef void (*hya_v3_cancel_call_fn)(void *ctx, uint64_t call_id);
 
 /* Add credits without invoking callbacks inline. A finished or missing call
