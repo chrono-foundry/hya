@@ -193,7 +193,7 @@ export class PtyTerminal {
   }
 
   async focus(focused: boolean): Promise<void> {
-    if (!this.focusReporting) throw new Error("Application has not enabled terminal focus reporting")
+    await this.waitFor(() => this.focusReporting, "terminal focus reporting (CSI ?1004h)")
     this.write(focused ? "\x1b[I" : "\x1b[O"); await this.flush()
   }
   async type(text: string): Promise<void> { this.write(text); await this.flush() }
