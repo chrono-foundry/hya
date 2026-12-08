@@ -819,6 +819,20 @@ impl JsonFileCredentialStore {
                         }
                     }
                 };
+                // A replaced account keeps the metadata this call does not set.
+                let stored = match s.map.get(&id) {
+                    Some(old) => {
+                        let mut headers = old.headers().cloned().unwrap_or_default();
+                        headers.extend(stored.headers().cloned().unwrap_or_default());
+                        StoredAccount::from_cred_with_meta(
+                            cred,
+                            stored.label().or(old.label()).map(str::to_owned),
+                            stored.base_url().or(old.base_url()).map(str::to_owned),
+                            headers,
+                        )
+                    }
+                    None => stored,
+                };
                 s.map.insert(id, stored);
                 s.active = id;
                 id
@@ -2007,5 +2021,91 @@ mod tests {
         assert!(plain.headers.is_empty());
         assert_eq!(plain.credential.access_token(), "sk-plain-2");
         assert!(plain.active);
+    }
+
+    #[test]
+    fn replace_or_insert_keeps_matched_account_metadata() {
+        let oauth = |access: &str| {
+            AC::OAuth(OAuthCredential {
+                oauth_type: "claude-plan".into(),
+                client_id: None,
+                access_token: access.into(),
+                refresh_token: format!("{access}-refresh"),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                account_id: Some("acct-42".into()),
+                id_token: None,
+            })
+        };
+        let hdrs = BTreeMap::from([("x-relay-tenant".to_owned(), "t1".to_owned())]);
+        let relay = SaveAccountOptions {
+            mode: SaveAccountMode::InsertNew,
+            label: Some("work".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            headers: hdrs.clone(),
+        };
+
+        // OAuth re-login without options matches the labelled account by identity.
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        store
+            .save(
+                "anthropic",
+                &AC::Api {
+                    token: "sk-default".into(),
+                },
+            )
+            .unwrap();
+        store
+            .save_account("anthropic", &oauth("tok-old"), relay.clone())
+            .unwrap();
+        let id = store
+            .save_account(
+                "anthropic",
+                &oauth("tok-new"),
+                SaveAccountOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(id, 2);
+        let a = store.accounts("anthropic").unwrap().remove(1);
+        assert_eq!(a.credential.access_token(), "tok-new");
+        assert_eq!(a.label.as_deref(), Some("work"));
+        assert_eq!(a.base_url.as_deref(), Some("https://relay.example.com/v1"));
+        assert_eq!(a.headers, hdrs);
+
+        // Key rotation by label keeps the endpoint and merges new headers over old ones.
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        store
+            .save_account(
+                "openai",
+                &AC::Api {
+                    token: "sk-old".into(),
+                },
+                relay,
+            )
+            .unwrap();
+        store
+            .save_account(
+                "openai",
+                &AC::Api {
+                    token: "sk-new".into(),
+                },
+                SaveAccountOptions {
+                    label: Some("work".into()),
+                    headers: BTreeMap::from([("x-extra".to_owned(), "1".to_owned())]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let a = store.accounts("openai").unwrap().remove(0);
+        assert_eq!(a.credential.access_token(), "sk-new");
+        assert_eq!(a.base_url.as_deref(), Some("https://relay.example.com/v1"));
+        assert_eq!(
+            a.headers,
+            BTreeMap::from([
+                ("x-extra".to_owned(), "1".to_owned()),
+                ("x-relay-tenant".to_owned(), "t1".to_owned()),
+            ])
+        );
     }
 }
