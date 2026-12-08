@@ -1284,6 +1284,42 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
     }
 }
 
+#[tokio::test]
+async fn compaction_summarizer_usage_is_recorded() {
+    let (turn, summary) = (sample_usage(100, 20, None), sample_usage(70, 15, Some(5)));
+    let (_dir, engine, session, agent) = usage_fixture(
+        |_| {
+            vec![UsageProvider::new(
+                "model-a",
+                vec![UsageOutcome::Text(turn), UsageOutcome::Text(summary)],
+            )]
+        },
+        None,
+    )
+    .await;
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    engine.summarize_session(session).await.unwrap();
+    let records = usage_records(&engine, session).await;
+    assert!(
+        records.contains(&(
+            None,
+            None,
+            ModelRef::new("model-a"),
+            UsagePurpose::Compaction,
+            summary
+        )),
+        "{records:?}"
+    );
+    let proj = engine.read_projection(session).await.unwrap();
+    assert_eq!(
+        proj.session.usage.by_purpose[&UsagePurpose::Compaction].output,
+        15
+    );
+}
+
 async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
     let store = SessionStore::connect_memory().await.unwrap();
     let (root, child, grandchild) = (SessionId::new(), SessionId::new(), SessionId::new());

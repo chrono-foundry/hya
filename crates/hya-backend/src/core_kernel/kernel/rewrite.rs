@@ -11,7 +11,7 @@ use crate::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Event, Message, MessageId, MessageProjection, PartProjection,
-    Projection, Role, SessionId, StepCut, ToolPartState,
+    Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
     context::{COMPACT_CONTEXT_MARKER, marker_criteria, without_marker_criteria},
     context_tokens::{TokenAccounting, TokenAccountingMode},
 };
@@ -260,15 +260,23 @@ fn plan_rewrite<'a>(
         folded: u32::try_from(head + usize::from(step_cut.is_some())).unwrap_or(u32::MAX),
     }))
 }
-async fn summarize(cx: &RewriteCtx<'_>, plan: &Plan<'_>) -> Option<String> {
-    match cx
+async fn summarize(cx: &RewriteCtx<'_>, plan: &Plan<'_>, spent: &mut Vec<Event>) -> Option<String> {
+    let (text, tokens) = cx
         .models?
         .summarize_window(cx.model, SUM_SYS, &format_summarizer_prompt(plan))
         .await
-    {
-        Ok(Some(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
-        _ => None,
+        .ok()?;
+    if let Some(tokens) = tokens.filter(|t| !t.is_zero()) {
+        spent.push(Event::UsageRecorded {
+            session: cx.session,
+            message: None,
+            step: None,
+            model: cx.model.clone(),
+            purpose: UsagePurpose::Compaction,
+            tokens,
+        });
     }
+    text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 fn chosen<'a>(f: Option<&'a str>, p: Option<&'a str>) -> Option<(bool, &'a str)> {
     f.map(|s| (true, s)).or_else(|| p.map(|s| (false, s)))
@@ -299,19 +307,21 @@ async fn commit(
         plan = full;
         tracked = collect_tracked(&plan);
     }
-    let mut fresh = summarize(cx, &plan).await;
+    let mut spent = Vec::new();
+    let mut fresh = summarize(cx, &plan, &mut spent).await;
     let sum = chosen(fresh.as_deref(), prior.as_deref());
     if needs_full(&plan, &tracked, sum, 100)
         && let Some(full) = make(false)?
     {
         plan = full;
         tracked = collect_tracked(&plan);
-        fresh = summarize(cx, &plan).await;
+        fresh = summarize(cx, &plan, &mut spent).await;
     }
     let sum = chosen(fresh.as_deref(), prior.as_deref());
     let tr = Some(&tracked);
-    let (events, _, tokens) =
+    let (mut events, _, tokens) =
         build_events(cx.session, Initiator::Harness, pressure, &plan, sum, tr);
+    events.append(&mut spent);
     cx.log.append(cx.session, events).await?;
     Ok(Some(tokens))
 }
@@ -642,12 +652,12 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::rewrite::{CompactionHooks, ModelHost, SessionLog, Transcript};
+    use crate::tool::rewrite::{CompactionHooks, ModelHost, SessionLog, Summary, Transcript};
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
         AgentName, Envelope, EventSeq, ModelRef, PartId, TodoItem, TodoStatus, TokenUsage,
-        ToolCallId, ToolName, UsagePurpose,
+        ToolCallId, ToolName,
     };
     use serde_json::json;
     use std::path::Path;
@@ -718,8 +728,8 @@ mod tests {
             _: &'a ModelRef,
             _: &'a str,
             _: &'a str,
-        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
-            Box::pin(async move { Ok(self.0.clone()) })
+        ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+            Box::pin(async move { Ok((self.0.clone(), None)) })
         }
     }
     #[derive(Default)]

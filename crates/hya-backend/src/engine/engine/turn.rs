@@ -495,7 +495,7 @@ pub(super) mod rewrite_host {
         CompletionRequest, ProviderError, ProviderRouter, router::ResolvedRoute,
     };
     use crate::tool::rewrite::{
-        CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,
+        CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError, Transcript,
         effective_compact_window,
     };
 
@@ -626,16 +626,16 @@ pub(super) mod rewrite_host {
             model: &'a ModelRef,
             system: &'a str,
             user: &'a str,
-        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        ) -> BoxFuture<'a, Result<Summary, ToolError>> {
             Box::pin(async move {
                 if self.cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Ok(None);
+                    return Ok((None, None));
                 }
                 let budget = match crate::tool::deadline::current() {
                     Some(d) => {
                         let s = d.remaining() / 4;
                         if s < Duration::from_secs(5) {
-                            return Ok(None);
+                            return Ok((None, None));
                         }
                         SUMMARIZE_TIMEOUT.min(s)
                     }
@@ -661,6 +661,7 @@ pub(super) mod rewrite_host {
                 };
                 let fb = CancellationToken::new();
                 let cancel = self.cancel.unwrap_or(&fb);
+                let mut tokens = None;
                 let run = async {
                     let _permit = self
                         .engine
@@ -697,7 +698,11 @@ pub(super) mod rewrite_host {
                             Event::ToolInputStart { .. } | Event::ToolCallRequested { .. } => {
                                 return None;
                             }
-                            Event::MessageFinished { finish: r, .. } => finish = Some(r),
+                            Event::MessageFinished {
+                                finish: r,
+                                tokens: t,
+                                ..
+                            } => (finish, tokens) = (Some(r), t),
                             _ => {}
                         }
                     }
@@ -707,14 +712,15 @@ pub(super) mod rewrite_host {
                         (!t.is_empty()).then(|| t.to_string())
                     })?
                 };
-                Ok(match self.cancel {
+                let text = match self.cancel {
                     Some(c) => tokio::select! {
                         biased;
                         () = c.cancelled() => None,
                         s = tokio::time::timeout(budget, run) => s.ok().flatten(),
                     },
                     None => tokio::time::timeout(budget, run).await.ok().flatten(),
-                })
+                };
+                Ok((text, tokens))
             })
         }
     }
