@@ -1360,9 +1360,9 @@ fn copy_skill_entry_pinned(
 
     if !force {
         if canon_src.is_file() {
-            let data = fs::read(&canon_src)
-                .with_context(|| format!("read skill file {}", canon_src.display()))?;
-            return match target.write_new_exclusive(&data) {
+            let (data, mode) = read_skill_file(&canon_src)?;
+            let written = write_new_file_exclusive_at(&target.parent_fd, &target.leaf, &data, mode);
+            return match written {
                 Ok(()) => Ok(SkillInstallOutcome::Installed),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     Ok(SkillInstallOutcome::AlreadyExists)
@@ -1421,9 +1421,8 @@ fn copy_skill_entry_pinned(
     // existing entry via renameat, install the new entry, and restore on error.
     let stage = StageDirAt::create_in(&target.parent_fd)?;
     if canon_src.is_file() {
-        let data = fs::read(&canon_src)
-            .with_context(|| format!("read skill file {}", canon_src.display()))?;
-        write_new_file_exclusive_at(&stage.fd, c"new", &data)?;
+        let (data, mode) = read_skill_file(&canon_src)?;
+        write_new_file_exclusive_at(&stage.fd, c"new", &data, mode)?;
     } else {
         mkdirat_checked(&stage.fd, c"new", 0o755)?;
         let new_fd = openat_dir_nofollow(&stage.fd, c"new")?;
@@ -1505,13 +1504,25 @@ fn copy_dir_bounded_exclusive_at(boundary: &Path, src: &Path, dst_fd: &OwnedFd) 
                 .with_context(|| format!("open skill directory {}", path.display()))?;
             copy_dir_bounded_exclusive_at(boundary, &canon, &child_fd)?;
         } else if canon.is_file() {
-            let bytes =
-                fs::read(&canon).with_context(|| format!("read skill file {}", canon.display()))?;
-            write_new_file_exclusive_at(dst_fd, &c_name, &bytes)
+            let (bytes, mode) = read_skill_file(&canon)?;
+            write_new_file_exclusive_at(dst_fd, &c_name, &bytes, mode)
                 .with_context(|| format!("write skill file {}", path.display()))?;
         }
     }
     Ok(())
+}
+
+/// Reads a skill file and its permission bits (without setuid/setgid/sticky) from one handle.
+#[cfg(unix)]
+fn read_skill_file(path: &Path) -> Result<(Vec<u8>, u32)> {
+    let read = || -> std::io::Result<_> {
+        let mut file = fs::File::open(path)?;
+        let mode = file.metadata()?.mode() & 0o777;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes, mode))
+    };
+    read().with_context(|| format!("read skill file {}", path.display()))
 }
 
 #[cfg(not(unix))]
@@ -1875,7 +1886,7 @@ impl PinnedTarget {
     fn write_new_exclusive(&self, body: &[u8]) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            write_new_file_exclusive_at(&self.parent_fd, &self.leaf, body)
+            write_new_file_exclusive_at(&self.parent_fd, &self.leaf, body, 0o666)
         }
         #[cfg(not(unix))]
         {
@@ -2143,6 +2154,7 @@ fn write_new_file_exclusive_at(
     parent_fd: &OwnedFd,
     leaf: &CStr,
     body: &[u8],
+    mode: libc::c_uint,
 ) -> std::io::Result<()> {
     // SAFETY: valid open dir fd and NUL-terminated single-component leaf name.
     let raw_fd = unsafe {
@@ -2150,7 +2162,7 @@ fn write_new_file_exclusive_at(
             parent_fd.as_raw_fd(),
             leaf.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o666,
+            mode,
         )
     };
     if raw_fd < 0 {
@@ -2717,6 +2729,30 @@ mod tests {
                 .access_token(),
             "other-token"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_copy_preserves_executable_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        let script = src.join("scripts/extract.sh");
+        fs::create_dir_all(src.join("scripts"))?;
+        fs::write(src.join("SKILL.md"), "run ./scripts/extract.sh")?;
+        fs::write(&script, "#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        for force in [false, true] {
+            let dir = root.path().join(format!("dir-{force}"));
+            copy_skill_entry_pinned(&src, &pin_target_direct(&dir)?, force)?;
+            let file = root.path().join(format!("file-{force}.sh"));
+            copy_skill_entry_pinned(&script, &pin_target_direct(&file)?, force)?;
+            for copied in [dir.join("scripts/extract.sh"), file] {
+                let mode = fs::metadata(&copied)?.mode() & 0o111;
+                assert_eq!(mode, 0o111, "{} lost its execute bits", copied.display());
+            }
+        }
         Ok(())
     }
 
