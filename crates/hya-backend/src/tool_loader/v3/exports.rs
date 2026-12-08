@@ -1104,12 +1104,10 @@ impl CompletionHub {
                         invalid = true;
                         break;
                     }
+                    // A late terminal for a call whose waiter already left is dropped.
                     let waiter = lock(&pump_shared.waiters).remove(&rec.header.stream_id);
                     if let Some(tx) = waiter {
                         let _ = tx.send(Ok(rec));
-                    } else {
-                        invalid = true;
-                        break;
                     }
                 }
                 if invalid {

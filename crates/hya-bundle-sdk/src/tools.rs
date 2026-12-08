@@ -4,7 +4,7 @@ use std::future::Future;
 use hya_native_v3_wire::panic::contain_future;
 use tokio::task::JoinSet;
 
-use crate::conduit::{ConduitBatch, ConduitRecord, Conduits};
+use crate::conduit::{Conduit, ConduitBatch, ConduitRecord, Conduits};
 use crate::wire::{self as w, bundle as b, handshake::InterfaceGrant};
 use crate::*;
 
@@ -147,11 +147,43 @@ async fn run_batch<T: Tool>(
             batch.push_back(rec);
             next = work.try_join_next();
         }
-        if conduit.push(&mut batch).await.is_err() {
+        if deliver(&conduit, batch).await.is_err() {
             let _ = conduit.close();
             break;
         }
     }
+}
+
+/// Push terminals so that a record the host rejects, or that cannot be
+/// buffered, fails only its own call. The host validates a whole batch before
+/// consuming any record, so a rejected batch is retried one record at a time.
+async fn deliver(conduit: &Conduit<'_>, mut batch: ConduitBatch) -> Res<()> {
+    let rejected = |e: CallError| {
+        if matches!(e.code, INVALID | EXHAUSTED) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    };
+    let Err(e) = conduit.push(&mut batch).await else {
+        return Ok(());
+    };
+    rejected(e)?;
+    let single = batch.len() == 1;
+    for rec in batch {
+        let id = rec.stream_id;
+        if !single {
+            match conduit.push(&mut ConduitBatch::from([rec])).await {
+                Ok(_) => continue,
+                Err(e) => rejected(e)?,
+            }
+        }
+        let e = err(EXHAUSTED, "tool output exceeds completion record cap");
+        conduit
+            .push(&mut ConduitBatch::from([terminal(id, Err(e))]))
+            .await?;
+    }
+    Ok(())
 }
 
 fn terminal(stream_id: u64, res: Res<ToolOutput>) -> ConduitRecord {
