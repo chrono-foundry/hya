@@ -462,3 +462,44 @@ async fn scheme_registry_and_read_write_dispatch() {
         "inner write"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn local_handles_refuse_symlinks_out_of_the_local_root() {
+    let outside = tempdir("handle-symlink-outside");
+    let _outside = TempDirGuard::new(&outside);
+    std::fs::create_dir_all(outside.join("local")).unwrap();
+    std::fs::write(outside.join("dummy.txt"), "outside\n").unwrap();
+    std::fs::write(outside.join("local/dummy.txt"), "outside\n").unwrap();
+    let dummy: HandleRef = "local://dummy.txt".parse().unwrap();
+
+    // Leaf symlink inside a real `.hya/local`.
+    let dir = tempdir("handle-symlink-leaf");
+    let _guard = TempDirGuard::new(&dir);
+    std::fs::create_dir_all(dir.join(".hya/local")).unwrap();
+    std::os::unix::fs::symlink(outside.join("dummy.txt"), dir.join(".hya/local/link")).unwrap();
+    assert!(matches!(
+        HandleRouter::new(&dir).write_target(&"local://link".parse().unwrap()),
+        Err(HandleError::MalformedPath(_))
+    ));
+
+    // `.hya/local` or `.hya` itself symlinked to an outside directory.
+    for link in [".hya/local", ".hya"] {
+        let dir = tempdir("handle-symlink-root");
+        let _guard = TempDirGuard::new(&dir);
+        std::fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(link)).unwrap();
+        let router = HandleRouter::new(&dir);
+        assert!(
+            matches!(router.resolve(&dummy), Err(HandleError::MalformedPath(_))),
+            "resolve through {link}"
+        );
+        assert!(
+            matches!(
+                router.write_target(&dummy),
+                Err(HandleError::MalformedPath(_))
+            ),
+            "write_target through {link}"
+        );
+    }
+}

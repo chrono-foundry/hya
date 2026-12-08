@@ -711,15 +711,15 @@ impl HandleRouter {
                 "text/markdown".into(),
             ),
             HandleScheme::Local => {
+                self.check_local_root()?;
                 let target = self.local_root.join(r.path());
                 if !target.exists() {
                     return Err(HandleError::NotFound(format!("local://{}", r.path())));
                 }
-                let root = self
-                    .local_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.local_root.clone());
-                if !target.canonicalize()?.starts_with(&root) {
+                if !target
+                    .canonicalize()?
+                    .starts_with(self.local_root.canonicalize()?)
+                {
                     return Err(HandleError::MalformedPath(r.path().into()));
                 }
                 (std::fs::read_to_string(target)?, "text/plain".into())
@@ -738,11 +738,15 @@ impl HandleRouter {
         if r.projection() != &Projection::Whole {
             return Err(HandleError::MalformedQuery(r.to_string()));
         }
+        self.check_local_root()?;
         std::fs::create_dir_all(&self.local_root)?;
         let (root, target) = (
             self.local_root.canonicalize()?,
             self.local_root.join(r.path()),
         );
+        if target.is_symlink() {
+            return Err(HandleError::MalformedPath(r.path().into()));
+        }
         let anchor = target
             .ancestors()
             .skip(1)
@@ -752,6 +756,16 @@ impl HandleRouter {
             return Err(HandleError::MalformedPath(r.path().into()));
         }
         Ok(target)
+    }
+    /// `.hya` and `.hya/local` must not be symlinks, or `local://` leaves the
+    /// project. Checked before `create_dir_all`, which would follow them.
+    fn check_local_root(&self) -> Result<(), HandleError> {
+        for p in [self.workdir.join(".hya"), self.local_root.clone()] {
+            if p.is_symlink() {
+                return Err(HandleError::MalformedPath(p.display().to_string()));
+            }
+        }
+        Ok(())
     }
 }
 
