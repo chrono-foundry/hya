@@ -518,13 +518,18 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<(
     let rr = restart(&exe, &running).await;
     let reg = finish_ho(sock, child, rr.is_ok()).await;
     let (err, mut fails) = match (rr, reg) {
-        (Ok(()), Ok(())) => {
+        (Ok(()), reg) => {
+            // The commit was acknowledged and the child that held its rollback is gone: keep it.
+            if let Err(e) = reg {
+                eprintln!(
+                    "hya update: warning: the staged hya failed after the bundle registry commit; keeping the new release: {e:#}"
+                );
+            }
             act.swaps.clear();
             return act.clean_up();
         }
         (Err(e), Ok(())) => (e, Vec::new()),
         (Err(e), Err(rb)) => (e, vec![format!("restore bundle registry: {rb:#}")]),
-        (Ok(()), Err(e)) => (e.context("finalize bundle registry handover"), Vec::new()),
     };
     if let Err(e) = act.rollback() {
         fails.push(format!("restore release prefix: {e:#}"));

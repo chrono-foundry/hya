@@ -928,6 +928,35 @@ impl UpdateEnv {
         publish(&self.mirror, "first", &native_package("test/first"));
         registry
     }
+    /// Release `version` with `script` as its `bin/hya`.
+    fn release_with_script(&self, version: &str, script: &str) {
+        release(
+            &self.releases,
+            version,
+            false,
+            ReleaseFormat::TarXzWithoutBun,
+        );
+        let name = format!("hya-{version}-{}", hya_backend::version::TARGET);
+        executable(&self.releases.join(&name).join("bin/hya"), script);
+        let dir = self.releases.join(format!("download/v{version}"));
+        let filename = format!("{name}.tar.xz");
+        succeeded(
+            Command::new("tar")
+                .arg("-cJf")
+                .arg(dir.join(&filename))
+                .arg(&name)
+                .current_dir(&self.releases)
+                .output()
+                .unwrap(),
+        );
+        write(
+            &dir.join("SHA256SUMS"),
+            format!(
+                "{}  {filename}\n",
+                digest_bytes(&fs::read(dir.join(&filename)).unwrap())
+            ),
+        );
+    }
     fn stage_dirs(&self) -> Vec<String> {
         fs::read_dir(&self.prefix)
             .unwrap()
@@ -1012,4 +1041,32 @@ async fn self_update_of_the_installed_release_replaces_old_abi_native_bundles() 
     );
     succeeded(out);
     assert_eq!(first_abi(&registry).await, format!("{target}/abi3"));
+}
+
+#[tokio::test]
+async fn update_keeps_the_new_release_when_the_preflight_fails_after_the_registry_commit() {
+    let env = UpdateEnv::new();
+    release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(env.update("9.9.1"));
+    let registry = env.seed_first().await;
+    // The staged preflight commits the registry and gets the final go-ahead, then fails.
+    let script = "#!/bin/sh\ncase \"$*\" in\n*update-preflight*) \"$HYA_TEST_REAL_HYA\" \"$@\"; exit 9;;\n--version) echo 'hya 9.9.2';;\n*) exit 1;;\nesac\n";
+    env.release_with_script("9.9.2", script);
+
+    let out = env.update("9.9.2");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    succeeded(out);
+    assert!(
+        stderr.contains("after the bundle registry commit"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bin/hya")).unwrap(),
+        script
+    );
+    assert_eq!(
+        first_abi(&registry).await,
+        format!("{}/abi3", hya_backend::version::TARGET)
+    );
+    assert!(env.stage_dirs().is_empty());
 }
