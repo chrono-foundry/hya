@@ -100,6 +100,25 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     );
     let first = server_sessions(&server.url).await?;
     assert_eq!(first.len(), 1);
+    for args in [
+        &["--yolo", "exec", "-c", "yolo continued"][..],
+        &["--yolo", "exec", "--session", &first[0], "yolo targeted"][..],
+    ] {
+        let out = s.run(args)?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(EXIT_DB_IN_USE), "{err}");
+        assert!(
+            err.contains("--yolo cannot apply to an existing session"),
+            "{err}"
+        );
+    }
+    let info: Value = reqwest::Client::new()
+        .get(format!("{}/v2/sessions/{}", server.url, first[0]))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_ne!(info["permissionMode"], "yolo", "{info}");
 
     let json_out = s.run(&["exec", "--json", "hello routed json"])?;
     assert_success("routed json", &json_out);

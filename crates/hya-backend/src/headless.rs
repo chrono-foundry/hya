@@ -748,6 +748,10 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                     run.time_budget.is_some(),
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
                 ),
+                (
+                    flags.yolo && (run.session.is_some() || run.continue_session),
+                    "--yolo cannot apply to an existing session on a running server",
+                ),
             ] {
                 if bad {
                     daemon::exit_unroutable("exec", db, &srv, msg);

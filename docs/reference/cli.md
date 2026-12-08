@@ -341,7 +341,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.lock`) at a time:
 - When a daemon owns `--db`, compatible commands (`hya exec`, `hya workflow run`, `hya session archive`) automatically route over `/v2` to that server.
-- Flags that cannot apply to an already-running server (`exec --bare`, `exec --bundles`, `exec --pure`, or a second `hya server run` on the same DB) fail immediately with exit code **`75`** — pass `--ephemeral` or a separate `--db` instead.
+- Flags that cannot apply to an already-running server (`exec --bare`, `exec --bundles`, `exec --pure`, `exec --yolo` with `--session`/`-c`, or a second `hya server run` on the same DB) fail immediately with exit code **`75`** — pass `--ephemeral` or a separate `--db` instead.
 - Read-only commands (`hya session list`, `hya session events`, `hya workflow list|info`) never acquire the write lock.
 
 | Exit code | Meaning |
