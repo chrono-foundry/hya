@@ -275,7 +275,9 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         combined_text(&logout)
     );
     let warning = String::from_utf8(logout.stderr)?;
-    assert!(warning.contains("remote revocation was not confirmed"));
+    assert!(warning.contains(
+        "remote revocation could not be attempted because the OAuth flow was unavailable"
+    ));
     assert!(warning.contains("ChatGPT Settings"));
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert_eq!(

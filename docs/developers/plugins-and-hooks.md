@@ -138,6 +138,23 @@ A portable bundle in TypeScript/Bun—or any language that speaks NDJSON JSON-RP
 4. **OAuth flows (`provider/oauth_start`, `provider/oauth_exchange`, `provider/oauth_refresh`, optional `provider/oauth_revoke`):** A provider can declare `oauth: { oauth_type, default_base_url, default_model, supports_loopback, supports_manual_code, supports_revoke, loopback_path?, authorize_origins }` in `initialize` to register with `hya auth login <provider> --oauth <type>`. The host validates that `authorize_url` matches an `https://` origin in `authorize_origins`, handles browser opening and loopback callback or manual code prompt, and persists/refreshes tokens in `auth.json` (passing `oauth_type` in `credential` on subsequent discovery and streaming requests).
 5. **Curated environment forwarding:** Provider bundles receive `HYA_BUNDLE_*`, `PATH`, and a curated host allowlist (`HOME`, `USER`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in upper/lower case, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NODE_EXTRA_CA_CERTS`). Only the verified official `hya/provider-anthropic` process receives `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`, and `CLAUDE_CODE_EXECUTABLE` when set. Protocol smoke verification omits all three. Read bundle settings from `HYA_BUNDLE_CONFIG_FILE`. Per-route API keys and OAuth tokens are always passed per request in `credential` rather than via process environment.
 
+### Process provider OAuth RPCs
+
+Each request uses the JSON-RPC 2.0 envelope `{"jsonrpc":"2.0","id":1,"method":"provider/oauth_start","params":{...}}`. The tables show the contents of `params` and `result` for each method. A `?` marks an omittable field. Optional string and object fields also accept `null`, and omitted booleans default to `false`.
+
+| Method | Request params | Success result | OAuth failure |
+| --- | --- | --- | --- |
+| `provider/oauth_start` | `{ oauth_type: string, loopback?: boolean, redirect_uri?: string, client_id?: string, login_hint?: string }` | `{ flow_id: string, authorize_url: string, state: string, loopback?: boolean, manual_code_prompt?: string }` | JSON-RPC error |
+| `provider/oauth_exchange` | `{ oauth_type: string, flow_id: string, code: string, state?: string }` | `{ credential: OAuthCredential, error?: null }` | `{ credential?: null, error: OAuthError }` |
+| `provider/oauth_refresh` | `{ oauth_type: string, refresh_token: string, client_id?: string }` | `{ credential: OAuthCredential, error?: null }` | `{ credential?: null, error: OAuthError }` |
+| `provider/oauth_revoke` | `{ oauth_type: string, refresh_token: string, client_id?: string }` | `{ ok: true, error?: null }` | `{ ok?: false, error?: OAuthError }` |
+
+`OAuthCredential` has the shape `{ oauth_type: string, client_id?: string, access_token: string, refresh_token: string, expires_at: string, account_id?: string, id_token?: string }`. Its `oauth_type` must match the registered flow, and `expires_at` must be an RFC 3339 timestamp.
+
+`OAuthError` has the shape `{ kind: "needs_login" | "entitlement" | "network" | "protocol" | "timeout", message?: string }`. Send it inside the `result` envelope for exchange, refresh, and revoke, for example `{"jsonrpc":"2.0","id":2,"result":{"error":{"kind":"needs_login","message":"Sign in again"}}}`. Any method can also return a JSON-RPC error with `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"OAuth request failed"}}`. The JSON-RPC error object also accepts optional `data`.
+
+The host supplies `redirect_uri` for loopback and passes the verified callback `state` to exchange for both loopback and manual login. Treat `manual_code_prompt` as an optional hint. The host prompts for `code#state` or the full callback URL. Set `supports_revoke` when the bundle handles remote revocation. During registration, `default_base_url` must use HTTP or HTTPS, include a host, and omit userinfo.
+
 ## Defining Custom Tools & Call Effects
 
 When registering a tool (in `tools/<id>.json` inside a bundle, in `tool.<name>` in managed Bun, or in `initialize.tools` in a standalone process), declare its `effects` so Hya knows whether parallel calls can run safely at the same time:

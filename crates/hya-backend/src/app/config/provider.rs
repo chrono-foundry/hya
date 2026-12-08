@@ -14,7 +14,9 @@ use super::{
     toml_structs,
 };
 use crate::app::{
-    auth::{AuthCredential, JsonFileCredentialStore},
+    auth::{
+        AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, cached_auth_file,
+    },
     model_cache::{self as mc, CachedModel},
     provider_kinds::ProviderKinds,
 };
@@ -93,7 +95,7 @@ pub(crate) struct ParsedProvider {
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ProviderCred {
-    saved: bool,
+    saved: Option<PathBuf>,
     token: Option<String>,
     account_id: Option<String>,
     oauth_type: Option<String>,
@@ -512,10 +514,12 @@ fn configured_token(p: &ParsedProvider) -> anyhow::Result<Option<String>> {
 }
 
 fn resolve_cred(p: &ParsedProvider) -> anyhow::Result<ProviderCred> {
-    if let Some(c) = crate::app::auth::load_credential(&p.id)? {
+    if let Some(path) = crate::app::auth::auth_file_path()
+        && let Some(c) = JsonFileCredentialStore::new(path.clone()).load(&p.id)?
+    {
         let (tok, o) = (c.access_token().trim(), c.oauth());
         return Ok(ProviderCred {
-            saved: true,
+            saved: Some(path),
             token: (!tok.is_empty()).then(|| tok.into()),
             account_id: o.and_then(|o| o.account_id.clone()),
             oauth_type: o.filter(|_| !tok.is_empty()).map(|o| o.oauth_type.clone()),
@@ -1129,36 +1133,15 @@ impl LiveAuth {
                     .as_ref()
                     .ok_or_else(|| self.expired("credential store unavailable"))?;
                 let flow = self.flow(&o.oauth_type)?;
-                let tok = crate::app::oauth::ensure_token_for(
-                    auth,
-                    &self.id,
-                    Some(&account_key),
-                    flow,
-                    None,
-                )
-                .await
-                .map_err(map_oauth_err)?;
-                let cur = self.load_for(Some(&account_key), false)?;
-                let cur_cred = cur.as_deref().map(|e| e.credential());
-                if cur_cred.is_none_or(|c| c.access_token() != *tok.expose_secret()) {
-                    return Err(self.expired(
-                        "the selected credential changed during request preparation; retry the request",
-                    ));
-                }
-                let co = cur_cred.and_then(AuthCredential::oauth);
+                let (current, credential) =
+                    refresh_saved_oauth(auth, &self.id, &account_key, flow).await?;
                 Ok(ResolvedAccount {
                     account_key,
-                    credential: Some(RouteCredential {
-                        token: tok,
-                        account_id: co.and_then(|o| o.account_id.clone()),
-                        oauth_type: co.map(|o| o.oauth_type.clone()),
-                    }),
                     session_headers: self.own_proto
-                        || co.is_some_and(|o| o.oauth_type == self.proto),
-                    base_url_override: cur.as_deref().and_then(|e| e.base_url().map(str::to_owned)),
-                    extra_headers: cur
-                        .as_deref()
-                        .map_or(extra_headers, |e| e.headers().clone()),
+                        || credential.oauth_type.as_deref() == Some(self.proto.as_str()),
+                    credential: Some(credential),
+                    base_url_override: current.base_url().map(str::to_owned),
+                    extra_headers: current.headers().clone(),
                 })
             }
         }
@@ -1246,7 +1229,7 @@ fn build_route(
         if auth_path.is_none() && p.accounts.is_empty() {
             return None;
         }
-        let fb = if cred.saved {
+        let fb = if cred.saved.is_some() {
             configured_token(p)
                 .map(|k| k.map(|k| RouteCredential::new(k, None)))
                 .map_err(|e| e.to_string())
@@ -1414,6 +1397,74 @@ pub(crate) async fn discover_raw(
     }
 }
 
+async fn refresh_saved_oauth(
+    auth: &CachedAuth,
+    provider: &str,
+    account: &str,
+    flow: &dyn ProviderAuthFlow,
+) -> Result<(Arc<CachedCredential>, RouteCredential), PE> {
+    let expired = |hint| PE::AuthExpired {
+        provider: provider.into(),
+        hint,
+    };
+    let token = crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None)
+        .await
+        .map_err(map_oauth_err)?;
+    let entry = auth
+        .credential_for(provider, Some(account), false)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                expired(e.to_string())
+            } else {
+                PE::Http(e.to_string())
+            }
+        })?
+        .filter(|entry| entry.credential().access_token() == *token.expose_secret())
+        .ok_or_else(|| {
+            expired(
+                "the selected credential changed during request preparation; retry the request"
+                    .into(),
+            )
+        })?;
+    let oauth = entry.credential().oauth();
+    let route = RouteCredential {
+        token,
+        account_id: oauth.and_then(|o| o.account_id.clone()),
+        oauth_type: oauth.map(|o| o.oauth_type.clone()),
+    };
+    Ok((entry, route))
+}
+
+async fn resolve_saved_route(
+    kinds: &ProviderKinds,
+    auth: &CachedAuth,
+    provider: &str,
+    entry: Arc<CachedCredential>,
+) -> Result<(Arc<CachedCredential>, Option<RouteCredential>), PE> {
+    match entry.credential() {
+        AuthCredential::Api { token } => {
+            let route = (!token.is_empty()).then(|| RouteCredential::new(token.clone(), None));
+            Ok((entry, route))
+        }
+        AuthCredential::OAuth(oauth) => {
+            let flow = kinds
+                .auth_flow(&oauth.oauth_type)
+                .ok_or_else(|| PE::AuthExpired {
+                    provider: provider.into(),
+                    hint: format!(
+                        "OAuth type `{}` is unavailable in this runtime",
+                        oauth.oauth_type
+                    ),
+                })?;
+            let account = entry.id().to_string();
+            let (entry, route) =
+                refresh_saved_oauth(auth, provider, &account, flow.as_ref()).await?;
+            Ok((entry, Some(route)))
+        }
+        AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
+    }
+}
+
 async fn discover(
     kinds: &ProviderKinds,
     p: &ParsedProvider,
@@ -1426,25 +1477,19 @@ async fn discover(
         rows,
         error,
     };
-    let cur = if cred.saved
-        && let Some(path) = crate::app::auth::auth_file_path()
-    {
-        match JsonFileCredentialStore::new(path).load_usable(&p.id) {
-            Ok(s) => s.map(|c| {
-                RouteCredential::new(
-                    c.access_token(),
-                    c.oauth().and_then(|o| o.account_id.clone()),
-                )
-                .with_oauth_type(c.oauth().map(|o| o.oauth_type.clone()))
-            }),
-            Err(e) => {
-                return mk(
-                    PAS::AuthRequired,
-                    PCR::Unavailable,
-                    None,
-                    Some(e.to_string()),
-                );
-            }
+    let cur = if let Some(path) = &cred.saved {
+        let auth = cached_auth_file(path.clone());
+        let route = match auth.credential_for(&p.id, None, false) {
+            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry)
+                .await
+                .map(|(_, route)| route)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        match route {
+            Ok(route) => route,
+            Err(e) => return mk(PAS::AuthRequired, PCR::Unavailable, None, Some(e)),
         }
     } else {
         cred.route()
@@ -2182,7 +2227,8 @@ pub(crate) fn merged_provider_accounts(
     Ok(groups)
 }
 
-pub(crate) fn resolve_probe_target(
+pub(crate) async fn resolve_probe_target(
+    kinds: &ProviderKinds,
     auth_file: Option<&Path>,
     models_file: Option<&Path>,
     provider: &str,
@@ -2264,6 +2310,9 @@ pub(crate) fn resolve_probe_target(
         let cache = crate::app::auth::cached_auth_file(path);
         match cache.credential_for(provider, Some(account_ref), false) {
             Ok(Some(entry)) => {
+                let (entry, credential) = resolve_saved_route(kinds, &cache, provider, entry)
+                    .await
+                    .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 let Some(base_url) = entry
                     .base_url()
                     .map(str::to_owned)
@@ -2273,14 +2322,6 @@ pub(crate) fn resolve_probe_target(
                         "provider `{provider}` account `{account_ref}` has no base_url"
                     )));
                 };
-                let cred = entry.credential();
-                let credential = (!cred.access_token().is_empty()).then(|| {
-                    RouteCredential::new(
-                        cred.access_token().to_owned(),
-                        cred.oauth().and_then(|o| o.account_id.clone()),
-                    )
-                    .with_oauth_type(cred.oauth().map(|o| o.oauth_type.clone()))
-                });
                 let mut headers = provider_headers;
                 headers.extend(entry.headers().clone());
                 return Ok(ProbeAccountTarget {
@@ -2306,4 +2347,375 @@ pub(crate) fn resolve_probe_target(
     Err(HostError::NotFound(format!(
         "provider `{provider}` has no account `{account_ref}`"
     )))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::app::installed_bundle_refresh::ActiveBundles;
+    use crate::app::provider_kinds::load_from_active;
+    use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+    use crate::provider::{OAuthError, OAuthHttpClient, OAuthLoginRequest, ReqwestOAuthHttpClient};
+
+    async fn mock_oauth_kinds(redirect_file: &Path) -> Arc<ProviderKinds> {
+        let server_py = format!(
+            r#"import json, sys
+REDIRECT_FILE = {redirect_file:?}
+
+def reply(rid, result=None, error=None):
+    frame = {{"jsonrpc": "2.0", "id": rid}}
+    if error is not None:
+        frame["error"] = error
+    else:
+        frame["result"] = result
+    sys.stdout.write(json.dumps(frame) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        reply(rid, {{
+            "protocol_version": 1,
+            "plugin": {{"id": "mock-oauth-prov", "version": "0.1.0", "kind": "bun"}},
+            "hooks": [],
+            "tools": [],
+            "providers": [{{
+                "kind": "mock-oauth-anthropic",
+                "aliases": [],
+                "description": "Mock OAuth process provider",
+                "min_output_tokens": 1,
+                "prompt_cache": True,
+                "tool_images": True,
+                "reasoning_replay": "none",
+                "reasoning_variant_labels": [],
+                "supports_subscription_auth": True,
+                "oauth": {{
+                    "oauth_type": "mock-claude-plan",
+                    "default_base_url": "https://api.anthropic.com/v1",
+                    "default_model": "claude-sonnet-4-6",
+                    "supports_loopback": True,
+                    "supports_manual_code": True,
+                    "supports_revoke": False,
+                    "loopback_path": "/callback",
+                    "authorize_origins": ["https://claude.ai"]
+                }}
+            }}, {{
+                "kind": "mock-revocable",
+                "description": "Mock revocable OAuth process provider",
+                "oauth": {{
+                    "oauth_type": "mock-revocable",
+                    "default_base_url": "https://api.anthropic.com/v1",
+                    "default_model": "claude-sonnet-4-6",
+                    "supports_manual_code": True,
+                    "supports_revoke": True,
+                    "authorize_origins": ["https://claude.ai"]
+                }}
+            }}]
+        }})
+    elif method == "provider/oauth_start":
+        assert params["oauth_type"] == "mock-claude-plan"
+        if params["loopback"]:
+            with open(REDIRECT_FILE, "w") as f:
+                f.write(params["redirect_uri"] + "\nstate-xyz\n")
+        else:
+            assert "redirect_uri" not in params
+        reply(rid, {{
+            "flow_id": "flow-1",
+            "authorize_url": "https://claude.ai/oauth/authorize?state=state-xyz",
+            "state": "state-xyz",
+            "loopback": params["loopback"]
+        }})
+    elif method == "provider/oauth_exchange":
+        assert params["flow_id"] == "flow-1"
+        assert params["code"] == "cb-code-99"
+        assert params["state"] == "state-xyz"
+        reply(rid, {{
+            "credential": {{
+                "oauth_type": "mock-claude-plan",
+                "client_id": "cid-1",
+                "access_token": "sk-ant-oat01-initial",
+                "refresh_token": "sk-ant-ort01-initial",
+                "expires_at": "2000-01-01T00:00:00Z",
+                "account_id": "acct-42"
+            }}
+        }})
+    elif method == "provider/oauth_refresh":
+        if params["refresh_token"] == "sk-ant-ort01-revoked":
+            reply(rid, {{
+                "error": {{"kind": "needs_login", "message": "invalid_grant"}}
+            }})
+        else:
+            assert params["refresh_token"] in ("sk-ant-ort01-initial", "malformed-expiry")
+            reply(rid, {{
+                "credential": {{
+                    "oauth_type": "mock-claude-plan",
+                    "client_id": "cid-1",
+                    "access_token": "sk-ant-oat01-refreshed",
+                    "refresh_token": "sk-ant-ort01-rotated",
+                    "expires_at": "tomorrow" if params["refresh_token"] == "malformed-expiry" else "2099-01-02T00:00:00Z"
+                }}
+            }})
+    elif method == "provider/oauth_revoke":
+        assert params["oauth_type"] == "mock-revocable"
+        if params["refresh_token"] == "fail":
+            reply(rid, {{"ok": False, "error": {{"kind": "network"}}}})
+        else:
+            assert params["refresh_token"] == "success"
+            reply(rid, {{"ok": True}})
+    elif method == "provider/models":
+        cred = params.get("credential") or {{}}
+        assert cred.get("token") == "sk-ant-oat01-refreshed"
+        assert cred.get("oauth_type") == "mock-claude-plan"
+        assert cred.get("account_id") == "acct-42"
+        reply(rid, {{
+            "auth": "credentialed",
+            "models": [{{"id": "claude-sonnet-4-6"}}],
+            "error": None
+        }})
+    elif method == "shutdown":
+        reply(rid, {{}})
+        break
+"#,
+            redirect_file = redirect_file.display().to_string(),
+        );
+
+        let prepared = prepare_package(BundleSource::new(
+            "mock-oauth-prov",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    r#"kind: Bundle
+schema_version: 2
+identity:
+  id: test/mock-oauth-anthropic
+  version: 0.1.0
+  publisher: test
+namespace: mock-oauth-prov
+runtime:
+  kind: js
+  mode: process
+  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
+  capabilities: [providers]
+assets:
+  - { id: main, path: dist/main.py }
+"#
+                    .as_bytes(),
+                ),
+                SourceFile::new("dist/main.py", server_py.as_bytes()),
+            ],
+        ))
+        .unwrap();
+        let active = ActiveBundles {
+            installed: vec![prepared],
+            disabled: Default::default(),
+            unreadable: Vec::new(),
+            preloaded: None,
+        };
+        load_from_active(&active).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_oauth_login_times_out_and_runtime_exits_with_stdin_open() {
+        const CHILD: &str = "HYA_TEST_IDLE_OAUTH_STDIN";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let _open_stdin = child.stdin.take().unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+                .await
+                .expect("login runtime did not shut down while stdin was open")
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(stderr.contains("Paste code#state or the full callback URL"));
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kinds = mock_oauth_kinds(&tmp.path().join("redirect.txt")).await;
+        let flow = kinds.auth_flow("mock-claude-plan").unwrap();
+        let err = flow
+            .login(
+                OAuthLoginRequest {
+                    client_id: None,
+                    login_hint: None,
+                    id_token_hint: None,
+                    loopback: false,
+                    browser: Some(false),
+                    timeout: Duration::from_millis(500),
+                },
+                Arc::new(ReqwestOAuthHttpClient::new().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OAuthError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn process_oauth_discovery_refreshes_expired_login_before_model_rpc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let redirect_file = tmp.path().join("redirect.txt");
+        let kinds = mock_oauth_kinds(&redirect_file).await;
+        assert!(kinds.supports_oauth("mock-oauth-anthropic"));
+        let oauth_kind = kinds.oauth_kind("mock-claude-plan").unwrap();
+        assert_eq!(oauth_kind.flow.oauth_type(), "mock-claude-plan");
+        assert!(oauth_kind.flow.supports_loopback());
+        assert!(!oauth_kind.flow.supports_revoke());
+
+        let redirect_file_bg = redirect_file.clone();
+        let callback_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(content) = std::fs::read_to_string(&redirect_file_bg) {
+                    let mut lines = content.lines();
+                    if let (Some(uri), Some(state)) = (lines.next(), lines.next()) {
+                        let url = format!("{uri}?code=cb-code-99&state={state}");
+                        let resp = reqwest::get(&url).await.unwrap();
+                        assert_eq!(resp.status(), 200);
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for loopback redirect URI");
+        });
+
+        let http = Arc::new(crate::provider::ReqwestOAuthHttpClient::new().unwrap());
+        let cred = oauth_kind
+            .flow
+            .login(
+                OAuthLoginRequest {
+                    client_id: None,
+                    login_hint: None,
+                    id_token_hint: None,
+                    loopback: true,
+                    browser: Some(false),
+                    timeout: Duration::from_secs(15),
+                },
+                Arc::clone(&http) as Arc<dyn OAuthHttpClient>,
+            )
+            .await
+            .unwrap();
+        callback_task.await.unwrap();
+        assert_eq!(cred.access_token, "sk-ant-oat01-initial");
+        assert_eq!(cred.refresh_token, "sk-ant-ort01-initial");
+        assert_eq!(cred.account_id.as_deref(), Some("acct-42"));
+
+        let path = tmp.path().join("auth.json");
+        let store = JsonFileCredentialStore::new(path.clone());
+        let provider = ParsedProvider {
+            id: "anthropic".into(),
+            kind: "mock-oauth-anthropic".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            ..Default::default()
+        };
+        let account = store
+            .save(&provider.id, &AuthCredential::OAuth(cred.clone()))
+            .unwrap();
+        let saved = ProviderCred {
+            saved: Some(path.clone()),
+            ..Default::default()
+        };
+        let protocol = kinds.protocol(&provider.kind).unwrap().clone();
+        let result = discover(&kinds, &provider, &saved, protocol).await;
+        assert_eq!(result.result, PCR::Models, "{:?}", result.error);
+        assert_eq!(result.rows.unwrap()[0].id, "claude-sonnet-4-6");
+
+        let stored = store.load(&provider.id).unwrap().unwrap();
+        let refreshed = stored.oauth().unwrap();
+        assert_eq!(refreshed.access_token, "sk-ant-oat01-refreshed");
+        assert_eq!(refreshed.refresh_token, "sk-ant-ort01-rotated");
+        assert_eq!(refreshed.account_id.as_deref(), Some("acct-42"));
+
+        // Verify probing independently refreshes a selected expired account.
+        store
+            .save(&provider.id, &AuthCredential::OAuth(cred.clone()))
+            .unwrap();
+        let models = tmp.path().join("models.toml");
+        std::fs::write(&models, DEFAULT_MODELS_TOML).unwrap();
+        let target = resolve_probe_target(
+            &kinds,
+            Some(&path),
+            Some(&models),
+            &provider.id,
+            &account.to_string(),
+        )
+        .await
+        .unwrap();
+        let route = target.credential.unwrap();
+        assert_eq!(route.token.expose_secret(), "sk-ant-oat01-refreshed");
+        assert_eq!(route.oauth_type.as_deref(), Some("mock-claude-plan"));
+
+        let mut malformed = cred.clone();
+        malformed.refresh_token = "malformed-expiry".into();
+        let err = oauth_kind
+            .flow
+            .refresh(&malformed, Arc::clone(&http) as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OAuthError::Protocol(msg) if msg.contains("expires_at must be RFC 3339"))
+        );
+
+        let mut revoked = cred.clone();
+        revoked.refresh_token = "sk-ant-ort01-revoked".into();
+        let err = oauth_kind
+            .flow
+            .refresh(&revoked, http as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OAuthError::NeedsLogin { .. }));
+
+        for (oauth_type, token, expected_warning) in [
+            ("unavailable", "unused", Some("flow was unavailable")),
+            ("mock-claude-plan", "unused", None),
+            (
+                "mock-revocable",
+                "fail",
+                Some("revocation was not confirmed"),
+            ),
+            ("mock-revocable", "success", None),
+            ("chatgpt-plan", "unused", Some("ChatGPT Settings")),
+        ] {
+            let mut credential = cred.clone();
+            credential.oauth_type = oauth_type.into();
+            credential.refresh_token = token.into();
+            let id = store
+                .save("logout-test", &AuthCredential::OAuth(credential))
+                .unwrap();
+            let logout = store.begin_logout("logout-test", id).unwrap().unwrap();
+            let warning = crate::app::oauth::logout_with_http(logout, false, Some(&kinds), || {
+                assert_eq!(oauth_type, "mock-revocable");
+                Ok(Arc::new(
+                    crate::provider::ReqwestOAuthHttpClient::new().unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+            match expected_warning {
+                Some(expected) => assert!(warning.unwrap().contains(expected)),
+                None => assert_eq!(warning, None),
+            }
+            assert!(matches!(
+                store.load("logout-test").unwrap(),
+                Some(AuthCredential::SignedOut(_))
+            ));
+        }
+    }
 }

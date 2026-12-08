@@ -1086,11 +1086,13 @@ impl HostRuntime for AppHostRuntime {
             self.on_host(async move {
                 use crate::provider::{RequestHeader, RequestPurpose};
                 let target = crate::app::config::resolve_probe_target(
+                    &kinds,
                     auth_file.as_deref(),
                     models_file.as_deref(),
                     &provider,
                     &account_ref,
-                )?;
+                )
+                .await?;
                 crate::app::config::validate_base_url(&target.base_url).map_err(bad)?;
                 let pr = kinds.protocol(&target.kind).cloned().ok_or_else(|| {
                     HostError::Unavailable(format!(

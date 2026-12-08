@@ -39,7 +39,7 @@ printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
 If you have a **Claude Pro / Max / Team / Enterprise** subscription, you can sign in directly from Hya via OAuth (`claude-plan`)—which stores and automatically refreshes your OAuth tokens in `auth.json` and passes them to `@anthropic-ai/claude-agent-sdk`—or reuse an existing Claude Code CLI login (`claude auth login`):
 
 ```sh
-# Sign in directly via Hya OAuth (opens browser with loopback callback; add --no-browser to paste code#state)
+# Sign in directly via Hya OAuth (opens browser with loopback callback; add --no-browser for manual sign-in)
 hya auth login anthropic --oauth claude-plan
 
 # Or reuse an existing Claude Code CLI login without saving a key in Hya
@@ -61,7 +61,7 @@ hya auth login grok --oauth grok-build
 hya auth list
 ```
 
-Add `--browser` to open the login URL automatically (or `--no-browser` for headless manual code copy-paste where supported). If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
+Add `--browser` to open the login URL automatically. For headless sign-in, use `--no-browser` with a provider that supports manual login, such as `claude-plan`. Paste the complete `code#state` value or the full callback URL with both `code` and `state` from the current login. Hya requires the returned state to match the login it started. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
 
 ## Multiple accounts per provider
 

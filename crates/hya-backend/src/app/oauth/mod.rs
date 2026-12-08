@@ -301,23 +301,25 @@ pub(crate) async fn logout_with_http(
 ) -> std::io::Result<Option<&'static str>> {
     let mut warning = None;
     if let Some(cred) = account.credential().oauth() {
-        let flow = kinds.and_then(|k| k.auth_flow(&cred.oauth_type));
-        let supports_revoke = flow.is_some_and(|f| f.supports_revoke());
-        let ok = if supports_revoke
-            && let Some(flow) = flow
-            && let Ok(http) = http()
-        {
-            flow.revoke(cred, http).await.is_ok()
+        let chatgpt = cred.oauth_type == "chatgpt-plan";
+        let unconfirmed = if chatgpt {
+            "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings."
         } else {
-            false
+            "remote revocation was not confirmed. You can disconnect the app in your provider's account settings."
         };
-        if !ok && (supports_revoke || cred.oauth_type == "chatgpt-plan") {
-            warning = Some(if cred.oauth_type == "chatgpt-plan" {
-                "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings."
-            } else {
-                "remote revocation was not confirmed. You can disconnect the app in your provider's account settings."
-            });
-        }
+        warning = match kinds.and_then(|k| k.auth_flow(&cred.oauth_type)) {
+            None if chatgpt => Some(
+                "remote revocation could not be attempted because the OAuth flow was unavailable. You can disconnect the app in ChatGPT Settings.",
+            ),
+            None => Some(
+                "remote revocation could not be attempted because the OAuth flow was unavailable. You can disconnect the app in your provider's account settings.",
+            ),
+            Some(flow) if !flow.supports_revoke() => chatgpt.then_some(unconfirmed),
+            Some(flow) => match http() {
+                Ok(http) => flow.revoke(cred, http).await.err().map(|_| unconfirmed),
+                Err(_) => Some(unconfirmed),
+            },
+        };
     }
     account.finish(forget)?;
     Ok(warning)

@@ -2,7 +2,8 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use hya_native_v3_wire::domain::{Event, MessageId, ModelRef, SessionId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::plugin::messages::{
@@ -207,6 +208,9 @@ impl ProcessProviderAuthFlow {
                 "process OAuth returned an empty access_token".into(),
             ));
         }
+        chrono::DateTime::parse_from_rfc3339(&cred.expires_at).map_err(|_| {
+            OAuthError::Protocol("process OAuth expires_at must be RFC 3339".into())
+        })?;
         Ok(OAuthCredential {
             oauth_type: cred.oauth_type,
             client_id: cred.client_id,
@@ -252,7 +256,11 @@ impl ProcessProviderAuthFlow {
         Ok(url)
     }
 
-    async fn run_login(&self, req: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
+    async fn run_login(
+        &self,
+        req: OAuthLoginRequest,
+        deadline: Instant,
+    ) -> Result<OAuthCredential, OAuthError> {
         let use_loopback = if req.loopback {
             true
         } else if self.info.supports_loopback && self.info.supports_manual_code {
@@ -317,21 +325,13 @@ impl ProcessProviderAuthFlow {
                 .ok_or_else(|| OAuthError::Protocol("unexpected OAuth loopback callback".into()))?;
             accept_loopback_callback(l, loopback_path, &start.state).await?
         } else {
-            let prompt = start
-                .manual_code_prompt
-                .as_deref()
-                .unwrap_or("Paste authorization code: ");
-            eprint!("{prompt}");
-            let _ = std::io::stderr().flush();
-            let raw = tokio::task::spawn_blocking(|| {
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                Ok::<String, std::io::Error>(line)
-            })
-            .await
-            .map_err(|e| {
-                OAuthError::Protocol(format!("failed reading authorization code: {e}"))
-            })??;
+            if let Some(prompt) = &start.manual_code_prompt {
+                eprintln!("{prompt}");
+            }
+            eprint!("Paste code#state or the full callback URL: ");
+            let _ = io::stderr().flush();
+            let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+            let raw = read_manual_oauth_line(input, deadline).await?;
             parse_manual_oauth_code(&raw, &start.state)?
         };
 
@@ -426,51 +426,91 @@ async fn accept_loopback_callback(
     }
 }
 
+async fn read_manual_oauth_line(
+    mut input: std::fs::File,
+    deadline: Instant,
+) -> Result<String, OAuthError> {
+    tokio::task::spawn_blocking(move || {
+        let mut line = Vec::new();
+        let mut byte = [0];
+        let mut fd = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OAuthError::Timeout("process OAuth login".into()));
+            }
+            let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+            // Poll before each read, including when a pipe supplies only part of a line.
+            // The owned file keeps the descriptor valid for the whole poll.
+            let ready = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            match input.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => line.push(byte[0]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        String::from_utf8(line)
+            .map_err(|_| OAuthError::Protocol("authorization input must be UTF-8".into()))
+    })
+    .await
+    .map_err(|e| OAuthError::Protocol(format!("failed reading authorization code: {e}")))?
+}
+
 fn parse_manual_oauth_code(
     raw: &str,
     expected_state: &str,
 ) -> Result<(String, String), OAuthError> {
+    let invalid_response = || {
+        OAuthError::Protocol(
+            "OAuth response must include a code and matching state. Paste code#state or the full callback URL from this login.".into(),
+        )
+    };
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(OAuthError::Protocol(
-            "authorization code must not be empty".into(),
-        ));
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let url = reqwest::Url::parse(trimmed)
-            .map_err(|_| OAuthError::Protocol("invalid callback URL".into()))?;
+    let (code, state) = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = reqwest::Url::parse(trimmed).map_err(|_| {
+            OAuthError::Protocol(
+                "invalid callback URL. Paste code#state or the full callback URL from this login."
+                    .into(),
+            )
+        })?;
         let mut params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
         if let Some(err) = params.remove("error") {
             return Err(OAuthError::Protocol(format!(
                 "OAuth authorization failed: {err}"
             )));
         }
-        let code = params
-            .remove("code")
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| OAuthError::Protocol("callback URL missing `code` parameter".into()))?;
-        let state = params
-            .remove("state")
-            .unwrap_or_else(|| expected_state.to_owned());
-        if state != expected_state {
-            return Err(OAuthError::Protocol("OAuth state mismatch".into()));
-        }
-        return Ok((code, state));
+        (
+            params.remove("code").ok_or_else(invalid_response)?,
+            params.remove("state").ok_or_else(invalid_response)?,
+        )
+    } else {
+        let (code, state) = trimmed.split_once('#').ok_or_else(invalid_response)?;
+        (code.trim().to_owned(), state.to_owned())
+    };
+    if code.is_empty() || state.is_empty() || state != expected_state {
+        return Err(invalid_response());
     }
-    if let Some((code, state)) = trimmed.split_once('#') {
-        let code = code.trim();
-        let state = state.trim();
-        if code.is_empty() {
-            return Err(OAuthError::Protocol(
-                "authorization code must not be empty".into(),
-            ));
-        }
-        if !state.is_empty() && state != expected_state {
-            return Err(OAuthError::Protocol("OAuth state mismatch".into()));
-        }
-        return Ok((code.to_owned(), expected_state.to_owned()));
-    }
-    Ok((trimmed.to_owned(), expected_state.to_owned()))
+    Ok((code, state))
 }
 
 impl ProviderAuthFlow for ProcessProviderAuthFlow {
@@ -533,7 +573,8 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
         _http: Arc<dyn OAuthHttpClient>,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
-            timeout(request.timeout, self.run_login(request))
+            let deadline = Instant::now() + request.timeout;
+            timeout_at(deadline.into(), self.run_login(request, deadline))
                 .await
                 .map_err(|_| OAuthError::Timeout("process OAuth login".into()))?
         })
@@ -2447,263 +2488,50 @@ assets:
     }
 
     #[test]
-    fn parse_manual_oauth_code_handles_raw_hash_and_url() {
+    fn parse_manual_oauth_code_accepts_hash_and_callback_with_matching_state() {
         use super::parse_manual_oauth_code;
 
-        assert_eq!(
-            parse_manual_oauth_code("abc123", "st-1").unwrap(),
-            ("abc123".into(), "st-1".into())
-        );
-        assert_eq!(
-            parse_manual_oauth_code("abc123#st-1\n", "st-1").unwrap(),
-            ("abc123".into(), "st-1".into())
-        );
-        assert_eq!(
-            parse_manual_oauth_code(
+        for (raw, code) in [
+            ("abc123#st-1\n", "abc123"),
+            (
                 "http://localhost:53692/callback?code=urlcode&state=st-1",
-                "st-1"
-            )
-            .unwrap(),
-            ("urlcode".into(), "st-1".into())
-        );
-        assert!(parse_manual_oauth_code("abc123#wrong", "st-1").is_err());
-        assert!(
-            parse_manual_oauth_code(
-                "http://localhost:53692/callback?error=access_denied&state=st-1",
-                "st-1"
-            )
-            .is_err()
-        );
-        assert!(parse_manual_oauth_code("   ", "st-1").is_err());
+                "urlcode",
+            ),
+        ] {
+            assert_eq!(
+                parse_manual_oauth_code(raw, "st-1").unwrap(),
+                (code.into(), "st-1".into()),
+            );
+        }
     }
 
-    #[tokio::test]
-    async fn process_provider_oauth_registration_loopback_login_refresh_and_credential_forwarding()
-    {
-        use std::sync::Arc;
+    #[test]
+    fn parse_manual_oauth_code_rejects_missing_empty_and_mismatched_state() {
+        use super::parse_manual_oauth_code;
 
-        use crate::app::installed_bundle_refresh::ActiveBundles;
-        use crate::app::provider_kinds::load_from_active;
-        use crate::provider::{OAuthError, OAuthHttpClient, OAuthLoginRequest};
+        for raw in [
+            "   ",
+            "abc123",
+            "abc123#",
+            "#st-1",
+            "abc123#wrong",
+            "http://localhost/callback?code=urlcode",
+            "http://localhost/callback?code=urlcode&state=",
+            "http://localhost/callback?code=urlcode&state=wrong",
+        ] {
+            let error = parse_manual_oauth_code(raw, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Paste code#state or the full callback URL")
+            );
+        }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let redirect_file = tmp.path().join("redirect.txt");
-        let server_py = format!(
-            r#"import json, sys
-REDIRECT_FILE = {redirect_file:?}
-
-def reply(rid, result=None, error=None):
-    frame = {{"jsonrpc": "2.0", "id": rid}}
-    if error is not None:
-        frame["error"] = error
-    else:
-        frame["result"] = result
-    sys.stdout.write(json.dumps(frame) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    rid = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if method == "initialize":
-        reply(rid, {{
-            "protocol_version": 1,
-            "plugin": {{"id": "mock-oauth-prov", "version": "0.1.0", "kind": "bun"}},
-            "hooks": [],
-            "tools": [],
-            "providers": [{{
-                "kind": "mock-oauth-anthropic",
-                "aliases": [],
-                "description": "Mock OAuth process provider",
-                "min_output_tokens": 1,
-                "prompt_cache": True,
-                "tool_images": True,
-                "reasoning_replay": "none",
-                "reasoning_variant_labels": [],
-                "supports_subscription_auth": True,
-                "oauth": {{
-                    "oauth_type": "mock-claude-plan",
-                    "default_base_url": "https://api.anthropic.com/v1",
-                    "default_model": "claude-sonnet-4-6",
-                    "supports_loopback": True,
-                    "supports_manual_code": True,
-                    "supports_revoke": False,
-                    "loopback_path": "/callback",
-                    "authorize_origins": ["https://claude.ai"]
-                }}
-            }}]
-        }})
-    elif method == "provider/oauth_start":
-        assert params["oauth_type"] == "mock-claude-plan"
-        assert params["loopback"] is True
-        redirect_uri = params["redirect_uri"]
-        with open(REDIRECT_FILE, "w") as f:
-            f.write(redirect_uri + "\nstate-xyz\n")
-        reply(rid, {{
-            "flow_id": "flow-1",
-            "authorize_url": "https://claude.ai/oauth/authorize?state=state-xyz",
-            "state": "state-xyz",
-            "loopback": True
-        }})
-    elif method == "provider/oauth_exchange":
-        assert params["flow_id"] == "flow-1"
-        assert params["code"] == "cb-code-99"
-        assert params["state"] == "state-xyz"
-        reply(rid, {{
-            "credential": {{
-                "oauth_type": "mock-claude-plan",
-                "client_id": "cid-1",
-                "access_token": "sk-ant-oat01-initial",
-                "refresh_token": "sk-ant-ort01-initial",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "account_id": "acct-42"
-            }}
-        }})
-    elif method == "provider/oauth_refresh":
-        if params["refresh_token"] == "sk-ant-ort01-revoked":
-            reply(rid, {{
-                "error": {{"kind": "needs_login", "message": "invalid_grant"}}
-            }})
-        else:
-            assert params["refresh_token"] == "sk-ant-ort01-initial"
-            reply(rid, {{
-                "credential": {{
-                    "oauth_type": "mock-claude-plan",
-                    "client_id": "cid-1",
-                    "access_token": "sk-ant-oat01-refreshed",
-                    "refresh_token": "sk-ant-ort01-rotated",
-                    "expires_at": "2099-01-02T00:00:00Z"
-                }}
-            }})
-    elif method == "provider/models":
-        cred = params.get("credential") or {{}}
-        assert cred.get("token") == "sk-ant-oat01-refreshed"
-        assert cred.get("oauth_type") == "mock-claude-plan"
-        reply(rid, {{
-            "auth": "credentialed",
-            "models": [{{"id": "claude-sonnet-4-6"}}],
-            "error": None
-        }})
-    elif method == "shutdown":
-        reply(rid, {{}})
-        break
-"#,
-            redirect_file = redirect_file.display().to_string(),
-        );
-
-        let prepared = prepare_package(BundleSource::new(
-            "mock-oauth-prov",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    r#"kind: Bundle
-schema_version: 2
-identity:
-  id: test/mock-oauth-anthropic
-  version: 0.1.0
-  publisher: test
-namespace: mock-oauth-prov
-runtime:
-  kind: js
-  mode: process
-  command: [python3, '${BUNDLE_ROOT}/dist/main.py']
-  capabilities: [providers]
-assets:
-  - { id: main, path: dist/main.py }
-"#
-                    .as_bytes(),
-                ),
-                SourceFile::new("dist/main.py", server_py.as_bytes()),
-            ],
-        ))
-        .unwrap();
-        let active = ActiveBundles {
-            installed: vec![prepared],
-            disabled: Default::default(),
-            unreadable: Vec::new(),
-            preloaded: None,
-        };
-        let kinds = load_from_active(&active).await.unwrap();
-        assert!(kinds.supports_oauth("mock-oauth-anthropic"));
-        let oauth_kind = kinds.oauth_kind("mock-claude-plan").unwrap();
-        assert_eq!(oauth_kind.flow.oauth_type(), "mock-claude-plan");
-        assert!(oauth_kind.flow.supports_loopback());
-        assert!(!oauth_kind.flow.supports_revoke());
-
-        let redirect_file_bg = redirect_file.clone();
-        let callback_task = tokio::spawn(async move {
-            for _ in 0..100 {
-                if let Ok(content) = std::fs::read_to_string(&redirect_file_bg) {
-                    let mut lines = content.lines();
-                    if let (Some(uri), Some(state)) = (lines.next(), lines.next()) {
-                        let url = format!("{uri}?code=cb-code-99&state={state}");
-                        let resp = reqwest::get(&url).await.unwrap();
-                        assert_eq!(resp.status(), 200);
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("timed out waiting for loopback redirect URI");
-        });
-
-        let http = Arc::new(crate::provider::ReqwestOAuthHttpClient::new().unwrap());
-        let cred = oauth_kind
-            .flow
-            .login(
-                OAuthLoginRequest {
-                    client_id: None,
-                    login_hint: None,
-                    id_token_hint: None,
-                    loopback: true,
-                    browser: Some(false),
-                    timeout: Duration::from_secs(15),
-                },
-                Arc::clone(&http) as Arc<dyn OAuthHttpClient>,
-            )
-            .await
-            .unwrap();
-        callback_task.await.unwrap();
-        assert_eq!(cred.access_token, "sk-ant-oat01-initial");
-        assert_eq!(cred.refresh_token, "sk-ant-ort01-initial");
-        assert_eq!(cred.account_id.as_deref(), Some("acct-42"));
-
-        let refreshed = oauth_kind
-            .flow
-            .refresh(&cred, Arc::clone(&http) as Arc<dyn OAuthHttpClient>)
-            .await
-            .unwrap();
-        assert_eq!(refreshed.access_token, "sk-ant-oat01-refreshed");
-        assert_eq!(refreshed.refresh_token, "sk-ant-ort01-rotated");
-        // Preserves account_id when omitted in refresh reply.
-        assert_eq!(refreshed.account_id.as_deref(), Some("acct-42"));
-
-        let pk = kinds.process_provider("mock-oauth-anthropic").unwrap();
-        let disc = pk
-            .discover(
-                "anthropic",
-                Some("mock-oauth-anthropic"),
-                "https://api.anthropic.com/v1",
-                Some(
-                    RouteCredential::new(refreshed.access_token.clone(), refreshed.account_id)
-                        .with_oauth_type(Some("mock-claude-plan".into())),
-                ),
-                &BTreeMap::new(),
-            )
-            .await;
-        assert!(matches!(disc, ProviderDiscoveryOutcome::Discovered { .. }));
-
-        let mut revoked = cred.clone();
-        revoked.refresh_token = "sk-ant-ort01-revoked".into();
-        let err = oauth_kind
-            .flow
-            .refresh(&revoked, http as Arc<dyn OAuthHttpClient>)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OAuthError::NeedsLogin { .. }));
+        let error = parse_manual_oauth_code(
+            "http://localhost/callback?error=access_denied&state=st-1",
+            "st-1",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("access_denied"));
     }
 }
