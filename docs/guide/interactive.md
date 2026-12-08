@@ -56,7 +56,7 @@ Press **Up** (or **`Ctrl+P`**) on the first row of the composer to bring back an
 Every edit Hya makes is snapshotted per turn so you can inspect or roll back fearlessly:
 
 - **`/diff`** opens an interactive Git diff viewer for uncommitted changes and new files (`n` / `p` steps through files, `r` refreshes).
-- **`/undo`** rewinds one turn: it removes the last prompt and reply, **restores every file Hya edited, created, or deleted** during that turn, and places your prompt back in the composer so you can reword it. Run `/undo` again to step back further.
+- **`/undo`** rewinds one turn: it removes the last prompt and reply, **restores every file Hya edited, created, or deleted** during that turn, and places your prompt back in the composer so you can reword it. Run `/undo` again to step back further. A file whose current content cannot be saved for `/redo` (for example, one larger than 2 MiB) is left unchanged and reported as not restored; if any other snapshot fails, `/undo` changes no files.
 - **`/redo`** reapplies a turn you just undid (available until you send a new message).
 - **`/fork`** branches the conversation into a brand-new session—either from the latest message or from an earlier turn—so you can test a second approach side by side.
 

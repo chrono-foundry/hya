@@ -867,6 +867,71 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     assert_eq!(read_opt(&file).as_deref(), Some("before"));
 }
 
+#[tokio::test]
+async fn revert_snapshots_every_file_before_writing_and_keeps_unsaved_files() {
+    // A failed snapshot of the third file leaves every file untouched and records no revert.
+    let dir = support::TestDir::new("revert-two-phase");
+    let canon = dir.path().canonicalize().unwrap();
+    let script = ["a", "b", "c"]
+        .map(|n| tool_turn("write", json!({"path": format!("{n}.txt"), "content": n})))
+        .concat();
+    let fx = revert_fixture(&canon, script).await;
+    let u1 = fx.prompt("a").await;
+    fx.prompt("b").await;
+    fx.prompt("c").await;
+    for n in ["a", "b", "c"] {
+        std::fs::write(canon.join(format!("{n}.txt")), format!("{n}-user")).unwrap();
+    }
+    let mut tx = fx.engine.store().begin_transaction().await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_c BEFORE INSERT ON file_blob \
+         WHEN NEW.content = CAST('c-user' AS BLOB) BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        fx.engine
+            .revert_session(fx.session, RevertTarget::Message(u1))
+            .await
+            .is_err()
+    );
+    for n in ["a", "b", "c"] {
+        let content = read_opt(&canon.join(format!("{n}.txt")));
+        assert_eq!(content, Some(format!("{n}-user")));
+    }
+    let proj = fx.engine.store().read_projection(fx.session).await.unwrap();
+    assert!(proj.session.revert.is_none());
+
+    // A current file too large to save is left unchanged, and redo keeps it.
+    let dir_big = support::TestDir::new("revert-unsaved");
+    let canon_big = dir_big.path().canonicalize().unwrap();
+    let big = canon_big.join("big.txt");
+    let fx_big = revert_fixture(
+        &canon_big,
+        tool_turn("write", json!({"path": "big.txt", "content": "small"})),
+    )
+    .await;
+    fx_big.prompt("create").await;
+    let grown = "x".repeat(3 * 1024 * 1024);
+    std::fs::write(&big, &grown).unwrap();
+    let outcome = fx_big
+        .engine
+        .revert_session(fx_big.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
+    assert!(!outcome.files[0].saved.restorable());
+    assert!(outcome.files[0].error.is_some());
+    fx_big
+        .engine
+        .unrevert_session(fx_big.session)
+        .await
+        .unwrap();
+    assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
+}
+
 // ---------------------------------------------------------------------------
 // Per-round usage attribution & bundle usage reads
 // ---------------------------------------------------------------------------

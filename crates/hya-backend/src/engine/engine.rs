@@ -1034,12 +1034,18 @@ impl SessionEngine {
             .filter(|r| seen.insert(r.path.clone()))
             .map(|r| (r.path.clone(), r.before.clone(), r.observed))
             .collect();
+        // Save every current file before writing any, so a failed snapshot changes nothing.
         let mut budget = BatchBlobBudget::load(&self.store, session).await?;
+        let mut snapshots = Vec::with_capacity(targets.len());
+        for (path, _, _) in &targets {
+            snapshots.push(
+                budget
+                    .snapshot_path(&self.store, session, Path::new(path))
+                    .await?,
+            );
+        }
         let mut files = Vec::with_capacity(targets.len());
-        for (path, restored, observed) in targets {
-            let saved = budget
-                .snapshot_path(&self.store, session, Path::new(&path))
-                .await?;
+        for ((path, restored, observed), saved) in targets.into_iter().zip(snapshots) {
             files.push(
                 self.restore_file(session, path, restored, saved, observed, true)
                     .await,
@@ -1092,12 +1098,16 @@ impl SessionEngine {
         observed: bool,
         skip_same: bool,
     ) -> FileRestore {
-        let error = if restored.restorable() && (!skip_same || restored != saved) {
-            self.write_state(session, Path::new(&path), &restored)
+        let error = match (&saved, restored.restorable()) {
+            // A revert would lose content that redo could not bring back.
+            (FileState::Omitted { reason, .. }, true) if skip_same => Some(format!(
+                "current content could not be saved ({reason}); file left unchanged"
+            )),
+            (_, true) if !skip_same || restored != saved => self
+                .write_state(session, Path::new(&path), &restored)
                 .await
-                .err()
-        } else {
-            None
+                .err(),
+            _ => None,
         };
         FileRestore {
             path,
