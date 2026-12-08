@@ -6,11 +6,11 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  maxUploadBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
+  maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
   startHost, UploadStore, type Host, type OutputSocket,
 } from "../src/main"
 import {
-  createNotificationDeduper, decodeClientFrame, decodeServerFrame, encodeClientFrame,
+  createNotificationDeduper, decodeClientFrame, maxUploadBytes, decodeServerFrame, encodeClientFrame,
   encodeServerFrame, notificationTag, osc777Notification, osc9Notification, pageTitle,
   pastedPathsText, shouldShowNotification, type ServerFrame,
 } from "../src/protocol"

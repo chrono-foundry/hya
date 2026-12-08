@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { extname, join, resolve } from "node:path"
-import { decodeClientFrame, encodeServerFrame, type ServerFrame, type Upload } from "./protocol"
+import { decodeClientFrame, encodeServerFrame, maxUploadBytes, type ServerFrame, type Upload } from "./protocol"
 
 type StaticAsset = { body: Uint8Array<ArrayBuffer>; type: string; immutable: boolean }
 const pkgRoot = resolve(import.meta.dir, "..")
@@ -41,7 +41,7 @@ const usePrebuiltWeb = existsSync(join(defaultDistWeb, "index.html")) && (!exist
 const prebuiltWeb = usePrebuiltWeb ? loadStaticWeb(defaultDistWeb) : undefined
 const devPage: HTMLBundle | undefined = usePrebuiltWeb ? undefined : (createRequire(import.meta.url)("../web/index.html") as HTMLBundle)
 
-export const maxUploadBytes = 20 * 1024 * 1024, maxUploadsPerConnection = 32
+export const maxUploadsPerConnection = 32
 export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
 export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
 export const sanitizeUploadName = (name: string): string => {
