@@ -478,6 +478,40 @@ async fn failed_lazy_load_is_retried_on_next_use() {
     reducer.create_initial_async(f.root).await.unwrap();
 }
 
+// Current-thread runtime: a load started in the background cannot finish before `send` returns.
+#[tokio::test(flavor = "current_thread")]
+async fn observation_for_unloaded_library_loads_it_in_the_background() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    assert!(native.loaded.get_if_loaded().is_none());
+
+    let sink = hooks::observe::ObservationSink::lazy(Arc::clone(&native.loaded), "hooks".into());
+    sink.send(1, 1, "event", None, &json!({}));
+    assert!(native.loaded.get_if_loaded().is_none());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while native.loaded.get_if_loaded().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
