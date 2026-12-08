@@ -780,8 +780,8 @@ async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
         )
         .await
         .unwrap();
-    assert_eq!(cors.status(), StatusCode::BAD_REQUEST);
-    assert!(cors.headers().contains_key("access-control-allow-origin"));
+    assert_eq!(cors.status(), StatusCode::FORBIDDEN);
+    assert!(!cors.headers().contains_key("access-control-allow-origin"));
 
     // The transport honors the explicit location and PTY scopes.
     let mut grpc = ProcessClient::new(V2Grpc::new(state.clone()));

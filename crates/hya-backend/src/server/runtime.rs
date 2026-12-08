@@ -383,8 +383,12 @@ fn check_host(
     grpc: bool,
 ) -> Result<Option<String>, String> {
     let relay = Origin::of(ext) == Origin::Relay;
-    if !grpc && relay && is_browser(h) {
-        return Err("browser requests are not accepted over the relay".into());
+    // No browser may drive the daemon (no CORS, no token): any web page can reach loopback.
+    // gRPC handlers reach this check through `admit`.
+    if !grpc && is_browser(h) {
+        return Err(
+            "request refused: browser requests (Origin / Sec-Fetch-*) are not accepted".into(),
+        );
     }
     let mut names = h
         .get_all(header::HOST)
