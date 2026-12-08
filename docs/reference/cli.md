@@ -214,7 +214,7 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 | --- | --- |
 | `hya relay proxy [--bind 0.0.0.0:8766] [--tls-cert <PEM> --tls-key <PEM>] [--path-prefix <PATH>] [--trust-forwarded <HEADER>] [--max-rooms <N>] [--max-streams-per-room <N>] [--idle-timeout <SECONDS>] [--drain-timeout <SECONDS>] [--stream-rate-bytes-per-sec <BPS>]` | Run the blind, end-to-end encrypted `hya.relay.v1` rendezvous proxy. |
 | `hya relay bridge [<LINK>\|-] [--bind 127.0.0.1:0] [--transport auto\|grpc\|ws] [--ca <PEM>] [--json] [--exit-with-stdin]` | Open a local loopback HTTP bridge to a remote daemon over Noise `NKpsk0`. |
-| `hya relay doctor <URL_OR_LINK> [--ca <PEM>] [--timeout <SECONDS>] [--measure-idle] [--json]` | Probe TLS, gRPC, and WebSocket relay paths end-to-end and recommend a transport. |
+| `hya relay doctor <URL_OR_LINK> [--ca <PEM>] [--timeout <SECONDS>] [--measure-idle] [--json]` | Probe TLS, gRPC, and WebSocket relay paths end-to-end and recommend a transport. `--measure-idle` needs the full relay link (pass it on stdin with `-`): it opens a tunnel to the remote backend with heartbeats off, stays silent for 5, 10, 20, 40, 80, then 120 s, probes `GET /v2/health` after each gap, and reports the longest gap survived and the first gap that cut the tunnel (`idle.survived_secs` and `idle.cut_secs`, `null` without a cut, in `--json`). |
 | `hya relay connect <PROXY_URL> [--transport auto\|grpc\|ws] [--ca <PEM>] [--ephemeral] [--json]` | Connect the running daemon on `--db` to a relay proxy and print its `hya://` link. |
 | `hya relay disconnect [--json]` | Disconnect the running daemon from its relay proxy. |
 | `hya relay status [--json]` | Show relay connection state, room ID, redacted link, and active stream count. |
