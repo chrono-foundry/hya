@@ -9,10 +9,9 @@ import { Tui, terminalDriver } from "./harness"
 import { createSession, daemon, daemonStatus, expect, expectStatus, hyaBin, launchTest as test, pollIntervals, tuiInstances, type Workspace } from "./hya"
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url))
-const externalHyaBin = !hyaBin.startsWith(repoRoot)
-const checkoutPackageEnv: Record<string, string> = externalHyaBin
-  ? { HYA_TUI_DIR: resolve(repoRoot, "packages/hya-tui"), HYA_TUI_WEB_DIR: resolve(repoRoot, "packages/hya-tui-web") }
-  : {}
+// The binary finds the packages through its compile-time checkout path. CI restores a
+// prebuilt binary that another runner compiled in another directory, so always name them.
+const checkoutPackageEnv: Record<string, string> = { HYA_TUI_DIR: resolve(repoRoot, "packages/hya-tui"), HYA_TUI_WEB_DIR: resolve(repoRoot, "packages/hya-tui-web") }
 
 async function prompt(term: Tui, text: string): Promise<void> {
   await term.type(text); await term.waitForText(text); await term.press("Enter")
