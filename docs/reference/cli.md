@@ -321,7 +321,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle search [--scope ...] [--remote] [--installed] [--registry <NAME_OR_URL>] [--json] <QUERY>` | Search local or remote bundles, agents, skills, and tools (pass `""` with `--remote` to list all). |
 | `hya bundle schema [--scope ...] [--json] <TARGET>` | List custom URI schemes (`schemas:`) declared by a bundle. |
 | `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Pack a bundle directory into a deterministic `.hyabundle` archive. |
-| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). |
+| `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
 | `hya bundle verify --conformance <CDYLIB>` | Run the [Native ABI v3](../developers/native-abi.md) conformance suite against a compiled shared library in a child process. |
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> --out <DIR> [--registry <NAME>]` | Export a profile and its full artifact closure into `<DIR>` for [offline installation](../advanced/offline-and-source.md). |
 | `hya bundle registry list\|add\|remove\|refresh` | Manage static Registry v2 roots in `~/.config/hya/bundle-registries.json` (`list [--json]`, `add <NAME> <URL>`, `remove <NAME>`, `refresh [<NAME>]`). |

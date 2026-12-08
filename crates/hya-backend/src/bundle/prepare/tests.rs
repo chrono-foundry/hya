@@ -1097,3 +1097,50 @@ fn read_directory_skips_node_modules_including_symlinks() -> Result<(), BundleEr
     assert_eq!(prepared.bundles().len(), 1);
     Ok(())
 }
+
+#[test]
+fn arrays_without_items_reports_nested_paths() {
+    let desc = r#"{"parameters": {"type": "object", "properties": {
+        "ok": {"type": "array", "items": {"type": "string"}},
+        "bad": {"type": "array"},
+        "nested": {"type": "object", "properties": {"xs": {"type": ["array", "null"]}}},
+        "any": {"anyOf": [{"type": "array"}, {"type": "string"}]}
+    }}}"#;
+    let mut got = super::arrays_without_items("tools/t.json", desc);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "parameters.properties.any.anyOf[0]",
+            "parameters.properties.bad",
+            "parameters.properties.nested.properties.xs",
+        ]
+    );
+    let yaml = "parameters:\n  type: object\n  properties:\n    xs:\n      type: array\n";
+    assert_eq!(
+        super::arrays_without_items("tools/t.yaml", yaml),
+        ["parameters.properties.xs"]
+    );
+}
+
+#[test]
+fn fixture_tool_descriptors_declare_array_items() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/catalogs");
+    let mut missing = Vec::new();
+    for bundle in std::fs::read_dir(&root).unwrap() {
+        let tools = bundle.unwrap().path().join("tools");
+        let Ok(entries) = std::fs::read_dir(&tools) else {
+            continue;
+        };
+        for f in entries {
+            let p = f.unwrap().path();
+            let rel = p.strip_prefix(&root).unwrap().display().to_string();
+            let content = std::fs::read_to_string(&p).unwrap();
+            for at in super::arrays_without_items(&rel, &content) {
+                missing.push(format!("{rel}: {at}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}

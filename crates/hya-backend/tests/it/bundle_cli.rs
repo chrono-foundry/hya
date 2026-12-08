@@ -702,3 +702,40 @@ for line in sys.stdin:
     );
     Ok(())
 }
+
+#[test]
+fn bundle_verify_warns_and_strict_fails_on_tool_arrays_without_items() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-array-items")?;
+    let root = &scratch.0;
+    let pkg = write_pkg(
+        root,
+        "arrays",
+        vec![
+            (
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/arrays, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: managed, entry: src/index.ts }\nresources:\n  tools: [{ id: search, path: tools/search.json }]\n",
+            ),
+            ("src/index.ts", b"export function search() { return 'ok'; }\n"),
+            (
+                "tools/search.json",
+                br#"{"schema_version":1,"name":"search","description":"Search.","permission":"read_only","parameters":{"type":"object","properties":{"q":{"type":"string"},"tags":{"type":"array"}}},"entrypoint":{"js":"src/index.ts#search"}}"#,
+            ),
+        ],
+    )?;
+    let pkg = pkg.to_str().ok_or("pkg")?;
+    let finding =
+        "tool `tools/search.json`: `parameters.properties.tags` is an array without `items`";
+
+    let lenient = run(root, &["verify", pkg])?;
+    assert_success("verify warns", &lenient);
+    let stderr = String::from_utf8_lossy(&lenient.stderr);
+    assert!(stderr.contains(&format!("warning: {finding}")), "{stderr}");
+
+    let strict = run(root, &["verify", "--strict", pkg])?;
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(
+        !strict.status.success() && stderr.contains(&format!("strict check failed: {finding}")),
+        "{stderr}"
+    );
+    Ok(())
+}
