@@ -125,11 +125,15 @@ rollback_enabled=0
 install_complete=0
 had_backend=0
 placed_backend=0
+verify_home=""
 
 cleanup_leftovers() {
   local name
   rm -f "$tmp_backend"
   rm -rf "${tmp_programs:?}"
+  if [[ -n "$verify_home" ]]; then
+    rm -rf "$verify_home"
+  fi
   if [[ "$install_complete" -eq 1 ]]; then
     rm -f "$bak_backend"
     for name in "${lib_names[@]}"; do
@@ -235,7 +239,6 @@ for index in "${!lib_names[@]}"; do
   run mv "$tmp_programs/lib/hya/$name" "$lib_dir/$name"
 done
 
-verify_home="${TMPDIR:-/tmp}/hya-install-verify.$$"
 if [[ "$dry_run" -eq 0 ]]; then
   "$bin_dir/hya" --version >/dev/null
   "$bin_dir/hya" --help >/dev/null
@@ -251,17 +254,9 @@ if [[ "$dry_run" -eq 0 ]]; then
   test -f "$lib_dir/tui-web/src/main.ts"
   test -f "$lib_dir/tui-web/web/index.html"
   test -d "$lib_dir/tui-web/node_modules/@xterm/xterm"
-  mkdir -p "$verify_home"
+  verify_home=$(mktemp -d "${TMPDIR:-/tmp}/hya-install-verify.XXXXXX")
   (cd "$verify_home" && env -u HYA_TUI_DIR -u HYA_TUI_WEB_DIR bun "$lib_dir/tui/src/main.ts" --help >/dev/null)
   (cd "$verify_home" && env -u HYA_TUI_DIR -u HYA_TUI_WEB_DIR bun "$lib_dir/tui-web/src/main.ts" --help >/dev/null)
-  rm -rf "$verify_home"
-  resolved=$(command -v hya 2>/dev/null || true)
-  if [[ "$resolved" != "$bin_dir/hya" ]]; then
-    echo "hya is not first on PATH. Add this to your shell profile: export PATH=\"$bin_dir:\$PATH\"" >&2
-    echo "expected: $bin_dir/hya" >&2
-    echo "resolved: ${resolved:-<missing>}" >&2
-    false
-  fi
   install_complete=1
   cleanup_leftovers
   # Releases before 0.38.0 shipped the executable as bin/hya-backend.
@@ -269,7 +264,14 @@ if [[ "$dry_run" -eq 0 ]]; then
     rm -f "$bin_dir/hya-backend"
     say "Removed legacy $bin_dir/hya-backend (now: hya)"
   fi
-  say "hya is on PATH: $resolved"
+  resolved=$(command -v hya 2>/dev/null || true)
+  if [[ "$resolved" == "$bin_dir/hya" ]]; then
+    say "hya is on PATH: $resolved"
+  else
+    echo "hya is not first on PATH. Add this to your shell profile: export PATH=\"$bin_dir:\$PATH\"" >&2
+    echo "expected: $bin_dir/hya" >&2
+    echo "resolved: ${resolved:-<missing>}" >&2
+  fi
 else
   say "+ $bin_dir/hya --version"
   say "+ $bin_dir/hya --help"
