@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { terminalDriver, type Tui } from "./harness"
-import { expect, hyaTui, pollIntervals, test, textStep, toolStep } from "./hya"
+import { answerPrompt, expect, hyaTui, pollIntervals, test, textStep, toolStep } from "./hya"
 
 async function captureOsc52(term: Tui): Promise<void> {
   await term.inspect((terminal, state) => { state.osc52 = []; terminal.parser.registerOscHandler(52, (d: string) => { state.osc52!.push(d); return true }) })
@@ -84,8 +84,7 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
     await prompt(term, "run command", { blur: true })
     await expect.poll(() => osc9Payloads(term), { timeout: 20_000, intervals: pollIntervals }).toEqual(["Permission needed: bash echo notified"])
     await expect.poll(() => lastTitle(term), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^\? /)
-    // The TUI ignores prompt digits for its first 400 ms on screen (promptArmMs).
-    await term.focus(true); await new Promise((r) => setTimeout(r, 400)); await term.press("1")
+    await term.focus(true); await answerPrompt(term, "1")
     await term.waitForText("Ran notified.", 20_000)
   })
 })
