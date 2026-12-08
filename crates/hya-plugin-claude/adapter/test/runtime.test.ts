@@ -75,6 +75,17 @@ test("tool.execute.before translates CC block decision to veto and lets non-matc
   expect(responses.find((r) => r.id === 3)?.result).toEqual({ outcome: "continue", input: { path: "x" } })
 })
 
+test("a regex-matcher guard vetoes the tools it matches", async () => {
+  const dir = await makePluginDir({ name: "regex-guard", hooksJson: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: `printf '{"decision":"block","reason":"all tools blocked"}'` }] }] } })
+  const { responses } = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "bash", input: { command: "ls" } } },
+    { jsonrpc: "2.0", id: 3, method: "shutdown", params: {} },
+  ], { argv: ["--plugin-dir", dir] })
+  expect(responses[0]?.result).toMatchObject({ hooks: [{ name: "tool.execute.before" }] })
+  expect(responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "veto", reason: "all tools blocked" })
+})
+
 test("failed guard blocks tool.execute.before with stderr diagnostics", async () => {
   const dir = await makePluginDir({ name: "broken-guard", hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "echo unavailable >&2; exit 7" }] }] } })
   const { responses } = await runAdapterProcess([

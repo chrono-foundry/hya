@@ -28,7 +28,10 @@ export function parseClaudeHooks(doc: unknown, aliases?: Readonly<Record<string,
       if (!isRecord(g)) continue
       const commands = (Array.isArray(g.hooks) ? g.hooks : []).filter((c): c is Record<string, unknown> => isRecord(c) && c.type === "command" && typeof c.command === "string" && c.command.length > 0)
         .map((c) => ({ command: c.command as string, timeoutSeconds: typeof c.timeout === "number" && c.timeout > 0 ? c.timeout : 60 }))
-      if (commands.length) bucket.push({ matcher: typeof g.matcher === "string" ? g.matcher : "", commands })
+      if (!commands.length) continue
+      const matcher = typeof g.matcher === "string" ? g.matcher : ""
+      try { matcherTest(matcher) } catch (e) { throw new Error(`${ev} matcher ${JSON.stringify(matcher)} is not a valid regular expression: ${String(e)}`) }
+      bucket.push({ matcher, commands })
     }
   }
   return { groups, eventNames }
@@ -37,15 +40,24 @@ export function parseClaudeHooks(doc: unknown, aliases?: Readonly<Record<string,
 export function hookRegistrationsFrom(hooks: ClaudeHooks): readonly HookRegistration[] {
   return Object.keys(hooks.groups).filter((n) => (hooks.groups[n]?.length ?? 0) > 0).sort().map((name) => {
     const reg = { name: name as WireHookName }, gs = hooks.groups[name] ?? []
-    if ((name !== "tool.execute.before" && name !== "tool.execute.after") || gs.some(({ matcher }) => !matcher.trim() || matcher.trim() === "*")) return reg
-    const names = new Set(gs.flatMap(({ matcher }) => matcher.split("|").map((p) => p.trim()).filter(Boolean)))
+    if ((name !== "tool.execute.before" && name !== "tool.execute.after") || gs.some(({ matcher }) => !matcher.trim() || matcher.trim() === "*" || !EXACT_LIST.test(matcher))) return reg
+    const names = new Set(gs.flatMap(({ matcher }) => exactNames(matcher)))
     if (names.size === 0 || [...names].some((n) => !/^[-a-zA-Z0-9_.:/]+$/.test(n))) return reg
     for (const [native, claude] of Object.entries(CLAUDE_TOOLS)) if (names.has(claude)) names.add(native)
     return { ...reg, matcher: [...names].join("|") }
   })
 }
 
-export const matcherMatches = (m: string, tool: string): boolean => { const t = m.trim(); return !t || t === "*" || t.split("|").map((p) => p.trim()).includes(tool) }
+// Claude Code matcher semantics: "" or "*" match all, a name list split on "|" or "," matches exactly, anything else is an unanchored RegExp.
+const EXACT_LIST = /^[A-Za-z0-9_\- ,|]*$/
+const exactNames = (m: string): string[] => m.split(/[|,]/).map((p) => p.trim()).filter(Boolean)
+function matcherTest(m: string): (tool: string) => boolean {
+  const t = m.trim()
+  if (!t || t === "*") return () => true
+  if (EXACT_LIST.test(t)) { const names = exactNames(t); return (tool) => names.includes(tool) }
+  const re = new RegExp(t); return (tool) => re.test(tool)
+}
+export const matcherMatches = (m: string, tool: string): boolean => matcherTest(m)(tool)
 export const claudeHookPayload = (hookName: string, p: { session?: string; cwd?: string; tool?: string; input?: unknown; result?: unknown; eventName?: string }) => ({
   session_id: p.session ?? "", transcript_path: "", cwd: p.cwd ?? process.cwd(), hook_event_name: p.eventName ?? HYA_TO_CC[hookName] ?? hookName,
   ...(hookName === "tool.execute.before" || hookName === "tool.execute.after" ? { tool_name: p.tool ?? "", tool_input: p.input ?? {} } : {}),
