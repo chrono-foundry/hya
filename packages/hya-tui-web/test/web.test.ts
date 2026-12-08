@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   maxUploadBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
-  startHost, uploadRoot, UploadStore, type Host, type OutputSocket,
+  startHost, UploadStore, type Host, type OutputSocket,
 } from "../src/main"
 import {
   createNotificationDeduper, decodeClientFrame, decodeServerFrame, encodeClientFrame,
@@ -138,6 +138,10 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       expect(statSync(join(root, "7")).mode & 0o777).toBe(0o700)
       expect([...readFileSync(join(root, "7", "shot.png"))]).toEqual([1, 2, 3])
       expect(store.store({ id: "b", name: "shot.png", mime: "", data: new Uint8Array([4]) })).toEqual({ uploaded: { id: "b", path: join(root, "7", "2-shot.png") } })
+      // A planted (dangling) symlink is refused, not followed.
+      symlinkSync(join(root, "outside"), join(root, "7", "link.png"))
+      expect(store.store({ id: "l", name: "link.png", mime: "", data: new Uint8Array([5]) })).toMatchObject({ uploadFailed: { id: "l" } })
+      expect(existsSync(join(root, "outside"))).toBe(false)
       expect(store.store({ id: "c", name: "big.bin", mime: "", data: new Uint8Array(maxUploadBytes + 1) })).toEqual({ uploadFailed: { id: "c", reason: "larger than 20 MiB" } })
       expect(store.store({ id: "d", name: "empty", mime: "", data: new Uint8Array() })).toEqual({ uploadFailed: { id: "d", reason: "empty file" } })
       for (let n = 2; n < maxUploadsPerConnection; n++) store.store({ id: `x${n}`, name: "f", mime: "", data: new Uint8Array([n]) })
@@ -254,20 +258,34 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(state.exit).toBe(3)
   })
 
-  test("host uploads: stores upload frame, replies with path, and clears on close", async () => {
+  test("host uploads: stores upload frame in a private per-host root, replies with path, and clears on close and stop", async () => {
+    const upload = async (h: Host) => {
+      const ws = ptySocket(h, "cols=80&rows=24")
+      const state = collect(ws)
+      await new Promise((r) => ws.addEventListener("open", r))
+      ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
+      await until(() => state.frames.some((f) => "uploaded" in f || "uploadFailed" in f))
+      const answer = state.frames.find((f) => "uploaded" in f || "uploadFailed" in f)
+      if (!answer || !("uploaded" in answer)) throw new Error(`no upload answer: ${JSON.stringify(state.frames)}`)
+      expect(answer.uploaded.id).toBe("u1")
+      expect(readFileSync(answer.uploaded.path, "utf8")).toBe("hi\n")
+      return { ws, path: answer.uploaded.path, root: dirname(dirname(answer.uploaded.path)) }
+    }
     host = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
-    const ws = ptySocket(host, "cols=80&rows=24")
-    const state = collect(ws)
-    await new Promise((r) => ws.addEventListener("open", r))
-    ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
-    await until(() => state.frames.some((f) => "uploaded" in f || "uploadFailed" in f))
-    const answer = state.frames.find((f) => "uploaded" in f || "uploadFailed" in f)
-    if (!answer || !("uploaded" in answer)) throw new Error(`no upload answer: ${JSON.stringify(state.frames)}`)
-    expect(answer.uploaded.id).toBe("u1")
-    expect(answer.uploaded.path.startsWith(uploadRoot())).toBe(true)
-    expect(readFileSync(answer.uploaded.path, "utf8")).toBe("hi\n")
-    ws.close()
-    await until(() => !existsSync(answer.uploaded.path))
+    const first = await upload(host)
+    // A fresh mkdtemp root, not a predictable per-pid path in shared /tmp.
+    expect(dirname(first.root)).toBe(tmpdir())
+    expect(first.root).toMatch(/\/hya-tui-web-[^/]{6}$/)
+    const st = statSync(first.root)
+    expect(st.mode & 0o777).toBe(0o700)
+    expect(st.uid).toBe(process.getuid!())
+    const other = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
+    try { expect((await upload(other)).root).not.toBe(first.root) } finally { await other.stop() }
+    first.ws.close()
+    await until(() => !existsSync(first.path))
+    await host.stop()
+    host = undefined
+    expect(existsSync(first.root)).toBe(false)
   })
 
   test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {

@@ -1,6 +1,6 @@
 // Generic PTY WebUI host + CLI entrypoint (no domain knowledge of the spawned program).
 import type { HTMLBundle, Server, ServerWebSocket, Subprocess } from "bun"
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { extname, join, resolve } from "node:path"
@@ -43,7 +43,6 @@ const devPage: HTMLBundle | undefined = usePrebuiltWeb ? undefined : (createRequ
 
 export const maxUploadBytes = 20 * 1024 * 1024, maxUploadsPerConnection = 32
 export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
-export const uploadRoot = (): string => join(tmpdir(), `hya-tui-web-${process.pid}`)
 export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
 export const sanitizeUploadName = (name: string): string => {
   const s = (name.split(/[\\/]/).at(-1) ?? "").normalize("NFC").replace(/[^\p{L}\p{N} ._+@-]/gu, "_").replace(/^[.\s]+/, "").trim()
@@ -61,7 +60,7 @@ export class UploadStore {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 })
       const base = sanitizeUploadName(u.name); let path = join(this.dir, base)
       for (let n = 2; existsSync(path); n++) path = join(this.dir, `${n}-${base}`)
-      writeFileSync(path, u.data, { mode: 0o600 }); this.count++; return { uploaded: { id: u.id, path } }
+      writeFileSync(path, u.data, { mode: 0o600, flag: "wx" }); this.count++; return { uploaded: { id: u.id, path } }
     } catch (e) { return { uploadFailed: { id: u.id, reason: `could not store it: ${e instanceof Error ? e.message : String(e)}` } } }
   }
   clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
@@ -229,7 +228,7 @@ export class PtyOutputQueue {
 }
 
 export function startHost(options: HostOptions): Host {
-  const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
+  const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
   const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
   const maxPendingBytes = options.maxPendingOutputBytes ?? maxPendingOutputBytes
@@ -291,6 +290,8 @@ export function startHost(options: HostOptions): Host {
       },
     },
   })
+  // Random and 0700: a predictable path in shared /tmp could be pre-created by another user.
+  const uploads = mkdtempSync(join(tmpdir(), "hya-tui-web-"))
   const allowedHosts = new Set(["127.0.0.1", "localhost", "[::1]", server.url.hostname].map((name) => new URL(`http://${name}:${server.port}`).host))
 
   return {
