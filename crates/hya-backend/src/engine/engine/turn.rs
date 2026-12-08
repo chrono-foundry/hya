@@ -2143,7 +2143,11 @@ impl SessionEngine {
         };
         if let Some(mut h) = sc_handle.take() {
             if matches!(&outcome, Ok(FinishReason::Stop | FinishReason::Length)) {
-                h.shutdown().await?;
+                // The answer is already finished, so a teardown failure cannot change the outcome.
+                if let Err(e) = h.shutdown().await {
+                    tracing::warn!(%session, %e, "sidecar did not shut down cleanly; terminating it");
+                    let _ = h.terminate().await;
+                }
             } else {
                 let _ = h.terminate().await;
             }

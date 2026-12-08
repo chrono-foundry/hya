@@ -4315,7 +4315,8 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
         (1, 0)
     );
 
-    // Part C: shutdown failure surfaces as turn error instead of Ok.
+    // Part C: a shutdown failure after the answer finished keeps the turn's
+    // Stop and terminates the sidecar instead.
     let spy_e = Arc::new(SidecarSpy {
         shutdown_failure: Some("root sidecar shutdown failed".into()),
         ..SidecarSpy::default()
@@ -4323,8 +4324,9 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
     let prov_e = RecordingProvider::new();
     let eng_e = sidecar_engine(prov_e.clone(), spy_e.clone()).await;
     let s_e = create_root_session(&eng_e, "hya-main", "session-model", dir.path()).await;
-    assert!(
-        matches!(prompt_turn(&eng_e, s_e, "fail", &spec).await, Err(CoreError::Invalid(ref m)) if m == "root sidecar shutdown failed")
+    assert_eq!(
+        prompt_turn(&eng_e, s_e, "fail", &spec).await.unwrap(),
+        FinishReason::Stop
     );
     assert_eq!(
         (
@@ -4332,7 +4334,15 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
             spy_e.shutdowns.load(Ordering::SeqCst),
             spy_e.terminates.load(Ordering::SeqCst)
         ),
-        (1, 1, 0)
+        (1, 1, 1)
+    );
+    assert!(
+        !eng_e
+            .replay(s_e)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
     );
 }
 
