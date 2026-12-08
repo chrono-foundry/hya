@@ -405,6 +405,43 @@ async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
 }
 
 #[tokio::test]
+async fn deferred_start_failure_replaces_the_published_generation() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    let runtime = f.engine.runtime_registry();
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+    let (failed, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    let peer = failed.loaded.get_or_load_async().await.unwrap().client();
+    relay::<_, b::ExportRef>(&peer, 703, 16, Packet::new(b::ExportRef { handle: 47 }))
+        .await
+        .unwrap();
+    failed.start_services().await.unwrap_err();
+
+    assert!(refresh.refresh_after_failed_start(&runtime).await.unwrap());
+    let bundle = &prepared().bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+    let key = (
+        ID.to_owned(),
+        fingerprint(bundle, &config, false).unwrap(),
+        false,
+    );
+    let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    assert!(!Arc::ptr_eq(&cached, &failed));
+    let peer = cached.loaded.get_if_loaded().unwrap().client();
+    assert_eq!(service_calls(&peer).await, (1, 0));
+}
+
+#[tokio::test]
 async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;

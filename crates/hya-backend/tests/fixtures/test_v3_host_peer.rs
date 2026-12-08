@@ -51,6 +51,7 @@ struct Observer {
     changed: tokio::sync::Notify,
     governor_granted: AtomicBool,
     service_calls: Mutex<HashMap<u64, (u64, u64)>>,
+    fail_next_start: AtomicBool,
 }
 
 #[derive(Default)]
@@ -442,6 +443,9 @@ async fn serve(
                 .entry(request.message.handle)
                 .or_default()
                 .0 += 1;
+            if observer.fail_next_start.swap(false, Ordering::Relaxed) {
+                return Response::status(STATUS_FAILED_PRECONDITION);
+            }
             if !observer.governor_granted.load(Ordering::Relaxed) {
                 return Response::ok(Vec::new());
             }
@@ -550,6 +554,10 @@ async fn serve(
             })
             .encode(encoding)
             .into()
+        }
+        (703, 16) => {
+            observer.fail_next_start.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
         }
         (703, method) => {
             let session = req
