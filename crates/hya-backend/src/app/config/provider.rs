@@ -1464,12 +1464,10 @@ async fn discover(
         rows,
         error,
     };
-    let cur = if let Some(path) = &cred.saved {
+    let (entry, cur) = if let Some(path) = &cred.saved {
         let auth = cached_auth_file(path.clone());
         let route = match auth.credential_for(&p.id, None, false) {
-            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry)
-                .await
-                .map(|(_, route)| route),
+            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry).await,
             Ok(None) => {
                 return mk(
                     PAS::AuthRequired,
@@ -1481,7 +1479,7 @@ async fn discover(
             Err(e) => Err(e.into()),
         };
         match route {
-            Ok(route) => route,
+            Ok((entry, route)) => (Some(entry), route),
             Err(e) => {
                 let auth = match &e {
                     OAuthError::NeedsLogin { .. } => PAS::AuthRequired,
@@ -1501,22 +1499,23 @@ async fn discover(
             }
         }
     } else {
-        cred.route()
+        (None, cred.route())
     };
+    // A saved account may target its own host; its key must only go there.
+    let base_url = entry
+        .as_ref()
+        .and_then(|e| e.base_url())
+        .unwrap_or(&p.base_url);
+    let mut headers = p.headers.clone();
+    if let Some(e) = &entry {
+        headers.extend(e.headers().clone());
+    }
     let subscription_auth = kinds
         .process_provider(pr.kind())
         .is_some_and(|pk| pk.supports_subscription_auth());
     let (ts, fut) = (
         mc::now_ms(),
-        discover_raw(
-            kinds,
-            &p.id,
-            Some(&p.kind),
-            pr,
-            &p.base_url,
-            cur,
-            &p.headers,
-        ),
+        discover_raw(kinds, &p.id, Some(&p.kind), pr, base_url, cur, &headers),
     );
     let outcome = if is_local(&p.id) {
         match tokio::time::timeout(Duration::from_millis(200), fut).await {
@@ -2747,5 +2746,78 @@ assets:
                 Some(AuthCredential::SignedOut(_))
             ));
         }
+    }
+
+    /// Serves one fixed response per connection and records each request head.
+    async fn models_server(response: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap();
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                s.write_all(response.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_active_account_base_url_and_headers() {
+        let (default_url, default_seen) = models_server(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+        )
+        .await;
+        let body = r#"{"data":[{"id":"relay-model"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (relay_url, relay_seen) = models_server(ok).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        JsonFileCredentialStore::new(path.clone())
+            .save_account(
+                "openai",
+                &AuthCredential::Api {
+                    token: "sk-relay-only".into(),
+                },
+                crate::app::auth::SaveAccountOptions {
+                    mode: crate::app::auth::SaveAccountMode::InsertNew,
+                    label: Some("relay".into()),
+                    base_url: Some(relay_url),
+                    headers: BTreeMap::from([("x-relay".into(), "on".into())]),
+                },
+            )
+            .unwrap();
+        let kinds = ProviderKinds::core();
+        let provider = ParsedProvider {
+            id: "openai".into(),
+            kind: "openai".into(),
+            base_url: default_url,
+            ..Default::default()
+        };
+        let cred = ProviderCred {
+            saved: Some(path),
+            ..Default::default()
+        };
+        let protocol = kinds.protocol("openai").unwrap().clone();
+        let r = discover(&kinds, &provider, &cred, protocol).await;
+
+        assert!(default_seen.lock().unwrap().is_empty());
+        let relay = relay_seen.lock().unwrap();
+        assert_eq!(relay.len(), 1);
+        assert!(relay[0].contains("authorization: bearer sk-relay-only"));
+        assert!(relay[0].contains("x-relay: on"));
+        assert_eq!(r.result, PCR::Models, "{:?}", r.error);
+        assert_eq!(r.rows.unwrap()[0].id, "relay-model");
     }
 }
