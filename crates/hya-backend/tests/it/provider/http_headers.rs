@@ -350,6 +350,25 @@ async fn in_stream_error_frames_surface_once_without_replay() {
 }
 
 #[tokio::test]
+async fn http_200_json_error_body_surfaces_the_classified_error() {
+    let body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
     let unauth = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 12\r\nconnection: close\r\n\r\nstale token.\n";
     let ok = sse_ok(&["data: [DONE]"]);

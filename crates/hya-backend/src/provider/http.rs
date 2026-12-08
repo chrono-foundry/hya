@@ -1723,16 +1723,23 @@ fn decode_frame(
         first
     };
     if data.contains("\"error\"")
-        && let Ok(val) = serde_json::from_slice::<Value>(data.as_bytes())
-        && let Some(err) = val.get("error").filter(|e| e.is_object() || e.is_string())
+        && let Some(err) = error_frame(data.as_bytes())
     {
-        return Err(classify_error_frame(
-            err,
-            &val,
-            "provider returned an error",
-        ));
+        return Err(err);
     }
     accept(data)
+}
+
+fn error_frame(data: &[u8]) -> Option<ProviderError> {
+    let val = serde_json::from_slice::<Value>(data).ok()?;
+    let err = val
+        .get("error")
+        .filter(|e| e.is_object() || e.is_string())?;
+    Some(classify_error_frame(
+        err,
+        &val,
+        "provider returned an error",
+    ))
 }
 
 impl Framing {
@@ -2002,6 +2009,10 @@ async fn pump_decoder(
             if stream_eof {
                 break;
             }
+        }
+        // A non-SSE body (e.g. a 200 JSON error) never completes a frame.
+        if let Some(err) = error_frame(&framing.pending) {
+            return Err(err);
         }
         let mut events = Vec::new();
         match &mut decoder {

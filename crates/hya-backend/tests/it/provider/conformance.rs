@@ -1049,3 +1049,35 @@ fn chat_retains_permissive_shapes_and_reports_malformed_json() {
         ["text_start", "text_delta:wrapped"]
     );
 }
+
+#[test]
+fn chat_eof_without_terminal_signal_is_interrupted() {
+    use hya_backend::provider::{Decoder as _, OpenAiChatDecoder};
+
+    let content = r#"{"choices":[{"delta":{"content":"partial"}}]}"#;
+    let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+    decoder.push(content).unwrap();
+    let result = decoder.finish();
+    assert!(
+        matches!(result, Err(ProviderError::StreamInterrupted(_))),
+        "{result:?}"
+    );
+
+    // Either terminal signal alone, on the strict or the permissive path, ends cleanly.
+    for terminal in [
+        "[DONE]",
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"extra":1}"#,
+    ] {
+        let events = decode_with(&OpenAiChatProtocol, &[content, terminal]);
+        assert_eq!(
+            summarize(&events),
+            [
+                "text_start",
+                "text_delta:partial",
+                "text_end",
+                "finish:Stop"
+            ]
+        );
+    }
+}

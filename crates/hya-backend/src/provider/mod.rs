@@ -2536,7 +2536,7 @@ pub mod openai {
         reasoning_part: Option<PartId>,
         text_part: Option<PartId>,
         tools: BTreeMap<usize, ToolAsm>,
-        finish: FinishReason,
+        finish: Option<FinishReason>,
         usage: TokenUsage,
         finished: bool,
     }
@@ -2550,7 +2550,7 @@ pub mod openai {
                 reasoning_part: None,
                 text_part: None,
                 tools: BTreeMap::new(),
-                finish: FinishReason::Stop,
+                finish: None,
                 usage: TokenUsage::default(),
                 finished: false,
             }
@@ -2601,7 +2601,7 @@ pub mod openai {
                 session,
                 message,
                 role: Role::Assistant,
-                finish: self.finish,
+                finish: self.finish.unwrap_or(FinishReason::Stop),
                 tokens: (!self.usage.is_zero()).then_some(self.usage),
                 cause: None,
             });
@@ -2941,12 +2941,12 @@ pub mod openai {
                 }
             }
             if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
-                self.finish = match f {
+                self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
                     "content_filter" => FinishReason::Error,
                     _ => FinishReason::Stop,
-                };
+                });
             }
             Ok(out)
         }
@@ -2954,6 +2954,11 @@ pub mod openai {
 
     impl Decoder for OpenAiChatDecoder {
         fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
+            if !self.finished && self.finish.is_none() {
+                return Err(ProviderError::StreamInterrupted(
+                    "stream ended without finish_reason or [DONE]".into(),
+                ));
+            }
             self.close()
         }
 
@@ -3092,12 +3097,12 @@ pub mod openai {
                 }
             }
             if let Some(f) = choice.finish_reason.as_deref() {
-                self.finish = match f {
+                self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
                     "content_filter" => FinishReason::Error,
                     _ => FinishReason::Stop,
-                };
+                });
             }
             Ok(out)
         }
