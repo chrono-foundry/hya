@@ -29,7 +29,7 @@ mod session_placement;
 mod wal;
 mod write_queue;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,7 +91,6 @@ pub struct SessionStore {
     session_index: Arc<SessionSummaryIndex>,
     preferences: Arc<PreferenceCache>,
     pending_resume_nonempty: Arc<AtomicBool>,
-    read_interrupt_until: Arc<AtomicU64>,
     read_only: bool,
     project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
@@ -134,6 +133,12 @@ pub struct SessionInfo {
 tokio::task_local! {
     static INTERACTIVE_READ: ();
 }
+
+/// Raw handle of a reader connection, used only for `sqlite3_interrupt`.
+struct RawSqliteHandle(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: SQLite allows `sqlite3_interrupt` from any thread.
+unsafe impl Send for RawSqliteHandle {}
 
 impl SessionStore {
     /// Configure the estimated projection heap budget before starting runtime work.
@@ -825,33 +830,32 @@ impl SessionStore {
         read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        // Held outside the timed future so a timeout can interrupt this
+        // connection's statement before the connection is released.
+        let mut reader = None;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
             let mut conn = pool.acquire().await?;
-            read(&mut conn).await
+            let handle = RawSqliteHandle(conn.lock_handle().await?.as_raw_handle());
+            let (conn, _) = reader.insert((conn, handle));
+            read(conn).await
         })
         .await;
         match result {
             Err(_) => {
                 self.preferences.invalidate_all();
-                if self.write_queue.is_some() || self.read_only {
-                    // Signal the persistent reader progress handler to abort any
-                    // runaway SQLite VM step so its WAL read mark is released.
-                    self.read_interrupt_until.store(
-                        write_queue::now_mono_ms().saturating_add(15),
-                        Ordering::Release,
-                    );
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                // A timeout during acquisition has no statement to interrupt.
+                if let Some((mut conn, handle)) = reader
+                    && (self.write_queue.is_some() || self.read_only)
+                {
+                    // Abort a runaway VM step so its WAL read mark is released.
+                    // SAFETY: `conn` keeps the connection open, and SQLite allows
+                    // `sqlite3_interrupt` from any thread.
+                    unsafe { libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr()) };
+                    // The interrupt stays in effect while any statement of this
+                    // connection is still active, so no other read may reuse it.
+                    conn.close_on_drop();
                 }
-                Err(StoreError::StorageTimeout { operation, timeout })
-            }
-            Ok(Err(StoreError::Sqlite(error)))
-                if error
-                    .as_database_error()
-                    .and_then(|db| db.code())
-                    .is_some_and(|code| code.parse() == Ok(libsqlite3_sys::SQLITE_INTERRUPT)) =>
-            {
-                self.preferences.invalidate_all();
                 Err(StoreError::StorageTimeout { operation, timeout })
             }
             Ok(Err(error)) => {

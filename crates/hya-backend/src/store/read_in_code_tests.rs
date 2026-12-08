@@ -734,6 +734,59 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
     assert_eq!(measurements[0], measurements[1]);
 }
 
+/// A timed-out read interrupts only its own connection: neither an overdue
+/// statement nor an acquisition timeout may abort another reader's query.
+#[tokio::test]
+async fn read_timeout_interrupts_only_its_own_connection() {
+    const RUNAWAY: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                           WHERE i < 1000000000) SELECT sum(i) FROM n";
+    const LONG: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                        WHERE i < 3000000) SELECT sum(i) FROM n";
+    let (_db, store) = Db::open().await;
+    for during_acquire in [false, true] {
+        // With every other reader checked out, the overdue read times out
+        // while acquiring instead of inside its statement.
+        let mut held = Vec::new();
+        if during_acquire {
+            for _ in 1..store.read_pool.options().get_max_connections() {
+                held.push(store.read_pool.acquire().await.unwrap());
+            }
+        }
+        let started = Notify::new();
+        let long = store.run_read_with_timeout("long", Duration::from_secs(60), async |conn| {
+            started.notify_one();
+            Ok(sqlx::query_scalar::<_, i64>(LONG).fetch_one(conn).await?)
+        });
+        let overdue = async {
+            started.notified().await;
+            store
+                .run_read_with_timeout("overdue", Duration::from_millis(20), async |conn| {
+                    Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                        .fetch_one(conn)
+                        .await?)
+                })
+                .await
+        };
+        let (long, overdue) = tokio::join!(long, overdue);
+        assert!(
+            matches!(
+                overdue,
+                Err(StoreError::StorageTimeout {
+                    operation: "overdue",
+                    ..
+                })
+            ),
+            "during_acquire={during_acquire}: {overdue:?}"
+        );
+        assert_eq!(
+            long.unwrap(),
+            3_000_000 * 3_000_001 / 2,
+            "during_acquire={during_acquire}"
+        );
+        drop(held);
+    }
+}
+
 #[tokio::test]
 #[ignore = "serial release baseline"]
 async fn read_in_code_project_changes() {
