@@ -48,6 +48,7 @@ jobs:
       TARGET: ${{ matrix.target }}
     permissions:
       contents: read
+      checks: read
       id-token: write
       attestations: write
     steps:
@@ -55,6 +56,8 @@ jobs:
       - name: Validate release tag and metadata
         if: github.ref_type == 'tag'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
@@ -63,6 +66,18 @@ jobs:
             exit 1
           fi
           version="${BASH_REMATCH[1]}"
+          # Release only commits that main contains and that passed ci-gate.
+          api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"; }
+          status="$(api "compare/$GITHUB_SHA...main?per_page=1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+          if [[ "$status" != identical && "$status" != ahead ]]; then
+            echo "release tag '$tag' points at $GITHUB_SHA, which is not on main (compare status: $status)" >&2
+            exit 1
+          fi
+          if ! api "commits/$GITHUB_SHA/check-runs?check_name=ci-gate&status=completed" |
+            python3 -c 'import json,sys; sys.exit(not any(r["conclusion"] == "success" for r in json.load(sys.stdin)["check_runs"]))'; then
+            echo "release tag '$tag': ci-gate has not succeeded on $GITHUB_SHA; rerun this workflow once it is green" >&2
+            exit 1
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       # Reuses Bun 1.4.2 already in ~/.bun/bin on self-hosted runners.
       - name: Install Bun 1.4.2
@@ -370,3 +385,12 @@ jobs:
           make_latest: ${{ !contains(github.ref_name, '-') }}
           files: dist/*
           fail_on_unmatched_files: true
+
+  install-smoke:
+    needs: release
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install-smoke.yml
+    with:
+      version: ${{ github.ref_name }}

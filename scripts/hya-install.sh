@@ -120,6 +120,7 @@ extract_archive() {
 bun_version=1.4.2
 opentui_version=0.5.12
 
+# .github/actions/setup-bun/action.yml pins the same Bun SHA-256 values.
 bun_asset_for_target() {
   case $1 in
     x86_64-unknown-linux-gnu)
