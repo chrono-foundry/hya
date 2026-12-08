@@ -642,7 +642,7 @@ export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role 
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
-  const merged = state.mergedTranscript, messages = merged.length > transcriptLimit ? merged.slice(-transcriptLimit) : merged
+  const messages = state.mergedTranscript
   const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
@@ -873,11 +873,13 @@ export function createAppStore() {
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
     setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
       if (state.selected?.id !== sid) return false
-      const { rows: reconciled, changed } = reconcileMessages(state.messages, rows)
+      // A tail that starts inside the loaded history keeps the older pages before it, and their cursor.
+      const k = rows.length ? state.messages.findIndex((m) => m.id === rows[0]!.id) : -1
+      const { rows: reconciled, changed } = reconcileMessages(state.messages, k > 0 ? [...state.messages.slice(0, k), ...rows] : rows)
       fold.prune(reconciled)
       batch(() => {
         if (changed) set("messages", reconciled)
-        if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
+        if (p !== undefined && k <= 0) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
         flushOverlay()
       })
       return true

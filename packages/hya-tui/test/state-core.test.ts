@@ -242,3 +242,19 @@ describe("selected session sync", () => {
     expect({ lastSeq: store.state.selected?.lastSeq, mode: store.state.selected?.permissionMode }).toEqual({ lastSeq: "2", mode: "bypass" })
   })
 })
+
+describe("transcript paging past the tail", () => {
+  test("older pages before the newest 200 show up and survive a tail refresh", () => {
+    const store = createAppStore()
+    const message = (i: number): MessageInfo => ({ id: `m${i}`, role: "ROLE_USER", parts: [{ id: `p${i}`, text: { text: `message ${i}` } }] })
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => message(from + i))
+    store.openSession({ id: "long", agent: "hya-main", workdir: "/workspace" })
+    store.setMessages("long", range(100, 300), { hasOlder: true, olderCursor: "100" })
+    const before = transcriptViews(store.state).length
+    store.prependMessages("long", range(50, 100), { hasOlder: true, olderCursor: "50" })
+    const views = transcriptViews(store.state)
+    expect({ added: views.length - before, first: views[0]?.id }).toEqual({ added: 50, first: "m50" })
+    store.setMessages("long", range(101, 301), { hasOlder: true, olderCursor: "101" })
+    expect({ count: store.state.messages.length, first: store.state.messages[0]?.id, last: store.state.messages.at(-1)?.id, cursor: store.state.olderMessagesCursor }).toEqual({ count: 251, first: "m50", last: "m300", cursor: "50" })
+  })
+})
