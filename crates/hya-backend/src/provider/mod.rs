@@ -2533,6 +2533,8 @@ pub mod openai {
         reasoning_part: Option<PartId>,
         text_part: Option<PartId>,
         tools: BTreeMap<usize, ToolAsm>,
+        /// Wire `index` to the `tools` key of the call it currently names.
+        tool_slots: BTreeMap<usize, usize>,
         finish: Option<FinishReason>,
         usage: TokenUsage,
         finished: bool,
@@ -2547,6 +2549,7 @@ pub mod openai {
                 reasoning_part: None,
                 text_part: None,
                 tools: BTreeMap::new(),
+                tool_slots: BTreeMap::new(),
                 finish: None,
                 usage: TokenUsage::default(),
                 finished: false,
@@ -2572,6 +2575,31 @@ pub mod openai {
                     part,
                 });
             }
+        }
+
+        /// Some servers reuse or omit `index` for parallel calls: a new call id
+        /// under a known index starts a new call instead of extending the old one.
+        fn slot(&mut self, index: usize, id: Option<&str>) -> &mut ToolAsm {
+            let next = self.tools.last_key_value().map_or(0, |(k, _)| k + 1);
+            let key = match self.tool_slots.get(&index) {
+                Some(&k)
+                    if id.is_none_or(|id| {
+                        self.tools[&k]
+                            .provider_data
+                            .as_ref()
+                            .and_then(|d| d.get("call_id"))
+                            .and_then(Value::as_str)
+                            .is_none_or(|c| c == id)
+                    }) =>
+                {
+                    k
+                }
+                _ => {
+                    self.tool_slots.insert(index, next);
+                    next
+                }
+            };
+            self.tools.entry(key).or_insert_with(ToolAsm::new)
         }
 
         fn close(&mut self) -> Vec<Event> {
@@ -2887,12 +2915,12 @@ pub mod openai {
                             .and_then(Value::as_u64)
                             .and_then(|i| usize::try_from(i).ok())
                             .unwrap_or(0);
-                        let entry = self.tools.entry(idx).or_insert_with(ToolAsm::new);
-                        if let Some(id) = t
+                        let id = t
                             .get("id")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
+                            .filter(|s| !s.is_empty());
+                        let entry = self.slot(idx, id);
+                        if let Some(id) = id {
                             entry.set_provider_field("call_id", Value::String(id.into()));
                         }
                         if let Some(sig) = t
@@ -3048,8 +3076,9 @@ pub mod openai {
                 if let Some(calls) = delta.tool_calls {
                     for MapOnly(t) in calls {
                         let idx = t.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
-                        let entry = self.tools.entry(idx).or_insert_with(ToolAsm::new);
-                        if let Some(id) = t.id.filter(|s| !s.is_empty()) {
+                        let id = t.id.filter(|s| !s.is_empty());
+                        let entry = self.slot(idx, id.as_deref());
+                        if let Some(id) = id {
                             entry.set_provider_field("call_id", Value::String(id.into_owned()));
                         }
                         if let Some(sig) = t

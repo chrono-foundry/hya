@@ -1124,3 +1124,85 @@ fn chat_null_usage_on_permissive_frames_is_not_a_usage_sample() {
     assert_eq!(tokens.reasoning, 1200);
     assert!(!tokens.reasoning_unknown);
 }
+
+#[test]
+fn chat_tool_calls_split_on_a_new_id_under_a_reused_index() {
+    fn call(index: &str, id: &str, function: &str) -> String {
+        format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{{index}{id}"type":"function","function":{function}}}]}}}}]}}"#
+        )
+    }
+    let calls = |frames: &[String]| {
+        let tool_calls = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+        // The strict frame parser, then the permissive one (an unknown field forces it).
+        [false, true].map(|permissive| {
+            let mut lines: Vec<String> = frames
+                .iter()
+                .map(|f| {
+                    if permissive {
+                        format!(r#"{},"x":1}}"#, &f[..f.len() - 1])
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            lines.extend([tool_calls.to_owned(), "[DONE]".to_owned()]);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            decode_with(&OpenAiChatProtocol, &lines)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::ToolCallRequested {
+                        name,
+                        input,
+                        provider_data,
+                        ..
+                    } => Some((
+                        name.to_string(),
+                        input,
+                        provider_data.unwrap()["call_id"].clone(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let read = r#"{"name":"read","arguments":"{\"path\":\"x\"}"}"#;
+    let grep = r#"{"name":"grep","arguments":"{\"q\":\"y\"}"}"#;
+    let two = vec![
+        ("read".to_owned(), json!({"path": "x"}), json!("a")),
+        ("grep".to_owned(), json!({"q": "y"}), json!("b")),
+    ];
+    for index in ["", r#""index":0,"#] {
+        let frames = [
+            call(index, r#""id":"a","#, read),
+            call(index, r#""id":"b","#, grep),
+        ];
+        assert_eq!(
+            calls(&frames),
+            [two.clone(), two.clone()],
+            "index {index:?}"
+        );
+    }
+    // Fragments repeating the same id stay one call.
+    let frames = [
+        call(
+            r#""index":0,"#,
+            r#""id":"a","#,
+            r#"{"name":"read","arguments":"{\"path\":"}"#,
+        ),
+        call(r#""index":0,"#, r#""id":"a","#, r#"{"arguments":"\"x\"}"}"#),
+    ];
+    let one = vec![two[0].clone()];
+    assert_eq!(calls(&frames), [one.clone(), one]);
+    // Id-less fragments after a collision belong to the newest call.
+    let frames = [
+        call(r#""index":0,"#, r#""id":"a","#, read),
+        call(
+            r#""index":0,"#,
+            r#""id":"b","#,
+            r#"{"name":"grep","arguments":"{\"q\":"}"#,
+        ),
+        call(r#""index":0,"#, "", r#"{"arguments":"\"y\"}"}"#),
+    ];
+    assert_eq!(calls(&frames), [two.clone(), two]);
+}
