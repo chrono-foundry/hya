@@ -708,3 +708,44 @@ fn job_input_is_gated_like_a_shell_command() {
         )
     );
 }
+
+/// Bash reads `${...}` as one word, so a `#` in it starts no comment and the
+/// commands after it still run (`bash -c 'echo ${x:- #}; echo hidden'`).
+#[test]
+fn hash_inside_parameter_expansion_is_not_a_comment() {
+    let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
+    let allow_only = policy(&["Bash(git diff *)"], &[]);
+    let eval = |p: &PermissionPolicy, c: &str| {
+        p.evaluate_resource(&Action::Bash, &Resource::Command(c.into()), None)
+    };
+    for cmd in [
+        "git diff; echo hidden",
+        "git diff ${x:- #}; echo hidden",
+        "git diff ${x:-a #}\necho hidden",
+        "git diff ${x:-${y:- #}}; echo hidden",
+        "git diff $(echo ${x:- #}); echo hidden",
+    ] {
+        assert_eq!(eval(&rules, cmd), Mode::Deny, "{cmd}");
+        assert_ne!(eval(&allow_only, cmd), Mode::Allow, "{cmd}");
+    }
+    // A command substitution inside `${...}` still runs.
+    assert_ne!(
+        eval(&allow_only, "git diff ${x:-$(echo hidden)}"),
+        Mode::Allow
+    );
+    // An unquoted comment fails closed: only an exact or regex rule allows it.
+    assert_ne!(eval(&allow_only, "git diff # note"), Mode::Allow);
+
+    use hya_backend::core_kernel::kernel::tools as kt;
+    let registry = hya_backend::tool::ToolRegistry::default();
+    kt::register_standard_tool(&registry, kt::job_tool());
+    let input = registry
+        .resolve("job")
+        .unwrap()
+        .invocation(
+            &json!({"op": "input", "ids": ["j1"], "text": "git diff ${x:- #}; echo hidden\n"}),
+        )
+        .unwrap();
+    let (plane, _rx) = PermissionPlane::new(rules);
+    assert_eq!(plane.evaluate_invocation(&input).mode, Mode::Deny);
+}

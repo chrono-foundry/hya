@@ -596,6 +596,7 @@ fn parse_shell(
         }
         match (b, bytes.get(i + 1).copied()) {
             (b'#', _) if ws => {
+                *req = true;
                 record_unit(&full[start..i], units, inner, top);
                 i += bytes[i..]
                     .iter()
@@ -603,6 +604,20 @@ fn parse_shell(
                     .unwrap_or(bytes.len() - i);
                 start = i;
                 ws = true;
+            }
+            (b'$', Some(b'{')) => {
+                let mut subs = Vec::new();
+                i = find_param_end(full, i + 2, depth + 1, &mut |s| subs.push(s)).unwrap_or_else(
+                    || {
+                        *req = true;
+                        full.len()
+                    },
+                );
+                for sub in subs {
+                    *req = true;
+                    parse_shell(sub, depth + 1, units, inner, req, false);
+                }
+                ws = false;
             }
             (b'$' | b'<' | b'>', Some(b'(')) | (b'(', _) => {
                 *req = true;
@@ -673,6 +688,10 @@ fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) 
             continue;
         }
         match b {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = find_param_end(full, i + 2, depth + 1, &mut |_| {}).unwrap_or(full.len());
+                ws = false;
+            }
             b'\x60' => {
                 i = find_backtick(full, i + 1).1;
                 ws = false;
@@ -704,6 +723,43 @@ fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) 
         }
     }
     (&full[open_after..], full.len())
+}
+
+/// Index after the `}` that closes the `${` whose body starts at `open_after`,
+/// or `None` if unterminated. Bash reads the body as one word: `#`, `;`, `|`
+/// and `&` in it are literal and only a nested `${` nests, but command and
+/// process substitutions in it still run; `on_sub` receives each of them.
+fn find_param_end<'a>(
+    full: &'a str,
+    open_after: usize,
+    depth: usize,
+    on_sub: &mut impl FnMut(&'a str),
+) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    let (bytes, mut i, mut quote) = (full.as_bytes(), open_after, None);
+    while let Some(&b) = bytes.get(i) {
+        if step_shell_common(full, &mut i, &mut quote, depth + 1, &mut *on_sub, None).is_some() {
+            continue;
+        }
+        match (b, bytes.get(i + 1).copied()) {
+            (b'}', _) => return Some(i + 1),
+            (b'$', Some(b'{')) => i = find_param_end(full, i + 2, depth + 1, on_sub)?,
+            (b'$' | b'<' | b'>', Some(b'(')) => {
+                let (sub, a) = find_delim(full, i + 2, b'(', b')', depth + 1);
+                on_sub(sub);
+                i = a;
+            }
+            (b'\x60', _) => {
+                let (sub, a) = find_backtick(full, i + 1);
+                on_sub(sub);
+                i = a;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn find_backtick(full: &str, open_after: usize) -> (&str, usize) {

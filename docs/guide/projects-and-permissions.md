@@ -82,7 +82,7 @@ allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 
 Common `Tool(pattern)` matchers:
 
-- **Shell commands:** `Bash(git status)` (exact), `Bash(cargo check *)` (prefix glob), or `Bash(re:^git (status|diff)$)` (regex).
+- **Shell commands:** `Bash(git status)` (exact), `Bash(cargo check *)` (prefix glob), or `Bash(re:^git (status|diff)$)` (regex). A chained command (`;`, `&&`, `|`, newline) is allowed only if each part matches an allow rule. A command with a command or process substitution, a subshell, a redirection, or an unquoted `#` comment is allowed only by an exact or regex rule for the whole command. Deny and ask rules match every part, including the commands inside substitutions.
 - **Files & external folders:** `Read(.env)`, `Edit(src/*)`, `Write(CHANGELOG.md)`, `ExternalDir(/tmp/artifacts)`.
 - **Web, Skills & MCP:** `WebFetch(domain:docs.rs)`, `WebSearch`, `Skill(deploy)`, `mcp__github__*` (all tools on a server) or `Mcp(github:list_issues)` (one tool).
 
