@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
 use crate::plugin::child_io::{
-    ChildReaper, StdioTransport, io_tasks, lock, response_result, spawn_child,
+    ChildReaper, StdioTransport, io_tasks, kill_group, lock, response_result, spawn_child,
 };
 use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
 
@@ -73,7 +73,7 @@ impl ChildGuard {
     pub async fn shutdown(&self) {
         self.client.shutdown().await;
         if let Some(mut c) = self.reaper.take() {
-            let _ = c.start_kill();
+            let _ = kill_group(&mut c);
             let _ = c.wait().await;
         }
     }
@@ -84,7 +84,7 @@ impl Drop for ChildGuard {
         let client = self.client.clone();
         self.reaper.drop_reap(|mut c| async move {
             client.shutdown().await;
-            let _ = c.start_kill();
+            let _ = kill_group(&mut c);
             let _ = c.wait().await;
         });
     }
@@ -549,9 +549,7 @@ mod tests {
     use super::*;
     use crate::plugin::child_io::codec;
     use crate::plugin::protocol::JsonRpcRequest;
-    use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
-    use tokio::process::Command;
 
     #[cfg(unix)]
     struct PendingReader(Option<tokio::sync::oneshot::Sender<()>>);
@@ -596,25 +594,30 @@ mod tests {
             .unwrap();
     }
 
-    async fn dropping_guard_closes_child_stdout() {
+    async fn stopping_guard_kills_wrapper_descendants() {
         use tokio::io::AsyncReadExt;
-        let mut child = Command::new("sh")
-            .args(["-c", "exec sleep 60"])
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let guard = ChildGuard {
-            reaper: ChildReaper::new(child),
-            client: McpClient::new(tokio::io::empty(), tokio::io::sink()),
-        };
-        drop(guard);
-        let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut output))
-            .await
-            .unwrap()
-            .unwrap();
+        for shutdown in [true, false] {
+            // The background `sleep` shares the wrapper's stdout: EOF means it died too.
+            let cmd = ["sh", "-c", "sleep 60 & echo up; wait"].map(String::from);
+            let (reaper, stdout, _stdin) =
+                spawn_child::<McpError>(&cmd, None, None, false, false).unwrap();
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            stdout.read_line(&mut line).await.unwrap();
+            let guard = ChildGuard {
+                reaper,
+                client: McpClient::new(tokio::io::empty(), tokio::io::sink()),
+            };
+            if shutdown {
+                guard.shutdown().await;
+            } else {
+                drop(guard);
+            }
+            tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     async fn notifications_do_not_disconnect() {
@@ -1169,7 +1172,7 @@ mod tests {
         stray_lines_do_not_disconnect().await;
         notifications_preserve_broken_pipe_errors().await;
         returns_timeout_errors().await;
-        dropping_guard_closes_child_stdout().await;
+        stopping_guard_kills_wrapper_descendants().await;
     }
 
     #[tokio::test]

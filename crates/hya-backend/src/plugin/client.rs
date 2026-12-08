@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
-use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
+use crate::plugin::child_io::{ChildReaper, StdioTransport, kill_group, lock, spawn_child};
 use crate::plugin::error::PluginError;
 use crate::plugin::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, FULL_HISTORY_FRAME_BYTES,
@@ -237,14 +237,14 @@ impl ChildGuard {
                 let st = match tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
                     Ok(Ok(s)) => Ok(s),
                     _ => {
-                        let _ = child.start_kill();
+                        let _ = kill_group(&mut child);
                         child.wait().await.map_err(io)
                     }
                 };
                 (st, rpc.map(drop))
             }
             1 => {
-                let kill = child.start_kill().map_err(io);
+                let kill = kill_group(&mut child).map_err(io);
                 (child.wait().await.map_err(io), kill)
             }
             _ => (child.wait().await.map_err(io), Ok(())),

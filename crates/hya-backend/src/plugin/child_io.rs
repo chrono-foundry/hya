@@ -565,7 +565,7 @@ impl ChildReaper {
     }
     pub(crate) fn kill_now(&self) {
         if let Some(c) = lock(&self.child).as_mut() {
-            let _ = c.start_kill();
+            let _ = kill_group(c);
         }
     }
     pub(crate) fn drop_reap<F: Future<Output = ()> + Send + 'static>(
@@ -578,6 +578,20 @@ impl ChildReaper {
         {
             io_tasks::spawn_in(self.io_tasks.clone(), f(c));
         }
+    }
+}
+
+/// SIGKILLs the process group that `child` leads (`spawn_child` makes it a
+/// group leader), so descendants of wrappers such as `sh -c` or `npx` die too.
+pub(crate) fn kill_group(child: &mut Child) -> std::io::Result<()> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    // SAFETY: killpg only sends a signal; it has no memory-safety preconditions.
+    if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -601,6 +615,7 @@ pub(crate) fn spawn_child<E: RpcError>(
         } else {
             Stdio::null()
         })
+        .process_group(0)
         .kill_on_drop(true);
     if let Some(env) = env {
         cmd.envs(env);
