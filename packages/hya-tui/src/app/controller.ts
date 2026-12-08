@@ -398,7 +398,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
   const extensionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
   const flushNow = () => {
-    flushTimer = undefined
+    clearTimeout(flushTimer); flushTimer = undefined
     const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
     overlayDirty = false
     if (!hasPatches && !hasOverlay) return
@@ -430,7 +430,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (!delta && !ask && !boundary && (eff.durable || !ev.seq)) refreshLater.schedule()
     if (folded && eff.changed) { if (ev.partStarted?.kind === "tool_call") activeTools.set(ev.partStarted.part, fp); if (ev.toolStateChanged) { const { part, state: st } = ev.toolStateChanged; if (st === "TOOL_EXECUTION_STATE_PENDING" || st === "TOOL_EXECUTION_STATE_RUNNING") activeTools.set(part, fp); else if (st) activeTools.delete(part) } }
     if (eff.durable && ev.partDeleted) activeTools.delete(ev.partDeleted.part)
-    if (eff.finished) { for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs(); if (store.state.selected) store.setSessionBusy(store.state.selected.id, false) }
+    // Publish the finished message with the turn end below: its final re-render replaces the reply's text renderables, and a click before the next frame would miss them.
+    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs(); if (store.state.selected) store.setSessionBusy(store.state.selected.id, false) }
     if (boundary) quietRefreshDue = true
     if (quietRefreshDue && (boundary || eff.changed)) { if (activeTools.size) quietRefresh.cancel(); else quietRefresh.schedule() }
     turns.observe(eff)

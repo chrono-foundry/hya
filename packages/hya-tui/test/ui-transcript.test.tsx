@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { TextAttributes } from "@opentui/core"
 import { testRender } from "@opentui/solid"
-import { batch, createSignal } from "solid-js"
+import { batch, createEffect, createRoot, createSignal, on } from "solid-js"
 import { AppContext } from "../src/app/context"
 import type { TranscriptScroller } from "../src/app/controller"
 import type { MessageInfo, MessagePart } from "../src/client"
@@ -280,6 +280,18 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
       await app.dispose()
       app = undefined
     }
+  })
+
+  // The reply's final re-render replaces its text renderables; landing it after the turn reads idle let a drag started then miss the text.
+  test("the turn ends with its reply already published as finished", async () => {
+    app = await renderApp({ seed: { autoReply: "Done here.", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    const { store } = app, finishedAtIdle: boolean[] = []
+    const dispose = createRoot((d) => { createEffect(on(() => store.state.running, (running, was) => { if (was && !running) finishedAtIdle.push(Boolean(store.state.mergedTranscript.findLast((m) => m.role === "ROLE_ASSISTANT")?.finish)) }, { defer: true })); return d })
+    try {
+      await app.submit("hello")
+      await app.waitFor(() => finishedAtIdle.length > 0, "turn idle", 2_000)
+      expect(finishedAtIdle).toEqual([true])
+    } finally { dispose() }
   })
 
   test("secondary/subagent transcript pane paginates earlier messages for an idle sub-session with >50 messages", async () => {
