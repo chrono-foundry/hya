@@ -2555,10 +2555,19 @@ async fn publish_batch(
             }
             let slot = inner.reducer_slots.acquire().await;
             let events: Vec<_> = events.iter().collect();
-            let due = inner
-                .projections
-                .apply_session_envelopes_async(session, &events, true, &registry)
-                .await;
+            // The barrier and dependent acknowledgements wait for this job; a
+            // timed-out fold leaves the session uncached, so reads refold it.
+            let due = tokio::time::timeout(
+                inner.write_timeout,
+                inner
+                    .projections
+                    .apply_session_envelopes_async(session, &events, true, &registry),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(%session, "cached reducer batch timed out");
+                false
+            });
             drop(slot);
             let acknowledge_in_ram = {
                 let mut st = inner.state();

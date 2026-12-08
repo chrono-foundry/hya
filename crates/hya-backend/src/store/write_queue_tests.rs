@@ -957,6 +957,92 @@ async fn degraded_reducer_does_not_block_the_runtime_thread() {
     ));
 }
 
+/// Stateful reducer whose async apply never completes, like a hung native bundle.
+struct Hung(Arc<Gated>);
+
+impl crate::store::StatefulReducer for Hung {
+    fn bundle_id(&self) -> &str {
+        self.0.bundle_id()
+    }
+    fn schema_version(&self) -> u32 {
+        self.0.schema_version()
+    }
+    fn observed_bundles(&self) -> &[String] {
+        &[]
+    }
+    fn create_initial(&self, session: SessionId) -> Result<crate::store::ReducerState, StoreError> {
+        self.0.create_initial(session)
+    }
+    fn restore_snapshot(
+        &self,
+        session: SessionId,
+        seq: u64,
+        json: &[u8],
+    ) -> Result<crate::store::ReducerState, StoreError> {
+        self.0.restore_snapshot(session, seq, json)
+    }
+    fn apply_batch(
+        &self,
+        base: crate::store::StateHandle,
+        events: &[&Envelope],
+    ) -> Result<crate::store::ReducerBatch, StoreError> {
+        self.0.apply_batch(base, events)
+    }
+    fn snapshot(
+        &self,
+        handle: crate::store::StateHandle,
+    ) -> Result<Arc<serde_json::value::RawValue>, StoreError> {
+        self.0.snapshot(handle)
+    }
+    fn release_states(&self, _: &[crate::store::StateHandle]) {}
+    fn apply_batch_async<'a>(
+        &'a self,
+        _: crate::store::StateHandle,
+        _: &'a [&'a Envelope],
+    ) -> futures::future::BoxFuture<'a, Result<crate::store::ReducerBatch, StoreError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn hung_reducer_publication_releases_acknowledgement_and_raw_barrier() {
+    let write_timeout = Duration::from_millis(300);
+    let (_db, store, _) = Db::open(write_timeout).await;
+    let session = SessionId::new();
+    store
+        .set_stateful_reducers(vec![Arc::new(Hung(Gated::new("test/hung", 1, None)))])
+        .unwrap();
+    store
+        .append_events(session, title(session, "base".into()))
+        .await
+        .unwrap();
+    // A cached fold makes the extension publish through the reducer.
+    store.read_projection_shared(session).await.unwrap();
+    tokio::time::timeout(write_timeout * 10, async {
+        store
+            .append_events(
+                session,
+                vec![Event::Extension {
+                    session,
+                    bundle: "test/hung".into(),
+                    kind: "hang".into(),
+                    payload: serde_json::Value::Null,
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .begin_transaction()
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("a hung reducer held the acknowledgement or the raw barrier");
+}
+
 #[test]
 fn stale_snapshot_completion_leaves_the_current_slot_owned() {
     let session = SessionId::new();
