@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
-use crate::bundle::prepare::prepare_package;
+use crate::bundle::prepare::{arrays_without_items, prepare_package};
 use crate::bundle::{
     Bundle, BundleSource, PreparedCatalog, SourceFile, all_resources, inspect_public_package,
 };
@@ -317,6 +317,23 @@ fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
         bytes.len(),
         ins.digest()
     );
+    Ok(())
+}
+/// Tool parameter arrays without `items` warn, and fail `--strict`: Gemini
+/// rejects a whole request over one, but other providers accept them.
+fn check_tool_arrays(b: &Bundle, strict: bool) -> anyhow::Result<()> {
+    for r in b.tools() {
+        for at in arrays_without_items(&r.source_path, &r.content) {
+            let msg = format!(
+                "tool `{}`: `{at}` is an array without `items`",
+                r.source_path
+            );
+            if strict {
+                bail!("strict check failed: {msg}");
+            }
+            eprintln!("warning: {msg}");
+        }
+    }
     Ok(())
 }
 fn verify_strict(b: &Bundle, dir: Option<&Path>, files: &[SourceFile]) -> anyhow::Result<()> {
@@ -942,6 +959,7 @@ async fn verify(
             crate::tool_loader::load_bundle_v3(b)?;
         }
         install::report_self_check(bundle_admin::run_check(pkg, b).await?);
+        check_tool_arrays(b, strict)?;
         if strict {
             check(
                 arch == write_public_package(&src)?,
@@ -978,6 +996,7 @@ async fn verify(
             crate::tool_loader::check_bundle_v3_compatibility(b)?;
         }
         install::report_self_check(bundle_admin::run_install_check(&public).await?);
+        check_tool_arrays(b, strict)?;
         if strict {
             verify_strict(b, None, &public.files)?;
         }

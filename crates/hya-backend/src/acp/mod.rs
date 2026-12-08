@@ -64,6 +64,20 @@ fn js<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a str> {
 fn inv(m: impl Into<String>) -> Error {
     Error::invalid_params().data(m.into())
 }
+/// A failed turn. A provider can fail without a cause, so the JSON-RPC
+/// message falls back to a generic one rather than going out empty.
+fn failed_turn(code: String, msg: String) -> Error {
+    if code == "provider_auth" {
+        let hint = "Configure the provider or run `hya auth login <provider>` in a terminal.";
+        return Error::auth_required().data(json!({"code": code, "message": msg, "hint": hint}));
+    }
+    let msg = if msg.trim().is_empty() {
+        "Turn failed without an error message".to_owned()
+    } else {
+        msg
+    };
+    Error::new(-32011, msg).data(json!({"code": code}))
+}
 fn unk(id: &str) -> Error {
     Error::new(-32002, "Unknown session").data(json!({"sessionId": id}))
 }
@@ -1143,13 +1157,7 @@ impl Output<'_> {
                     return Ok(StopReason::Cancelled);
                 }
                 if info.state == TurnState::Failed as i32 {
-                    let (code, msg) = (info.error_code, info.error_message);
-                    if code == "provider_auth" {
-                        let hint = "Configure the provider or run `hya auth login <provider>` in a terminal.";
-                        return Err(Error::auth_required()
-                            .data(json!({"code": code, "message": msg, "hint": hint})));
-                    }
-                    return Err(Error::new(-32011, msg).data(json!({"code": code})));
+                    return Err(failed_turn(info.error_code, info.error_message));
                 }
                 let len = info.finish == FinishReason::Length as i32;
                 return Ok(if len {
@@ -1828,6 +1836,19 @@ mod tests {
         assert_eq!(
             fields.locations.unwrap(),
             [ToolCallLocation::new(Path::new("/"))]
+        );
+    }
+
+    #[test]
+    fn failed_turns_always_carry_a_message() {
+        let wire = |e: Error| serde_json::to_value(e).unwrap();
+        let e = wire(failed_turn(String::new(), String::new()));
+        assert_eq!(e["code"], -32011);
+        assert_eq!(e["message"], "Turn failed without an error message");
+        let e = wire(failed_turn("provider_error".into(), "HTTP 400".into()));
+        assert_eq!(
+            e,
+            json!({"code": -32011, "message": "HTTP 400", "data": {"code": "provider_error"}})
         );
     }
 

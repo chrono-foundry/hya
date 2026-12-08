@@ -137,6 +137,8 @@ Both JS and Native bundles declare tools, hooks, and MCP servers with the same s
 }
 ```
 
+Hya sends `parameters` to the model provider exactly as written, so give every `"type": "array"` an `items` schema, including nested arrays. Gemini rejects the whole request when any array omits `items`. `hya bundle verify` warns about each array without `items`, and `hya bundle verify --strict` fails on the first one.
+
 **`hooks/hooks.json`:**
 
 ```json

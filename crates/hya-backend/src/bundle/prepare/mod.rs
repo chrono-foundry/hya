@@ -1034,6 +1034,38 @@ fn parse_desc(bid: &str, p: &str, c: &str, lbl: &str) -> Res<Value> {
     })
     .map_err(|e| invalid_manifest(bid, format!("{lbl} descriptor `{p}` failed to parse: {e}")))
 }
+/// Paths in a tool descriptor's `parameters` that declare an array without
+/// `items`. Some providers (Gemini) reject a whole request over one of these.
+pub(crate) fn arrays_without_items(path: &str, content: &str) -> Vec<String> {
+    fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                let array = match m.get("type") {
+                    Some(Value::String(t)) => t == "array",
+                    Some(Value::Array(ts)) => ts.iter().any(|t| t == "array"),
+                    _ => false,
+                };
+                if array && !m.contains_key("items") {
+                    out.push(at.to_owned());
+                }
+                for (k, v) in m {
+                    walk(v, &format!("{at}.{k}"), out);
+                }
+            }
+            Value::Array(vs) => {
+                for (i, v) in vs.iter().enumerate() {
+                    walk(v, &format!("{at}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(d) = parse_desc("", path, content, "tool") {
+        walk(&d["parameters"], "parameters", &mut out);
+    }
+    out
+}
 fn prepare_tool_resources(
     bid: &str,
     files: &BTreeMap<String, Vec<u8>>,
