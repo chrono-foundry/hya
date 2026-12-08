@@ -347,20 +347,110 @@ async fn open_peers(
     Ok((guard, disc))
 }
 
+/// The daemon serving this database. `hya update` and `hya server restart` replace it with
+/// one on a new port, so the URL is re-resolved whenever the cached one stops answering.
+#[derive(Default)]
+struct Backend {
+    spec: Option<daemon::DaemonSpec>,
+    url: Mutex<String>,
+}
+impl Backend {
+    /// The URL of the daemon now serving the database. With `start`, launch one when none
+    /// runs (as `hya acp` does at startup); otherwise only adopt a daemon started elsewhere.
+    async fn live(&self, start: bool) -> Result<String> {
+        let cur = lock(&self.url).clone();
+        let Some(spec) = &self.spec else {
+            return Ok(cur);
+        };
+        if daemon::probe(&cur, Duration::from_secs(2)).await {
+            return Ok(cur);
+        }
+        let url = if start {
+            daemon::start(spec, daemon::START_WAIT)
+                .await
+                .map_err(|e| Error::internal_error().data(format!("{e:#}")))?
+                .discovery
+                .url
+        } else {
+            daemon::running(&spec.db)
+                .await
+                .ok_or_else(|| Error::internal_error().data("the hya daemon is not running"))?
+                .url
+        };
+        lock(&self.url).clone_from(&url);
+        Ok(url)
+    }
+    async fn sdk(&self, dir: &str) -> Result<Sdk> {
+        Sdk::for_local_daemon(self.live(true).await?, dir).map_err(Error::into_internal_error)
+    }
+}
+
+/// Editor MCP servers attached to a session, kept to reattach them on a new daemon.
+struct Peers {
+    cwd: PathBuf,
+    model: String,
+    servers: Vec<McpServer>,
+    temp: bool,
+    lease: Mutex<(String, DropGuard, CancellationToken)>,
+}
+
 struct Session {
-    sdk: Arc<Sdk>,
+    backend: Arc<Backend>,
+    sdk: Mutex<(String, Arc<Sdk>)>,
     id: String,
     workdir: PathBuf,
     active: Mutex<Option<CancellationToken>>,
     idle: Arc<Notify>,
     seen: AtomicU64,
     stopping: AtomicBool,
-    peers: Option<(DropGuard, CancellationToken)>,
+    peers: Option<Peers>,
     config: Mutex<Config>,
     commands: Vec<String>,
     _watch: DropGuard,
 }
 impl Session {
+    fn sdk(&self) -> Arc<Sdk> {
+        lock(&self.sdk).1.clone()
+    }
+    /// Follows the daemon to its current URL. With `peers`, also reattaches editor MCP
+    /// servers whose lease ended with a previous daemon.
+    async fn rebind(&self, start: bool, peers: bool) -> Result<()> {
+        let url = self.backend.live(start).await?;
+        {
+            let mut s = lock(&self.sdk);
+            if s.0 != url {
+                let sdk = Sdk::for_local_daemon(&url, s.1.directory())
+                    .map_err(Error::into_internal_error)?;
+                *s = (url.clone(), Arc::new(sdk));
+            }
+        }
+        let Some(p) = self.peers.as_ref().filter(|_| peers) else {
+            return Ok(());
+        };
+        let (old, closed) = {
+            let l = lock(&p.lease);
+            (l.0.clone(), l.2.is_cancelled())
+        };
+        if !closed {
+            return Ok(());
+        }
+        let gone = || Error::new(-32011, "Session MCP connection closed");
+        if old == url {
+            return Err(gone());
+        }
+        let (g, d) = open_peers(
+            &url,
+            &p.cwd,
+            p.model.clone(),
+            p.servers.clone(),
+            &self.id,
+            p.temp,
+        )
+        .await
+        .map_err(|e| gone().data(format!("{e:#}")))?;
+        *lock(&p.lease) = (url, g, d);
+        Ok(())
+    }
     fn wm(&self) -> u64 {
         self.seen.load(Relaxed)
     }
@@ -430,7 +520,7 @@ impl Session {
 
 #[derive(Default)]
 struct Agent {
-    url: String,
+    backend: Arc<Backend>,
     model: Option<String>,
     temp: bool,
     client: OnceLock<ClientCapabilities>,
@@ -474,9 +564,6 @@ impl Agent {
     fn prompt(&self, req: PromptRequest, rp: Responder<PromptResponse>, c: Editor) -> Result<()> {
         let prep = (|| -> Result<_> {
             let s = self.session(&req.session_id)?;
-            if s.peers.as_ref().is_some_and(|(_, d)| d.is_cancelled()) {
-                return Err(Error::new(-32011, "Session MCP connection closed"));
-            }
             let kind = prompt_turn(req.prompt, &s.commands)?;
             let (wants, cancel) = (
                 self.ready().map_or(0, wants_of),
@@ -495,7 +582,10 @@ impl Agent {
         };
         self.work.spawn(async move {
             let rc = rp.cancellation();
-            let run = run_turn(&s, c, kind, wants, &cancel);
+            let run = async {
+                s.rebind(true, true).await?;
+                run_turn(&s, c, kind, wants, &cancel).await
+            };
             tokio::pin!(run);
             let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
             let mut a = lock(&s.active);
@@ -571,8 +661,8 @@ impl Agent {
             .ok_or_else(bad)?;
         crate::admin::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
         let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
-        let sdk =
-            Arc::new(Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?);
+        let url = self.backend.live(true).await?;
+        let sdk = Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
         let (id, created, replace) = match (existing, fork) {
             (Some(id), true) => (sok(id, sdk.fork_session(id).await)?.id, true, true),
             (Some(id), false) => (id.to_owned(), false, true),
@@ -623,18 +713,26 @@ impl Agent {
             }
             let has_p = !servers.is_empty();
             let peers = if replace || has_p {
-                let m = self.model.clone().unwrap_or_default();
-                let l = open_peers(&self.url, &canon, m, servers, &id, self.temp)
-                    .await
-                    .map_err(|e| inv(e.to_string()))?;
-                has_p.then_some(l)
+                let model = self.model.clone().unwrap_or_default();
+                let (g, d) =
+                    open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
+                        .await
+                        .map_err(|e| inv(e.to_string()))?;
+                has_p.then(|| Peers {
+                    cwd: canon.clone(),
+                    model,
+                    servers,
+                    temp: self.temp,
+                    lease: Mutex::new((url.clone(), g, d)),
+                })
             } else {
                 None
             };
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
-                sdk: sdk.clone(),
+                backend: self.backend.clone(),
+                sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
                 idle: Arc::default(),
@@ -655,7 +753,7 @@ impl Agent {
     }
     async fn list(&self, req: ListSessionsRequest) -> Result<ListSessionsResponse> {
         self.ready()?;
-        let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
+        let sdk = self.backend.sdk("").await?;
         let page = pb::PageRequest {
             cursor: req.cursor.unwrap_or_default(),
             limit: 100,
@@ -697,8 +795,10 @@ impl Agent {
         c: &Editor,
     ) -> Result<Vec<SessionConfigOption>> {
         let s = self.session(id)?;
+        s.rebind(true, false).await?;
+        let sdk = s.sdk();
         let refi = if opt == Some("effort") {
-            Some(ok(s.sdk.get_session(&s.id).await)?)
+            Some(ok(sdk.get_session(&s.id).await)?)
         } else {
             None
         };
@@ -711,7 +811,7 @@ impl Agent {
             }
             cfg.update(&s.id, opt.unwrap_or("mode"), &val)?
         };
-        let info = ok(s.sdk.update_session(req).await)?;
+        let info = ok(sdk.update_session(req).await)?;
         let mut cfg = lock(&s.config);
         let prev = cfg.2.clone();
         if info.last_seq >= s.wm() {
@@ -742,12 +842,12 @@ async fn watch_run(
     stop: CancellationToken,
 ) {
     let body = async {
-        let Some(tab) = session.upgrade() else { return };
-        let (sdk, id) = (tab.sdk.clone(), tab.id.clone());
-        drop(tab);
+        let Some(id) = session.upgrade().map(|t| t.id.clone()) else {
+            return;
+        };
         let (mut live, mut refi) = (Some(stream), None::<pb::SessionInfo>);
         loop {
-            let Some(mut since) = session.upgrade().map(|t| t.wm()) else {
+            let Some((mut since, sdk)) = session.upgrade().map(|t| (t.wm(), t.sdk())) else {
                 return;
             };
             let caught = loop {
@@ -797,7 +897,13 @@ async fn watch_run(
             refi = match sdk.get_session(&id).await {
                 Ok(i) => Some(i),
                 Err(SdkError::Api { code, .. }) if miss(&code) => return,
-                Err(_) => continue,
+                Err(_) => {
+                    // A restarted daemon (`hya update`) listens elsewhere; follow it.
+                    if let Some(t) = session.upgrade() {
+                        let _ = t.rebind(false, false).await;
+                    }
+                    continue;
+                }
             };
             let Some(since) = session.upgrade().map(|t| t.wm()) else {
                 return;
@@ -920,7 +1026,8 @@ async fn run_turn(
     wants: u8,
     cancel: &CancellationToken,
 ) -> Result<StopReason> {
-    let (sdk, sid, wm) = (&session.sdk, &session.id, session.wm());
+    let sdk = session.sdk();
+    let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(sdk.stream_session(sid, wm).await)?;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
     let turn = 'admit: loop {
@@ -1008,8 +1115,8 @@ impl Output<'_> {
         mut live: Live<'_>,
         cancel: &CancellationToken,
     ) -> Result<StopReason> {
-        let (sdk, sid, turn, mut cancelling) =
-            (&self.0.sdk, self.0.id.clone(), self.2.clone(), false);
+        let sdk = self.0.sdk();
+        let (sid, turn, mut cancelling) = (self.0.id.clone(), self.2.clone(), false);
         loop {
             let wait = sdk.wait_turn(&sid, &turn, Duration::from_millis(350));
             tokio::pin!(wait);
@@ -1057,7 +1164,7 @@ impl Output<'_> {
             }
             if self.3 && !cancelling {
                 for a in ok(sdk.list_interactions().await)? {
-                    if self.9.belongs(sdk, &a.session).await {
+                    if self.9.belongs(&sdk, &a.session).await {
                         self.ask(a);
                     }
                 }
@@ -1072,7 +1179,7 @@ impl Output<'_> {
     }
     async fn replay(&mut self) -> Result<()> {
         while let Some((next, evs)) =
-            ok(next_events(&self.0.sdk, &self.0.id, self.4.last_seq).await)?
+            ok(next_events(&self.0.sdk(), &self.0.id, self.4.last_seq).await)?
         {
             for ev in evs {
                 self.event(ev)?;
@@ -1308,8 +1415,8 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
         })
     };
     let r = match resp {
-        R::PermissionGroup(g) => s.sdk.respond_permission_group(&ask, g).await,
-        r => s.sdk.respond_interaction(&ask.id, r).await,
+        R::PermissionGroup(g) => s.sdk().respond_permission_group(&ask, g).await,
+        r => s.sdk().respond_interaction(&ask.id, r).await,
     };
     match r {
         Ok(_) => Ok(()),
@@ -1564,7 +1671,10 @@ pub(super) async fn run(
         "ACP requires hya backend 0.54.0 or newer (found {ver}). Run `hya server restart` for this database."
     );
     let agent = Arc::new(Agent {
-        url,
+        backend: Arc::new(Backend {
+            spec: Some(spec),
+            url: Mutex::new(url),
+        }),
         model,
         temp,
         ..Default::default()
@@ -1606,7 +1716,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = on!(b, a, |r: DeleteSessionRequest, rp, _| {
         let res = async {
             a.ready()?;
-            let sdk = Sdk::for_local_daemon(&a.url, "").map_err(Error::into_internal_error)?;
+            let sdk = a.backend.sdk("").await?;
             let out = sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
                 .map(|()| DeleteSessionResponse::new());
             if let Some(s) = lock(&a.sessions).remove(&r.session_id) {
