@@ -501,7 +501,16 @@ impl StagedNativeAbi {
 
 impl NativeAbiRollback {
     pub(crate) async fn restore(self, reg: &BundleRegistry) -> Result<(), BundleRegistryError> {
-        let mut tx = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A compensating write that is lost if it fails: wait out transient writers like `connect`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tx = loop {
+            match begin_immediate(&reg.pool).await {
+                Err(BundleRegistryError::BundleRegistryBusy) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                res => break res?,
+            }
+        };
         if BundleRegistry::generation_in(&mut tx).await? != self.generation {
             return refuse(
                 tx,
@@ -654,7 +663,7 @@ impl BundleRegistry {
         id: &str,
         enabled: bool,
     ) -> Result<u64, BundleRegistryError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let cur = Self::generation_in(&mut tx).await?;
         let sql = if enabled {
             "DELETE FROM bundle_profile_disabled WHERE profile = ? AND bundle_id = ?"
@@ -1416,7 +1425,7 @@ impl BundleRegistry {
         reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
     ) -> Result<StagedNativeAbi, BundleRegistryError> {
         let archive_lock = self.lock_archives(false).await?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin_immediate(&self.pool).await?;
         let snap = Self::snapshot_from_transaction(&mut tx).await?;
         if snap.generation != exp_gen {
             return refuse(
@@ -3704,6 +3713,30 @@ mod tests {
         assert_eq!(version(reg.snapshot().await?), "1.1.0");
         rollback.restore(&reg).await?;
         assert_eq!(version(reg.snapshot().await?), "1.0.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_abi_restore_waits_out_a_transient_write_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, reg) = listing_registry().await;
+        let generation = reg.generation().await?;
+        let (_, newer) = native_cli_candidate("test/native", "1.1.0", "cli", b"lib2", [7; 32]);
+        let rollback = reg
+            .stage_native_for_abi(generation, &[], vec![(newer, None)])
+            .await?
+            .commit()
+            .await?;
+        let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            writer.rollback().await
+        });
+        rollback.restore(&reg).await?;
+        releaser.await??;
+        let snap = reg.snapshot().await?;
+        let native = snap.bundles.iter().find(|r| r.bundle_id == "test/native");
+        assert_eq!(native.map(|r| r.version.as_str()), Some("1.0.0"));
         Ok(())
     }
 
