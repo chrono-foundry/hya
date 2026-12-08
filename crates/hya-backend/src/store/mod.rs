@@ -1407,31 +1407,19 @@ pub(crate) async fn insert_event_in_tx_opts(
             finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
             cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
             ..
-        } => {
-            let base = projection_cache::load_snapshot(tx, session, "")
-                .await?
-                .map(Arc::new);
-            let proj = projection_cache::fold(tx, session, base)
-                .await?
-                .finish()
-                .projection;
-            if proj.session.id.is_some()
-                && proj.session.parent.is_none()
-                && !proj.session.is_archived()
-            {
-                sqlx::query(
-                    "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
-                     ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
-                     prompt_message_id = NULL, created_at = excluded.created_at",
-                )
-                .bind(session.storage_key())
-                .bind(message.to_string())
-                .bind(ts_millis)
-                .execute(&mut **tx)
-                .await?;
-                if let Some(flag) = pending_resume_nonempty {
-                    flag.store(true, Ordering::Release);
-                }
+        } if session_placement::is_unarchived_root(tx, session).await? => {
+            sqlx::query(
+                "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
+                 ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
+                 prompt_message_id = NULL, created_at = excluded.created_at",
+            )
+            .bind(session.storage_key())
+            .bind(message.to_string())
+            .bind(ts_millis)
+            .execute(&mut **tx)
+            .await?;
+            if let Some(flag) = pending_resume_nonempty {
+                flag.store(true, Ordering::Release);
             }
         }
         _ => {}

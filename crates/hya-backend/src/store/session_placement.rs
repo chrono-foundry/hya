@@ -1,10 +1,38 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::store::{SessionStore, StoreError, decode_session_key};
+
+/// Archive and unarchive rows of `event_log`: the exact predicate of the
+/// partial index `event_log_session_archive`, so lookups can use it.
+const ARCHIVE_EVENT: &str = "(instr(payload, '\"session_archived\"') > 0 \
+     OR instr(payload, '\"session_unarchived\"') > 0) \
+     AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END \
+         IN ('session_archived', 'session_unarchived')";
+
+static UNARCHIVED_ROOT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM session s WHERE s.id = ? AND s.parent_id IS NULL \
+           AND (SELECT json_extract(payload, '$.type') FROM event_log \
+                WHERE session_id = s.id AND {ARCHIVE_EVENT} ORDER BY seq DESC LIMIT 1) \
+               IS NOT 'session_archived')"
+    )
+});
+
+/// Whether `session` is a created root session whose latest archive event, if
+/// any, is an unarchive. Reads indexed state only, so it is cheap on a writer.
+pub(super) async fn is_unarchived_root(
+    conn: &mut SqliteConnection,
+    session: SessionId,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(&UNARCHIVED_ROOT_SQL)
+        .bind(session.storage_key())
+        .fetch_one(conn)
+        .await?)
+}
 
 /// Session placement and latest archive state for initializing live indexes.
 pub struct SessionPlacement {
@@ -111,18 +139,14 @@ impl SessionStore {
             .unwrap_or_default();
         let rows = self
             .run_read_bounded("session_placements", async |conn| {
-                Ok(sqlx::query(
+                Ok(sqlx::query(&format!(
                     "SELECT s.id, s.parent_id IS NULL AS is_root, s.project_id,
                             a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
                      FROM session s LEFT JOIN event_log a ON a.seq = (
-                        SELECT seq FROM event_log WHERE session_id = s.id
-                          AND (instr(payload, '\"session_archived\"') > 0
-                               OR instr(payload, '\"session_unarchived\"') > 0)
-                          AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END
-                              IN ('session_archived', 'session_unarchived')
+                        SELECT seq FROM event_log WHERE session_id = s.id AND {ARCHIVE_EVENT}
                         ORDER BY seq DESC LIMIT 1
-                     )",
-                )
+                     )"
+                ))
                 .fetch_all(conn)
                 .await?)
             })
@@ -317,6 +341,82 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("event_log_session_archive")),
             "expected query plan to use event_log_session_archive, got: {plan_rows:?}"
+        );
+    }
+
+    /// The shutdown-cancel resume check reads the session row and the archive
+    /// index inside the writer transaction instead of replaying the log.
+    #[tokio::test]
+    async fn shutdown_cancel_resume_check_does_not_replay_the_log() {
+        let store = SessionStore::connect(":memory:").await.unwrap();
+        let session = SessionId::new();
+        let message = MessageId::new();
+        store
+            .append_events(
+                session,
+                vec![
+                    Event::SessionCreated {
+                        session,
+                        parent: None,
+                        agent: "build".into(),
+                        model: "fake".into(),
+                        workdir: "/tmp".into(),
+                        project: None,
+                        kind: SessionKind::Project,
+                    },
+                    Event::MessageStarted {
+                        session,
+                        message,
+                        role: hya_native_v3_wire::domain::Role::Assistant,
+                        agent: None,
+                        model: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        // A replay of this log fails on the row no reducer can decode.
+        sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
+            .bind(session.storage_key())
+            .bind(format!(
+                r#"{{"type":"future_event","session":"{session}"}}"#
+            ))
+            .execute(&store.writer_pool)
+            .await
+            .unwrap();
+        store
+            .append_event(
+                session,
+                &Event::MessageFinished {
+                    session,
+                    message,
+                    role: hya_native_v3_wire::domain::Role::Assistant,
+                    finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
+                    tokens: None,
+                    cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
+                },
+            )
+            .await
+            .unwrap();
+        let resumes: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_resume")
+            .fetch_one(&store.writer_pool)
+            .await
+            .unwrap();
+        assert_eq!(resumes, 1);
+
+        let plan: Vec<String> =
+            sqlx::query(&format!("EXPLAIN QUERY PLAN {}", *UNARCHIVED_ROOT_SQL))
+                .bind(session.storage_key())
+                .fetch_all(&store.writer_pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.try_get("detail").unwrap())
+                .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("USING INDEX event_log_session_archive")),
+            "{plan:?}"
         );
     }
 }
