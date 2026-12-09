@@ -1,4 +1,4 @@
-import { defineTuiExtension } from "../../src";
+import { defineTuiExtension } from "@hya/tui-sdk";
 
 export default defineTuiExtension({
   activate(api) {

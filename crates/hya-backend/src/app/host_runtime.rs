@@ -160,6 +160,18 @@ async fn open_model_rx(
     if cancel.is_cancelled() {
         return Err(HostError::Cancelled);
     }
+    if req.json_schema.is_some() {
+        return Err(HostError::InvalidInput(
+            "json_schema is not supported by the host model plane".into(),
+        ));
+    }
+    let reasoning =
+        match req.reasoning_effort.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(r) => Some(ReasoningEffort::parse(r).ok_or_else(|| {
+                HostError::InvalidInput(format!("invalid reasoning effort `{r}`"))
+            })?),
+        };
     let permit = engine.admit_unbound_stream(&cancel).await?;
     let model = req.model.unwrap_or_else(|| default_model.clone());
     let comp = CompletionRequest {
@@ -169,10 +181,7 @@ async fn open_model_rx(
         tools: req.tools,
         temperature: req.temperature,
         max_output_tokens: req.max_tokens,
-        reasoning: req
-            .reasoning_effort
-            .as_deref()
-            .and_then(ReasoningEffort::parse),
+        reasoning,
         headers: Default::default(),
         account_selector: None,
         skip_transient_retry: false,
@@ -1438,6 +1447,73 @@ mod tests {
         );
         let (pure_host, _pe) = build(true);
         assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn model_call_rejects_json_schema_and_unknown_reasoning_effort() {
+        let dir = std::env::temp_dir().join(format!("hya-model-call-{}", SessionId::new()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let fake = Arc::new(FakeProvider::scripted(vec![FakeStep::Text("ok".into())]));
+        let router = Arc::new(ProviderRouter::new().with(fake.clone()));
+        let agent = AgentSpec {
+            name: AgentName::new(crate::engine::BARE_AGENT_ID),
+            model: ModelRef::new("fake"),
+            system_prompt: String::new(),
+            workdir: dir.clone(),
+            reasoning: None,
+        };
+        let host = Arc::new(AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            dir.join("config.toml"),
+            Arc::clone(&router),
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        ));
+        let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
+        let engine = Arc::new(SessionEngine::new(
+            store.clone(),
+            Arc::clone(&router),
+            Arc::new(RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        ));
+        host.attach_engine(&engine);
+        let req = ModelCallRequest {
+            model: None,
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            json_schema: None,
+            purpose: Some(hya_native_v3_wire::domain::UsagePurpose::Title),
+        };
+        let schema = ModelCallRequest {
+            json_schema: Some(serde_json::json!({"type": "object"})),
+            ..req.clone()
+        };
+        let bogus = ModelCallRequest {
+            reasoning_effort: Some("bogus".into()),
+            ..req.clone()
+        };
+        for bad in [schema, bogus] {
+            let res = host.complete(bad, CancellationToken::new()).await;
+            assert!(
+                matches!(res, Err(HostError::InvalidInput(_))),
+                "{:?}",
+                res.map(|r| r.text)
+            );
+        }
+        assert!(fake.requests().is_empty());
+        let res = host.complete(req, CancellationToken::new()).await.unwrap();
+        assert_eq!(res.text, "ok");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

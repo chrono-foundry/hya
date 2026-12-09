@@ -57,6 +57,7 @@ export default {
 ```
 
 - `execute(input, context)` receives `{ sessionID: string, metadata({ title?, metadata? }): void }`.
+- The Bun adapter reserves a separate descriptor for JSON-RPC before loading extensions. Extension stdout, including Bun Shell output and subprocesses that inherit stdout, goes to stderr.
 - If your TypeScript entrypoint imports local helper files, pre-bundle it into a single self-contained file before running `hya bundle pack` (managed activation loads only the declared `entry` file).
 
 ### Option 2: Language-Agnostic JSON-RPC 2.0 Process (`mode: process` or `config.toml`)

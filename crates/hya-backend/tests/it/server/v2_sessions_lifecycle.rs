@@ -45,6 +45,50 @@ use crate::server::harness::{
 };
 use crate::server::support;
 
+#[tokio::test]
+async fn duplicate_session_created_keeps_child_in_parent_listing() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let dir = std::env::temp_dir();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let app = router(state_of(engine.clone(), &dir).build());
+    let root = create_session(&app, &dir).await;
+    let child = create_session_id(
+        &app,
+        json!({"parent": root, "workdir": dir.to_string_lossy()}),
+    )
+    .await;
+    let child_listing = format!("/v2/sessions?parent={root}");
+    let child_uri = format!("/v2/sessions/{child}");
+    assert_eq!(
+        ok_get(&app, &child_listing).await["sessions"][0]["id"],
+        json!(child)
+    );
+
+    let child_id = child.parse().unwrap();
+    let envelopes = store
+        .append_events(
+            child_id,
+            vec![Event::SessionCreated {
+                session: child_id,
+                parent: None,
+                agent: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                workdir: "/other".into(),
+                project: None,
+                kind: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+    engine.publish_envelopes(envelopes);
+
+    assert_eq!(id_str(&ok_get(&app, &child_uri).await["parent"]), root);
+    assert_eq!(
+        ok_get(&app, &child_listing).await["sessions"][0]["id"],
+        json!(child)
+    );
+}
+
 // ---- Archive ----
 
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
@@ -1657,6 +1701,52 @@ async fn v2_sessions_lifecycle_suite_1() {
     shell_turn_without_a_bang_runner_names_direct_shell().await;
     shell_turn_without_bang_runner_leaves_archived_and_model_untouched().await;
     shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id().await;
+}
+
+#[tokio::test]
+async fn ephemeral_reap_retries_after_transient_store_error() {
+    use sqlx::Connection as _;
+    let dir = support::tempdir("ephemeral-reap-retry");
+    let db = dir.join("sessions.db").to_string_lossy().into_owned();
+    let grace = EphemeralGrace {
+        unwatched: Duration::from_millis(50),
+        unclaimed: Duration::from_secs(60),
+        startup: Duration::from_secs(60),
+    };
+    let app = router(ephemeral_state(SessionStore::connect(&db).await.unwrap(), grace).build());
+    let wd = std::env::temp_dir().to_string_lossy().into_owned();
+    let session = create_session_id(&app, json!({"workdir": wd, "ephemeral": true})).await;
+    let watch = watch_session(&app, &session).await;
+    // Inject a transient store failure: every event_log delete aborts.
+    let mut raw = sqlx::SqliteConnection::connect(&format!("sqlite://{db}"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_event_log_delete BEFORE DELETE ON event_log \
+         BEGIN SELECT RAISE(ABORT, 'injected transient failure'); END",
+    )
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    drop(watch);
+    // Let the reaper fire (50 ms grace) and hit the injected error.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        session_exists(&app, &session).await,
+        "delete must have failed while the trigger was present"
+    );
+    // The store recovers; a retried reap would now succeed.
+    sqlx::query("DROP TRIGGER fail_event_log_delete")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let reaped = gone_within(&app, &session, Duration::from_secs(3)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        reaped,
+        "unwatched ephemeral session {session} was never reaped after the transient store error (no reschedule)"
+    );
 }
 
 #[tokio::test]

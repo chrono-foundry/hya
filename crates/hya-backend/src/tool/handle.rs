@@ -3,8 +3,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::OpenOptions,
-    io::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -22,10 +22,12 @@ use thiserror::Error;
 
 use crate::tool::{
     SkillPlane,
+    path::open_regular_file,
     tool::{Tool, ToolCtx, ToolError, ToolResultPolicy},
 };
 
 static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
 
 str_enum! { #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum HandleScheme { Artifact => "artifact", Skill => "skill", Local => "local" } }
 
@@ -167,19 +169,27 @@ pub struct HandleRouter {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ArtifactId(String);
 impl ArtifactId {
     pub fn parse(t: &str) -> Result<Self, HandleError> {
-        if t.is_empty()
-            || !t
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return Err(HandleError::MalformedPath(t.into()));
-        }
-        Ok(Self(t.into()))
+        Self::try_from(t.to_owned())
     }
     getters! { pub fn as_str -> &str: |s| &s.0; }
+}
+impl TryFrom<String> for ArtifactId {
+    type Error = HandleError;
+
+    fn try_from(t: String) -> Result<Self, HandleError> {
+        if t.is_empty()
+            || !t
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(HandleError::MalformedPath(t));
+        }
+        Ok(Self(t))
+    }
 }
 impl fmt::Display for ArtifactId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -201,6 +211,7 @@ impl ArtifactStore {
         media_type: &str,
         body: &[u8],
     ) -> Result<ArtifactMeta, HandleError> {
+        self.validate_root()?;
         let created_ms = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -225,27 +236,84 @@ impl ArtifactStore {
         write_atomic(&self.root.join(format!("{id}.meta.json")), &enc)?;
         Ok(meta)
     }
-    pub fn load(&self, id: &ArtifactId) -> Result<(ArtifactMeta, String), HandleError> {
-        let p = self.root.join(id.as_str());
-        if !p.exists() {
-            return Err(HandleError::NotFound(format!("artifact://{id}")));
+    fn validate_root(&self) -> Result<(), HandleError> {
+        let hya = self
+            .root
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|name| name == ".hya"));
+        for dir in hya.into_iter().chain(std::iter::once(self.root.as_path())) {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(HandleError::MalformedPath(dir.display().to_string()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        let body = std::fs::read_to_string(&p)?;
-        let meta = std::fs::read(self.root.join(format!("{id}.meta.json")))
-            .ok()
-            .and_then(|r| serde_json::from_slice(&r).ok())
-            .unwrap_or_else(|| ArtifactMeta {
-                id: id.clone(),
-                tool: String::new(),
-                media_type: "text/plain".into(),
-                bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
-                created_ms: 0,
-            });
+        Ok(())
+    }
+
+    pub(crate) fn open_body(&self, id: &ArtifactId) -> Result<File, HandleError> {
+        self.validate_root()?;
+        let path = self.root.join(id.as_str());
+        match fs::symlink_metadata(&path).and_then(|meta| open_regular_file(&path, &meta, false)) {
+            Ok(file) => Ok(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(HandleError::NotFound(format!("artifact://{id}")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn load(&self, id: &ArtifactId) -> Result<(ArtifactMeta, String), HandleError> {
+        let body = read_uri_body(
+            self.open_body(id)?,
+            format_args!("artifact://{id}"),
+            "artifact URI body",
+        )?;
+        let body =
+            String::from_utf8(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let path = self.root.join(format!("{id}.meta.json"));
+        let meta = match fs::symlink_metadata(&path)
+            .and_then(|meta| open_regular_file(&path, &meta, false))
+        {
+            Ok(file) => {
+                let bytes =
+                    read_uri_body(file, format_args!("artifact://{id}"), "artifact metadata")?;
+                serde_json::from_slice(&bytes).ok()
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let meta = meta.unwrap_or_else(|| ArtifactMeta {
+            id: id.clone(),
+            tool: String::new(),
+            media_type: "text/plain".into(),
+            bytes: body.len() as u64,
+            created_ms: 0,
+        });
         Ok((meta, body))
     }
     pub fn resolve(&self, id: &ArtifactId) -> Result<String, HandleError> {
         Ok(self.load(id)?.1)
     }
+}
+
+fn read_uri_body(file: File, uri: impl fmt::Display, kind: &str) -> Result<Vec<u8>, HandleError> {
+    let too_large = || {
+        HandleError::Handler(format!(
+            "{uri} is larger than the {MAX_FILE_URI_BODY} byte {kind} limit"
+        ))
+    };
+    if file.metadata()?.len() > MAX_FILE_URI_BODY {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    file.take(MAX_FILE_URI_BODY + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_FILE_URI_BODY {
+        return Err(too_large());
+    }
+    Ok(body)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HandleError> {
@@ -661,7 +729,11 @@ impl HandleRouter {
     ) -> Result<ResolvedHandle, HandleError> {
         let (s, h) = self.lookup_dynamic(uri)?;
         let Some(h) = h else {
-            let c = self.resolve(&uri.parse()?)?;
+            let r: HandleRef = uri.parse()?;
+            let router = self.clone();
+            let c = tokio::task::spawn_blocking(move || router.resolve(&r))
+                .await
+                .map_err(io::Error::other)??;
             return Ok(ResolvedHandle {
                 body: c.body,
                 scheme: c.scheme.as_str().into(),
@@ -711,18 +783,14 @@ impl HandleRouter {
                 "text/markdown".into(),
             ),
             HandleScheme::Local => {
-                let target = self.local_root.join(r.path());
-                if !target.exists() {
-                    return Err(HandleError::NotFound(format!("local://{}", r.path())));
-                }
-                let root = self
-                    .local_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.local_root.clone());
-                if !target.canonicalize()?.starts_with(&root) {
-                    return Err(HandleError::MalformedPath(r.path().into()));
-                }
-                (std::fs::read_to_string(target)?, "text/plain".into())
+                let target = self.local_read_target(r)?;
+                let file = open_regular_file(&target, &fs::metadata(&target)?, true)?;
+                let body = read_uri_body(file, r, "local URI body")?;
+                (
+                    String::from_utf8(body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    "text/plain".into(),
+                )
             }
         };
         Ok(HandleContent {
@@ -731,6 +799,20 @@ impl HandleRouter {
             media_type,
         })
     }
+    pub(crate) fn local_read_target(&self, r: &HandleRef) -> Result<PathBuf, HandleError> {
+        self.check_local_root()?;
+        let target = match self.local_root.join(r.path()).canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(HandleError::NotFound(format!("local://{}", r.path())));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !target.starts_with(self.local_root.canonicalize()?) {
+            return Err(HandleError::MalformedPath(r.path().into()));
+        }
+        Ok(target)
+    }
     pub fn write_target(&self, r: &HandleRef) -> Result<PathBuf, HandleError> {
         if r.scheme() != HandleScheme::Local {
             return Err(HandleError::NotWritable(r.scheme()));
@@ -738,11 +820,15 @@ impl HandleRouter {
         if r.projection() != &Projection::Whole {
             return Err(HandleError::MalformedQuery(r.to_string()));
         }
+        self.check_local_root()?;
         std::fs::create_dir_all(&self.local_root)?;
         let (root, target) = (
             self.local_root.canonicalize()?,
             self.local_root.join(r.path()),
         );
+        if target.is_symlink() {
+            return Err(HandleError::MalformedPath(r.path().into()));
+        }
         let anchor = target
             .ancestors()
             .skip(1)
@@ -752,6 +838,16 @@ impl HandleRouter {
             return Err(HandleError::MalformedPath(r.path().into()));
         }
         Ok(target)
+    }
+    /// `.hya` and `.hya/local` must not be symlinks, or `local://` leaves the
+    /// project. Checked before `create_dir_all`, which would follow them.
+    fn check_local_root(&self) -> Result<(), HandleError> {
+        for p in [self.workdir.join(".hya"), self.local_root.clone()] {
+            if p.is_symlink() {
+                return Err(HandleError::MalformedPath(p.display().to_string()));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -3,6 +3,7 @@ export type Upload = { id: string; name: string; mime: string; data: Uint8Array 
 export type ClientFrame = { input: Uint8Array } | { resize: { cols: number; rows: number } } | { ping: true } | { upload: Upload }
 export type ServerFrame = { output: Uint8Array } | { exit: number } | { pong: true } | { uploaded: { id: string; path: string } } | { uploadFailed: { id: string; reason: string } }
 export type NotificationRequest = { title: string; body: string }
+export const maxUploadBytes = 20 * 1024 * 1024
 
 const toB64 = (b: Uint8Array): string => typeof Buffer === "function" ? Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("base64") : (() => { let s = ""; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) })()
 const tryB64 = (t: string): Uint8Array | null => { try { return Uint8Array.from(atob(t), (c) => c.charCodeAt(0)) } catch { return null } }

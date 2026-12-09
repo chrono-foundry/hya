@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::common::{
     ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success, create_db,
+    run_bounded,
 };
 
 const EXIT_DB_IN_USE: i32 = 75;
@@ -100,6 +101,25 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     );
     let first = server_sessions(&server.url).await?;
     assert_eq!(first.len(), 1);
+    for args in [
+        &["--yolo", "exec", "-c", "yolo continued"][..],
+        &["--yolo", "exec", "--session", &first[0], "yolo targeted"][..],
+    ] {
+        let out = s.run(args)?;
+        let err = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(EXIT_DB_IN_USE), "{err}");
+        assert!(
+            err.contains("--yolo cannot apply to an existing session"),
+            "{err}"
+        );
+    }
+    let info: Value = reqwest::Client::new()
+        .get(format!("{}/v2/sessions/{}", server.url, first[0]))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_ne!(info["permissionMode"], "yolo", "{info}");
 
     let json_out = s.run(&["exec", "--json", "hello routed json"])?;
     assert_success("routed json", &json_out);
@@ -135,6 +155,57 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
         std::fs::read_to_string(s.lock())?.trim(),
         server.child.id().to_string()
     );
+    Ok(())
+}
+
+/// A server that never reports a terminal state for the turn (Admitted, not busy)
+/// must not make routed exec exit 0.
+#[tokio::test]
+async fn routed_exec_fails_when_the_turn_never_finishes() -> TestResult {
+    let s = WriterScratch::new("hya-writers-stuck")?;
+    create_db(&s.db())?;
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        let p = uri.path();
+        axum::Json(if p == "/v2/interactions" {
+            serde_json::json!({ "interactions": [] })
+        } else if p.ends_with("/turns") {
+            serde_json::json!({ "turn": { "id": "t1", "state": "TURN_STATE_ADMITTED" } })
+        } else if p.ends_with("/wait") {
+            serde_json::json!({ "id": "t1", "state": "TURN_STATE_ADMITTED" })
+        } else if p.ends_with("/events") {
+            serde_json::json!({ "rawEnvelopes": [] })
+        } else {
+            serde_json::json!({ "id": p.rsplit('/').next(), "busy": false })
+        })
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(s.lock())?;
+    lock.lock()?;
+    std::io::Write::write_all(&mut &lock, std::process::id().to_string().as_bytes())?;
+    std::fs::write(
+        format!("{}.server.json", s.db().display()),
+        serde_json::json!({ "url": url, "pid": std::process::id(), "version": "0", "startedAt": 0 })
+            .to_string(),
+    )?;
+    let sid = hya_native_v3_wire::domain::SessionId::new().to_string();
+    let mut cmd = s.hya();
+    cmd.arg("--db")
+        .arg(s.db())
+        .args(["exec", "--session", &sid, "stuck turn"]);
+    let out = tokio::task::spawn_blocking(move || {
+        run_bounded(&mut cmd, Duration::from_secs(30)).map_err(|e| e.to_string())
+    })
+    .await??;
+    let err = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("did not finish"), "{err}");
     Ok(())
 }
 

@@ -734,6 +734,186 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
     assert_eq!(measurements[0], measurements[1]);
 }
 
+/// A timed-out read interrupts only its own connection: neither an overdue
+/// statement nor an acquisition timeout may abort another reader's query.
+#[tokio::test]
+async fn read_timeout_interrupts_only_its_own_connection() {
+    const RUNAWAY: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                           WHERE i < 1000000000) SELECT sum(i) FROM n";
+    const LONG: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                        WHERE i < 3000000) SELECT sum(i) FROM n";
+    let (_db, store) = Db::open().await;
+    for during_acquire in [false, true] {
+        // With every other reader checked out, the overdue read times out
+        // while acquiring instead of inside its statement.
+        let mut held = Vec::new();
+        if during_acquire {
+            for _ in 1..store.read_pool.options().get_max_connections() {
+                held.push(store.read_pool.acquire().await.unwrap());
+            }
+        }
+        let started = Notify::new();
+        let long = store.run_read_with_timeout("long", Duration::from_secs(60), async |conn| {
+            started.notify_one();
+            Ok(sqlx::query_scalar::<_, i64>(LONG).fetch_one(conn).await?)
+        });
+        let overdue = async {
+            started.notified().await;
+            store
+                .run_read_with_timeout("overdue", Duration::from_millis(20), async |conn| {
+                    Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                        .fetch_one(conn)
+                        .await?)
+                })
+                .await
+        };
+        let (long, overdue) = tokio::join!(long, overdue);
+        assert!(
+            matches!(
+                overdue,
+                Err(StoreError::StorageTimeout {
+                    operation: "overdue",
+                    ..
+                })
+            ),
+            "during_acquire={during_acquire}: {overdue:?}"
+        );
+        assert_eq!(
+            long.unwrap(),
+            3_000_000 * 3_000_001 / 2,
+            "during_acquire={during_acquire}"
+        );
+        drop(held);
+    }
+}
+
+/// A read whose caller drops it mid-statement interrupts that statement and
+/// frees its connection, so abandoned reads cannot pin the interactive pool.
+#[tokio::test]
+async fn dropped_read_releases_its_interactive_connection() {
+    const RUNAWAY: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                           WHERE i < 1000000000) SELECT sum(i) FROM n";
+    let (_db, store) = Db::open().await;
+    for _ in 0..store.interactive_reads.options().get_max_connections() {
+        let mut read = Box::pin(store.with_interactive_reads(store.run_read_with_timeout(
+            "abandoned",
+            Duration::from_secs(60),
+            async |conn| {
+                Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                    .fetch_one(conn)
+                    .await?)
+            },
+        )));
+        // Let the statement start, then drop the caller well before its bound.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut read)
+                .await
+                .is_err()
+        );
+        drop(read);
+    }
+    let probe = store
+        .with_interactive_reads(store.run_read_with_timeout(
+            "probe",
+            Duration::from_secs(5),
+            async |conn| {
+                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                    .fetch_one(conn)
+                    .await?)
+            },
+        ))
+        .await;
+    assert_eq!(probe.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
+    use std::future::poll_fn;
+    use std::sync::mpsc;
+
+    let (_db, store) = Db::open().await;
+    let mut held = Vec::new();
+    for _ in 1..store.interactive_reads.options().get_max_connections() {
+        held.push(store.interactive_reads.acquire().await.unwrap());
+    }
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let entered_gate = Arc::new(Notify::new());
+    let worker_gate = Arc::clone(&entered_gate);
+    let dispatched = Notify::new();
+    let worked = Arc::new(AtomicBool::new(false));
+    let worker_worked = Arc::clone(&worked);
+    let mut read = Box::pin(store.with_interactive_reads(store.run_read_with_timeout(
+        "abandoned before step",
+        Duration::from_secs(5),
+        async |conn| {
+            {
+                let mut handle = conn.lock_handle().await?;
+                handle.create_collation("worker_gate", move |left, right| {
+                    worker_gate.notify_one();
+                    if let Ok(gate) = gate.lock() {
+                        let _ = gate.recv();
+                    }
+                    left.cmp(right)
+                })?;
+                handle.create_collation("abandoned_work", move |left, right| {
+                    worker_worked.store(true, Ordering::Relaxed);
+                    left.cmp(right)
+                })?;
+            }
+            // Occupy the worker with one statement so the next can be queued
+            // but cannot start until after the caller drops the read.
+            let mut gate_query = Box::pin(
+                sqlx::query_scalar::<_, bool>("SELECT 'a' = 'b' COLLATE worker_gate")
+                    .fetch_one(&mut *conn),
+            );
+            tokio::select! {
+                result = &mut gate_query => panic!("worker gate did not block: {result:?}"),
+                () = entered_gate.notified() => {}
+            }
+            drop(gate_query);
+
+            let mut query = Box::pin(
+                sqlx::query_scalar::<_, i64>(
+                    "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n WHERE i < 100000)
+                     SELECT sum(i) FROM n
+                     WHERE i < 1000 OR CAST(i AS TEXT) = 'x' COLLATE abandoned_work",
+                )
+                .fetch_one(conn),
+            );
+            Ok(poll_fn(|cx| {
+                let result = query.as_mut().poll(cx);
+                dispatched.notify_one();
+                result
+            })
+            .await?)
+        },
+    )));
+    tokio::select! {
+        result = &mut read => panic!("read finished before cancellation: {result:?}"),
+        () = dispatched.notified() => {}
+    }
+    drop(read);
+    drop(release);
+
+    let probe = store
+        .with_interactive_reads(store.run_read_with_timeout(
+            "probe",
+            Duration::from_secs(3),
+            async |conn| {
+                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                    .fetch_one(conn)
+                    .await?)
+            },
+        ))
+        .await;
+    assert_eq!(probe.unwrap(), 1);
+    assert!(
+        !worked.load(Ordering::Relaxed),
+        "abandoned SQLite worker ran past the progress interval"
+    );
+}
+
 #[tokio::test]
 #[ignore = "serial release baseline"]
 async fn read_in_code_project_changes() {

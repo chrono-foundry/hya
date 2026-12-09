@@ -19,7 +19,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `Enter` | Command bar | Run the typed command. A highlighted suggestion is taken instead only when its name starts with what you typed or you picked it with `Up` / `Down` / `Shift+Tab`; a suggestion that needs an argument is completed, not run |
 | `Ctrl+V` | Composer | Paste text or an image from the system clipboard |
 | `?` | Empty composer | Open the searchable shortcut and command help overlay |
-| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards) |
+| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards). For the first 0.4 s after a prompt is revealed or a multi-question card advances, digits go to the composer and `Enter` leaves any composer draft intact |
 | `Esc` | Anywhere | Close open modal/menu → exit Vim insert mode → deny open prompt → leave subagent viewer → **cancel running turn / stop active subagents** → clear composer |
 | `PgUp` / `PgDn` | Transcript / Pane | Scroll one page up or down |
 | `Home` / `End` | Empty composer | Jump to top of transcript / jump to bottom and follow live output |
@@ -33,7 +33,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 
 ## Grouped approval keys
 
-Active when a grouped permission prompt is visible and the composer is empty (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)):
+Active when a grouped permission prompt is visible and the composer is empty; digits and `Enter` wait until the prompt has been on screen for 0.4 s (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)):
 
 | Key | Action |
 | --- | --- |
@@ -83,7 +83,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/rules` | Inspect saved rules and active session grants (`/` filter, `r` refresh, `d` revoke grant or delete rule). |
 | `/interactions` | List waiting permission or question prompts across all sessions. |
 | `/pending` | Jump straight to the oldest waiting prompt in another session. |
-| `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Answer a pending permission or question interaction by ID from the command bar. |
+| `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Answer a pending permission or question interaction by ID from the command bar. A question interaction with several questions shows them one at a time; each `/answer` answers the next one, and the answers are sent together after the last. If the server reports an invalid batch, answer again from question 1. |
 
 ### Subagents, Workflows, Skills & Extensions
 

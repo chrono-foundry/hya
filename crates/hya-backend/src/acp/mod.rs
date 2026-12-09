@@ -270,21 +270,22 @@ async fn bridge_mcp(
         .current_dir(cwd);
     cmd.stdin(ProcStdio::piped())
         .stdout(ProcStdio::piped())
-        .stderr(ProcStdio::inherit())
-        .kill_on_drop(true);
-    let mut ch = cmd
-        .spawn()
+        .stderr(ProcStdio::inherit());
+    let mut ch = crate::plugin::child_io::GroupChild::spawn(&mut cmd)
         .with_context(|| format!("start {}", s.command.display()))?;
     let (mut rd, mut wr) = st.into_split();
-    let mut ci = ch.stdin.take().context("missing MCP input")?;
-    let mut co = ch.stdout.take().context("missing MCP output")?;
-    tokio::select! {
-        r = tokio::io::copy(&mut rd, &mut ci) => { r?; }
-        r = tokio::io::copy(&mut co, &mut wr) => { r?; }
+    let (stdout, stdin) = ch.take_stdio();
+    let mut ci = stdin.context("missing MCP input")?;
+    let mut co = stdout.context("missing MCP output")?;
+    let copied = tokio::select! {
+        r = tokio::io::copy(&mut rd, &mut ci) => r,
+        r = tokio::io::copy(&mut co, &mut wr) => r,
         r = ch.wait() => { anyhow::ensure!(r?.success(), "MCP server exited non-zero"); return Ok(()); }
-        () = stop.cancelled() => {}
-    }
-    ch.kill().await?;
+        () = stop.cancelled() => Ok(0),
+    };
+    ch.kill_group()?;
+    ch.wait().await?;
+    copied?;
     Ok(())
 }
 
@@ -1393,7 +1394,12 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
                 persist: sel.as_ref() == "always",
             })
         }
-    } else if elicit {
+    } else if elicit
+        // The form elicits one answer; an ask with more questions is rejected.
+        && serde_json::to_value(&ask.payload).unwrap_or_default()["questions"]
+            .as_array()
+            .is_none_or(|qs| qs.len() <= 1)
+    {
         let mut fld = StringPropertySchema::new().title(&*ask.title);
         if !ask.detail.is_empty() {
             fld = fld.description(&*ask.detail);
@@ -1429,7 +1435,7 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
     } else {
         R::Question(pb::QuestionResponse {
             rejected: true,
-            answer: String::new(),
+            ..Default::default()
         })
     };
     let r = match resp {

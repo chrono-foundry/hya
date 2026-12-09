@@ -472,7 +472,7 @@ impl HostProtocol for Codec {
                     id: r.model, reasoning_default: r.reasoning_default, reasoning_variants: r.reasoning_variants,
                     display_name: r.display_name, context_limit: (caps.max_context != 0).then_some(caps.max_context),
                     output_limit: (caps.max_output != 0).then_some(caps.max_output), tools: r.tools, image_input: caps.image_input,
-                    cost: caps.cost.map(|c| ModelCost { input: c.input, output: c.output, cache_read: c.cache_read, cache_write: c.cache_write }),
+                    cost: caps.cost.and_then(|c| ModelCost::checked(c.input, c.output, c.cache_read, c.cache_write)),
                 }
             }).collect();
             Ok((models, reply.message.next_cursor))

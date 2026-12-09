@@ -1,4 +1,4 @@
-import { defineTuiExtension } from "../../src";
+import { defineTuiExtension } from "@hya/tui-sdk";
 
 /** Looks for a way out of its realm: ambient runtime APIs, a host `Function` constructor, module loading. */
 async function probe(): Promise<string> {

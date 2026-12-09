@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use hya_native_v3_wire::domain::SessionId;
 #[cfg(test)]
@@ -25,6 +26,10 @@ use super::rpc::{
     ReversePeer, call_opts, lock, next_call_id,
 };
 use super::{LoadedV3, V3Failure, control, ffi};
+
+/// Time budget for each teardown phase: application service stop, loader drain,
+/// and `finish`. Longer than the 5 s turn-drain deadline.
+pub(crate) const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
     hya_abi_v3_conformance::executor().map_err(V3Failure::Library)
@@ -519,12 +524,63 @@ impl Lifecycle {
     }
 
     async fn drain(self: Arc<Self>, anchor: AnchorLease) {
+        let mut report = ShutdownReport::default();
+        let drained = tokio::time::timeout(
+            TEARDOWN_DEADLINE,
+            self.quiesce(&anchor.get().conduits, &mut report),
+        )
+        .await;
+        anchor.get().allocating.store(false, Ordering::Release);
+        self.inbound.clear_dispatch();
+        if drained.is_err() {
+            let bundle_id = &anchor.get().bundle_id;
+            tracing::warn!(
+                bundle_id,
+                "bundle calls ignored cancellation past the drain deadline; leaking the generation"
+            );
+            self.client.outbound.disable();
+        } else if report.service_errors.is_empty() {
+            self.client.outbound.release_for_teardown(&self.exports);
+            let finish = self.client.outbound.finish(&self.runtime);
+            report.finish_status = tokio::time::timeout(TEARDOWN_DEADLINE, finish)
+                .await
+                .unwrap_or_else(|_| {
+                    let bundle_id = &anchor.get().bundle_id;
+                    tracing::warn!(
+                        bundle_id,
+                        "bundle finish did not return by the drain deadline; leaking the generation"
+                    );
+                    None
+                });
+        } else {
+            self.client.outbound.disable();
+        }
+        if report.finish_status == Some(ffi::STATUS_INTERNAL) {
+            report_panic(&anchor.get().bundle_id, "bundle finish returned INTERNAL");
+        }
+        if report.finish_status == Some(ffi::STATUS_OK) {
+            let a = anchor.get();
+            let removed = a.handles.drain();
+            report.leaked_handles = removed.len();
+            a.dispose_handles(removed.into_values().collect());
+            a.releases.close();
+            a.releases.wait().await;
+            report.leaked_slabs = a.slabs.reclaim();
+            anchor.reclaim();
+        } else {
+            report.leaked_handles = anchor.get().handles.outstanding();
+            report.leaked_slabs = anchor.get().slabs.outstanding();
+        }
+        self.result.send_replace(Some(report));
+    }
+
+    /// Drain both call directions and conduits, then stop exported services.
+    async fn quiesce(&self, conduits: &Conduits, report: &mut ShutdownReport) {
         self.inbound.controls.drain_jobs().await;
         self.inbound.close();
         self.client.outbound.drained().await;
         self.inbound.drained().await;
-        anchor.get().conduits.drained().await;
-        let mut report = ShutdownReport::default();
+        conduits.drained().await;
         let managed = lock(&self.client.managed_services).clone();
         for &handle in self.client.services.iter() {
             if managed.as_ref().is_some_and(|s| !s.contains(&handle)) {
@@ -550,31 +606,6 @@ impl Lifecycle {
             }
         }
         self.client.outbound.drained().await;
-        anchor.get().allocating.store(false, Ordering::Release);
-        self.inbound.clear_dispatch();
-        if report.service_errors.is_empty() {
-            self.client.outbound.release_for_teardown(&self.exports);
-            report.finish_status = self.client.outbound.finish(&self.runtime).await;
-        } else {
-            self.client.outbound.disable();
-        }
-        if report.finish_status == Some(ffi::STATUS_INTERNAL) {
-            report_panic(&anchor.get().bundle_id, "bundle finish returned INTERNAL");
-        }
-        if report.finish_status == Some(ffi::STATUS_OK) {
-            let a = anchor.get();
-            let removed = a.handles.drain();
-            report.leaked_handles = removed.len();
-            a.dispose_handles(removed.into_values().collect());
-            a.releases.close();
-            a.releases.wait().await;
-            report.leaked_slabs = a.slabs.reclaim();
-            anchor.reclaim();
-        } else {
-            report.leaked_handles = anchor.get().handles.outstanding();
-            report.leaked_slabs = anchor.get().slabs.outstanding();
-        }
-        self.result.send_replace(Some(report));
     }
 }
 

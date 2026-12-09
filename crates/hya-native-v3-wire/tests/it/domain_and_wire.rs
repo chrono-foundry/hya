@@ -11,11 +11,13 @@ use hya_native_v3_wire::domain::bundle::{
     ApiMethod, ApiPathTemplate, ApiScope, split_request_path,
 };
 use hya_native_v3_wire::domain::context::{
-    GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, ReasoningReplayPolicy, bare_model_id,
-    current_turn_start, is_harness_transient_notice_text, marker_criteria, same_model_id,
-    without_marker_criteria,
+    COMPACT_CONTEXT_MARKER, GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, ReasoningReplayPolicy,
+    bare_model_id, current_turn_start, is_harness_transient_notice_text, marker_criteria,
+    same_model_id, without_marker_criteria,
 };
-use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
+use hya_native_v3_wire::domain::context_tokens::{
+    TokenAccounting, TokenAccountingMode, TokenSource,
+};
 use hya_native_v3_wire::domain::title::is_default_or_fallback_title;
 use hya_native_v3_wire::domain::{
     Action, CompactionStrategy, Event, FinishCause, FinishReason, Message, MessageId, ModelRef,
@@ -81,6 +83,60 @@ fn context_replay_policies_and_marker_criteria() {
     assert_eq!(without_marker_criteria(&body), "Summary text");
     let empty_body = format!("Summary text\n\n{}", marker_criteria(&[]));
     assert_eq!(without_marker_criteria(&empty_body), "Summary text");
+}
+
+#[test]
+fn provider_anchor_ignores_usage_before_the_latest_compaction() {
+    let id = uuid::Uuid::from_u128;
+    let marker = |n| Message::System {
+        id: MessageId::from_uuid(id(n)),
+        content: format!("{COMPACT_CONTEXT_MARKER}summary"),
+    };
+    let text = |n| Part::Text {
+        id: PartId::from_uuid(id(n)),
+        text: "kept answer".into(),
+    };
+    let mut msgs = [
+        marker(1),
+        marker(4),
+        Message::Assistant {
+            id: MessageId::from_uuid(id(2)),
+            agent: "a".into(),
+            model: "m".into(),
+            parts: vec![text(3)],
+            finish: None,
+            tokens: Some(TokenUsage {
+                input: 8_500,
+                ..TokenUsage::default()
+            }),
+            last_round: None,
+            last_step_start: None,
+        },
+    ];
+    let acc = TokenAccounting::new(TokenAccountingMode::Provider);
+    assert_eq!(acc.tokens_in_use(&msgs[2..], true).tokens, 8_500);
+    let count = acc.tokens_in_use(&msgs, true);
+    assert_eq!(count.source, TokenSource::Estimate);
+    assert_eq!(count.tokens, acc.estimate(&msgs));
+
+    if let Message::Assistant {
+        parts, last_round, ..
+    } = &mut msgs[2]
+    {
+        parts.push(text(5));
+        assert!(last_round.is_none());
+    }
+    assert_eq!(acc.tokens_in_use(&msgs, true).source, TokenSource::Estimate);
+
+    if let Message::Assistant { last_round, .. } = &mut msgs[2] {
+        *last_round = Some(TokenUsage {
+            input: 5_000,
+            ..TokenUsage::default()
+        });
+    }
+    let count = acc.tokens_in_use(&msgs, true);
+    assert_eq!(count.source, TokenSource::Provider);
+    assert_eq!(count.tokens, 5_000);
 }
 
 #[test]

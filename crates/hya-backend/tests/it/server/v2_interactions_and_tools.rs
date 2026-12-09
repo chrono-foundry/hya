@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::server::harness::{
-    assert_err, b64_encode, base_state, collect_sse, create_session, create_session_id,
+    assert_bad, assert_err, b64_encode, base_state, collect_sse, create_session, create_session_id,
     grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch, ok_post, open_sse, patch,
     post, sse_frames_until_stream, start_turn, state_of, state_with_rules, wait_not_busy,
     wait_turn,
@@ -258,6 +258,206 @@ async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc
             .unwrap()
             .iter()
             .any(|f| f["event"]["interactionResolved"]["request"] == json!(q_id.to_string()))
+    );
+}
+
+async fn abandoned_questions_are_pruned_and_resolved() {
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let state = base_state().await.with_question_requests(q_rx).build();
+    let app = router(state);
+    let session = SessionId::new();
+    let ask = async || {
+        let requested = collect_sse(&app, "/v2/events/stream", |f| {
+            f["event"]["questionRequested"].is_object()
+        })
+        .await;
+        let id = QuestionRequestId::new();
+        let (req, asker) = select_question(id, session);
+        q_tx.send(req).unwrap();
+        let _ = requested.await.unwrap();
+        // The asking tool call is cancelled.
+        drop(asker);
+        let resolved = collect_sse(&app, "/v2/events/stream", move |f| {
+            f["event"]["interactionResolved"]["request"] == json!(id.to_string())
+        })
+        .await;
+        (id, resolved)
+    };
+
+    let resolved_within = async |h| {
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .is_ok()
+    };
+    let (_, resolved) = ask().await;
+    assert!(
+        ok_get(&app, "/v2/interactions")
+            .await
+            .get("interactions")
+            .is_none()
+    );
+    assert!(
+        resolved_within(resolved).await,
+        "listing kept the abandoned question"
+    );
+
+    let (id, resolved) = ask().await;
+    assert_err(
+        post(
+            &app,
+            &format!("/v2/interactions/{id}/respond"),
+            json!({"question": {"answer": "main"}}),
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    assert!(
+        resolved_within(resolved).await,
+        "answering did not resolve the abandoned question"
+    );
+}
+
+async fn multi_question_asks_take_one_answer_per_question() {
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_question_requests(q_rx).build());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, asker) = select_question(id, SessionId::new());
+    let note = QuestionKind::FreeText { default: None };
+    req.questions.push(QuestionPrompt::new(
+        QuestionInfo::from_prompt_kind("Release note?", &note),
+        note,
+    ));
+    q_tx.send(req).unwrap();
+    let asked = requested.await.unwrap();
+    let questions =
+        &asked.last().unwrap()["event"]["questionRequested"]["interaction"]["payload"]["questions"];
+    assert_eq!(questions[1]["question"], "Release note?");
+
+    let uri = format!("/v2/interactions/{id}/respond");
+    // A single answer cannot resolve a two-question ask. Invalid batch
+    // lengths, labels, or mixtures of response kinds leave the ask pending.
+    for bad in [
+        json!({"question": {"answer": "main"}}),
+        json!({"questionBatch": {"answers": []}}),
+        json!({"questionBatch": {"answers": [{"labels": ["main"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["nope"]}, {"labels": ["x"]}]}}),
+        json!({"question": {"answer": "main"}, "questionBatch": {"answers": [{"labels": ["main"]}, {"labels": ["x"]}]}}),
+    ] {
+        assert_bad(post(&app, &uri, bad).await);
+    }
+    let r = ok_post(
+        &app,
+        &uri,
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["ship it"]}]}}),
+    )
+    .await;
+    assert_eq!(r["applied"], true);
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::FreeText("ship it".into())]
+    );
+}
+
+#[tokio::test]
+async fn v2_interactions_grpc_applies_all_batch_answers() {
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+    use pb::respond_interaction_request::Response;
+
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let state = base_state().await.with_question_requests(q_rx).build();
+    let app = router(state.clone());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, asker) = select_question(id, SessionId::new());
+    req.questions[0].info.custom = None;
+    let note = QuestionKind::FreeText { default: None };
+    req.questions.push(QuestionPrompt::new(
+        QuestionInfo::from_prompt_kind("Release note?", &note),
+        note,
+    ));
+    q_tx.send(req).unwrap();
+    let asked = requested.await.unwrap();
+    let questions =
+        &asked.last().unwrap()["event"]["questionRequested"]["interaction"]["payload"]["questions"];
+    assert!(questions[0].get("custom").is_none());
+    assert_eq!(questions[1]["custom"], true);
+
+    let mut grpc = pb::interactions_client::InteractionsClient::new(grpc_channel(state).await);
+    let response = grpc
+        .respond_interaction(pb::RespondInteractionRequest {
+            request: id.to_string(),
+            response: Some(Response::QuestionBatch(pb::QuestionBatchResponse {
+                answers: ["dev", "ship it"]
+                    .into_iter()
+                    .map(|label| pb::QuestionAnswer {
+                        labels: vec![label.into()],
+                    })
+                    .collect(),
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(response.into_inner().applied);
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::FreeText("ship it".into())]
+    );
+}
+
+async fn invalid_question_responses_leave_the_ask_pending() {
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_question_requests(q_rx).build());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, mut asker) = select_question(id, SessionId::new());
+    req.questions.push(req.questions[0].clone());
+    req.questions[0].info.multiple = false;
+    req.info.multiple = false;
+    q_tx.send(req).unwrap();
+    requested.await.unwrap();
+
+    let uri = format!("/v2/interactions/{id}/respond");
+    for invalid in [
+        json!({"questionBatch": {"answers": [{"labels": []}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["main", "dev"]}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev", "dev"]}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main", "main"]}]}}),
+        json!({"question": {"rejected": true}, "questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main"]}]}}),
+        json!({"question": {"rejected": true, "answer": "dev"}}),
+    ] {
+        assert_bad(post(&app, &uri, invalid).await);
+        assert!(matches!(
+            asker.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let pending = ok_get(&app, "/v2/interactions").await;
+        assert_eq!(pending["interactions"][0]["id"], id.to_string());
+    }
+
+    let r = ok_post(
+        &app,
+        &uri,
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["dev", "main"]}]}}),
+    )
+    .await;
+    assert_eq!(r["applied"], true);
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::SelectedMany(vec![1, 0])]
     );
 }
 
@@ -1562,6 +1762,9 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
 #[tokio::test]
 async fn v2_interactions_and_tools_suite_1() {
     permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc().await;
+    abandoned_questions_are_pruned_and_resolved().await;
+    multi_question_asks_take_one_answer_per_question().await;
+    invalid_question_responses_leave_the_ask_pending().await;
     stream_filtering_descendant_questions_interactions_only_and_catalog_notices().await;
     permission_modes_list_update_replay_and_yolo_approves_tree_asks().await;
     bypass_rechecks_pending_and_late_asks_against_explicit_denies().await;

@@ -1,4 +1,8 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    fs::{File, Metadata, OpenOptions},
+    io,
+    path::{Component, Path, PathBuf},
+};
 
 use serde_json::Value;
 
@@ -38,6 +42,34 @@ pub fn normalize(p: &Path) -> PathBuf {
 
 pub fn display_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
+}
+
+pub(crate) fn open_regular_file(
+    path: &Path,
+    metadata: &Metadata,
+    follow_symlinks: bool,
+) -> io::Result<File> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A FIFO swapped in since the metadata check must not block open(2).
+        options.custom_flags(libc::O_NONBLOCK | if follow_symlinks { 0 } else { libc::O_NOFOLLOW });
+    }
+    #[cfg(not(unix))]
+    if !follow_symlinks && path.is_symlink() {
+        return Err(not_regular());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

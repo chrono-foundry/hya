@@ -45,41 +45,160 @@ pub(crate) fn write_stdout_ok(bytes: &[u8], ctx: &str) -> Result<()> {
     }
 }
 
-pub(crate) struct EchoOff(Option<libc::termios>);
-impl EchoOff {
-    pub(crate) fn new() -> Self {
-        unsafe {
-            let mut s: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut s) != 0 {
-                return Self(None);
+#[cfg(unix)]
+pub(crate) fn read_secret_prompt(prompt: &str, line: &mut String) -> Result<usize> {
+    let mut stdin = std::io::stdin().lock();
+    let echo = hidden_terminal::EchoOff::new().context("disable terminal echo")?;
+    {
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
+    let read = stdin.read_line(line);
+    drop(echo);
+    eprintln!();
+    Ok(read?)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_secret_prompt(_prompt: &str, _line: &mut String) -> Result<usize> {
+    bail!("hidden terminal input is unavailable")
+}
+
+#[cfg(unix)]
+mod hidden_terminal {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static mut SAVED: Option<Saved> = None;
+
+    struct Saved {
+        termios: libc::termios,
+        actions: [Option<libc::sigaction>; SIGNALS.len()],
+    }
+
+    impl Saved {
+        fn restore(&self) {
+            // SAFETY: The terminal settings and dispositions were saved by libc.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.termios);
+                for (signal, action) in SIGNALS.into_iter().zip(&self.actions) {
+                    if let Some(action) = action {
+                        libc::sigaction(signal, action, std::ptr::null_mut());
+                    }
+                }
             }
-            let mut q = s;
-            q.c_lflag &= !libc::ECHO;
-            let ok = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &q) == 0;
-            Self(ok.then_some(s))
         }
     }
-}
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        if let Some(s) = self.0 {
-            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &s) };
+
+    fn with_saved<T>(f: impl FnOnce(&mut Option<Saved>) -> T) -> T {
+        // Block cancellation on this thread before taking the lock. A handler
+        // on another thread can wait for the terminal transition to finish.
+        // SAFETY: The masks are valid for pthread_sigmask, and SAVED is only
+        // accessed while holding the lock. The handler uses no Rust locks.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            let mut previous = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            for signal in SIGNALS {
+                libc::sigaddset(&mut mask, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous);
+            while LOCKED.swap(true, Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let saved = &raw mut SAVED;
+            let result = f(&mut *saved);
+            LOCKED.store(false, Ordering::Release);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+            result
+        }
+    }
+
+    extern "C" fn cancel(signal: libc::c_int) {
+        with_saved(|saved| {
+            if let Some(saved) = saved {
+                saved.restore();
+            }
+            // SAFETY: The handler received a valid signal. These calls are
+            // async-signal-safe. The original disposition is now installed.
+            unsafe {
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, signal);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+                libc::raise(signal);
+                libc::_exit(128 + signal);
+            }
+        });
+    }
+
+    pub(super) struct EchoOff;
+
+    impl EchoOff {
+        pub(super) fn new() -> io::Result<Self> {
+            with_saved(|slot| {
+                // SAFETY: All termios and sigaction pointers refer to local
+                // storage, and cancel has the ABI of a one-argument handler.
+                unsafe {
+                    let mut termios = std::mem::zeroed();
+                    if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let mut saved = Saved {
+                        termios,
+                        actions: [None; SIGNALS.len()],
+                    };
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = cancel as *const () as libc::sighandler_t;
+                    libc::sigfillset(&mut action.sa_mask);
+                    for (signal, previous) in SIGNALS.into_iter().zip(&mut saved.actions) {
+                        let mut old: libc::sigaction = std::mem::zeroed();
+                        let get = libc::sigaction(signal, std::ptr::null(), &mut old);
+                        if get == 0 && old.sa_sigaction == libc::SIG_IGN {
+                            continue;
+                        }
+                        if get != 0 || libc::sigaction(signal, &action, &mut old) != 0 {
+                            let error = io::Error::last_os_error();
+                            saved.restore();
+                            return Err(error);
+                        }
+                        *previous = Some(old);
+                    }
+                    termios.c_lflag &= !libc::ECHO;
+                    if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios) != 0 {
+                        let error = io::Error::last_os_error();
+                        saved.restore();
+                        return Err(error);
+                    }
+                    *slot = Some(saved);
+                    Ok(Self)
+                }
+            })
+        }
+    }
+
+    impl Drop for EchoOff {
+        fn drop(&mut self) {
+            with_saved(|saved| {
+                if let Some(saved) = saved.take() {
+                    saved.restore();
+                }
+            });
         }
     }
 }
 
 fn ask(q: &str, hidden: bool) -> Result<Option<String>> {
     let (stdin, mut stderr) = (std::io::stdin(), std::io::stderr());
-    write!(stderr, "{q}")?;
-    stderr.flush()?;
     let mut line = String::new();
     let n = if hidden && stdin.is_terminal() {
-        let e = EchoOff::new();
-        let r = stdin.lock().read_line(&mut line);
-        drop(e);
-        eprintln!();
-        r?
+        read_secret_prompt(q, &mut line)?
     } else {
+        write!(stderr, "{q}")?;
+        stderr.flush()?;
         stdin.lock().read_line(&mut line)?
     };
     if n == 0 {
@@ -1348,6 +1467,23 @@ fn provider_auth_label(id: &str, inline_api_key: bool, json: bool) -> Result<&'s
     Ok(if json { a } else { b })
 }
 
+pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
+    let provider_url = r
+        .provider_base_url
+        .as_ref()
+        .map_or_else(String::new, |url| format!(" (base_url: {url})"));
+    format!(
+        "Saved OAuth credentials for provider '{}' ({}) as account {}, now active.\n  auth:   {}\n  config: {}{provider_url}\n  endpoint: {} (kind: {})",
+        r.provider,
+        r.oauth_type,
+        r.account,
+        r.auth_path.display(),
+        r.config_path.display(),
+        r.endpoint,
+        r.kind,
+    )
+}
+
 pub(crate) async fn cmd_auth(
     cmd: AuthCommand,
     db: &str,
@@ -1396,16 +1532,7 @@ pub(crate) async fn cmd_auth(
             let r = oauth::login(opts, &kinds)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!(
-                "Saved OAuth credentials for provider '{}' ({}) as account {}, now active.\n  auth:   {}\n  config: {} (kind: {}, base_url: {})",
-                r.provider,
-                r.oauth_type,
-                r.account,
-                r.auth_path.display(),
-                r.config_path.display(),
-                r.kind,
-                r.base_url
-            );
+            println!("{}", oauth_login_summary(&r));
             if r.models_from_catalog {
                 println!(
                     "  catalog preview: {} models (preferred {}/{})",
@@ -1921,7 +2048,7 @@ pub(crate) async fn cmd_provider(
             config::remove_provider_entry(&active_config_path(), &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             auth::remove_token(&id)?;
-            model_cache::store_provider_or_warn(&id, &[]).await;
+            model_cache::remove_provider(&id)?;
             println!("Removed provider `{id}`");
             for path in config::provider_model_references(&id)? {
                 println!("warning: `{path}` in config.toml still names a model of `{id}`");
@@ -1963,7 +2090,7 @@ pub(crate) async fn refresh_through_backend(
     };
     let (url, client, mut done) = (
         f.url.trim_end_matches('/'),
-        reqwest::Client::new(),
+        reqwest::Client::builder().no_proxy().build()?,
         BTreeSet::new(),
     );
     for p in config::provider_declarations()? {

@@ -108,19 +108,25 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  const merged: SessionInfo = { ...current, ...row }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
+  // Full ProtoJSON session snapshots omit busy when it is false.
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
 export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
 export interface PromptOption { label: string; digit?: number; detail?: string; choice: PromptChoice }
-export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number }
-export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[] }
-export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true } }
+export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number; step?: { index: number; count: number } }
+export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[]; questionAnswers?: QuestionAnswers }
+/** Answers to the leading questions of each pending multi-question ask. */
+export type QuestionAnswers = Record<string, string[]>
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true } } | { questionBatch: { answers: { labels: string[] }[] } }
 export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
 export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
 export const isQuestion = (i: Interaction) => i.type?.includes("QUESTION") ?? false
+export const questionsOf = (i: Interaction): unknown[] => { const qs = i.payload?.questions; return Array.isArray(qs) ? qs : [] }
+const optionLabels = (v: unknown) => (Array.isArray(v) ? v : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x))
+export const requiredQuestionOptions = (question: unknown) => { const q = rec(question); return q.custom === true ? [] : optionLabels(q.options) }
 const clipBody = (lines: ToolLine[], max = promptBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail, hidden = lines.slice(head, lines.length - tail).reduce((n, l) => { const m = l.tone === "muted" ? /^… (\d+) lines hidden$/.exec(l.text) : null; return n + (m ? Number(m[1]) : 1) }, 0); return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
 const partChildIdsCache = new WeakMap<MessagePart, { raw: string; ids: readonly string[] }>()
 const emptyIds: readonly string[] = []
@@ -203,13 +209,18 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   const label = ["child session", listed?.agent || (session === sel?.id ? sel.agent : "")].filter(Boolean).join(" ")
   const base = { id: interaction.id, session, asker: isRoot ? (sel!.agent || "agent") : (listed?.title ? `${label} · ${listed.title}` : label), child: !isRoot, position, total }
   if (isQuestion(interaction)) {
+    const qs = questionsOf(interaction), step = ctx.questionAnswers?.[interaction.id]?.length ?? 0, question = qs[step], q = step ? rec(question) : undefined
     let fb: { header?: string; options: string[] } | undefined
-    if (!interaction.options?.length) outer: for (let i = ctx.messages.length - 1; i >= 0; i--) for (const p of ctx.messages[i]!.parts ?? []) {
+    if (!q && !interaction.options?.length) outer: for (let i = ctx.messages.length - 1; i >= 0; i--) for (const p of ctx.messages[i]!.parts ?? []) {
       const c = p.toolCall; if (!c || c.tool !== "ask_user" || c.state === "TOOL_EXECUTION_STATE_OK" || c.state === "TOOL_EXECUTION_STATE_ERROR") continue
-      try { const q = rec((rec(JSON.parse(c.inputJson ?? "")).questions as unknown[] | undefined)?.[0]); if (str(q.question) === interaction.title) { fb = { ...(str(q.header) ? { header: str(q.header) } : {}), options: (Array.isArray(q.options) ? q.options : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x)) }; break outer } } catch {}
+      try { const q = rec((rec(JSON.parse(c.inputJson ?? "")).questions as unknown[] | undefined)?.[0]); if (str(q.question) === interaction.title) { fb = { ...(str(q.header) ? { header: str(q.header) } : {}), options: optionLabels(q.options) }; break outer } } catch {}
     }
-    const labels = interaction.options?.length ? interaction.options : fb?.options ?? [], header = interaction.detail || fb?.header, title = interaction.title || "Question"
-    return { ...base, kind: "question", title, headline: header ? `${header}: ${title}` : title, ...(header ? { header } : {}), body: [], options: [...labels.map((l): PromptOption => ({ label: l, choice: { kind: "answer", answer: l } })), { label: "Other…", detail: "type the answer in the input, Enter sends", choice: { kind: "other" } }, { label: "Reject", choice: { kind: "reject" } }] }
+    const required = requiredQuestionOptions(question)
+    const labels = required.length ? required : q ? optionLabels(q.options) : interaction.options?.length ? interaction.options : fb?.options ?? [], header = q ? str(q.header) : interaction.detail || fb?.header, title = (q ? str(q.question) : interaction.title) || "Question"
+    const options = labels.map((l): PromptOption => ({ label: l, choice: { kind: "answer", answer: l } }))
+    if (!required.length) options.push({ label: "Other…", detail: "type the answer in the input, Enter sends", choice: { kind: "other" } })
+    options.push({ label: "Reject", choice: { kind: "reject" } })
+    return { ...base, ...(qs.length > 1 ? { step: { index: step, count: qs.length } } : {}), kind: "question", title, headline: header ? `${header}: ${title}` : title, ...(header ? { header } : {}), body: [], options }
   }
   const payload = rec(interaction.payload), action = str(payload.action) ?? "", resource = str(payload.resource) ?? "", tool = str(payload.tool), title = interaction.title || [action, resource].filter(Boolean).join(" ") || "permission"
   if (interaction.group) {
@@ -223,18 +234,23 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   const covers = (Array.isArray(payload.always) ? payload.always : []).filter((x): x is string => typeof x === "string" && x !== "").join(", ")
   return { ...base, kind: "permission", title, headline: tool && card?.summary ? `${tool}  ${card.summary}` : title, ...(card?.summary ? { summary: card.summary } : {}), ...(tool ? { tool } : {}), body: clipBody(body), options: [{ label: "Allow once", choice: { kind: "allowOnce" } }, ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []), { label: "Deny", choice: { kind: "deny" } }] }
 }
-export function promptKey(view: PromptView, { index, draft }: { index: number; draft: string }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
+/** How long a prompt is on screen before a digit or Enter answers it, so a key meant for the composer does not. */
+export const promptArmMs = 400
+export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "blocked" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
   if (key.ctrl || key.meta || key.shift) return { type: "none" }
-  const text = draft.trim(); if (text) return view.kind === "question" && isEnter(key) && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
+  const text = draft.trim(), enter = isEnter(key)
+  if (enter && !armed) return text ? { type: "blocked" } : { type: "none" }
+  if (text) return view.kind === "question" && enter && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
   if (view.group) { if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }; if (key.sequence === "x") return { type: "subjects", action: "next" } }
   const count = view.options.length, digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
+  if (!armed && digit !== undefined) return { type: "none" }
   if (digit !== undefined) { const opt = view.group ? view.options.find((r) => r.digit === digit) : view.options[digit - 1]; return view.group && !opt && digit <= 6 ? { type: "move", index } : opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   const up = key.name === "up" || (view.group && key.sequence === "k"), down = key.name === "down" || (view.group && key.sequence === "j")
   if (up || down) return { type: "move", index: (((index + (up ? -1 : 1)) % count) + count) % count }
-  if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
+  if (enter) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
 }
-export const respondBody = (c: PromptChoice): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
+export const respondBody = (c: PromptChoice, prior: readonly string[] = []): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? (prior.length ? { questionBatch: { answers: [...prior, c.answer].map((a) => ({ labels: [a] })) } } : { question: { answer: c.answer } }) : c.kind === "reject" ? { question: { rejected: true } } : undefined
 export function currentPrompt(state: PromptContext & { interactions: readonly Interaction[]; promptMemberPage?: PromptMemberPage }): { interaction: Interaction; view: PromptView } | undefined {
   const queue = promptQueue(state.interactions, state), interaction = queue[0]; if (!interaction) return undefined
   const view = promptView(interaction, state, 0, queue.length), page = state.promptMemberPage
@@ -642,7 +658,7 @@ export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role 
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
-  const merged = state.mergedTranscript, messages = merged.length > transcriptLimit ? merged.slice(-transcriptLimit) : merged
+  const messages = state.mergedTranscript
   const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
@@ -711,7 +727,9 @@ export function activityText(state: AppState): string | undefined {
   }
   return lastPart?.reasoning ? "Thinking…" : lastPart?.text ? "Writing…" : "Thinking…"
 }
-export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+/** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
+export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
+export const workingLineText = (s: AppState, now: number) => { if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -735,7 +753,7 @@ const initialState = () => ({
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
-  todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, draft: false,
+  todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
   modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
@@ -815,15 +833,36 @@ export function createAppStore() {
     mergedTranscript: { enumerable: true, get: mergedTranscript },
   })
   let queueIds = 0, noticedMode = defaultMode, noticeIds = 0
-  const liveAsks = new Map<string, Interaction>(), answered = new Set<string>()
+  // A snapshot can only replace interaction state if no newer snapshot or live update has applied.
+  let interactionRevision = 0, appliedInteractionRevision = 0
+  const beginInteractionSnapshot = () => ++interactionRevision
+  const liveAsks = new Map<string, Interaction>(), answered = new Set<string>(), responding = new Map<string, number>()
   const mapRow = (sid: string, fn: (r: SessionInfo) => SessionInfo) => { if (!state.sessions.some((r) => r.id === sid)) return false; set("sessions", state.sessions.map((r) => r.id === sid ? fn(r) : r)); return true }
-  const upsertAsk = (i: Interaction) => { if (!i.id || answered.has(i.id)) return; liveAsks.set(i.id, i); const rs = state.interactions, at = rs.findIndex((r) => r.id === i.id); set("interactions", at < 0 ? [...rs, i] : rs.map((r, idx) => idx === at ? { ...r, ...i } : r)) }
-  const dropAsk = (id: string) => { liveAsks.delete(id); if (state.interactions.some((r) => r.id === id)) set("interactions", state.interactions.filter((r) => r.id !== id)) }
+  const upsertAsk = (i: Interaction) => { if (!i.id || answered.has(i.id)) return; appliedInteractionRevision = ++interactionRevision; liveAsks.set(i.id, i); const rs = state.interactions, at = rs.findIndex((r) => r.id === i.id); set("interactions", at < 0 ? [...rs, i] : rs.map((r, idx) => idx === at ? { ...r, ...i } : r)) }
+  const hideAsk = (id: string) => { if (state.interactions.some((r) => r.id === id)) set("interactions", state.interactions.filter((r) => r.id !== id)) }
+  const clearQuestionDraft = (id: string) => {
+    if (state.questionAnswers[id]) { const drafts = { ...state.questionAnswers }; delete drafts[id]; set("questionAnswers", drafts) }
+  }
+  const dropAsk = (id: string) => batch(() => {
+    liveAsks.delete(id); responding.delete(id); hideAsk(id); clearQuestionDraft(id)
+  })
+  const resolveInteraction = (id: string) => {
+    appliedInteractionRevision = ++interactionRevision
+    dropAsk(id)
+  }
+  const setInteractions = (rows: Interaction[], revision = beginInteractionSnapshot()) => batch(() => {
+    if (revision < appliedInteractionRevision) return
+    appliedInteractionRevision = revision
+    set("interactions", mergeInteractions(rows, liveAsks, answered))
+    const drafts = Object.keys(state.questionAnswers)
+    if (!drafts.length) return
+    const pending = new Set(rows.map((r) => r.id))
+    for (const id of drafts) if (!pending.has(id)) dropAsk(id)
+  })
   const addNotice = (text: string, id: string, beforeMessageId?: string) => { if (!state.dividers.some((d) => d.id === id)) set("dividers", [...state.dividers, { id, text, afterMessageId: fold.lastMessageId(state.messages), ...(beforeMessageId ? { beforeMessageId } : {}) }]) }
   const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
   const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
   const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
-  const patchSessionRow = (sid: string, patch: SessionMetaPatch) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
   const patchSessionRows = (patches: ReadonlyMap<string, SessionMetaPatch>) => {
     if (!patches.size) return { unknown: false }
     const rows = state.sessions
@@ -838,6 +877,8 @@ export function createAppStore() {
       out.push({ ...r, ...ch }); changed = true
     }
     if (changed && out) set("sessions", out)
+    const sel = state.selected, own = sel && patches.get(sel.id), ch = own ? metaChanges(own) : {}
+    if (sel && Object.keys(ch).length) set("selected", { ...sel, ...ch })
     return { unknown: matched < patches.size }
   }
   const dropSessionRow = (sid: string) => { if (state.sessions.some((r) => r.id === sid)) set("sessions", state.sessions.filter((r) => r.id !== sid)) }
@@ -845,7 +886,7 @@ export function createAppStore() {
     const asked = e.permissionRequested?.interaction ?? e.questionRequested?.interaction, asking = asked?.session || e.session
     if (opts?.descendantOf && state.selected?.id === opts.descendantOf && asking && asking !== opts.descendantOf && !state.descendantIds.includes(asking)) set("descendantIds", [...state.descendantIds, asking])
     if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : e.session ? { session: e.session } : {}), type: asked.type || (e.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
-    if (e.interactionResolved?.request) dropAsk(e.interactionResolved.request)
+    if (e.interactionResolved?.request) resolveInteraction(e.interactionResolved.request)
   }
   const resetSession = (session: SessionInfo | undefined) => {
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
@@ -857,24 +898,33 @@ export function createAppStore() {
     })
   }
   return {
-    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, patchSessionRows, dropSessionRow, waitingCallIds,
+    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
-    applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
-    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
+    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
+    applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
-    setSessionBusy: (id: string, busy: boolean) => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })) },
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
+    clearRevert: (s: SessionInfo) => {
+      const sel = state.selected
+      if (sel?.id !== s.id || sel.lastSeq !== s.lastSeq) return
+      batch(() => {
+        set("selected", { ...sel, revert: undefined })
+        mapRow(s.id, (r) => r.lastSeq === s.lastSeq ? { ...r, revert: undefined } : r)
+      })
+    },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
     syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs) } mapRow(row.id, (r) => sessionRow(r, row)) }),
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
     setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
       if (state.selected?.id !== sid) return false
-      const { rows: reconciled, changed } = reconcileMessages(state.messages, rows)
+      // A tail that starts inside the loaded history keeps the older pages before it, and their cursor.
+      const k = rows.length ? state.messages.findIndex((m) => m.id === rows[0]!.id) : -1
+      const { rows: reconciled, changed } = reconcileMessages(state.messages, k > 0 ? [...state.messages.slice(0, k), ...rows] : rows)
       fold.prune(reconciled)
       batch(() => {
         if (changed) set("messages", reconciled)
-        if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
+        if (p !== undefined && k <= 0) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
         flushOverlay()
       })
       return true
@@ -898,8 +948,29 @@ export function createAppStore() {
     enqueue: (text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt => { const item: QueuedPrompt = { id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued" }; set("queued", [...state.queued, item]); return item },
     setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
     dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),
-    setInteractions: (rows: Interaction[]) => set("interactions", mergeInteractions(rows, liveAsks, answered)),
-    resolveInteraction: (id: string) => { answered.add(id); dropAsk(id) }, unresolveInteraction: (id: string) => { answered.delete(id) },
+    setInteractions, beginInteractionSnapshot,
+    refreshInteractions: async (list: () => Promise<Interaction[]>) => {
+      const revision = beginInteractionSnapshot()
+      setInteractions(await list(), revision)
+    },
+    beginInteractionResponse: (id: string) => {
+      const index = state.interactions.findIndex((r) => r.id === id)
+      if (index < 0) return false
+      responding.set(id, index); answered.add(id); hideAsk(id)
+      return true
+    },
+    resolveInteraction,
+    unresolveInteraction: (interaction: Interaction, restartQuestion: boolean) => batch(() => {
+      const id = interaction.id, index = responding.get(id)
+      if (index === undefined) return
+      appliedInteractionRevision = ++interactionRevision
+      responding.delete(id); answered.delete(id)
+      if (restartQuestion) {
+        clearQuestionDraft(id)
+        if (state.promptSelection?.id === id) set("promptSelection", undefined)
+      }
+      const rows = [...state.interactions]; rows.splice(index, 0, interaction); set("interactions", rows)
+    }),
     promptIndex: (id: string) => state.promptSelection?.id === id ? state.promptSelection.index : 0,
     setPaneLayout: (l: PaneLayout) => set("paneLayout", normalizePaneFocus(l)), addTranscriptNotice: (text: string) => addNotice(text, `notice-${++noticeIds}`),
     toggleSidebar: () => set("sidebar", toggledSidebar(state.sidebar, state.columns)), toggleProjectsSidebar: () => set("projectsSidebar", toggledProjectsSidebar(state.projectsSidebar, state.columns)),

@@ -21,13 +21,40 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
 | `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
+The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
+`offset` and `limit`. URI query projections such as `?head=10` require a source file
+of at most 16 MiB (16,777,216 bytes). The same source-file limit applies to both
+schemes in the native bundle `ReadUri` RPC. When URI resolution reads artifact
+metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` or
+`.hya/tool-output` directory disables `artifact://` handles. Large tool results
+still show a shortened excerpt, with no full-output handle.
+
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
-command's process group and returns the stdout and stderr captured so far with a timeout
-message. In tool results, `exit_code` is `null`, `timed_out` contains the explanation,
-and `metadata.timedOut` is `true`. Results above 30,000 bytes include an excerpt
-and a path to the full output.
+command's process group, closes the capture pipe, and returns the stdout and stderr
+captured so far with a timeout message. In tool results, `exit_code` is `null`,
+`timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
+above 30,000 bytes include an excerpt and a path to the full output in
+`.hya/tool-output/`. Bash removes these output files after 7 days. If `.hya` or
+`.hya/tool-output` is a symlink, Bash writes nothing through it: the full output
+stays in an owner-only (`0700` directory, `0600` file) temporary file in the OS
+temporary directory, and `metadata.outputPath` points there. Bash does not remove
+that file; the 7-day cleanup covers only `.hya/tool-output/`.
+
+Foreground Bash captures stdout and stderr through a pipe and saves at most 64 MiB
+(67,108,864 bytes). If output exceeds the cap, Bash stops the running command's
+process group and closes the pipe. On Linux, when output exceeds the cap, on timeout,
+or on cancellation, Bash also signals pipe holders identified as descendants of
+this call. Closing the pipe cuts off output even from processes whose descriptors
+Bash cannot inspect. The cap notice appears in `status` and at the start of `output`.
+If the shell already exited, the result keeps its exit code. Otherwise a
+capture stop returns `exit_code: null`.
+
+When the shell exits, Bash returns the result after collecting buffered output.
+It discards subsequent descendant output until the pipe closes or the combined
+output exceeds the cap. At that point Bash closes the pipe and, on Linux,
+signals scoped holders individually.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
@@ -38,6 +65,9 @@ background job: `{"command":"npm run dev","background":true}`. The call returns 
 the job id in `job_id` and in `metadata.jobId`, the process group in `metadata.pgid`, and the
 output file in `metadata.logPath`. The command's stdout and stderr go to
 `.hya/jobs/<id>.log` in the session's working directory, so `read` and `grep` can open it.
+If `.hya` or `.hya/jobs` is a symlink, Bash writes nothing through it: the log goes to an
+owner-only (`0700` directory, `0600` file) temporary file in the OS temporary directory,
+which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
 - **Lifetime.** A job runs until it exits, the model stops it, or its `timeout` passes. A

@@ -13,7 +13,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
 import type { ExitMetadata } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, isQuestion, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController, errorText, serverStateText } from "../views/views"
@@ -153,7 +153,7 @@ export class SessionViews {
               : this.client.listMessages(id).then((messages) => ({ messages, hasMore: false as boolean, nextCursor: undefined as string | undefined })),
           ])
           if (!alive()) return
-          store.set("selected", session)
+          const cur = store.state.selected; store.set("selected", cur ? sessionRow(cur, session) : session)
           if (ticket === currentEpoch()) {
             store.setMessages(id, msgRes.messages, { hasOlder: msgRes.hasMore, olderCursor: msgRes.nextCursor })
           }
@@ -220,10 +220,12 @@ export function createReconnector({ url, generation, probe, reconnect, find, swi
   }
 }
 
+const retryHint = "/reconnect to try again"
+export const notConnectedStatus = `Not sent · the backend is not connected · ${retryHint}`
 export const bridgeExitedStatus = (local: boolean) => `/connect-remote <link> connects again${local ? " · /disconnect-remote goes back to the local backend" : ""}`
 const requireCompatible = (v: string | undefined) => { const err = backendVersionError(v ?? ""); if (err) throw new Error(err) }
-export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
-  const { client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, loadPreloadedExtensions, markSessionCreated } = opts
+export function createBackendLifecycle(opts: { client: HyaClient; store: AppStore; directory: string; startedRemote: boolean; startup: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint: string; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; startRemoteBridge?: (link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>; allowProjectDecisions?: (d: readonly ProjectTrustInfo[], exitOnDecline: boolean, paths?: readonly string[]) => Promise<boolean>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (catalog: unknown[]) => void; markSessionCreated?: (id: string) => void; status: (text: string) => void; isClosing: () => boolean; refresh: () => Promise<void>; refreshVcs: () => Promise<void>; subscribeFocus: () => void; startGlobalStream: (o?: { skipInitialSync?: boolean }) => void; startStream: (sid: string) => void; stopGlobalStream: () => void; stopSessionStream: () => void; leaveOpenSession: () => Promise<void>; activateProject: (p: ProjectInfo, o?: { skipScopeRefresh?: boolean }) => void; openProjectOverlay: () => void; openSession: (sid: string) => Promise<boolean>; newSession: () => Promise<void>; resume: (id: string | undefined, onCancel?: () => void, o?: { skipRefresh?: boolean }) => Promise<void> }) {
+  const { client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus, startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated } = opts
   const probe = opts.probe ?? ((url: string) => probeHealth(url, fetch, undefined, bare(url) === client.baseUrl ? client.token : undefined))
   let remote = startedRemote, remoteBridge: Bridge | undefined, bridgeDown = false, connectingRemote = false, catalogStale = false, starting: Promise<void> | undefined, projectOpeningBlocked = !startedRemote, replacementScope: string | undefined
   const viaBridge = () => remoteBridge !== undefined || bridgeDown || connectingRemote
@@ -240,8 +242,8 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     subscribeFocus()
     try {
       projectOpeningBlocked = true; if (waitForServer) await waitForServer()
-      const knownExtensions = typeof client.knownExtensionDigests === "function" ? await client.knownExtensionDigests() : []
-      const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true })
+      const known = knownExtensions ? await knownExtensions() : []
+      const req = (): HydrateTuiRequest => ({ directory: remote ? "" : directory, remote, ...(startup.session ? { session: startup.session } : {}), ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}), ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}), ...(startup.continue ? { continueSession: true } : {}), tailMessages: 50, knownExtensions: known, ensureProject: !remote, createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume, unarchiveInitial: true })
       let h = await client.hydrateTui(req()); requireCompatible(h.location?.version ?? h.bootstrap?.location?.version)
       // proto3 omits `trusted: false`, so an untrusted response has no `trusted` field.
       if (!remote && !h.trusted) { const paths = [...new Set([directory, ...(h.activeProject?.roots ?? [])].filter(Boolean))]; const ok = h.trust?.length && allowProjectDecisions ? await allowProjectDecisions(h.trust, true, paths) : await allowProject(paths, true); if (!ok) return; h = await client.hydrateTui(req()) }
@@ -273,11 +275,12 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     replacementScope ??= client.directory; projectOpeningBlocked = true; stopGlobalStream(); stopSessionStream(); store.set("connected", false); client.setBaseUrl(next.url); store.set("serverUrl", next.url)
     try {
       const global = await bootstrapGlobal(), scope = replacementScope, pid = store.state.selected?.projectId ?? store.state.activeProjectId
-      const project = pid ? await client.getProject(pid) : undefined, resolved = scope ? await client.resolveProject(scope) : undefined
+      // A project deleted while the backend was away is not part of the replacement's scope.
+      const project = pid ? await client.getProject(pid).catch((e: unknown) => { if (e instanceof HttpError && e.status === 404) return undefined; throw e }) : undefined, resolved = scope ? await client.resolveProject(scope) : undefined
       const roots = [...new Set([scope, store.state.selected?.workdir ?? "", ...(project?.roots ?? []), ...(resolved?.roots ?? [])].filter(Boolean))]
-      if (roots.length && !await allowProject(roots, false)) return false
+      if (roots.length && !await allowProject(roots, false)) { status(`${store.state.status} · ${retryHint}`); return false }
       client.setDirectory(scope); store.applyBootstrap(scope ? await client.bootstrap() : global); replacementScope = undefined; projectOpeningBlocked = false
-    } catch (e) { client.setDirectory(""); status(`Connection failed: ${String(e)}`); return false }
+    } catch (e) { client.setDirectory(""); status(`Connection failed: ${String(e)} · ${retryHint}`); return false }
     await refresh().catch((e: unknown) => status(`Refresh failed: ${String(e)}`)); void onScopeChanged?.(); startGlobalStream()
     const sel = store.state.selected
     if (sel) {
@@ -332,7 +335,12 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     start: () => { starting = startOnce().finally(() => { starting = undefined }); return starting }, connectRemote, disconnectRemote, reconnectNow, viaBridge,
     onStopping: (ev?: StreamEvent) => !ev?.serverStopping ? false : (viaBridge() ? status(`Remote backend stopping (${ev.serverStopping.reason || "no reason"}) · the TUI reconnects when it is back`) : reconnector?.stopping(client.baseUrl, ev.serverStopping.reason ?? ""), true),
     serverLost: () => { if (!viaBridge()) void reconnector?.lost() },
-    refreshStaleCatalog: () => !catalogStale ? undefined : (catalogStale = false, bootstrapGlobal().then(async (b) => { store.applyBootstrap(b); await refresh(); projectOpeningBlocked = false }).catch(() => { catalogStale = true })),
+    refreshStaleCatalog: () => {
+      if (!catalogStale) return
+      catalogStale = false
+      const interactionSnapshot = store.beginInteractionSnapshot()
+      return bootstrapGlobal().then(async (b) => { store.applyBootstrap(b, interactionSnapshot); await refresh(); projectOpeningBlocked = false }).catch(() => { catalogStale = true })
+    },
     stopBridge: async () => { const c = remoteBridge; remoteBridge = undefined; await c?.stop(500).catch(() => undefined) },
     get projectOpeningBlocked() { return projectOpeningBlocked }, get starting() { return starting }, get remote() { return remote }, get bridgeDown() { return bridgeDown },
     reconnectBusy: () => reconnector?.busy(), reconnectSwitching: () => !viaBridge() && reconnector?.switching() === true, reconnectStopped: () => reconnector?.stopped(),
@@ -391,14 +399,14 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     })()
     return sessionsListInFlight
   }
-  const refreshInteractions = async () => { store.setInteractions(await client.listInteractions()) }
+  const refreshInteractions = () => store.refreshInteractions(client.listInteractions)
   const readProjection = () => { quietRefreshDue = false; quietRefresh.cancel(); const ses = sessionDue; sessionDue = false; void Promise.all([refreshMessages(), ses ? refreshSession() : undefined]).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)) }
   const refreshLater = createDebounce(readProjection, dbOpts), quietRefresh = createDebounce(() => { refreshLater.cancel(); readProjection() }, { wait: 120 }), projectsRefreshLater = createDebounce(() => { void refreshProjects().catch(() => undefined) }, dbOpts)
   const catalogRefreshLater = createDebounce(() => { void Promise.all([client.listModels(), client.listProviders(), refreshSession()]).then(([m, p]) => store.setProviderCatalog(p, m)).catch(() => undefined); void refreshExtensions() }, dbOpts)
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
   const extensionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
   const flushNow = () => {
-    flushTimer = undefined
+    clearTimeout(flushTimer); flushTimer = undefined
     const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
     overlayDirty = false
     if (!hasPatches && !hasOverlay) return
@@ -430,7 +438,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (!delta && !ask && !boundary && (eff.durable || !ev.seq)) refreshLater.schedule()
     if (folded && eff.changed) { if (ev.partStarted?.kind === "tool_call") activeTools.set(ev.partStarted.part, fp); if (ev.toolStateChanged) { const { part, state: st } = ev.toolStateChanged; if (st === "TOOL_EXECUTION_STATE_PENDING" || st === "TOOL_EXECUTION_STATE_RUNNING") activeTools.set(part, fp); else if (st) activeTools.delete(part) } }
     if (eff.durable && ev.partDeleted) activeTools.delete(ev.partDeleted.part)
-    if (eff.finished) { for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs(); if (store.state.selected) store.setSessionBusy(store.state.selected.id, false) }
+    // Publish the finished message with the turn end below: its final re-render replaces the reply's text renderables, and a click before the next frame would miss them.
+    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs() }
     if (boundary) quietRefreshDue = true
     if (quietRefreshDue && (boundary || eff.changed)) { if (activeTools.size) quietRefresh.cancel(); else quietRefresh.schedule() }
     turns.observe(eff)
@@ -534,7 +543,7 @@ const titlePart = (s: string, max: number) => sanitizeNotificationText(s.replace
 export const titleSequence = (title: string) => `\x1b]0;${title}\x07`
 export const titleActivity = (s: { waiting: boolean; working: boolean; unseenOutcome?: "finished" | "failed" }): TitleActivity => s.waiting ? "waiting" : s.working ? "working" : (s.unseenOutcome ?? "idle")
 export const terminalTitle = (i: { session?: string; project?: string; activity: TitleActivity }) => { const name = titlePart(i.session ?? "", 48) || appTitle, proj = titlePart(i.project ?? "", 28), show = proj && proj !== name && i.activity !== "finished" && i.activity !== "failed"; return titlePart([titleMarkers[i.activity], show ? `${name} · ${proj}` : name].filter(Boolean).join(" "), titleMaxLength) }
-export const titleFromState = (state: AppState, directory: string) => terminalTitle({ session: state.selected?.title, project: state.projects.find((r) => r.id === state.activeProjectId)?.name || basename(state.selected?.workdir || directory), activity: titleActivity({ waiting: promptQueue(state.interactions, state).length > 0, working: state.running, unseenOutcome: state.unseenOutcome }) })
+export const titleFromState = (state: AppState, directory: string) => terminalTitle({ session: state.selected?.title, project: state.projects.find((r) => r.id === state.activeProjectId)?.name || basename(state.selected?.workdir || directory), activity: titleActivity({ waiting: promptQueue(state.interactions, state).length > 0, working: turnActive(state), unseenOutcome: state.unseenOutcome }) })
 export class TitleWriter {
   private last: string | undefined; private started = false
   constructor(private readonly write: (seq: string) => void) {}
@@ -592,7 +601,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
   const drain = () => { if (active) return; active = true; draining = (async () => { try { while (!store.state.running) { const next = waiting()[0]; if (!next || !(await send(next))) return } } finally { active = false } })() }
   return {
     async submit(text: string, opts: { shell?: boolean; attachments?: PromptAttachment[] } = {}) { const sid = store.state.selected?.id; if (!sid) throw new Error("No session is open"); store.enqueue(text, sid, opts.shell, opts.attachments); if (store.state.running || active) { status(store.state.turnId ? runningStatus() : `Queued · ${waiting().length} waiting`); return }; drain(); await draining },
-    async cancel() { const sid = store.state.selected?.id; if (sid && !store.state.running && hasBusyDescendant(store.state)) { status("Stopping subagents…"); await client.cancelTurn(sid, "current"); status("Stopped subagents · Ready"); return }; if (!sid || !store.state.running) throw new Error("No active turn"); cancelRequested = true; status("Cancelling…"); await client.cancelTurn(sid, store.state.turnId || "current") },
+    async cancel() { const sid = store.state.selected?.id; if (sid && !store.state.running && store.state.selected?.busy) { status("Cancelling…"); await client.cancelTurn(sid, "current"); status("Cancelled · Ready"); return }; if (sid && !store.state.running && hasBusyDescendant(store.state)) { status("Stopping subagents…"); await client.cancelTurn(sid, "current"); status("Stopped subagents · Ready"); return }; if (!sid || !store.state.running) throw new Error("No active turn"); cancelRequested = true; status("Cancelling…"); await client.cancelTurn(sid, store.state.turnId || "current") },
     observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length) drain() },
     idle: () => draining,
   }
@@ -607,7 +616,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
   async function apply(mode: string) {
     const sel = store.state.selected; if (!sel) { store.set("pendingMode", mode); store.set("status", `Permission mode → ${mode} · applies when the session is created`); return }
     // applyPermissionMode posts the change as a transcript notice; the status adds only a failure to save the default.
-    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); store.setInteractions(await client.listInteractions()) }
+    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); await store.refreshInteractions(client.listInteractions) }
     catch (e) { store.set("status", `Permission mode failed: ${String(e)}`) }
   }
   function request(mode: string, opts: { confirmed?: boolean } = {}): Promise<void> {
@@ -634,7 +643,7 @@ export function createRevertController({ store, client, composer, openSession, r
   const target = (verb: string) => { const sel = store.state.selected; if (!sel) { status(`Nothing to ${verb}: no session is open`); return undefined }; if (sel.parent) { status(readOnlyStatus); return undefined }; return sel }
   return {
     async undo() { const sel = target("undo"); if (!sel) return; try { const res = await client.revertSession(sel.id, {}); store.applyRevert(res.session); await reload(sel.id); const o = prefill(res.session.revert?.text); status(`${revertSummary(res.files, { undone: false, workdir: sel.workdir })}${o === "filled" ? " · the prompt is back in the input" : o === "kept" ? " · the input kept your text" : ""}`) } catch (e) { status(e instanceof HttpError && e.status === 409 ? `Undo refused: ${busyText}` : e instanceof HttpError && e.status === 400 ? `Nothing to undo: ${e.detail}` : `Undo failed: ${e instanceof HttpError ? e.detail : String(e)}`) } },
-    async redo() { const sel = target("redo"); if (!sel) return; if (!sel.revert) { status("Nothing to redo · /redo works after /undo, until the next prompt"); return }; const pending = sel.revert; try { const res = await client.revertSession(sel.id, { undo: true }); store.applyRevert(res.session); await reload(sel.id); const inp = composer(); if (inp && pending.text && inp.text() === pending.text) inp.setText(""); prefilled = undefined; status(revertSummary(res.files, { undone: true, workdir: sel.workdir })) } catch (e) { if (e instanceof HttpError && e.status === 409) status(`Redo refused: ${busyText}`); else if (e instanceof HttpError && e.status === 400) { const { revert: _g, ...rest } = sel; store.applyRevert(rest); status(`Nothing to redo: ${e.detail}`) } else status(`Redo failed: ${e instanceof HttpError ? e.detail : String(e)}`) } },
+    async redo() { const sel = target("redo"); if (!sel) return; if (!sel.revert) { status("Nothing to redo · /redo works after /undo, until the next prompt"); return }; const pending = sel.revert; try { const res = await client.revertSession(sel.id, { undo: true }); store.applyRevert(res.session); await reload(sel.id); const inp = composer(); if (inp && pending.text && inp.text() === pending.text) inp.setText(""); prefilled = undefined; status(revertSummary(res.files, { undone: true, workdir: sel.workdir })) } catch (e) { if (e instanceof HttpError && e.status === 409) status(`Redo refused: ${busyText}`); else if (e instanceof HttpError && e.status === 400) { store.clearRevert(sel); status(`Nothing to redo: ${e.detail}`) } else status(`Redo failed: ${e instanceof HttpError ? e.detail : String(e)}`) } },
     fork() { const sel = store.state.selected; if (!sel) { status("Nothing to fork: no session is open"); return }; openPicker({ title: "Fork · the new session ends before the picked prompt", rows: forkRows(transcriptViews(store.state)), hint: "Enter forks and switches to the new session · Esc closes · type to filter", onSelect: async (row) => { const mid = row.id === forkHeadId ? undefined : row.id; try { const res = await client.forkSession(sel.id, mid); await refresh(); await openSession(res.session.id); const o = mid ? prefill(res.promptText) : "none"; status(`${mid ? `Forked before “${truncate(row.label, 40)}”` : "Forked at the latest message"}${o === "filled" ? " · the prompt is in the input" : o === "kept" ? " · the input kept your text" : ""}`) } catch (e) { status(`Fork failed: ${e instanceof HttpError ? e.detail : String(e)}`) } } }) },
   }
 }
@@ -734,9 +743,35 @@ export async function resolvePastedPaths(paths: readonly PastedPath[], ctx: { ch
 }
 export async function answerPrompt({ store, client }: { store: AppStore; client: HyaClient }, interaction: Interaction, choice: PromptChoice) {
   const t = interaction.title, decided = choice.kind === "group" ? (choice.response.decision === "PERMISSION_GROUP_DECISION_DENY_GROUP" ? `Denied group · ${t}` : choice.response.decision === "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" ? `Reviewing individually · ${t}` : `Allowed · ${choice.response.scope.slice(15).toLowerCase()} · ${t}`) : choice.kind === "allowOnce" ? `Allowed once · ${t}` : choice.kind === "allowAlways" ? `Always allowed · ${t}` : choice.kind === "deny" ? `Denied · ${t}` : choice.kind === "answer" ? `Answered · ${choice.answer}` : choice.kind === "reject" ? "Rejected the question" : "Type the answer in the input · Enter sends it"
-  const body = respondBody(choice); if (!body) { store.set("status", decided); return }; store.resolveInteraction(interaction.id)
-  try { const r = await client.respondInteraction(interaction.id, body); store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided) }
-  catch (e) { store.unresolveInteraction(interaction.id); store.set("status", `Answer failed: ${String(e)}`); await client.listInteractions().then((r) => store.setInteractions(r)).catch(() => undefined) }
+  const id = interaction.id, prior = store.state.questionAnswers[id] ?? []
+  if (choice.kind === "answer") {
+    const questions = questionsOf(interaction), required = requiredQuestionOptions(questions[prior.length])
+    if (required.length && !required.includes(choice.answer)) {
+      store.set("status", "Choose one of the listed options")
+      return
+    }
+    if (prior.length + 1 < questions.length) {
+      batch(() => {
+        store.set("questionAnswers", { ...store.state.questionAnswers, [id]: [...prior, choice.answer] })
+        if (store.state.promptSelection?.id === id) store.set("promptSelection", undefined)
+        store.set("status", `Answered ${prior.length + 1} of ${questions.length} · ${choice.answer}`)
+      })
+      return
+    }
+  }
+  const body = respondBody(choice, prior)
+  if (!body) { store.set("status", decided); return }
+  if (!store.beginInteractionResponse(id)) return
+  try {
+    const r = await client.respondInteraction(id, body)
+    store.resolveInteraction(id)
+    store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
+  } catch (e) {
+    const restartQuestion = choice.kind === "answer" && prior.length > 0 && e instanceof HttpError && e.status === 400
+    store.unresolveInteraction(interaction, restartQuestion)
+    store.set("status", `Answer failed: ${String(e)}${restartQuestion ? " · Start again at question 1" : ""}`)
+    await store.refreshInteractions(client.listInteractions).catch(() => undefined)
+  }
 }
 export async function pagePromptMembers({ store, client }: { store: AppStore; client: HyaClient }, id: string, action: "toggle" | "next") {
   const prev = store.state.promptMemberPage, page = prev?.id === id ? prev : undefined
@@ -751,13 +786,13 @@ export const startupInput = (state: AppState, localNames: readonly string[] = []
 
 export interface TerminalAccess { copy(t: string): boolean; suspend(): void; resume(): void; notify?(seq: string): void; onFocusChange?(h: (f: boolean) => void): () => void }
 export interface ComposerAccess { text(): string; setText(text: string): void }
-export interface ControllerOptions { client: HyaClient; store: AppStore; directory: string; remote?: boolean; registry?: CommandRegistry; quit?: (mode: "archive" | "background", msg?: string) => void; startup?: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint?: string; preferencesPath?: string; stateDir?: string; refreshExtensions?: () => Promise<void>; preferredPermissionMode?: string; terminal?: TerminalAccess; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; bridge?: (link: string, flags: BridgeFlags, onLine: (l: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; waitForServer?: () => Promise<void>; loadPreloadedExtensions?: (c: unknown[]) => void; reloadTui?: () => void; interceptSubmit?: (t: string) => Promise<{ text: string } | { blocked: string }>; structure?: StructureControl }
+export interface ControllerOptions { client: HyaClient; store: AppStore; directory: string; remote?: boolean; registry?: CommandRegistry; quit?: (mode: "archive" | "background", msg?: string) => void; startup?: { continue: boolean; session?: string; resume?: { id?: string } }; connectionHint?: string; preferencesPath?: string; stateDir?: string; refreshExtensions?: () => Promise<void>; preferredPermissionMode?: string; terminal?: TerminalAccess; env?: Record<string, string | undefined>; reconnect?: () => Promise<ServerSwitch>; find?: () => Promise<ServerSwitch | undefined>; onRestarted?: () => void; probe?: (url: string) => Promise<boolean>; bridge?: (link: string, flags: BridgeFlags, onLine: (l: string) => void) => Promise<Bridge>; home?: () => Promise<ServerSwitch>; onScopeChanged?: () => void | Promise<void>; waitForServer?: () => Promise<void>; knownExtensions?: () => Promise<string[]>; loadPreloadedExtensions?: (c: unknown[]) => void; reloadTui?: () => void; interceptSubmit?: (t: string) => Promise<{ text: string } | { blocked: string }>; structure?: StructureControl }
 type FileRead = { size: number; data?: string } | { error: string }
 export const fileSuggestionLimit = 8
 export class NoProjectError extends Error { constructor() { super(noProjectStatus); this.name = "NoProjectError" } }
 export const secretEntryHint = "paste or type the relay link (hidden) · Enter connects · Esc cancels", relayLinkRefusedStatus = "Not sent · the input holds a relay link, which is a secret · /connect-remote takes it", bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again", stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
 
-export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, stateDir, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
+export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, stateDir, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, knownExtensions, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
   let unsubscribeFocus: (() => void) | undefined, secretFlags: BridgeFlags = {}, composer: ComposerAccess | undefined, editing = false
   const status = (text: string) => { const label = store.state.serverLabel, url = (client.baseUrl ?? "").replace(/\/+$/, ""); store.set("status", redactRelayLinks(label && url ? text.split(url).join(label) : text)) }
@@ -775,7 +810,7 @@ export function createController({ client, store, directory, remote: startedRemo
   const sendNotification = (kind: NotifyKind, detail: string) => { if (terminal?.notify && shouldNotify({ notifications: store.state.notifications, focused: store.state.focused })) terminal.notify(notificationSequence(notificationBody(kind, detail))) }
   const notifyAsk = (id: string, kind: "permission" | "question", detail: string) => { if (id && !notifiedAsks.has(id)) { notifiedAsks.add(id); sendNotification(kind, detail) } }
   const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
-  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs, subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
+  const backend = createBackendLifecycle({ allowProject: trust.allow, allowProjectDecisions: trust.allowDecisions, waitForServer, knownExtensions, loadPreloadedExtensions, markSessionCreated: (id) => keeper.created(id), client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe, startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs, subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((f) => store.setFocused(f)) }, startGlobalStream: (o) => subscriptions.startGlobalStream(o), startStream: (id) => subscriptions.startStream(id), stopGlobalStream: () => subscriptions.stopGlobalStream(), stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession, activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, o) => resumer.resume(id, onCancel, o) })
   const turns = createTurnRunner({ store, client, onEnd: (o) => { if (!store.state.focused) store.set("unseenOutcome", o.ok ? "finished" : "failed"); sendNotification(o.ok ? "turnFinished" : "turnFailed", o.ok ? (store.state.selected?.title ?? "") : o.detail) } })
   const subscriptions = createSubscriptions({ store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: (s) => views.grantsChanged(s), refreshExtensions: refreshExtensions ?? (() => Promise.resolve()) })
   const { refreshMessages, loadOlderMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
@@ -785,10 +820,10 @@ export function createController({ client, store, directory, remote: startedRemo
   async function readCommands(): Promise<CommandSummary[]> { const sid = store.state.selected?.id, l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
   async function readSkills(): Promise<SkillListing> { const sid = store.state.selected?.id, [l] = await Promise.all([client.listSkills(sid), readCommands()]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
   async function refresh() {
-    const sid = store.state.selected?.id
+    const sid = store.state.selected?.id, interactionSnapshot = store.beginInteractionSnapshot()
     const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(), client.listPermissionModes().catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
     const same = store.state.selected?.id === sid
-    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }); if (skills && same) store.setSkills(skills)
+    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }, interactionSnapshot); if (skills && same) store.setSkills(skills)
   }
   async function refreshProjects() { try { store.setProjects(await client.listProjects()) } catch (e) { store.set("projectsError", errorLine(e)); throw e } }
   const refreshTodos = async () => { if (store.state.selected) store.set("todos", await client.getSessionTodo(store.state.selected.id).catch(() => store.state.todos)) }
@@ -959,12 +994,16 @@ export function createController({ client, store, directory, remote: startedRemo
     ...actions, sessionViews, openRootSession, hostCommand, invokeBundleApi, readExtensionState, paneCommand, focusProjects, registry, submit, chips, fileExists, commandEntries, modes, pickerKey, choosePickerRow, closePicker, secretKey, ui, loadOlderMessages, start: backend.start, dispose,
     openSessionContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("session", id, pt), openProjectContext: (id: string, pt?: { x: number; y: number }) => openEntityMenu("project", id, pt),
     attachComposer: (a: ComposerAccess) => { composer = a; return () => { if (composer === a) composer = undefined } },
-    get promptSubmissionBlocked() { return !backend.starting && (backend.projectOpeningBlocked || backend.reconnectSwitching()) },
+    /** Why a prompt cannot be sent now: a backend switch is under way, or the last one failed and left the composer disconnected. */
+    get promptSubmissionBlocked(): "switching" | "disconnected" | undefined { return backend.starting ? undefined : backend.reconnectSwitching() ? "switching" : backend.projectOpeningBlocked ? "disconnected" : undefined },
     returnToParent: () => void (async () => { const p = store.state.selected?.parent; if (p && await openSession(p)) status("Back to the parent session") })().catch((e: unknown) => status(`Open failed: ${String(e)}`)),
     reviewPending: () => void reviewPending().catch((e: unknown) => status(`Review failed: ${String(e)}`)),
     cancelTurn: () => void turns.cancel().catch((e: unknown) => status(`Cancel failed: ${String(e)}`)),
     toBackground: () => toBackground({ store, client, actions }),
-    answer: (i: Interaction, c: PromptChoice) => void answerPrompt({ store, client }, i, c).then(() => { if (c.kind !== "other") scheduleRefresh() }),
+    answer: (i: Interaction, c: PromptChoice) => {
+      const run = () => answerPrompt({ store, client }, i, c)
+      void (isQuestion(i) ? reported(run) : run()).then(() => { if (c.kind !== "other") scheduleRefresh() })
+    },
     pagePromptMembers: (id: string, a: "toggle" | "next") => void pagePromptMembers({ store, client }, id, a),
     findFiles: async (q: string) => rankPaths(await client.findFiles(findPattern(q), 50), q, fileSuggestionLimit),
     pastePaths: (paths: readonly PastedPath[]) => resolvePastedPaths(paths, { chips, remote: backend.remote, workdir: store.state.selected?.workdir || directory, roots: activeProject(store.state)?.roots ?? [], existsOnBackend: (p) => { const s = backendScope(p); return s ? client.readFile(p, { directory: s, maxBytes: 1 }).then(Boolean, () => false) : Promise.resolve(false) }, resizeImages: store.state.structure.composer.paste.image_resize, ssh: inSshSession(env) }),

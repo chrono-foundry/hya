@@ -53,9 +53,8 @@ function freePort(): Promise<number> {
 }
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url))
-const checkoutPackageEnv: Record<string, string> = !hyaBin.startsWith(repoRoot)
-  ? { HYA_TUI_DIR: resolve(repoRoot, "packages/hya-tui"), HYA_TUI_WEB_DIR: resolve(repoRoot, "packages/hya-tui-web") }
-  : {}
+// See hya-bare.spec.ts: a prebuilt binary may carry another checkout's compile-time path.
+const checkoutPackageEnv: Record<string, string> = { HYA_TUI_DIR: resolve(repoRoot, "packages/hya-tui"), HYA_TUI_WEB_DIR: resolve(repoRoot, "packages/hya-tui-web") }
 function bareHya(w: Workspace, port: number): [string[], { cwd: string; env: Record<string, string> }] {
   const { HYA_TUI_DIR: _t, HYA_TUI_WEB_DIR: _w, ...env } = w.env
   return [[hyaBin, "--web-port", String(port)], { cwd: w.dir, env: { ...env, ...checkoutPackageEnv } }]

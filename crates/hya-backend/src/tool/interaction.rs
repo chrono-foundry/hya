@@ -103,6 +103,13 @@ impl QuestionPrompt {
 }
 
 impl QuestionReply {
+    /// The asker stopped waiting (its tool call was cancelled).
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Single(tx) => tx.is_closed(),
+            Self::Many(tx) => tx.is_closed(),
+        }
+    }
     pub fn send(self, a: QuestionAnswer) -> Result<(), QuestionAnswer> {
         match self {
             Self::Single(tx) => tx.send(a),

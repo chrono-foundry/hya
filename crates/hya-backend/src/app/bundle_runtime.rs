@@ -63,6 +63,20 @@ pub(crate) struct CachedBundleSource {
     pub(crate) native: Option<Arc<NativeGeneration>>,
 }
 
+impl CachedBundleSource {
+    /// Whether the source's native services failed to start, which shut its library down.
+    pub(crate) fn failed(&self) -> bool {
+        #[cfg(unix)]
+        let failed = self
+            .native
+            .as_ref()
+            .is_some_and(|n| n.failed.load(Ordering::Acquire));
+        #[cfg(not(unix))]
+        let failed = false;
+        failed
+    }
+}
+
 pub(crate) struct ProcessProviderHost {
     pub(crate) host: Arc<PluginHost>,
     pub(crate) official: bool,
@@ -90,6 +104,7 @@ pub(crate) struct NativeGeneration {
     pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
     retired: AtomicBool,
+    failed: AtomicBool,
     drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,
     tools: crate::tool_loader::NativeTools,
 }
@@ -147,6 +162,7 @@ impl NativeGeneration {
         )
         .await;
         if let Some((name, Err(e))) = res.into_iter().find(|(_, r)| r.is_err()) {
+            self.failed.store(true, Ordering::Release);
             if let Some(g) = &self.governor {
                 g.retire();
             }
@@ -164,14 +180,16 @@ impl NativeGeneration {
 
     pub(crate) async fn stop_services(&self) {
         self.retire();
-        for s in &self.services {
+        let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
+        futures::future::join_all(self.services.iter().map(|s| async move {
             if let Err(e) = s
-                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
                 .await
             {
                 tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
             }
-        }
+        }))
+        .await;
     }
 }
 
@@ -708,6 +726,7 @@ pub(crate) async fn prepare_source(
                 reducer,
                 governor,
                 retired: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
                 drivers,
                 tools,
             });

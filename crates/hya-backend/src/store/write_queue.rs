@@ -47,12 +47,6 @@ const RAW_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GROUP_OPS: usize = 256;
 const EPOCH_STRIPES: usize = 256;
 
-static PROCESS_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-pub(crate) fn now_mono_ms() -> u64 {
-    PROCESS_EPOCH.elapsed().as_millis() as u64
-}
-
 fn session_stripe(session: SessionId) -> usize {
     let bytes = session.storage_key();
     (bytes[0] as usize) ^ (bytes[15] as usize)
@@ -1243,7 +1237,7 @@ impl WriteQueue {
         prepared: PreparedFold,
         persisted_seq: u64,
         unpersisted: u64,
-    ) -> Result<FoldOutcome, StoreError> {
+    ) -> FoldOutcome {
         let inner = &self.0.0;
         let committed_seq = prepared.final_seq();
         let tail = snapshot
@@ -1263,8 +1257,8 @@ impl WriteQueue {
                 Some(committed_seq),
                 || !snapshot.publishing_session && inner.session_epoch(session) == snapshot.epoch,
             )
-            .await?;
-        Ok(if published {
+            .await;
+        if published {
             FoldOutcome::Cached {
                 folded,
                 persisted_seq,
@@ -1277,7 +1271,7 @@ impl WriteQueue {
                 persisted_seq,
                 unpersisted,
             }
-        })
+        }
     }
 
     /// Submit one bulk blob+event append batch.
@@ -2561,10 +2555,19 @@ async fn publish_batch(
             }
             let slot = inner.reducer_slots.acquire().await;
             let events: Vec<_> = events.iter().collect();
-            let due = inner
-                .projections
-                .apply_session_envelopes_async(session, &events, true, &registry)
-                .await;
+            // The barrier and dependent acknowledgements wait for this job; a
+            // timed-out fold leaves the session uncached, so reads refold it.
+            let due = tokio::time::timeout(
+                inner.write_timeout,
+                inner
+                    .projections
+                    .apply_session_envelopes_async(session, &events, true, &registry),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(%session, "cached reducer batch timed out");
+                false
+            });
             drop(slot);
             let acknowledge_in_ram = {
                 let mut st = inner.state();

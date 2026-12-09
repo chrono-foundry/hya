@@ -11,7 +11,6 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::plugin::child_io::codec;
 use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
 use crate::plugin::child_io::{
     ChildReaper, StdioTransport, io_tasks, lock, response_result, spawn_child,
@@ -19,8 +18,9 @@ use crate::plugin::child_io::{
 use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_BODY_BYTES: usize = 512;
+/// Holds a 10 MiB resource blob (`bridge::MAX_RESOURCE_BLOB_BYTES`) after base64.
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Error, Debug, Clone)]
 pub enum McpError {
@@ -40,7 +40,7 @@ pub enum McpError {
     Timeout { method: String },
     #[error("mcp connection closed")]
     Closed,
-    #[error("mcp line exceeded 1048576 bytes")]
+    #[error("mcp message exceeded the size limit")]
     OversizedLine,
     #[error("mcp http status {status}: {detail}")]
     Http { status: u16, detail: String },
@@ -73,7 +73,7 @@ impl ChildGuard {
     pub async fn shutdown(&self) {
         self.client.shutdown().await;
         if let Some(mut c) = self.reaper.take() {
-            let _ = c.start_kill();
+            let _ = c.kill_group();
             let _ = c.wait().await;
         }
     }
@@ -84,7 +84,7 @@ impl Drop for ChildGuard {
         let client = self.client.clone();
         self.reaper.drop_reap(|mut c| async move {
             client.shutdown().await;
-            let _ = c.start_kill();
+            let _ = c.kill_group();
             let _ = c.wait().await;
         });
     }
@@ -104,8 +104,17 @@ impl McpClient {
         w: W,
     ) -> Self {
         let io = StdioTransport::new(r, w, |bytes, pri, closer| {
-            let val: Value =
-                serde_json::from_slice(bytes).map_err(|e| McpError::Json(e.to_string()))?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let val: Value = match serde_json::from_slice(bytes) {
+                Ok(val) => val,
+                Err(e) => {
+                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+                    tracing::warn!(error = %e, line = %head, "mcp stdio: skipping non-JSON line");
+                    return Ok(None);
+                }
+            };
             if let Some(method) = val.get("method") {
                 if let Some(id) = val.get("id") {
                     if !id.is_string() && !id.is_i64() && !id.is_u64() {
@@ -120,9 +129,9 @@ impl McpClient {
                 }
                 return Ok(None);
             }
-            let r: JsonRpcResponse =
-                serde_json::from_value(val).map_err(|e| McpError::Json(e.to_string()))?;
-            closer.complete(r, false);
+            if let Some(r) = response_frame(val) {
+                closer.complete(r, false);
+            }
             Ok(None)
         });
         Self::wrap(Transport::Stdio(io))
@@ -171,11 +180,11 @@ impl McpClient {
         }
     }
 
-    pub async fn initialize(&self) -> Result<Value, McpError> {
+    pub async fn initialize(&self, timeout: Duration) -> Result<Value, McpError> {
         self.call(
             METHOD_INITIALIZE,
             json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "hya", "version": crate::version::BACKEND_VERSION } }),
-            INITIALIZE_TIMEOUT,
+            timeout,
         ).await
     }
 
@@ -205,7 +214,7 @@ impl McpClient {
                 .map_err(|_| McpError::Overloaded)?;
             match &self.transport {
                 Transport::Stdio(io) => {
-                    io.request_once(method, params, usize::MAX, codec::MAX_LINE_BYTES)
+                    io.request_once(method, params, usize::MAX, MAX_REPLY_BYTES)
                         .await
                 }
                 Transport::Http(t) => t.call(method, params).await,
@@ -236,6 +245,19 @@ fn http_io(e: reqwest::Error) -> McpError {
     McpError::Io(msg)
 }
 
+/// Reads at most `cap` bytes of the body; the flag is set when the body is longer.
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>, bool), McpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(http_io)? {
+        if body.len() + chunk.len() > cap {
+            body.extend_from_slice(&chunk[..cap - body.len()]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
 async fn check_http(
     sent: reqwest::Result<reqwest::Response>,
 ) -> Result<reqwest::Response, McpError> {
@@ -244,9 +266,11 @@ async fn check_http(
     if status.is_success() {
         return Ok(resp);
     }
-    let mut detail = resp.text().await.unwrap_or_default();
-    if detail.len() > MAX_ERROR_BODY_BYTES {
-        detail.truncate(MAX_ERROR_BODY_BYTES);
+    let (body, cut) = read_capped(resp, MAX_ERROR_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let mut detail = String::from_utf8_lossy(&body).into_owned();
+    if cut {
         detail.push('…');
     }
     Err(McpError::Http {
@@ -309,12 +333,21 @@ impl Drop for HttpTransport {
     }
 }
 
-fn sse_response(ev: &eventsource_stream::Event) -> Option<Result<JsonRpcResponse, McpError>> {
+/// The frame as a response to one of our calls: no `method`, a numeric id, and
+/// a `result` or `error`. Server requests and notifications give `None`.
+fn response_frame(v: Value) -> Option<JsonRpcResponse> {
+    if v.get("method").is_some() || (v.get("result").is_none() && v.get("error").is_none()) {
+        return None;
+    }
+    serde_json::from_value(v).ok()
+}
+
+fn sse_response(ev: &eventsource_stream::Event) -> Option<JsonRpcResponse> {
     let data = ev.data.trim();
     if data.is_empty() || !(ev.event.is_empty() || ev.event == "message") {
         return None;
     }
-    Some(serde_json::from_slice(data.as_bytes()).map_err(|e| McpError::Json(e.to_string())))
+    response_frame(serde_json::from_str(data).ok()?)
 }
 
 impl HttpTransport {
@@ -333,13 +366,18 @@ impl HttpTransport {
         let base =
             reqwest::Url::parse(url).map_err(|e| McpError::Io(format!("invalid SSE url: {e}")))?;
         let http = http_client(&base, headers)?;
-        let resp = check_http(
-            http.get(base.clone())
-                .header("Accept", "text/event-stream")
-                .send()
-                .await,
-        )
-        .await?;
+        // One deadline covers the GET's response headers and the endpoint event.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let timed_out = |_| McpError::Timeout {
+            method: "sse endpoint".into(),
+        };
+        let get = http
+            .get(base.clone())
+            .header("Accept", "text/event-stream")
+            .send();
+        let resp = tokio::time::timeout_at(deadline, async { check_http(get.await).await })
+            .await
+            .map_err(timed_out)??;
         let (pending, (ep_tx, ep_rx)) = (Arc::new(PendingReplies::default()), oneshot::channel());
         let (resp_url, stream_pending) = (resp.url().clone(), pending.clone());
         let reader_task = io_tasks::spawn(async move {
@@ -366,7 +404,7 @@ impl HttpTransport {
                             break;
                         }
                     }
-                } else if let Some(Ok(parsed)) = sse_response(&ev)
+                } else if let Some(parsed) = sse_response(&ev)
                     && let Some(tx) = stream_pending.take(parsed.id)
                 {
                     let _ = tx.send(response_result(parsed, false));
@@ -383,11 +421,9 @@ impl HttpTransport {
                 reader_task: Mutex::new(Some(reader_task)),
             },
         };
-        t.url = tokio::time::timeout(Duration::from_secs(10), ep_rx)
+        t.url = tokio::time::timeout_at(deadline, ep_rx)
             .await
-            .map_err(|_| McpError::Timeout {
-                method: "sse endpoint".into(),
-            })?
+            .map_err(timed_out)?
             .map_err(|_| McpError::Closed)??;
         Ok(t)
     }
@@ -461,22 +497,35 @@ impl HttpTransport {
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if ct.contains("text/event-stream") {
-                    let mut events = resp.bytes_stream().eventsource();
+                    let mut seen = 0;
+                    let mut events = resp
+                        .bytes_stream()
+                        .map(move |chunk| {
+                            let chunk = chunk.map_err(http_io)?;
+                            seen += chunk.len();
+                            if seen > MAX_REPLY_BYTES {
+                                return Err(McpError::OversizedLine);
+                            }
+                            Ok(chunk)
+                        })
+                        .eventsource();
                     while let Some(ev) = events.next().await {
                         let ev = ev.map_err(|e| match e {
-                            eventsource_stream::EventStreamError::Transport(e) => http_io(e),
+                            eventsource_stream::EventStreamError::Transport(e) => e,
                             other => McpError::Io(other.to_string()),
                         })?;
-                        if let Some(res) = sse_response(&ev) {
-                            let parsed = res?;
-                            if parsed.id == id {
-                                return response_result(parsed, false);
-                            }
+                        if let Some(parsed) = sse_response(&ev)
+                            && parsed.id == id
+                        {
+                            return response_result(parsed, false);
                         }
                     }
                     Err(McpError::Closed)
                 } else {
-                    let bytes = resp.bytes().await.map_err(http_io)?;
+                    let (bytes, cut) = read_capped(resp, MAX_REPLY_BYTES).await?;
+                    if cut {
+                        return Err(McpError::OversizedLine);
+                    }
                     response_result(
                         serde_json::from_slice(&bytes)
                             .map_err(|e| McpError::Json(e.to_string()))?,
@@ -498,10 +547,9 @@ impl HttpTransport {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::plugin::child_io::codec;
     use crate::plugin::protocol::JsonRpcRequest;
-    use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
-    use tokio::process::Command;
 
     #[cfg(unix)]
     struct PendingReader(Option<tokio::sync::oneshot::Sender<()>>);
@@ -546,25 +594,30 @@ mod tests {
             .unwrap();
     }
 
-    async fn dropping_guard_closes_child_stdout() {
+    async fn stopping_guard_kills_wrapper_descendants() {
         use tokio::io::AsyncReadExt;
-        let mut child = Command::new("sh")
-            .args(["-c", "exec sleep 60"])
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let guard = ChildGuard {
-            reaper: ChildReaper::new(child),
-            client: McpClient::new(tokio::io::empty(), tokio::io::sink()),
-        };
-        drop(guard);
-        let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut output))
-            .await
-            .unwrap()
-            .unwrap();
+        for shutdown in [true, false] {
+            // The background `sleep` shares the wrapper's stdout: EOF means it died too.
+            let cmd = ["sh", "-c", "sleep 60 & echo up; wait"].map(String::from);
+            let (reaper, stdout, _stdin) =
+                spawn_child::<McpError>(&cmd, None, None, false, false).unwrap();
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            stdout.read_line(&mut line).await.unwrap();
+            let guard = ChildGuard {
+                reaper,
+                client: McpClient::new(tokio::io::empty(), tokio::io::sink()),
+            };
+            if shutdown {
+                guard.shutdown().await;
+            } else {
+                drop(guard);
+            }
+            tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     async fn notifications_do_not_disconnect() {
@@ -601,6 +654,68 @@ mod tests {
         server.await.unwrap();
     }
 
+    async fn stray_lines_do_not_disconnect() {
+        let (client_io, server_io) = duplex(4096);
+        let (r, w) = tokio::io::split(client_io);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let client = McpClient::new(r, w);
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            for _ in 0..2 {
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                sw.write_all(
+                    format!(
+                        "\nINFO: server listening on stdio\n{}\n{}\n{}\n",
+                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+                        json!({"jsonrpc":"2.0","id":"abc","result":{}}),
+                        json!({"jsonrpc":"2.0","id":request.id,"result":true})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .call("test", json!({}), Duration::from_secs(1))
+                    .await
+                    .unwrap(),
+                json!(true)
+            );
+        }
+        server.await.unwrap();
+    }
+
+    async fn image_reply_over_one_mib_arrives() {
+        let (client_io, server_io) = duplex(1 << 16);
+        let (r, w) = tokio::io::split(client_io);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let client = McpClient::new(r, w);
+        let image =
+            json!({"content":[{"type":"image","mimeType":"image/png","data":"A".repeat(2 << 20)}]});
+        let server = tokio::spawn({
+            let image = image.clone();
+            async move {
+                let mut lines = BufReader::new(sr).lines();
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let reply = json!({"jsonrpc":"2.0","id":request.id,"result":image});
+                codec::write_frame(&mut sw, &reply).await.unwrap();
+            }
+        });
+        assert_eq!(
+            client
+                .call("tools/call", json!({}), Duration::from_secs(5))
+                .await
+                .unwrap(),
+            image
+        );
+        server.await.unwrap();
+    }
+
     async fn oversized_tail_id_fails_only_its_pipelined_mcp_call() {
         let (client_io, server_io) = duplex(8192);
         let (r, w) = tokio::io::split(client_io);
@@ -621,7 +736,9 @@ mod tests {
             sw.write_all(br#"{"jsonrpc":"2.0","result":{"id":9999,"text":""#)
                 .await
                 .unwrap();
-            sw.write_all(&vec![b'x'; 2_410_000]).await.unwrap();
+            sw.write_all(&vec![b'x'; MAX_REPLY_BYTES + 100_000])
+                .await
+                .unwrap();
             let (lb, rb) = ('{', '}');
             let _ = lb;
             let tail_bytes = format!(r#"\"id\":99"{rb},"\u0069d":{}{rb}"#, big.id);
@@ -1052,13 +1169,15 @@ mod tests {
         demuxes_responses_by_id_during_server_requests().await;
         notify_sends_notification_without_id().await;
         notifications_do_not_disconnect().await;
+        stray_lines_do_not_disconnect().await;
         notifications_preserve_broken_pipe_errors().await;
         returns_timeout_errors().await;
-        dropping_guard_closes_child_stdout().await;
+        stopping_guard_kills_wrapper_descendants().await;
     }
 
     #[tokio::test]
     async fn mcp_stdio_oversized_stalled_partial_and_reply_queue() {
+        image_reply_over_one_mib_arrives().await;
         oversized_tail_id_fails_only_its_pipelined_mcp_call().await;
         response_wins_over_a_stalled_batch_flush().await;
         full_reply_queue_fails_pending_calls_without_waiting_for_stdin().await;

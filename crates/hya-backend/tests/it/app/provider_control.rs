@@ -429,9 +429,17 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(
-        body.get("discovery").is_none(),
-        "cached rows skip discovery"
+    assert_eq!(body["discovery"]["modelCount"], 2);
+    assert_eq!(
+        new_endpoint
+            .seen
+            .lock()
+            .unwrap()
+            .model_list_auth
+            .last()
+            .unwrap()
+            .as_deref(),
+        Some("Bearer sk-second")
     );
     assert_eq!(
         send(
@@ -482,6 +490,10 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
         serde_json::from_slice::<Value>(&std::fs::read(registrations).unwrap()).unwrap(),
         json!({})
     );
+    assert!(model(&body["provider"], "alpha").is_none());
+    let (status, body) = send(&app, Method::POST, "/v2/providers/gw/refresh", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discovery"]["modelCount"], 2);
     assert_eq!(
         send(
             &app,
@@ -737,7 +749,10 @@ async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
 }
 
 async fn seed_cache(provider: &str, rows: Vec<hya_backend::app::model_cache::CachedModel>) {
-    hya_backend::app::model_cache::store_provider_or_warn(provider, &rows).await;
+    use hya_backend::app::model_cache::{CatalogScope, store_provider_or_warn};
+
+    let scope = CatalogScope::new("openai", "http://127.0.0.1:9/v1", &Default::default(), None);
+    store_provider_or_warn(provider, &scope, &rows).await;
 }
 
 fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
@@ -747,6 +762,117 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
         fetched_at_ms: 1,
         ..hya_backend::app::model_cache::CachedModel::default()
     }
+}
+
+#[tokio::test]
+async fn offline_account_switch_uses_the_active_accounts_catalog() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_offline_account_switch",
+        "app::provider_control::offline_account_switch_uses_the_active_accounts_catalog",
+        offline_account_switch_uses_the_active_accounts_catalog_inner,
+    )
+    .await;
+}
+
+async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
+    use hya_backend::app::{auth, config};
+
+    let _lock = env_lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = axum::Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            let id = match bearer(&headers).as_deref() {
+                Some("Bearer key-a") => "a-only",
+                Some("Bearer key-b") => "b-only",
+                auth => panic!("unexpected discovery authorization: {auth:?}"),
+            };
+            axum::Json(json!({"data": [{"id": id}]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let env = env(
+        "cache-offline-switch",
+        Some(&format!(
+            "schema_version = 3\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://{address}/v1\"\nmodels = [\"shared\"]\nheaders = {{ X-Tenant = 'work' }}\n"
+        )),
+    );
+    let store = auth::JsonFileCredentialStore::new(env.auth.join("auth.json"));
+    for (label, token) in [("work", "key-a"), ("personal", "key-b")] {
+        store
+            .save_account(
+                "gateway",
+                &auth::AuthCredential::Api {
+                    token: token.into(),
+                },
+                auth::SaveAccountOptions {
+                    label: Some(label.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    store.activate_by_ref("gateway", "work").unwrap();
+    let kinds = full_kinds();
+    let refresh = |router, id| {
+        let kinds = Arc::clone(&kinds);
+        async move {
+            let (app, _) = app_with_kinds(router, kinds).await;
+            let (status, body) = send(
+                &app,
+                Method::POST,
+                "/v2/providers/gateway/refresh",
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(model(&body["provider"], id).is_some(), "{body}");
+        }
+    };
+    let (offline, _) = hya_backend::app::offline_router(None);
+    refresh(offline, "a-only").await;
+    let startup = || config::resolve(config::parse().unwrap().unwrap(), &kinds);
+    let has_model = |loaded: &config::ResolvedConfig, id| {
+        loaded.catalog.models().iter().any(|m| m.model_id == id)
+    };
+    let a = startup().await.unwrap();
+    assert!(has_model(&a, "a-only"));
+    assert!(a.pending_discovery.is_empty());
+
+    store.activate_by_ref("gateway", "personal").unwrap();
+    let b = startup().await.unwrap();
+    assert!(has_model(&b, "shared"));
+    assert!(
+        !has_model(&b, "a-only"),
+        "startup reused the previous account's catalog"
+    );
+    assert_eq!(b.pending_discovery.len(), 1);
+
+    refresh(b.router, "b-only").await;
+    assert!(has_model(&startup().await.unwrap(), "b-only"));
+    store.activate_by_ref("gateway", "work").unwrap();
+    let a = startup().await.unwrap();
+    assert!(!has_model(&a, "b-only"));
+    assert_eq!(a.pending_discovery.len(), 1);
+
+    refresh(a.router, "a-only").await;
+    server.abort();
+    let _ = server.await;
+    let before = startup().await.unwrap();
+    assert!(has_model(&before, "a-only"));
+    assert!(before.pending_discovery.is_empty());
+
+    let path = env.config.with_file_name("models.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace("X-Tenant", "x-tenant")).unwrap();
+    let after = startup().await.unwrap();
+    assert!(
+        has_model(&after, "a-only") && after.pending_discovery.is_empty(),
+        "after changing only header case: a-only={}, pending={}",
+        has_model(&after, "a-only"),
+        after.pending_discovery.len()
+    );
 }
 
 #[tokio::test]

@@ -366,6 +366,26 @@ async fn read_prior(p: &Path, limit: u64) -> Prior {
         .await
         .map_or_else(|_| omitted("unreadable"), Prior::Content)
 }
+pub(crate) async fn verify_restore_snapshot(path: &Path, saved: &FileState) -> Result<(), String> {
+    let unchanged = match saved {
+        FileState::Absent => matches!(
+            tokio::fs::symlink_metadata(path).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        FileState::Stored { hash, size } => match read_prior(path, *size).await {
+            Prior::Content(bytes) => {
+                bytes.len() as u64 == *size && format!("{:x}", Sha256::digest(&bytes)) == *hash
+            }
+            _ => false,
+        },
+        FileState::Omitted { .. } => unreachable!("restore checks a restorable snapshot"),
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err("file changed since the snapshot; file left unchanged".into())
+    }
+}
 async fn changed_since(p: &Path, prior: &Prior) -> bool {
     match (prior, tokio::fs::metadata(p).await.ok()) {
         (Prior::Absent, None) => false,
@@ -384,9 +404,14 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
 }
 async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .args(args)
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // A promisor remote would lazily fetch via repo-configured programs.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Older Git needs a nonempty entry that cannot name a remote alias.
+        .env("GIT_ALLOW_PROTOCOL", "!")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
@@ -609,11 +634,31 @@ impl BatchBlobBudget {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/git_protocol_probe.rs"]
+mod git_protocol_probe;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_git_sets_transport_deny_sentinel() {
+        git_protocol_probe::check(
+            concat!(
+                module_path!(),
+                "::snapshot_git_sets_transport_deny_sentinel"
+            ),
+            async {
+                let cwd = tempfile::tempdir().unwrap();
+                assert!(git(cwd.path(), &["--version"]).await.is_some());
+            },
+        )
+        .await;
+    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {
@@ -738,5 +783,57 @@ mod tests {
             matches!(ev, Some(Event::FilesChanged { ref files, .. }) if files.len() == 2)
                 && stamps.len() >= 2
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_does_not_run_repo_configured_upload_pack() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            out.stdout
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("README.md"), "v1").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let marker = root.join("upload-pack-ran");
+        let script = dir.path().join("upload-pack.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", root.to_str().unwrap()),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", script.to_str().unwrap()),
+        ] {
+            git(&["config", key, value]);
+        }
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+        let (prefix, suffix) = head.trim().split_at(2);
+        std::fs::remove_file(root.join(".git/objects").join(prefix).join(suffix)).unwrap();
+
+        FileCapture::full_watched(
+            "bash",
+            &json!({"command": "echo v2 > README.md"}),
+            root,
+            &super::super::WorkspaceWatches::default(),
+        )
+        .await;
+        assert!(!marker.exists(), "repo-configured upload-pack ran");
     }
 }
