@@ -67,19 +67,38 @@ test("loads documented example shapes and executes JSON-Schema tools with metada
   expect(res[1]?.result).toMatchObject({ ok: true, output: { title: "Greeting", output: "hi Ada", metadata: { via: "ctx", direct: true } } })
 })
 
-test("extension stdout writes go to stderr and leave stdout to JSON-RPC frames", async () => {
+test("extension fd 1 writes go to stderr and leave stdout to JSON-RPC frames", async () => {
   const root = await makeTempDir()
-  const ext = await writeExt(root, "noisy.ts", `console.log("import-time log")
+  const ext = await writeExt(root, "noisy.ts", `import { $ } from "bun"
+import nodeConsole from "node:console"
+import { execFileSync } from "node:child_process"
+import { writeSync } from "node:fs"
+console.log("import-time log")
 export default { id: "noisy", server: async () => ({
     tool: { ping: { description: "Ping", execute: async () => { console.log("debug"); console.table([{ a: 1 }]); process.stdout.write("raw write\\n"); return "x".repeat(900_000) } } },
-    "tool.execute.before": async () => { console.info("hook info"); console.debug("hook debug") },
+    "tool.execute.before": async () => {
+      nodeConsole.log("node console")
+      await $\`echo bun shell\`
+      await Bun.write(Bun.stdout, "bun stdout\\n")
+      await Bun.spawn(["echo", "bun inherit"], { stdout: "inherit" }).exited
+      execFileSync("echo", ["node inherit"], { stdio: "inherit" })
+      writeSync(1, '{"jsonrpc":"2.0","id":5,"result":"stdout noise"}\\n')
+      writeSync(1, "unterminated diagnostic")
+    },
   }) }`)
   const res = await runAdapterProcess([
     initializeRequest(1),
     ...[2, 3, 4].map((id) => ({ jsonrpc: "2.0", id, method: "tool/call", params: { tool: "ping", session: "s", call: `c${id}`, input: {} } })),
     { jsonrpc: "2.0", id: 5, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "ping", input: { a: 1 } } },
     shutdownRequest(6),
-  ], { argv: ["--bundle-extension", ext] })
+  ], {
+    argv: ["--bundle-extension", ext],
+    onStderr: (stderr) => {
+      for (const log of ["import-time log", "raw write", "node console", "bun shell", "bun stdout", "bun inherit", "node inherit", "stdout noise", "unterminated diagnostic"]) {
+        expect(stderr).toContain(log)
+      }
+    },
+  })
   expect(res.map((r) => r.id).sort()).toEqual([1, 2, 3, 4, 5, 6])
   for (const id of [2, 3, 4]) expect(res.find((r) => r.id === id)?.result).toMatchObject({ ok: true, output: { output: "x".repeat(900_000) } })
   expect(res.find((r) => r.id === 5)?.result).toEqual({ outcome: "continue", input: { a: 1 } })
