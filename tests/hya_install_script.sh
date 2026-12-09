@@ -14,7 +14,7 @@ prefix="$scratch/prefix"
 export profile_log="$scratch/profile.log"
 unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE \
   HYA_BUN_PATH HYA_REUSE_BUN_PATH HYA_BUN_RELEASES_URL HYA_BUN_SHA256 \
-  HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256
+  HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256 HYA_SHA256SUMS_FILE
 mkdir -p "$releases"
 
 fail() { printf 'hya installer contract: %s\n' "$*" >&2; exit 1; }
@@ -518,5 +518,17 @@ out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$reuse_pre
   fail "install with the archive's runtime pins failed: $out"
 [[ "$("$scratch/xz-new-pins/lib/hya/bin/bun" --version)" == '1.4.3' ]] || fail "old-pin Bun was reused: $out"
 grep -q 'opentui-marker: new-pins' "$scratch/xz-new-pins/$opentui_rel" || fail "old-pin OpenTUI was reused: $out"
+
+# 7. hya update passes the Sigstore-verified SHA256SUMS in HYA_SHA256SUMS_FILE: the origin's
+# SHA256SUMS is never fetched, so an archive replaced together with it fails the checksum.
+make_release 10.0.5
+cp "$releases/download/v10.0.5/SHA256SUMS" "$scratch/verified-sums"
+rm "$releases/download/v10.0.5/SHA256SUMS"
+out="$(HYA_SHA256SUMS_FILE="$scratch/verified-sums" install_into "$scratch/verified-sums-ok" --bare --version 10.0.5 2>&1)" ||
+  fail "install with HYA_SHA256SUMS_FILE fetched the origin's SHA256SUMS: $out"
+make_release 10.0.5 10.0.5 0 10.0.5 1
+out="$(HYA_SHA256SUMS_FILE="$scratch/verified-sums" install_into "$scratch/verified-sums-tampered" --bare --version 10.0.5 2>&1)" &&
+  fail "installed an archive that does not match HYA_SHA256SUMS_FILE: $out"
+grep -q 'checksum mismatch for hya-10.0.5-' <<<"$out" || fail "unexpected failure for a replaced archive: $out"
 
 printf 'hya installer contract: ok\n'

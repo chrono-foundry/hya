@@ -341,6 +341,8 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya completions <bash\|zsh\|fish\|powershell>` | Print shell completions generated dynamically from core and enabled bundle commands. |
 | `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting running daemons atomically while preserving each daemon's launch profile/config precedence. Without `--db`, restarts the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |
 
+Official updates require a `cosign sign-blob` message signature on `SHA256SUMS`. A bare update refuses versions older than the running Hya version. Use `--version <VERSION>` to select an older signed release. See [Update Hya](../getting-started/installation.md#update-hya).
+
 ---
 
 ## Database lock & exit codes

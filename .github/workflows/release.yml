@@ -361,7 +361,8 @@ jobs:
           printf "\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" "${GITHUB_REF_NAME#v}" >> RELEASE_NOTES.md
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
-      - name: Sign ABI SDK and kit archives with keyless Sigstore bundles
+      # hya update verifies SHA256SUMS.sigstore.json before it trusts SHA256SUMS.
+      - name: Sign SHA256SUMS, ABI SDK and kit archives with keyless Sigstore bundles
         shell: bash
         run: |
           set -euo pipefail
@@ -370,7 +371,7 @@ jobs:
           test "${#kits[@]}" -eq 3
           sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
           test "${#sdks[@]}" -eq 3
-          for archive in "${kits[@]}" "${sdks[@]}"; do
+          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
             cosign sign-blob --yes --new-bundle-format --bundle "${archive}.sigstore.json" "$archive"
           done
       - name: Attest combined checksums
