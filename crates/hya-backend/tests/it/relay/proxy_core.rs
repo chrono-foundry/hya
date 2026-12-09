@@ -620,19 +620,46 @@ async fn early_data_is_bounded_per_stream_and_globally() {
             }
         }
     }
+    // Each opener buffers one frame before the global cap stops reads.
+    let frame = 8 + size_of::<Chunk>();
     let buffered = core.stats().early_data_bytes;
-    assert!((16..=32).contains(&buffered), "{buffered}");
+    assert!((frame..=2 * frame).contains(&buffered), "{buffered}");
     assert!(sent[0] < 40 && sent[1] < 40, "{sent:?}");
     let mut leg = start_accept(&core, &first_id).await;
     assert_eq!(recv(&mut first).await, opened());
     assert_eq!(recv(&mut leg).await, data(&[0; 8]));
     timeout(WAIT, async {
-        while core.stats().early_data_bytes > 16 {
+        while core.stats().early_data_bytes > frame {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+}
+
+async fn empty_early_frames_are_charged_their_buffer_overhead() {
+    let limit = 4 * size_of::<Chunk>();
+    let core = ProxyCore::new(ProxyLimits {
+        early_data_limit: limit,
+        ..ProxyLimits::default()
+    });
+    let k = key(1);
+    let _host = register(&core, &k).await;
+    let mut opener = start_open(&core, &room_of(&k)).await;
+    let mut sent = 0usize;
+    for _ in 0..64 {
+        match timeout(Duration::from_millis(200), opener.send(data(&[]))).await {
+            Ok(Ok(())) => sent += 1,
+            Ok(Err(e)) => panic!("send failed: {e}"),
+            Err(_) => break,
+        }
+    }
+    let buffered = core.stats().early_data_bytes;
+    assert!(sent < 64, "proxy kept buffering empty early frames");
+    assert!(
+        (1..=limit + size_of::<Chunk>()).contains(&buffered),
+        "{buffered}"
+    );
 }
 
 async fn accept_timeout_fails_the_opener_with_unavailable() {
@@ -1185,6 +1212,7 @@ async fn proxy_stream_limits_and_slot_release() {
 async fn proxy_timeouts_and_early_data_bounds() {
     registration_times_out().await;
     early_data_is_bounded_per_stream_and_globally().await;
+    empty_early_frames_are_charged_their_buffer_overhead().await;
     accept_timeout_fails_the_opener_with_unavailable().await;
 }
 

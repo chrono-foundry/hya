@@ -106,19 +106,23 @@ test("readMarketplace and resolveMarketplaceEntry parse entries and reject malfo
   expect(() => readMarketplace(broken)).toThrow(MarketplaceError)
 })
 
-test("withResolvedMarketplaceEntry shallow-clones a git source and removes checkout afterward", async () => {
-  const repo = await makeTempDir("hya-claude-git-")
+test("withResolvedMarketplaceEntry clones only over https or ssh, even when git config allows more, and removes the checkout", async () => {
+  const repo = await makeTempDir("hya-claude-git-"), tmp = await makeTempDir("hya-claude-tmp-"), marker = path.join(repo, "ext-ran")
   fs.writeFileSync(path.join(repo, "plugin.json"), JSON.stringify({ name: "cloned" }))
   for (const args of [["init"], ["add", "plugin.json"], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"]]) {
     expect(Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode).toBe(0)
   }
-  let checkout = ""
-  const name = await withResolvedMarketplaceEntry({ root: repo, name: "fixture", plugins: [] }, { name: "cloned", gitUrl: `file://${repo}` }, async (dir) => {
-    checkout = dir
-    return JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8")).name as string
-  })
-  expect(name).toBe("cloned")
-  expect(fs.existsSync(checkout)).toBe(false)
+  const saved = { ...process.env }
+  Object.assign(process.env, { TMPDIR: tmp, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.allow", GIT_CONFIG_VALUE_0: "always" })
+  try {
+    for (const gitUrl of [`ext::sh -c touch% ${marker}`, `file://${repo}`, repo]) {
+      let ran = false
+      await expect(withResolvedMarketplaceEntry({ root: repo, name: "fixture", plugins: [] }, { name: "cloned", gitUrl }, async () => { ran = true })).rejects.toThrow(MarketplaceError)
+      expect(ran).toBe(false)
+    }
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved) }
+  expect(fs.existsSync(marker)).toBe(false)
+  expect(fs.readdirSync(tmp)).toEqual([])
 })
 
 test("--emit-bundle-manifest prints valid envelopes for full and resource-only plugins and fails on non-plugin dirs", async () => {

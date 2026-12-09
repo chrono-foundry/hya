@@ -442,8 +442,17 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         if let Ok(mut m) = srv.models.lock() {
             *m = vec!["alpha", "beta", "gamma"];
         }
+        // The loopback daemon is reached directly, never through a system proxy.
+        let dead = format!(
+            "http://{}",
+            std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?
+        );
         let listed = hya(&s)
             .args(["provider", "list", "--refresh", "--db", db_s])
+            .env("HTTP_PROXY", &dead)
+            .env("ALL_PROXY", &dead)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .output()?;
         assert!(
             listed.status.success() && srv.fetches.load(Ordering::SeqCst) == 3,

@@ -860,15 +860,19 @@ async fn build_session_engine_inner(
         } else {
             let ((all_tx, all_rx), stop) =
                 (tokio::sync::watch::channel(false), lifecycle.stop.clone());
+            let (refresh, runtime) = (Arc::clone(&installed_refresh), engine.runtime_registry());
             spawn_service(
                 "native_v3_services",
                 lifecycle.tasks.track_future(async move {
-                    futures::future::join_all(deferred.into_iter().map(|(n, tx)| {
+                    let started = futures::future::join_all(deferred.into_iter().map(|(n, tx)| {
                         let stop = stop.clone();
                         async move {
-                            if !stop.is_cancelled()
-                                && let Err(e) = n.start_services().await
-                            {
+                            let res = if stop.is_cancelled() {
+                                Ok(())
+                            } else {
+                                n.start_services().await
+                            };
+                            if let Err(e) = &res {
                                 tracing::warn!(
                                     bundle = n.loaded.description.bundle_id,
                                     %e,
@@ -876,9 +880,17 @@ async fn build_session_engine_inner(
                                 );
                             }
                             let _ = tx.send(true);
+                            res
                         }
                     }))
                     .await;
+                    // A failed generation stays published until a refresh replaces it.
+                    if !stop.is_cancelled()
+                        && started.iter().any(Result::is_err)
+                        && let Err(e) = refresh.refresh_after_failed_start(&runtime).await
+                    {
+                        tracing::warn!(%e, "bundle refresh after a failed service start failed");
+                    }
                     let _ = all_tx.send(true);
                 }),
             );

@@ -1049,3 +1049,232 @@ fn chat_retains_permissive_shapes_and_reports_malformed_json() {
         ["text_start", "text_delta:wrapped"]
     );
 }
+
+#[test]
+fn chat_eof_without_terminal_signal_is_interrupted() {
+    use hya_backend::provider::{Decoder as _, OpenAiChatDecoder};
+
+    let content = r#"{"choices":[{"delta":{"content":"partial"}}]}"#;
+    let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
+    decoder.push(content).unwrap();
+    let result = decoder.finish();
+    assert!(
+        matches!(result, Err(ProviderError::StreamInterrupted(_))),
+        "{result:?}"
+    );
+
+    // Either terminal signal alone, on the strict or the permissive path, ends cleanly.
+    for terminal in [
+        "[DONE]",
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"extra":1}"#,
+    ] {
+        let events = decode_with(&OpenAiChatProtocol, &[content, terminal]);
+        assert_eq!(
+            summarize(&events),
+            [
+                "text_start",
+                "text_delta:partial",
+                "text_end",
+                "finish:Stop"
+            ]
+        );
+    }
+}
+
+#[test]
+fn chat_tool_call_without_arguments_requests_an_empty_input() {
+    let empty = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_servers","arguments":""}}]}}]}"#;
+    let omitted = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_servers"}}]}}]}"#;
+    let tool_calls = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+    for call in [empty, omitted] {
+        let events = decode_with(&OpenAiChatProtocol, &[call, tool_calls, "[DONE]"]);
+        assert_eq!(
+            summarize(&events),
+            [
+                "tool_start:list_servers",
+                "tool_call:list_servers:{}",
+                "finish:ToolCalls"
+            ]
+        );
+    }
+    // Cut by the output limit, empty arguments are invalid rather than `{}`.
+    let length = r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+    let (input, finish) = requested_call(&decode_with(
+        &OpenAiChatProtocol,
+        &[empty, length, "[DONE]"],
+    ));
+    assert!(input.get("invalid_json_arguments").is_some(), "{input}");
+    assert_eq!(finish, FinishReason::Length);
+}
+
+#[test]
+fn chat_null_usage_on_permissive_frames_is_not_a_usage_sample() {
+    // The extra field fails the strict parse, so these frames take the permissive path.
+    let events = decode_with(
+        &OpenAiChatProtocol,
+        &[
+            r#"{"choices":[{"delta":{"content":"hi"}}],"usage":null,"prompt_filter_results":[]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null,"prompt_filter_results":[]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1500,"completion_tokens_details":{"reasoning_tokens":1200}}}"#,
+            "[DONE]",
+        ],
+    );
+    let tokens = finished_tokens(&events).unwrap();
+    assert_eq!(tokens.reasoning, 1200);
+    assert!(!tokens.reasoning_unknown);
+}
+
+#[test]
+fn chat_aborted_tool_calls_require_valid_arguments() {
+    let calls = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"missing","function":{"name":"missing"}},{"index":1,"id":"empty","function":{"name":"empty","arguments":""}},{"index":2,"id":"complete","function":{"name":"complete","arguments":"{}"}}]}}]}"#;
+    for (reason, expected) in [
+        ("content_filter", FinishReason::Error),
+        ("error", FinishReason::Error),
+        ("length", FinishReason::Length),
+    ] {
+        for extra in ["", r#","extra":1"#] {
+            let terminal = format!(r#"{{"choices":[{{"finish_reason":"{reason}"}}]{extra}}}"#);
+            let events = decode_with(&OpenAiChatProtocol, &[calls, &terminal, "[DONE]"]);
+            let inputs: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ToolCallRequested { input, .. } => Some(input),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs.len(), 3);
+            for input in &inputs[..2] {
+                assert!(
+                    hya_backend::provider::invalid_tool_arguments(input).is_some(),
+                    "{reason}: {input}"
+                );
+            }
+            assert_eq!(*inputs[2], json!({}));
+            assert!(
+                matches!(events.last(), Some(Event::MessageFinished { finish, .. }) if *finish == expected),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_tool_calls_follow_wire_index_then_arrival_order() {
+    let calls = [
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"first","function":{"name":"first","arguments":"{"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"zero","function":{"name":"zero","arguments":"{}"}},{"index":1,"id":"second","function":{"name":"second","arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"id":"first","function":{"arguments":"}"}}]}}]}"#,
+        r#"{"choices":[{"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ];
+    let events = decode_with(&OpenAiChatProtocol, &calls);
+    let requested: Vec<_> = summarize(&events)
+        .into_iter()
+        .filter(|event| event.starts_with("tool_call:"))
+        .collect();
+    assert_eq!(
+        requested,
+        [
+            "tool_call:zero:{}",
+            "tool_call:first:{}",
+            "tool_call:second:{}"
+        ]
+    );
+}
+
+#[test]
+fn chat_tool_calls_route_by_id_under_a_reused_index() {
+    fn call(index: &str, id: &str, function: &str) -> String {
+        format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{{index}{id}"type":"function","function":{function}}}]}}}}]}}"#
+        )
+    }
+    let calls = |frames: &[String]| {
+        let tool_calls = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+        // The strict frame parser, then the permissive one (an unknown field forces it).
+        [false, true].map(|permissive| {
+            let mut lines: Vec<String> = frames
+                .iter()
+                .map(|f| {
+                    if permissive {
+                        format!(r#"{},"x":1}}"#, &f[..f.len() - 1])
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            lines.extend([tool_calls.to_owned(), "[DONE]".to_owned()]);
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            decode_with(&OpenAiChatProtocol, &lines)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::ToolCallRequested {
+                        name,
+                        input,
+                        provider_data,
+                        ..
+                    } => Some((
+                        name.to_string(),
+                        input,
+                        provider_data.unwrap()["call_id"].clone(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let read = r#"{"name":"read","arguments":"{\"path\":\"x\"}"}"#;
+    let grep = r#"{"name":"grep","arguments":"{\"q\":\"y\"}"}"#;
+    let two = vec![
+        ("read".to_owned(), json!({"path": "x"}), json!("a")),
+        ("grep".to_owned(), json!({"q": "y"}), json!("b")),
+    ];
+    for index in ["", r#""index":0,"#] {
+        let frames = [
+            call(index, r#""id":"a","#, read),
+            call(index, r#""id":"b","#, grep),
+        ];
+        assert_eq!(
+            calls(&frames),
+            [two.clone(), two.clone()],
+            "index {index:?}"
+        );
+    }
+    // A late ID names the call that already started at this index.
+    let frames = [
+        call(
+            r#""index":0,"#,
+            "",
+            r#"{"name":"read","arguments":"{\"path\":"}"#,
+        ),
+        call(r#""index":0,"#, r#""id":"a","#, r#"{"arguments":"\"x\"}"}"#),
+    ];
+    let one = vec![two[0].clone()];
+    assert_eq!(calls(&frames), [one.clone(), one]);
+    // Id-less fragments after a collision belong to the newest call.
+    let frames = [
+        call(r#""index":0,"#, r#""id":"a","#, read),
+        call(
+            r#""index":0,"#,
+            r#""id":"b","#,
+            r#"{"name":"grep","arguments":"{\"q\":"}"#,
+        ),
+        call(r#""index":0,"#, "", r#"{"arguments":"\"y\"}"}"#),
+    ];
+    assert_eq!(calls(&frames), [two.clone(), two.clone()]);
+
+    // A repeated ID resumes its earlier call and retargets subsequent ID-less fragments.
+    let index = r#""index":0,"#;
+    let frames = [
+        call(
+            index,
+            r#""id":"a","#,
+            r#"{"name":"read","arguments":"{\"path\":"}"#,
+        ),
+        call(index, r#""id":"b","#, grep),
+        call(index, r#""id":"a","#, r#"{"arguments":"\"x\""}"#),
+        call(index, "", r#"{"arguments":"}"}"#),
+    ];
+    assert_eq!(calls(&frames), [two.clone(), two], "interleaved IDs");
+}

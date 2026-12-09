@@ -158,6 +158,63 @@ fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResul
 }
 
 #[test]
+fn state_dir_database_discovery_and_log_are_owner_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let scratch = Scratch::new("hya-daemon-modes")?;
+    let mut daemons = Daemons(Vec::new());
+    let mut start = scratch.hya();
+    start.args(["server", "start", "--json"]);
+    // SAFETY: umask is async-signal-safe.
+    unsafe {
+        start.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let started = run_bounded(&mut start, Duration::from_secs(60))?;
+    assert_success("serve start", &started);
+    let info = json(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let db = PathBuf::from(info["db"].as_str().ok_or("no db")?);
+    let mode =
+        |p: &Path| std::fs::metadata(p).map(|m| format!("{:o}", m.permissions().mode() & 0o777));
+    assert_eq!(mode(db.parent().ok_or("no state dir")?)?, "700");
+    for suffix in ["", "-wal", "-shm", ".server.json", ".server.log"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        assert_eq!(mode(&p)?, "600", "{}", p.display());
+    }
+    assert_success("stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_status_accepts_a_foreign_owned_state_dir() -> TestResult {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let foreign = Path::new("/proc/1");
+    let meta = std::fs::metadata(foreign)?;
+    // SAFETY: geteuid only reads process attributes.
+    if meta.uid() == unsafe { libc::geteuid() } {
+        eprintln!("foreign-owned directory fixture unavailable");
+        return Ok(());
+    }
+    assert_ne!(meta.mode() & 0o077, 0);
+    let scratch = Scratch::new("hya-foreign-state")?;
+    std::fs::create_dir(scratch.0.join("state"))?;
+    symlink(foreign, scratch.0.join("state/hya"))?;
+    let out = run_bounded(
+        scratch.hya().args(["server", "status"]),
+        Duration::from_secs(30),
+    )?;
+    let text = crate::common::combined_text(&out);
+    assert!(text.contains("no hya server is running"), "{text}");
+    assert_eq!(std::fs::metadata(foreign)?.mode(), meta.mode());
+    Ok(())
+}
+
+#[test]
 fn restart_replaces_the_daemon() -> TestResult {
     let scratch = Scratch::new("hya-daemon-restart")?;
     let db = scratch.0.join("s.db");

@@ -463,7 +463,18 @@ impl State {
                 assert_eq!(input.handle, 4);
                 assert_ne!(input.reservation_token, 0);
                 let path = Path::new(std::ffi::OsStr::from_bytes(&input.path));
-                if path.ends_with("cancel.txt") {
+                if path.ends_with("late.txt") {
+                    // Finishes only after the host cancels it at the deadline.
+                    req.cancelled().await;
+                    tokio::fs::write(path, "normalized").await.unwrap();
+                    response(
+                        encoding,
+                        b::NormalizeResponse {
+                            modified: true,
+                            warnings: vec!["late formatter".into()],
+                        },
+                    )
+                } else if path.ends_with("cancel.txt") {
                     tokio::fs::write(path, "entered").await.unwrap();
                     req.cancelled().await;
                     tokio::fs::write(path, "acknowledged").await.unwrap();

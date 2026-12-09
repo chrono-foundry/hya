@@ -427,6 +427,18 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
     assert!(!env.project_path("restart-finished.txt").exists());
     assert!(!env.project_path("restart-perm-started.txt").exists());
     assert!(client.list_interactions(None).await.unwrap().is_empty());
+    for kind in [
+        pb::InteractionType::Permission,
+        pb::InteractionType::Question,
+    ] {
+        assert!(
+            client
+                .list_interactions(Some(kind))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let late = env
         .http
         .post(format!("{url}/v2/interactions/{permission}/respond"))

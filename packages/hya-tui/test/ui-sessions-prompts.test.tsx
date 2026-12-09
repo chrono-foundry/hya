@@ -1,7 +1,7 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test"
 import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
-import { statusLineShown } from "../src/state/store"
+import { promptArmMs, statusLineShown, turnActive } from "../src/state/store"
 import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -30,6 +30,26 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitFor(() => app!.store.state.selected?.id === "s1", "open s1")
   })
 
+  test("a reopened turn stays busy through tool calls until the session becomes idle", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true }] } })
+    expect(turnActive(app.store.state)).toBe(true)
+
+    app.backend.emitSession("s1", { messageStarted: { message: "a1", role: "ROLE_ASSISTANT" } })
+    app.backend.emitSession("s1", { messageFinished: { message: "a1", finish: "FINISH_REASON_TOOL_CALLS" } })
+    await app.waitFor(() => app!.store.state.mergedTranscript.some((m) => m.id === "a1" && m.finish === "FINISH_REASON_TOOL_CALLS"), "tool-call message finished")
+    expect(turnActive(app.store.state)).toBe(true)
+    await app.waitForText("Esc to interrupt")
+
+    app.backend.emitSession("s1", { messageStarted: { message: "a2", role: "ROLE_ASSISTANT" } })
+    app.backend.emitSession("s1", { messageFinished: { message: "a2", finish: "FINISH_REASON_STOP" } })
+    await app.waitFor(() => app!.store.state.mergedTranscript.some((m) => m.id === "a2" && m.finish === "FINISH_REASON_STOP"), "final assistant message finished")
+    expect(turnActive(app.store.state)).toBe(true)
+
+    app.backend.emitGlobal({ session: "s1", sessionUpdated: { busy: false } })
+    await app.waitForGone("Esc to interrupt")
+    expect(turnActive(app.store.state)).toBe(false)
+  })
+
   test("renders permission prompt and approves via keyboard shortcut", async () => {
     app = await renderApp({
       seed: {
@@ -44,6 +64,37 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
       },
     })
     await app.waitForText("Run bash command?")
+    await Bun.sleep(promptArmMs)
+    await app.press("1")
+    await app.waitForGone("Run bash command?")
+  })
+
+  test("a digit typed as a permission prompt appears goes to the composer, not to the prompt", async () => {
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        interactions: [{ id: "perm-1", session: "s1", type: "INTERACTION_TYPE_PERMISSION", title: "Run bash command?", detail: "git status" }],
+      },
+    })
+    await app.waitForText("Run bash command?")
+    await app.press("1")
+    await app.waitFor(() => app!.controller.ui.composerInput?.text === "1", "digit in the composer draft")
+    await Bun.sleep(promptArmMs)
+    await app.press("1")
+    expect(app.store.state.interactions.map((i) => i.id)).toEqual(["perm-1"])
+  })
+
+  test("transcript updates while a prompt is on screen do not restart its arming delay", async () => {
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        interactions: [{ id: "perm-1", session: "s1", type: "INTERACTION_TYPE_PERMISSION", title: "Run bash command?", detail: "git status" }],
+      },
+    })
+    await app.waitForText("Run bash command?")
+    await Bun.sleep(promptArmMs)
+    app.store.setMessages("s1", [{ id: "m1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "streamed meanwhile" } }] }])
+    await app.waitForText("streamed meanwhile")
     await app.press("1")
     await app.waitForGone("Run bash command?")
   })
@@ -62,8 +113,187 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
       },
     })
     await app.waitForText("Which target?")
+    await Bun.sleep(promptArmMs)
     await app.press("1")
     await app.waitForGone("Which target?")
+  })
+
+  test.each(["switching sessions", "opening a full-screen overlay"] as const)("a question re-arms after %s", async (hide) => {
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      app = await renderApp({
+        startup: { continue: false, session: "a" },
+        seed: {
+          sessions: [
+            { id: "a", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" },
+            { id: "b", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" },
+          ],
+          interactions: [{ id: "q1", session: "a", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue", "Green"] }],
+        },
+      })
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      expect(app.frame()).toContain("1  Blue")
+      now += promptArmMs + 1
+
+      if (hide === "switching sessions") expect(await app.controller.openSession("b")).toBe(true)
+      else await app.controller.submit("/diff", "command")
+      await app.render()
+      expect(app.frame()).not.toContain("1  Blue")
+      if (hide === "switching sessions") expect(await app.controller.openSession("a")).toBe(true)
+      else app.controller.closeView()
+      await app.render()
+      expect(app.frame()).toContain("1  Blue")
+      await app.press("1")
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+      expect(answers()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe("1")
+      await app.press("BACKSPACE")
+
+      now += promptArmMs + 1
+      app.store.setInteractions([
+        ...app.store.state.interactions,
+        { id: "q2", session: "b", type: "INTERACTION_TYPE_QUESTION", title: "Another session's question", options: ["Yes", "No"] },
+      ])
+      await app.render()
+      expect(app.frame()).toContain("Another session's question")
+      await app.press("1")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: "Blue" } }])
+      expect(app.frame()).not.toContain("1  Blue")
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test.each([
+    ["/diff", "Diff", true],
+    ["/help", "Help · keys and commands", true],
+    ["/permissions bypass", "Enable bypass?", false],
+    ["/connect-remote", "Relay link", false],
+    ["command palette", "Commands", false],
+    ["file suggestions", "Files", false],
+    ["/layout tree", "Layout tree", false],
+  ] as const)("Enter preserves the composer draft after closing %s", async (surface, title, occludesCard) => {
+    app = await renderApp({
+      width: 80,
+      height: 24,
+      preset: "workspace",
+      seed: {
+        files: { "report.txt": "" },
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }],
+      },
+    })
+    const draft = surface === "file suggestions" ? "show logs @report" : "show logs"
+    await app.type(draft)
+    const composerPane = app.store.state.paneLayout.active
+    if (surface === "command palette") {
+      await app.press("x", { ctrl: true })
+      await app.press("/")
+    } else if (surface !== "file suggestions") {
+      await runCmd(app, surface)
+    }
+    await app.waitForText(title)
+    if (surface === "/help") expect(app.store.state.picker).toBeDefined()
+    expect(app.controller.ui.composerInput?.text).toBe(draft)
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue"] }])
+      await app.render()
+      if (occludesCard) expect(app.frame()).not.toContain("Which color?")
+      now += promptArmMs + 1
+
+      if (surface === "/layout tree") {
+        await app.controller.submit(`/layout focus ${composerPane}`, "command")
+        expect(app.store.state.paneLayout.active).toBe(composerPane)
+        await app.render()
+      } else {
+        await app.press("ESCAPE")
+        expect(app.frame()).not.toContain(title)
+      }
+      expect(app.frame()).toContain("Which color?")
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
+      await app.press("RETURN")
+      expect(answers()).toEqual([])
+      expect(turns()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe(draft)
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+
+      now += promptArmMs
+      await app.press("RETURN")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: draft } }])
+      expect(turns()).toEqual([])
+      expect(app.store.state.interactions).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test.each([
+    ["terminal refocus", 24],
+    ["resize from 80×11 to 80×24", 11],
+    ["resize from 80×12 to 80×24", 12],
+  ] as const)("a question re-arms after %s", async (_reveal, height) => {
+    const resize = height < 24
+    app = await renderApp({
+      width: 80,
+      height,
+      preset: "workspace",
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
+    })
+    const draft = resize ? Array.from({ length: 8 }, (_, i) => `draft line ${i + 1}`).join("\n") : "show logs"
+    if (resize) await app.paste(draft)
+    else {
+      await app.type(draft)
+      expect(app.store.state.focused).toBe(true)
+      app.terminal.setFocused(false)
+      expect(app.store.state.focused).toBe(false)
+    }
+    expect(app.controller.ui.composerInput?.text).toBe(draft)
+
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
+      app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue", "Green"] }])
+      await app.render()
+      if (height === 11) expect(app.frame()).not.toMatch(/Question|Which color\?|Blue|Green|q1/)
+      now += 650
+      if (height === 12) {
+        await app.press("RETURN")
+        expect(answers()).toEqual([])
+        expect(turns()).toEqual([])
+        expect(app.controller.ui.composerInput?.text).toBe(draft)
+        const frame = app.frame()
+        expect(frame).not.toMatch(/Question|Which color\?|Blue|Green/)
+        expect(frame).not.toContain("Enter sends the input as the answer")
+        expect(frame).toContain("Resize taller to view and answer · q1")
+      }
+
+      if (resize) await app.resize(80, 24)
+      else {
+        app.terminal.setFocused(true)
+        expect(app.store.state.focused).toBe(true)
+        await app.render()
+      }
+      expect(app.frame()).toContain("Which color?")
+      expect(app.frame()).toContain("Enter sends the input as the answer · q1")
+      await app.press("RETURN")
+      expect(answers()).toEqual([])
+      expect(turns()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe(draft)
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+
+      now += promptArmMs
+      await app.press("RETURN")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: draft } }])
+      expect(turns()).toEqual([])
+      expect(app.store.state.interactions).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   test("renders grouped permission prompt and handles group approval", async () => {
@@ -89,6 +319,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
       },
     })
     await app.waitForText("edit · 2 calls")
+    await Bun.sleep(promptArmMs)
     await app.press("3")
     await app.waitForGone("edit · 2 calls")
   })

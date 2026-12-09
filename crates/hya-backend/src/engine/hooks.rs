@@ -506,12 +506,9 @@ impl HostToolHook {
                 .before(Arc::clone(inp))
                 .await
                 .unwrap_or_else(|e| {
-                    warn_id(
-                        self.0.callback.id(),
-                        HookPoint::ToolExecuteBefore.name(),
-                        &e,
-                    );
-                    BeforeHookOutcome::Continue
+                    let id = self.0.callback.id();
+                    warn_id(id, HookPoint::ToolExecuteBefore.name(), &e);
+                    BeforeHookOutcome::Veto(format!("{GUARD_FAILED_SAFE}: {id} ({e})"))
                 })
         };
         let mut grants_guard = if self.0.cache_grants {
@@ -713,6 +710,8 @@ enum AfterEntry<'a> {
     Host(&'a HostToolHook),
     Native(&'a Arc<dyn NativeHook>),
 }
+/// Reason prefix of the veto a failed `tool.execute.before` guard yields.
+pub(crate) const GUARD_FAILED_SAFE: &str = "guard failed safe";
 fn warn_id(hook_id: &str, point: &str, error: &HostError) {
     tracing::warn!(hook_id, point, %error, "hook failed; skipping it");
 }
@@ -996,7 +995,12 @@ impl HookChain {
                         Arc::make_mut(&mut shared).input = input
                     }
                     Ok(v @ NativeToolBeforeOutcome::Veto { .. }) => return v,
-                    Err(err) => warn_id(e.hook.id(), "tool.execute.before", &err),
+                    Err(err) => {
+                        warn_id(e.hook.id(), "tool.execute.before", &err);
+                        return NativeToolBeforeOutcome::Veto {
+                            reason: format!("{GUARD_FAILED_SAFE}: {} ({err})", e.hook.id()),
+                        };
+                    }
                 }
             }
         }
@@ -1574,6 +1578,60 @@ mod tests {
                 NativeToolBeforeOutcome::Continue { input: inp.input }
             );
             assert_eq!(counter.0.load(Ordering::Relaxed), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn erroring_tool_before_guards_fail_closed() {
+        struct Broken;
+        impl HostHook for Broken {
+            fn id(&self) -> &str {
+                "broken"
+            }
+            fn before<'a>(
+                &'a self,
+                _: Arc<NativeToolBeforeInput>,
+            ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+                Box::pin(async { Err(HostError::Unavailable("peer went away".into())) })
+            }
+        }
+        impl NativeHook for Broken {
+            fn id(&self) -> &str {
+                "broken"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::ToolExecuteBefore]
+            }
+            fn tool_execute_before<'a>(
+                &'a self,
+                _: NativeToolBeforeInput,
+            ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+                Box::pin(async { Err(HostError::Unavailable("peer went away".into())) })
+            }
+        }
+        let host = HookChain::new(vec![HookEntry::new(Arc::new(DeferHook)).with_tool_hooks(
+            Arc::from([HostToolHook::new(
+                HookPoint::ToolExecuteBefore,
+                HookMatcher::parse("*", false).unwrap(),
+                HookMode::Intercept,
+                Arc::new(Broken),
+            )]),
+        )]);
+        let legacy = HookChain::of_hooks([Arc::new(Broken) as Arc<dyn NativeHook>]);
+        for chain in [host, legacy] {
+            let out = chain
+                .tool_execute_before(NativeToolBeforeInput {
+                    session: SessionId::new(),
+                    message: MessageId::new(),
+                    call: hya_native_v3_wire::domain::ToolCallId::new(),
+                    tool: "bash".into(),
+                    input: json!({"command": "echo hello"}),
+                })
+                .await;
+            assert!(
+                matches!(&out, NativeToolBeforeOutcome::Veto { reason } if reason.starts_with("guard failed safe: broken")),
+                "{out:?}"
+            );
         }
     }
 

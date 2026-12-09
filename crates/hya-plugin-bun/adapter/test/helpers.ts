@@ -27,6 +27,7 @@ export async function cleanupTempDirs(): Promise<void> {
 export type RunAdapterOptions = {
   readonly env?: Readonly<Record<string, string>>
   readonly argv?: readonly string[]
+  readonly onStderr?: (stderr: string) => void
 }
 
 /** Spawn the adapter process, feed it NDJSON requests, and collect replies. */
@@ -63,11 +64,13 @@ export async function runAdapterProcess(
   if (exitCode !== 0) {
     throw new Error(`adapter exited with ${exitCode}: ${stderr}`)
   }
-  return stdout
+  const responses = stdout
     .trim()
     .split("\n")
     .filter((line) => line.length > 0)
     .map((line) => JSON.parse(line) as AdapterResponse)
+  options.onStderr?.(stderr)
+  return responses
 }
 
 export function initializeRequest(id: number, extra: Record<string, unknown> = {}): unknown {

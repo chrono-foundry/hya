@@ -147,6 +147,7 @@ fi
 # The installer probes the installed TUI and WebUI host entry points.
 if [[ "${2:-}" == "--help" && "${1:-}" == */src/main.ts ]]; then
   test -f "$1"
+  [[ -z "${HYA_BUN_CWD_LOG:-}" ]] || printf '%s %s\n' "$(ls -ld . | cut -c1-10)" "$PWD" >>"$HYA_BUN_CWD_LOG"
   exit 0
 fi
 exit 1
@@ -174,7 +175,15 @@ mkdir -p "$install_root/bundles"
 printf 'unrelated\n' >"$install_root/bundles/other.txt"
 mkdir -p "$install_root/bin"
 printf 'legacy-binary\n' >"$install_root/bin/hya-backend"
-run_install "$install_root" env >/dev/null
+mkdir -p "$fixture/tmp"
+run_install "$install_root" env TMPDIR="$fixture/tmp" HYA_BUN_CWD_LOG="$fixture/bun-cwd" >/dev/null
+# Bun runs the installed programs from a fresh private directory, removed afterwards.
+while read -r mode dir; do
+  [[ "$mode" == drwx------ ]] || fail "Bun verification ran in $dir with mode $mode"
+  [[ "$dir" == "$fixture/tmp/"* ]] || fail "Bun verification ran outside TMPDIR: $dir"
+  [[ ! -e "$dir" ]] || fail "installer left its verification directory: $dir"
+done <"$fixture/bun-cwd"
+[[ $(wc -l <"$fixture/bun-cwd") -eq 2 ]] || fail "expected two Bun verification runs"
 [[ -x "$install_root/bin/hya" ]] || fail "missing installed binary: hya"
 [[ ! -e "$install_root/bin/hya-migration" ]] || fail "installer created retired hya-migration link"
 [[ ! -e "$install_root/bin/hya-backend" ]] || fail "installer kept the legacy hya-backend executable"
@@ -231,6 +240,18 @@ if run_install "$rollback_root" env HYA_INSTALL_SMOKE_FAIL=hya >/dev/null 2>&1; 
   fail "install should fail when a post-placement smoke fails"
 fi
 assert_previous_install "$rollback_root" "a post-placement rollback"
+
+# A prefix that is not on PATH keeps the verified install and only warns.
+off_path_root="$fixture/off-path"
+seed_previous_install "$off_path_root"
+off_path_err=$(PATH="$fake_bin:$PATH" CARGO_TARGET_DIR="$target" \
+  HYA_BUN_PREFLIGHT_MARKER="$fixture/bun-ready" \
+  bash ./install.sh --prefix "$off_path_root" --profile debug 2>&1 >/dev/null) ||
+  fail "installer failed because its prefix is not on PATH"
+contains "$off_path_err" "hya is not first on PATH. Add this to your shell profile: export PATH=\"$off_path_root/bin:\$PATH\""
+[[ $(<"$off_path_root/bin/hya") != old-binary ]] || fail "installer rolled back the binary of an off-PATH prefix"
+[[ ! -e "$off_path_root/lib/hya/bun-adapter/marker" ]] || fail "installer rolled back the Bun adapter of an off-PATH prefix"
+no_leftovers "$off_path_root" || fail "installer left temporary or backup paths for an off-PATH prefix"
 
 # Run the installed adapter from outside the checkout when a real Bun exists.
 # This verifies the installed runtime does not depend on HYA_BUN_ADAPTER_DIR.
