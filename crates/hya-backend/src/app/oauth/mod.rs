@@ -83,7 +83,8 @@ pub(crate) struct OAuthLoginResult {
     pub auth_path: PathBuf,
     pub account: u32,
     pub config_path: PathBuf,
-    pub base_url: String,
+    pub provider_base_url: Option<String>,
+    pub endpoint: String,
     pub model: String,
     pub models: Vec<String>,
     pub models_from_catalog: bool,
@@ -244,7 +245,7 @@ pub(crate) async fn login(
     }
     let base_url = saved
         .base_url
-        .or(provider_config.base_url)
+        .or_else(|| provider_config.base_url.clone())
         .unwrap_or(base_url);
     let headers = merge_account_headers(provider_config.headers.iter().chain(&saved.headers));
     let preferred = opts.model.unwrap_or_else(|| flow.default_model().into());
@@ -280,8 +281,9 @@ pub(crate) async fn login(
         kind,
         auth_path,
         account: saved.id,
-        config_path,
-        base_url,
+        config_path: provider_config.path,
+        provider_base_url: provider_config.base_url,
+        endpoint: base_url,
         model,
         models,
         models_from_catalog,
@@ -684,7 +686,7 @@ headers = { x-tenant = "default", x-provider = "keep" }
         let result = login(opts, &kinds).await.unwrap();
         server.abort();
 
-        assert_eq!(result.base_url, relay);
+        assert_eq!(result.endpoint, relay);
         assert!(result.models_from_catalog);
         assert_eq!(result.models, ["relay-model"]);
     }
@@ -789,6 +791,44 @@ base_url = "https://configured.invalid/v1"
         assert!(matches!(error, OAuthError::Config(_)));
         assert!(!auth_path.exists());
         assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
+    }
+
+    #[tokio::test]
+    async fn login_reports_provider_url_and_account_endpoint_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider_url = "https://configured.invalid/v1";
+        let account_url = "https://account.invalid/v1";
+        let models = format!(
+            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"{provider_url}\"\n"
+        );
+        let models_path = dir.path().join("models.toml");
+        std::fs::write(&models_path, &models).unwrap();
+        let id = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()))
+            .save_account(
+                "oauth-test",
+                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                SaveAccountOptions {
+                    base_url: Some(account_url.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.account = Some(id);
+        let result = login(opts, &kinds).await.unwrap();
+        assert_eq!(result.config_path, models_path);
+        let summary = crate::admin::oauth_login_summary(&result);
+        let config_line = summary
+            .lines()
+            .find(|line| line.contains("config:"))
+            .unwrap();
+        assert!(config_line.contains(provider_url), "{summary}");
+        assert!(!config_line.contains(account_url), "{summary}");
+        assert!(
+            summary.contains(&format!("endpoint: {account_url}")),
+            "{summary}"
+        );
+        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models);
     }
 
     #[tokio::test]
