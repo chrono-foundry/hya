@@ -261,6 +261,63 @@ async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc
     );
 }
 
+async fn abandoned_questions_are_pruned_and_resolved() {
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let state = base_state().await.with_question_requests(q_rx).build();
+    let app = router(state);
+    let session = SessionId::new();
+    let ask = async || {
+        let requested = collect_sse(&app, "/v2/events/stream", |f| {
+            f["event"]["questionRequested"].is_object()
+        })
+        .await;
+        let id = QuestionRequestId::new();
+        let (req, asker) = select_question(id, session);
+        q_tx.send(req).unwrap();
+        let _ = requested.await.unwrap();
+        // The asking tool call is cancelled.
+        drop(asker);
+        let resolved = collect_sse(&app, "/v2/events/stream", move |f| {
+            f["event"]["interactionResolved"]["request"] == json!(id.to_string())
+        })
+        .await;
+        (id, resolved)
+    };
+
+    let resolved_within = async |h| {
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .is_ok()
+    };
+    let (_, resolved) = ask().await;
+    assert!(
+        ok_get(&app, "/v2/interactions")
+            .await
+            .get("interactions")
+            .is_none()
+    );
+    assert!(
+        resolved_within(resolved).await,
+        "listing kept the abandoned question"
+    );
+
+    let (id, resolved) = ask().await;
+    assert_err(
+        post(
+            &app,
+            &format!("/v2/interactions/{id}/respond"),
+            json!({"question": {"answer": "main"}}),
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    assert!(
+        resolved_within(resolved).await,
+        "answering did not resolve the abandoned question"
+    );
+}
+
 async fn stream_filtering_descendant_questions_interactions_only_and_catalog_notices() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (q_tx, q_rx) = mpsc::unbounded_channel();
@@ -1562,6 +1619,7 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
 #[tokio::test]
 async fn v2_interactions_and_tools_suite_1() {
     permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc().await;
+    abandoned_questions_are_pruned_and_resolved().await;
     stream_filtering_descendant_questions_interactions_only_and_catalog_notices().await;
     permission_modes_list_update_replay_and_yolo_approves_tree_asks().await;
     bypass_rechecks_pending_and_late_asks_against_explicit_denies().await;
