@@ -2735,8 +2735,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn skill_copy_preserves_executable_bits() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
         let root = tempfile::tempdir()?;
+        // Let file creation apply the current umask without changing it for other tests.
+        let control = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(root.path().join("control.sh"))?;
+        let expected = control.metadata()?.mode() & 0o111;
+
         let src = root.path().join("source");
         let script = src.join("scripts/extract.sh");
         fs::create_dir_all(src.join("scripts"))?;
@@ -2750,7 +2759,7 @@ mod tests {
             copy_skill_entry_pinned(&script, &pin_target_direct(&file)?, force)?;
             for copied in [dir.join("scripts/extract.sh"), file] {
                 let mode = fs::metadata(&copied)?.mode() & 0o111;
-                assert_eq!(mode, 0o111, "{} lost its execute bits", copied.display());
+                assert_eq!(mode, expected, "execute bits on {}", copied.display());
             }
         }
         Ok(())
