@@ -217,6 +217,32 @@ fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
 }
 
 #[test]
+fn concurrent_orphan_cleanups_skip_entries_another_cleaner_removed() {
+    let temp = TempDir::new("cleanup-race");
+    let root = temp.0.join("staging");
+    for i in 0..200 {
+        let dir = root.join(format!("hya-bundle-stage-4242-{i}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package"), b"orphan").unwrap();
+    }
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        let cleaners: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    cleanup_orphaned_staging(&root)
+                })
+            })
+            .collect();
+        for c in cleaners {
+            c.join().unwrap().expect("concurrent cleanup");
+        }
+    });
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
 fn forged_prepared_json_diverging_from_manifest_is_rejected_on_inspect() {
     use hya_backend::bundle::{BundleError, PREPARED_ARCHIVE_ENTRY, read_public_package};
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
