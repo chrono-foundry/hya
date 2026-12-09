@@ -1065,6 +1065,7 @@ fn bash_scanner_rejects_hidden_commands() {
                 "git diff; [[ a =~ (#) ]]; hidden\n)",
                 "[[ $(hidden) == a ]]",
                 "[[ a == a # ]]; true\n]]; hidden",
+                "[[ (a == a)# ]]; true\n]]; hidden",
             ],
         ),
         (
@@ -1075,6 +1076,59 @@ fn bash_scanner_rejects_hidden_commands() {
                 "while true; do hidden; done",
                 "! hidden",
                 "time hidden",
+            ],
+        ),
+        (
+            "comments that look like function headers",
+            &[
+                "#f() '\nhidden\n#'",
+                "git diff; #f() \\\nhidden",
+                "#f() <<E\nhidden\nE",
+                "function #c\nhidden",
+            ],
+        ),
+        (
+            "conditional regex and extglob groups",
+            &[
+                "[[ a =~ ( #) ]]; hidden\n[[ x ]]",
+                "[[ a == @( #) ]]; hidden\n[[ x ]]",
+                "[[ a =~ (]] #) ]]; hidden",
+                "[[ a =~ (]] <<:) ]]\nhidden\n:",
+                "git diff\n[[ a =~ ( #) ]]\nhidden\n[[ x ]]",
+                "[[ a == !(]] #) ]]; hidden",
+                "[[ a =~ [(] ]]; hidden",
+            ],
+        ),
+        (
+            "heredoc parameter words",
+            &[
+                "cat <<E\n${x:-'${ hidden; }'}\nE",
+                "git diff <<E\n${x:-'${| hidden; }'}\nE",
+                "git diff <<E\n${x:-<(}'$(hidden)')}\nE",
+            ],
+        ),
+        (
+            "process substitution text in nested quotes",
+            &[
+                r#"git diff ${x:-"<("}; hidden; echo ")""#,
+                r#"git diff ${x:-">("}; hidden; echo ")""#,
+                r#"git diff ${x#"<("}; hidden; echo ")""#,
+                r#"git diff ${x#">("}; hidden; echo ")""#,
+                "git diff ${x:-\"<(\"}\nhidden\necho \")\"",
+                r#"git diff "${x:-<(hidden)}""#,
+            ],
+        ),
+        (
+            "command prefixes",
+            &[
+                "f() if hidden; then :; fi; f",
+                "f() while hidden; do break; done; f",
+                "time -- hidden",
+                "time -p -- hidden",
+                "time -- case a in a) hidden;; esac",
+                "coproc { hidden; }; wait",
+                "coproc myjob { hidden; }; wait",
+                "coproc hidden; wait",
             ],
         ),
     ];
@@ -1123,7 +1177,13 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "echo \"${x:-'hello'}\"",
         "echo \"${x:-\"hello\"}\"",
         "[[ a == a ]] && echo ok",
+        "[[ 'issue#12' =~ ^(issue)#([0-9]+)$ ]] && echo ok",
+        "[[ c#b =~ a|#b ]] && echo ok",
+        "[[ a =~ [[:space:]] ]] || echo ok",
+        "cat <<EOF\n${x:-'hello'}\nEOF",
         "f() { echo ok; }; f",
+        "coproc echo ok; wait",
+        "time -- echo ok",
     ];
     let mut failures = Vec::new();
     for (default_mode, deny, expected) in [

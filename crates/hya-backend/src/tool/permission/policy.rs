@@ -627,9 +627,17 @@ fn step_parameter<'a>(
     i: &mut usize,
     depth: usize,
     in_double_quotes: bool,
+    allow_process: bool,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<ShellStep, ShellScanError> {
-    let word = find_param_end(full, body, depth, in_double_quotes, on_fragment)?;
+    let word = find_param_end(
+        full,
+        body,
+        depth,
+        in_double_quotes,
+        allow_process,
+        on_fragment,
+    )?;
     if word.separator {
         on_fragment((
             Cow::Borrowed(&full[body..word.end - 1]),
@@ -679,8 +687,16 @@ fn step_shell_common<'a>(
                 return Ok(Some(ShellStep::Word));
             }
             if bytes.get(next) == Some(&b'{') {
-                return step_parameter(full, next + 1, i, depth, double_expansions, on_fragment)
-                    .map(Some);
+                return step_parameter(
+                    full,
+                    next + 1,
+                    i,
+                    depth,
+                    double_expansions,
+                    true,
+                    on_fragment,
+                )
+                .map(Some);
             }
             if !arithmetic && quote.is_none() && bytes.get(next) == Some(&b'\'') {
                 *quote = Some(b'$');
@@ -1090,8 +1106,40 @@ fn shell_keyword(bytes: &[u8], mut i: usize, word: &[u8]) -> Option<usize> {
 }
 
 fn command_prefix(bytes: &[u8], i: usize) -> Option<usize> {
-    if let Some(end) = shell_keyword(bytes, i, b"time") {
-        return Some(shell_keyword(bytes, skip_blanks(bytes, end), b"-p").unwrap_or(end));
+    if let Some(mut end) = shell_keyword(bytes, i, b"time") {
+        for option in [b"-p".as_slice(), b"--"] {
+            end = shell_keyword(bytes, skip_blanks(bytes, end), option).unwrap_or(end);
+        }
+        return Some(end);
+    }
+    if let Some(end) = shell_keyword(bytes, i, b"coproc") {
+        // `coproc NAME` names the coprocess only when a compound command follows.
+        let name = skip_blanks(bytes, end);
+        let mut word = name;
+        while bytes
+            .get(word)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            word = after_continuations(bytes, word + 1);
+        }
+        let open = skip_blanks(bytes, word);
+        let compound = match bytes.get(open) {
+            Some(b'(') => true,
+            Some(b'{') => brace_word_ends(bytes, open),
+            _ => [
+                b"if".as_slice(),
+                b"while",
+                b"until",
+                b"for",
+                b"case",
+                b"select",
+                b"[[",
+            ]
+            .iter()
+            .any(|word| shell_keyword(bytes, open, word).is_some()),
+        };
+        let named = word > name && !bytes[name].is_ascii_digit() && open > word && compound;
+        return Some(if named { open } else { end });
     }
     [
         b"if".as_slice(),
@@ -1111,6 +1159,10 @@ fn command_prefix(bytes: &[u8], i: usize) -> Option<usize> {
 fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
     let keyword = shell_keyword(bytes, i, b"function");
     let name = keyword.map_or(i, |end| skip_blanks(bytes, end));
+    // A word that starts with `#` is a comment.
+    if bytes.get(name) == Some(&b'#') {
+        return None;
+    }
     let mut end = name;
     while bytes.get(end).is_some_and(|&b| {
         !shell_word_end(b) && !matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`' | b'=')
@@ -1132,6 +1184,9 @@ fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Read a `[[ ... ]]` conditional from just after `[[`. Its operators and
 /// parentheses are not command syntax, but `#` after a blank starts a comment.
+/// As in Bash, the word after `=~` keeps `|` and `(...)` groups, and an extglob
+/// `@(...)` group continues its word; a group's text up to its matching `)` is
+/// literal apart from quotes and substitutions.
 fn find_cond_end<'a>(
     full: &'a str,
     mut i: usize,
@@ -1140,32 +1195,64 @@ fn find_cond_end<'a>(
 ) -> Result<usize, ShellScanError> {
     let bytes = full.as_bytes();
     let (mut quote, mut blank, mut word_end) = (None, true, true);
+    let (mut expect_regex, mut regex, mut group) = (false, false, 0usize);
     while let Some(&b) = bytes.get(i) {
-        if let Some(step) = step_shell_common(
-            full,
-            &mut i,
-            &mut quote,
-            depth,
-            ShellScope::Subcommand,
-            on_fragment,
-        )? {
+        // Bash only counts parentheses in a group, so `<(` there is literal.
+        let literal = group > 0 && quote.is_none() && matches!(b, b'<' | b'>');
+        if !literal
+            && let Some(step) = step_shell_common(
+                full,
+                &mut i,
+                &mut quote,
+                depth,
+                ShellScope::Subcommand,
+                on_fragment,
+            )?
+        {
             if !matches!(step, ShellStep::Continuation) {
                 (blank, word_end) = (false, false);
+                regex |= std::mem::take(&mut expect_regex);
             }
             continue;
         }
-        match b {
-            b'#' if blank => {
-                i = next_newline(bytes, i);
-                continue;
+        if group > 0 {
+            match b {
+                b'(' => group += 1,
+                b')' => group -= 1,
+                _ => {}
             }
-            // `(#)` is a regex after `=~`, but `#` starts a comment after an operator.
-            b'#' if word_end => return Err(ShellScanError::AmbiguousExpansion),
-            _ if word_end && let Some(end) = shell_keyword(bytes, i, b"]]") => return Ok(end),
-            _ => {}
+            i += 1;
+            continue;
+        }
+        if b == b'#' && blank {
+            i = next_newline(bytes, i);
+            continue;
+        }
+        if expect_regex && !matches!(b, b' ' | b'\t' | b'\n') {
+            (expect_regex, regex) = (false, true);
+        } else if regex && shell_word_end(b) && !matches!(b, b'(' | b'|') {
+            regex = false;
+        }
+        if b == b'(' && (regex || follows_pattern_operator(bytes, i)) {
+            group = 1;
+        } else if !regex {
+            match b {
+                // `)#` or `|#` starts a comment, but such text may be a misread pattern.
+                b'#' if word_end => return Err(ShellScanError::AmbiguousExpansion),
+                _ if word_end && let Some(end) = shell_keyword(bytes, i, b"]]") => {
+                    return Ok(end);
+                }
+                _ if word_end && let Some(end) = shell_keyword(bytes, i, b"=~") => {
+                    expect_regex = true;
+                    i = end;
+                    (blank, word_end) = (false, false);
+                    continue;
+                }
+                _ => {}
+            }
         }
         blank = matches!(b, b' ' | b'\t' | b'\n');
-        word_end = shell_word_end(b);
+        word_end = (group == 0 && !regex) && shell_word_end(b);
         i += 1;
     }
     Err(ShellScanError::Unclosed)
@@ -1500,7 +1587,8 @@ fn step_heredoc<'a>(
             return Ok(());
         }
         if bytes.get(next) == Some(&b'{') {
-            step_parameter(full, next + 1, i, depth, false, on_fragment)?;
+            // A heredoc body expands like a double-quoted word, without process substitution.
+            step_parameter(full, next + 1, i, depth, true, false, on_fragment)?;
             return Ok(());
         }
     }
@@ -1579,6 +1667,7 @@ fn find_param_end<'a>(
     body: usize,
     depth: usize,
     mut in_double_quotes: bool,
+    allow_process: bool,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<ParamWord, ShellScanError> {
     // POSIX mode reads apostrophes in a double-quoted `${...}` literally, so
@@ -1634,7 +1723,15 @@ fn find_param_end<'a>(
                 Ok(None) | Err(ShellScanError::Unclosed) => {}
                 Err(e) => return Err(e),
             }
-        } else if let Some(fragment) = step_substitution(full, &mut i, next, depth, double, true)? {
+        } else if let Some(fragment) = step_substitution(
+            full,
+            &mut i,
+            next,
+            depth,
+            double,
+            // `<(` inside a nested `"..."` is literal text.
+            allow_process && quote.is_none(),
+        )? {
             on_fragment(fragment);
             continue;
         }
@@ -1774,7 +1871,7 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
         while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
             idx += 1;
         }
-        if let Some(end) = command_prefix(bytes, idx) {
+        if let Some(end) = command_prefix(bytes, idx).or_else(|| function_header(bytes, idx)) {
             idx = end;
             stripped = true;
             continue;
