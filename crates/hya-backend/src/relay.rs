@@ -723,8 +723,6 @@ async fn measure_idle(
     cfg: ClientConfig,
     probe_timeout: Duration,
 ) -> Result<(u64, Option<u64>)> {
-    use http_body_util::{BodyExt as _, Empty};
-    use hyper::body::Bytes;
     let cfg = ClientConfig {
         heartbeat: crate::relay_net::client::HeartbeatConfig::disabled(),
         ..cfg
@@ -742,40 +740,71 @@ async fn measure_idle(
     .await
     .context("the remote backend did not finish the tunnel handshake in time")?
     .map_err(|e| anyhow::anyhow!("the tunnel to the remote backend failed: {e}"))?;
+    probe_idle(tunnel, probe_timeout).await
+}
+
+async fn probe_idle(
+    tunnel: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    probe_timeout: Duration,
+) -> Result<(u64, Option<u64>)> {
+    use http_body_util::{BodyExt as _, Empty};
+    use hyper::body::Bytes;
+
     let (mut tx, conn) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tunnel)).await?;
-    let conn = tokio::spawn(conn);
-    let mut healthy = async || -> Result<bool> {
+    let mut conn = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn.without_shutdown()));
+    let mut probe = async || -> Result<()> {
         let req = hyper::Request::get("/v2/health")
             .header(hyper::header::HOST, "127.0.0.1")
             .body(Empty::<Bytes>::new())?;
         // Read the body too, so the next probe reuses this connection.
         let answered = async {
-            let r = tx.send_request(req).await?;
-            let ok = r.status().is_success();
-            r.into_body().collect().await?;
-            Ok::<_, hyper::Error>(ok)
+            let response = tx.send_request(req).await?;
+            let status = response.status();
+            response.into_body().collect().await?;
+            Ok::<_, hyper::Error>(status)
         };
-        Ok(matches!(
-            timeout(probe_timeout, answered).await,
-            Ok(Ok(true))
-        ))
+        let status = timeout(probe_timeout, answered)
+            .await
+            .context("the remote backend health probe timed out")?
+            .context("the remote backend health probe failed")?;
+        ensure!(
+            status.is_success(),
+            "the remote backend health probe returned HTTP {status}"
+        );
+        Ok(())
     };
-    ensure!(
-        healthy().await?,
-        "the remote backend did not answer a health probe over the tunnel"
-    );
-    let (mut survived, mut cut) = (0, None);
+    probe().await?;
+    let mut survived = 0;
     for gap in IDLE_GAPS_SECS {
-        tokio::time::sleep(Duration::from_secs(gap)).await;
-        if !healthy().await? {
-            cut = Some(gap);
-            break;
+        tokio::select! {
+            biased;
+            closed = &mut conn => {
+                if let Err(error) = closed.context("the idle tunnel task failed")? {
+                    use std::io::{Error as IoError, ErrorKind};
+                    let error = anyhow::Error::new(error);
+                    // The relay closes idle streams with a transport-level timeout.
+                    let transport_closed = error.chain().any(|cause| {
+                        cause.downcast_ref::<IoError>().is_some_and(|io| {
+                            matches!(
+                                io.kind(),
+                                ErrorKind::UnexpectedEof | ErrorKind::ConnectionAborted
+                                    | ErrorKind::ConnectionReset | ErrorKind::TimedOut
+                            )
+                        })
+                    });
+                    if !transport_closed {
+                        return Err(error.context("the tunnel failed during the idle gap"));
+                    }
+                }
+                return Ok((survived, Some(gap)));
+            }
+            () = tokio::time::sleep(Duration::from_secs(gap)) => {}
         }
+        probe().await?;
         survived = gap;
     }
-    conn.abort();
-    Ok((survived, cut))
+    Ok((survived, None))
 }
 
 fn abs_path(p: &Path) -> Result<PathBuf> {
@@ -1033,6 +1062,55 @@ pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    async fn read_health_request(server: &mut tokio::io::DuplexStream) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(server.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET /v2/health HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_reports_http_503_on_a_persistent_tunnel() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let serve = async {
+            for status in ["200 OK", "503 Service Unavailable"] {
+                read_health_request(&mut server).await;
+                server
+                    .write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the remote backend health probe returned HTTP 503 Service Unavailable"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_reports_timeout_on_a_persistent_tunnel() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let serve = async {
+            read_health_request(&mut server).await;
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            read_health_request(&mut server).await;
+        };
+
+        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the remote backend health probe timed out"
+        );
+    }
 
     #[test]
     fn bridge_loopback_and_token_authorization() {
