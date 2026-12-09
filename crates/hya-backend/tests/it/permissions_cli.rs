@@ -99,6 +99,98 @@ fn trust_edits_work_with_an_unresolvable_recorded_project() -> anyhow::Result<()
 }
 
 #[test]
+fn trust_set_updates_the_active_project_alias() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    std::fs::create_dir(home.join("config"))?;
+    let project = home.join("project");
+    std::fs::create_dir(&project)?;
+    let first = home.join("a-link");
+    let second = home.join("b-link");
+    std::os::unix::fs::symlink(&project, &first)?;
+    std::os::unix::fs::symlink(&project, &second)?;
+    // The parser picks the first alias in lexical order, irrespective of table order.
+    std::fs::write(
+        home.join("config/permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.\"{}\"]\ntrust = 'limited'\n[projects.\"{}\"]\ntrust = 'all'\n",
+            second.display(),
+            first.display()
+        ),
+    )?;
+
+    let show = ["permissions", "show", "--dir", "project", "--json"];
+    assert_eq!(json(&home, &show)?["trust"], "all");
+    success(&home, &["trust", "set", "none", "project"])?;
+    assert_eq!(json(&home, &show)?["trust"], "none");
+    Ok(())
+}
+
+#[test]
+fn revoke_by_id_removes_only_the_listed_project_alias_rule() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    std::fs::create_dir(home.join("config"))?;
+    let project = home.join("project");
+    std::fs::create_dir(&project)?;
+    let alias = home.join("alias");
+    std::os::unix::fs::symlink(&project, &alias)?;
+    std::fs::write(
+        home.join("config/permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.\"{}\"]\ntrust = 'all'\ndeny = ['Read(.env)']\n[projects.\"{}\"]\ndeny = ['Read(.env)']\n",
+            project.display(),
+            alias.display()
+        ),
+    )?;
+
+    let list = ["permissions", "list", "--json"];
+    let rows: Vec<Value> = serde_json::from_value(json(&home, &list)?)?;
+    let id = rows
+        .iter()
+        .find(|r| r["scope"] == alias.to_string_lossy().as_ref())
+        .and_then(|r| r["id"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing alias rule ID"))?;
+    success(&home, &["permissions", "revoke", id])?;
+
+    let shown = json(
+        &home,
+        &["permissions", "show", "--dir", "project", "--json"],
+    )?;
+    assert_eq!(shown["deny"], serde_json::json!(["Read(.env)"]));
+    let remaining: Vec<Value> = serde_json::from_value(json(&home, &list)?)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["scope"], project.to_string_lossy().as_ref());
+    Ok(())
+}
+
+#[test]
+fn revoke_by_id_removes_a_rule_from_an_unresolvable_project() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    std::fs::create_dir(home.join("config"))?;
+    std::fs::write(home.join("was-a-dir"), "")?;
+    let stale = home.join("was-a-dir/project");
+    std::fs::write(
+        home.join("config/permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.\"{}\"]\nallow = ['Read(.env)']\n",
+            stale.display()
+        ),
+    )?;
+
+    let list = ["permissions", "list", "--json"];
+    let rows = json(&home, &list)?;
+    assert_eq!(rows[0]["scope"], stale.to_string_lossy().as_ref());
+    let id = rows[0]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing stale rule ID"))?;
+    success(&home, &["permissions", "revoke", id])?;
+    assert_eq!(json(&home, &list)?, serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
 fn headless_exec_obeys_trust_and_never_saves_the_override() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();

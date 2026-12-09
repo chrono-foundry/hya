@@ -499,7 +499,7 @@ pub struct PermissionsStore {
     path: PathBuf,
     preset: Option<String>,
     /// Last load error; the snapshot then stays at the last valid file.
-    state: Mutex<(Stamp, Arc<PermissionsFile>, Option<String>)>,
+    state: Mutex<(Option<Stamp>, Arc<PermissionsFile>, Option<String>)>,
 }
 
 fn parse_validated(
@@ -515,7 +515,9 @@ fn parse_validated(
 }
 
 impl PermissionsStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Stamp, Arc<PermissionsFile>, Option<String>)> {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Option<Stamp>, Arc<PermissionsFile>, Option<String>)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn path(&self) -> &Path {
@@ -530,7 +532,7 @@ impl PermissionsStore {
         Ok(Self {
             path,
             preset,
-            state: Mutex::new((stamp(meta, &raw), Arc::new(snap), None)),
+            state: Mutex::new((Some(stamp(meta, &raw)), Arc::new(snap), None)),
         })
     }
     pub fn snapshot(&self) -> Arc<PermissionsFile> {
@@ -541,13 +543,17 @@ impl PermissionsStore {
     }
     pub(crate) fn reload_if_changed(&self) -> anyhow::Result<bool> {
         let mut st = self.lock();
-        let (meta, raw) = read(&self.path)?;
+        let (meta, raw) = read(&self.path).inspect_err(|e| {
+            // Revalidate after a read failure even if the same contents return.
+            st.0 = None;
+            st.2 = Some(format!("{e:#}"));
+        })?;
         let cur = stamp(meta, &raw);
-        if st.0 == cur {
+        if st.0.as_ref() == Some(&cur) {
             return Ok(false);
         }
-        let same = st.0.1 == cur.1;
-        st.0 = cur;
+        let same = st.0.as_ref().is_some_and(|last| last.1 == cur.1);
+        st.0 = Some(cur);
         if same {
             return Ok(false);
         }
@@ -629,16 +635,15 @@ fn scope_table<'a>(
     let Some(key) = key else { return Ok(root) };
     let inline = root.get("projects").is_some_and(Item::is_inline_table);
     let ps = ensure_child(root, "projects", false)?;
-    // Prefer the exact key: `parse` makes it the active table when several resolve to `key`.
+    // Match `parse`: prefer the exact key, then the first alias in lexical order.
     let ex = if ps.contains_key(key) {
         None
     } else {
-        ps.iter().find_map(|(sp, _)| {
-            project_key(Path::new(sp))
-                .ok()
-                .filter(|c| c == key)
-                .map(|_| sp.to_owned())
-        })
+        ps.iter()
+            .map(|(sp, _)| sp)
+            .filter(|sp| project_key(Path::new(sp)).is_ok_and(|c| c == key))
+            .min()
+            .map(str::to_owned)
     };
     ensure_child(ps, ex.as_deref().unwrap_or(key), inline)
 }
@@ -743,7 +748,16 @@ fn edit_rule(
     rem_act: Option<&Action>,
     by_id: bool,
 ) -> anyhow::Result<bool> {
-    let key = dir.map(project_key).transpose()?;
+    let key = if by_id {
+        dir.map(|d| {
+            d.to_str()
+                .map(str::to_owned)
+                .context("non-UTF-8 Project key")
+        })
+        .transpose()?
+    } else {
+        dir.map(project_key).transpose()?
+    };
     let retain = |arr: &mut Array, keep: &mut dyn FnMut(&toml_edit::Value) -> bool| {
         let n = arr.len();
         arr.retain(keep);
@@ -868,6 +882,26 @@ mod tests {
             let f = PermissionsStore::open(perms.clone())?.snapshot();
             assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_reload_reports_error_until_original_contents_return() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let perms = tmp.path().join("permissions.toml");
+        let valid = "schema_version = 1\ndeny = ['Read(.env)']\n";
+        fs::write(&perms, valid)?;
+        let store = PermissionsStore::open(perms.clone())?;
+
+        fs::write(&perms, b"schema_version = 1\n# caf\xe9\n")?;
+        assert!(store.reload_if_changed().is_err());
+        assert_eq!(store.snapshot().deny, ["Read(.env)"]);
+        assert!(store.load_error().is_some_and(|e| e.contains("UTF-8")));
+
+        fs::write(&perms, valid)?;
+        store.reload_if_changed()?;
+        assert_eq!(store.load_error(), None);
+        assert_eq!(store.snapshot().deny, ["Read(.env)"]);
         Ok(())
     }
 
