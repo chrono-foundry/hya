@@ -978,6 +978,243 @@ async fn read_preserves_valid_utf8_with_nul_bytes() {
     assert_eq!(page["metadata"]["totalLines"], 2);
 }
 
+#[cfg(unix)]
+async fn read_refuses_special_files_and_bounds_newline_free_files() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let read = builtin("read");
+
+    let fifo = root.join("pipe");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c is a NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // Releases a reader blocked in open(2), so a regression fails instead of hanging.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+    });
+    let started = std::time::Instant::now();
+    let err = read
+        .execute(&ctx, json!({"path": "pipe"}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Input(_)), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    let big = std::fs::File::create(root.join("sparse.bin")).unwrap();
+    big.set_len(64 * 1024 * 1024).unwrap();
+    let res = read
+        .execute(&ctx, json!({"path": "sparse.bin", "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(res["metadata"]["totalLines"], 1);
+    assert_eq!(res["metadata"]["truncated"], true);
+    assert!(serde_json::to_vec(&res["output"]).unwrap().len() <= 50 * 1024);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_read_refuses_fifos() {
+    handle_reads_refuse_fifos("local", ".hya/local").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_reads_refuse_fifos() {
+    handle_reads_refuse_fifos("artifact", ".hya/tool-output").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_read_spills_only_into_plain_roots() {
+    use hya_backend::core_kernel::output_cap::cap_tool_output_spilling;
+    use hya_backend::tool::handle::ArtifactStore;
+    use std::os::unix::fs::symlink;
+
+    for symlinked in [None, Some(".hya"), Some(".hya/tool-output")] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if let Some(name) = symlinked {
+            let link = root.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target.path(), link).unwrap();
+        }
+        let store = ArtifactStore::new(root.join(".hya/tool-output"));
+        let full = "line of text\n".repeat(1000);
+        let output =
+            cap_tool_output_spilling(json!(full), ToolResultPolicy::Default, &store, "test");
+        let output = output.as_str().unwrap();
+        let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+        let read = builtin("read");
+        if let Some(name) = symlinked {
+            assert!(!output.contains("artifact://"), "{name}");
+            assert!(output.contains("chars omitted …]"));
+            assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+            std::fs::create_dir_all(store.root()).unwrap();
+            std::fs::write(store.root().join("existing"), "text").unwrap();
+            assert!(matches!(
+                read.execute(&ctx, json!({"path": "artifact://existing"}))
+                    .await,
+                Err(ToolError::Input(_))
+            ));
+        } else {
+            let id = output
+                .split_once("artifact://")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let result = read
+                .execute(
+                    &ctx,
+                    json!({"path": format!("artifact://{id}"), "limit": 1}),
+                )
+                .await
+                .unwrap();
+            assert!(result["output"].as_str().unwrap().contains("line of text"));
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_reads_refuse_fifos(scheme: &str, directory: &str) {
+    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let fifo = root.join(directory).join("pipe");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    if scheme == "artifact" {
+        std::fs::write(root.join(directory).join("body"), "text").unwrap();
+        std::fs::hard_link(&fifo, root.join(directory).join("body.meta.json")).unwrap();
+    }
+
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    // Keep the FIFO open until both calls finish. Release a blocked read on regression.
+    let (done, release) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let _writer = writer;
+        let _ = release.recv_timeout(Duration::from_secs(3));
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let result = tokio::time::timeout_at(deadline, async {
+        let mut errors = Vec::new();
+        errors.push(
+            builtin("read")
+                .execute(&ctx, json!({"path": format!("{scheme}://pipe")}))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let handles = ctx.handles();
+        let mut uris = vec![format!("{scheme}://pipe?head=1")];
+        if scheme == "artifact" {
+            uris.push("artifact://body".into());
+        }
+        for uri in uris {
+            errors.push(
+                handles
+                    .resolve_uri(ctx.session, &uri)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            );
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+        Some(errors)
+    })
+    .await;
+    drop(done);
+    watchdog.join().unwrap();
+
+    for result in result
+        .ok()
+        .flatten()
+        .expect("FIFO reads should not wait for EOF")
+    {
+        let error = result.unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn local_read_pages_files_above_the_uri_body_limit() {
+    handle_read_pages_files_above_the_uri_body_limit("local", ".hya/local", "large.txt").await;
+}
+
+#[tokio::test]
+async fn artifact_read_pages_files_above_the_uri_body_limit() {
+    handle_read_pages_files_above_the_uri_body_limit("artifact", ".hya/tool-output", "large").await;
+}
+
+async fn handle_read_pages_files_above_the_uri_body_limit(
+    scheme: &str,
+    directory: &str,
+    name: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let path = root.join(directory).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"first\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    let uri = format!("{scheme}://{name}");
+    let page = builtin("read")
+        .execute(&ctx, json!({"path": uri, "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(page["title"], uri);
+    assert_eq!(page["metadata"]["path"], uri);
+    assert_eq!(page["metadata"]["totalLines"], 2);
+    assert_eq!(page["metadata"]["nextOffset"], 2);
+    assert!(page["output"].as_str().unwrap().starts_with("first\n\n"));
+    let projected = format!("{uri}?head=1");
+    for uri in [&uri, &projected] {
+        let Err(error) = ctx.handles().resolve_uri(ctx.session, uri).await else {
+            panic!("URI resolution accepted an oversized file");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("16777216 byte {scheme} URI body limit"))
+        );
+    }
+}
+
 async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1144,6 +1381,113 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
     assert!(output.starts_with("HEAD"));
     assert!(output.contains("72400 bytes omitted here"));
     assert!(output.ends_with("TAIL\n[exit code: 0]"));
+}
+
+#[cfg(unix)]
+async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let spills = root.join(".hya/tool-output");
+    std::fs::create_dir_all(&spills).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let (old, recent, artifact) = (
+        spills.join("tool_1000_1_0.txt"),
+        spills.join(format!("tool_{now_ms}_1_0.txt")),
+        spills.join("1000-1-0"),
+    );
+    for f in [&old, &recent, &artifact] {
+        std::fs::write(f, "x").unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let result = builtin("bash")
+        .execute(
+            &ctx,
+            json!({"command": "yes | head -c 70000000; sleep 30", "timeout": 20}),
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    assert_eq!(result["exit_code"], Value::Null);
+    assert_eq!(result["metadata"]["truncated"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+    let path = Path::new(result["metadata"]["outputPath"].as_str().unwrap());
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+    assert!(!old.exists());
+    assert!(recent.exists() && artifact.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_capture_stop_with_nul_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
+    let result = builtin("bash")
+        .execute(
+            &ctx,
+            json!({"command": "head -c 68157440 /dev/zero; sleep 30", "timeout": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["exit_code"], Value::Null);
+    assert!(result.get("timed_out").is_none());
+    assert_eq!(result["metadata"]["outputTruncated"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+    assert!(
+        result["status"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_capture_cap_even_when_the_shell_exits() {
+    for command in [
+        "head -c 73400320 /dev/zero",
+        "head -c 69206016 /dev/zero",
+        "yes | head -c 73400320",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
+        let result = builtin("bash")
+            .execute(&ctx, json!({"command": command}))
+            .await
+            .unwrap();
+        let notice = "more than 67108864 bytes of output";
+        assert!(
+            result["status"]
+                .as_str()
+                .is_some_and(|s| s.contains(notice)),
+            "{command}"
+        );
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .contains(notice)
+        );
+        let path = result["metadata"]["outputPath"].as_str().unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1833,8 @@ async fn standard_tools_suite_4() {
     read_write_edit_bash_enforce_permissions_scope_and_coding_caps().await;
     read_large_text_counts_all_lines_and_validates_the_unselected_tail().await;
     read_preserves_valid_utf8_with_nul_bytes().await;
+    #[cfg(unix)]
+    read_refuses_special_files_and_bounds_newline_free_files().await;
     read_directory_sorts_and_pages_with_directory_suffixes().await;
 }
 
@@ -1497,5 +1843,6 @@ async fn standard_tools_suite_5() {
     bash_budgeted_completion_follows_shell_exit().await;
     bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
     bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
+    bash_stops_at_the_capture_cap_and_prunes_old_spills().await;
     handle_router_supports_internal_handles_and_custom_uri_schema_handlers().await;
 }

@@ -29,7 +29,7 @@ function confineLinux(): (path: Buffer, argv: Buffer, envp: Buffer) => number {
   allow(`/proc/${process.pid}`, RD | RDIR); allow("/dev/null", RD | WR); allow("/dev/urandom", RD)
   const arch = process.arch === "arm64" ? { a: 0xc00000b7, s: 198, sp: 199 } : process.arch === "x64" ? { a: 0xc000003e, s: 41, sp: 53 } : unavailable(`seccomp filter not defined for ${process.arch}`)
   const ins = (c: number, jt: number, jf: number, k: number) => { const b = Buffer.alloc(8); b.writeUInt16LE(c, 0); b[2] = jt; b[3] = jf; b.writeUInt32LE(k >>> 0, 4); return b }
-  const filter = Buffer.concat([ins(0x20, 0, 0, 4), ins(0x15, 1, 0, arch.a), ins(0x06, 0, 0, 0x80000000), ins(0x20, 0, 0, 0), ins(0x15, 2, 0, arch.s), ins(0x15, 1, 0, arch.sp), ins(0x06, 0, 0, 0x7fff0000), ins(0x06, 0, 0, 0x00050001)])
+  const filter = Buffer.concat([ins(0x20, 0, 0, 4), ins(0x15, 1, 0, arch.a), ins(0x06, 0, 0, 0x80000000), ins(0x20, 0, 0, 0), ins(0x35, 5, 0, 0x40000000), ins(0x15, 4, 0, arch.s), ins(0x15, 3, 0, arch.sp), ins(0x35, 0, 1, 425), ins(0x25, 0, 1, 427), ins(0x06, 0, 0, 0x7fff0000), ins(0x06, 0, 0, 0x00050001)])
   const fprog = Buffer.alloc(16); fprog.writeUInt16LE(filter.length / 8, 0); fprog.writeBigUInt64LE(BigInt(ptr(filter)), 8)
   if (libc.symbols.prctl(38, 1n, 0n, 0n, 0n) !== 0) unavailable(`no_new_privs failed (errno ${errno()})`)
   if (libc.symbols.syscall(446n, BigInt(ruleset), 0n, 0n, 0n) !== 0n) unavailable(`landlock_restrict_self failed (errno ${errno()})`)

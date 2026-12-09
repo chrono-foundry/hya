@@ -7,14 +7,16 @@ use super::{
 use crate::core_kernel::output_cap::{
     json_char_len, serialized_string_len, serialized_string_len_within,
 };
-use crate::tool::handle::HandleError;
-use crate::tool::path::display_path;
+use crate::tool::handle::{
+    ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection,
+};
+use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read as _};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +53,25 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         "offset must be a positive 1-based integer"
     );
     ensure!(limit != Some(0), "limit must be a positive integer");
-    match ctx.handles().resolve_uri(ctx.session, &path).await {
+    let handles = ctx.handles();
+    if path.starts_with("local://") || path.starts_with("artifact://") {
+        let handle: HandleRef = path.parse().map_err(map_handle_error)?;
+        if handle.projection() == &Projection::Whole {
+            ctx.permission
+                .assert(Action::Read, Resource::Path(path.clone()))
+                .await?;
+            check_cancel(ctx)?;
+            let cancel = ctx.cancel.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                read_file_handle(&handles, &handle, &path, offset, limit, &cancel)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            check_cancel(ctx)?;
+            return result;
+        }
+    }
+    match handles.resolve_uri(ctx.session, &path).await {
         Ok(r) => {
             check_cancel(ctx)?;
             ctx.permission
@@ -83,6 +103,33 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             .map_err(io::Error::other)?;
     check_cancel(ctx)?;
     res
+}
+
+fn read_file_handle(
+    handles: &HandleRouter,
+    handle: &HandleRef,
+    uri: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    let file = match handle.scheme() {
+        HandleScheme::Local => {
+            let target = handles
+                .local_read_target(handle)
+                .map_err(map_handle_error)?;
+            open_read_file(&target, uri, &fs::metadata(&target)?)?
+        }
+        HandleScheme::Artifact => {
+            let id = ArtifactId::parse(handle.path()).map_err(map_handle_error)?;
+            handles
+                .artifacts()
+                .open_body(&id)
+                .map_err(map_handle_error)?
+        }
+        HandleScheme::Skill => unreachable!("skill handles do not use paged file reads"),
+    };
+    read_text(file, uri, uri, offset, limit, cancel)
 }
 
 fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
@@ -148,7 +195,8 @@ fn read_path(
     if meta.is_dir() {
         return read_dir(path, title, offset, limit, cancel);
     }
-    let mut rdr = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let file = open_read_file(path, title, &meta)?;
+    let mut rdr = BufReader::with_capacity(64 * 1024, file);
     let b = rdr.fill_buf()?;
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
@@ -182,24 +230,76 @@ fn read_path(
             json!({"title": title, "output": format!("Image file ({mime}, {size} bytes)."), "metadata": {"path": disp, "truncated": false}, "attachments": [{"type": "file", "mime": mime, "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes))}]})
         });
     }
+    read_text(rdr, title, &display_path(path), offset, limit, cancel)
+}
+
+fn open_read_file(
+    path: &Path,
+    title: &str,
+    metadata: &fs::Metadata,
+) -> Result<fs::File, ToolError> {
+    open_regular_file(path, metadata, true).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            ToolError::Input(format!("{title} is not a regular file"))
+        } else {
+            e.into()
+        }
+    })
+}
+
+fn read_text(
+    mut rdr: impl io::Read,
+    title: &str,
+    target: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
     let start = offset.unwrap_or(1) - 1;
     let end = start.saturating_add(limit.unwrap_or(usize::MAX));
-    let (mut kept, mut total, mut line) = (String::new(), 0usize, String::new());
+    // Read in chunks, not lines: a newline-free file must not be buffered whole.
+    // `buf[..carry]` holds a UTF-8 sequence split by the previous chunk.
+    let (mut kept, mut total, mut open_line) = (String::new(), 0usize, false);
+    let (mut buf, mut carry) = (vec![0u8; 64 * 1024], 0usize);
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    };
     loop {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        line.clear();
-        if rdr.read_line(&mut line)? == 0 {
+        let n = carry + rdr.read(&mut buf[carry..])?;
+        if n == carry {
+            if carry > 0 {
+                return Err(invalid().into());
+            }
             break;
         }
-        if total >= start && total < end && kept.len() < MAX_OUT + 4 {
-            let rem = (MAX_OUT + 4) - kept.len();
-            kept.push_str(&line[..line.floor_char_boundary(rem.min(line.len()))]);
+        let text = match std::str::from_utf8(&buf[..n]) {
+            Ok(t) => t,
+            Err(e) if e.error_len().is_none() => {
+                // SAFETY: from_utf8 validated `..valid_up_to()`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..e.valid_up_to()]) }
+            }
+            Err(_) => return Err(invalid().into()),
+        };
+        for seg in text.split_inclusive('\n') {
+            if total >= start && total < end && kept.len() < MAX_OUT + 4 {
+                let rem = (MAX_OUT + 4) - kept.len();
+                kept.push_str(&seg[..seg.floor_char_boundary(rem.min(seg.len()))]);
+            }
+            open_line = !seg.ends_with('\n');
+            total += usize::from(!open_line);
         }
-        total += 1;
+        let done = text.len();
+        buf.copy_within(done..n, 0);
+        carry = n - done;
     }
-    format_text(title, &display_path(path), &kept, total, offset, limit)
+    total += usize::from(open_line);
+    format_text(title, target, &kept, total, offset, limit)
 }
 
 fn read_dir(
@@ -322,4 +422,48 @@ fn format_text(
     cap(
         json!({"title": title, "output": output, "metadata": {"path": target, "lineStart": start, "lineEnd": end, "totalLines": total, "truncated": truncated, "nextOffset": next}}),
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::test_alloc::LIVE_PEAK;
+
+    #[test]
+    fn local_read_bounds_allocations_for_newline_free_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_file_handle_read_bounds_allocations(
+            &dir,
+            ".hya/local/large.txt",
+            "local://large.txt",
+        );
+    }
+
+    #[test]
+    fn artifact_read_bounds_allocations_for_newline_free_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_file_handle_read_bounds_allocations(
+            &dir,
+            ".hya/tool-output/large",
+            "artifact://large",
+        );
+    }
+
+    fn assert_file_handle_read_bounds_allocations(dir: &tempfile::TempDir, file: &str, uri: &str) {
+        let root = dir.path();
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(file).unwrap().set_len(32 << 20).unwrap();
+        let handles = HandleRouter::new(root);
+        let handle = uri.parse().unwrap();
+        let cancel = CancellationToken::new();
+        LIVE_PEAK.set(Some((0, 0)));
+        let result = read_file_handle(&handles, &handle, uri, None, Some(1), &cancel);
+        let (_, peak) = LIVE_PEAK.replace(None).unwrap();
+        let result = result.unwrap();
+        assert!(peak < 1 << 20, "paged read allocated {peak} bytes at peak");
+        assert_eq!(result["metadata"]["totalLines"], 1);
+        assert_eq!(result["metadata"]["truncated"], true);
+    }
 }
