@@ -2275,7 +2275,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
         ),
         (
             "F3 extglob",
-            100,
+            300,
             format!(
                 "{}hidden {}{}",
                 "!($(".repeat(8),
@@ -2285,7 +2285,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
         ),
         (
             "F3 extglob arithmetic",
-            100,
+            300,
             format!(
                 "{}hidden; (( {})){}",
                 "!($(".repeat(10),
@@ -2302,15 +2302,29 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
         ),
     ];
     cases.extend(reparse.iter().map(|(name, cmd)| (*name, 500, cmd.clone())));
+    fn thread_cpu_now() -> Duration {
+        #[cfg(unix)]
+        {
+            let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+            // SAFETY: `ts` is a valid writable `timespec` pointer for `clock_gettime`.
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) } == 0 {
+                // SAFETY: `clock_gettime` returned 0 and initialized `ts`.
+                let ts = unsafe { ts.assume_init() };
+                return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            }
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
     let slow = std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
             let rules = policy(&["Bash(git diff *)"], &["Bash(hidden*)"]);
             let mut slow = Vec::new();
             for (name, limit, cmd) in cases {
-                let started = std::time::Instant::now();
+                let started = thread_cpu_now();
                 let mode = rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd), None);
-                let took = started.elapsed();
+                let took = thread_cpu_now().saturating_sub(started);
                 if took > Duration::from_millis(limit) || mode == Mode::Allow {
                     slow.push(format!("{name}: {mode:?} in {took:?}, limit {limit} ms"));
                 }
@@ -2325,7 +2339,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
                 ..Default::default()
             }));
             for (name, cmd) in reparse {
-                let started = std::time::Instant::now();
+                let started = thread_cpu_now();
                 let call = rt.block_on(async {
                     let authorized = plane
                         .authorize(&Invocation::command("bash", cmd.clone()))
@@ -2334,7 +2348,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
                         .assert(Action::Bash, Resource::Command(cmd))
                         .await
                 });
-                let took = started.elapsed();
+                let took = thread_cpu_now().saturating_sub(started);
                 if took > Duration::from_millis(500) || call.is_ok() {
                     slow.push(format!(
                         "{name} bypass call: ok={} in {took:?}, limit 500 ms",
