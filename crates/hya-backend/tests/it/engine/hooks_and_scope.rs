@@ -677,6 +677,24 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
     );
 }
 
+/// No provider takes `top_p`, so `chat.params` neither offers it nor accepts a patch that sets it.
+fn chat_params_rejects_a_top_p_patch_and_keeps_the_request() {
+    use hya_backend::core_kernel::kernel::request::request_with_messages;
+    use hya_backend::engine::hooks::{ChatParamsScope, ChatParamsState};
+    use hya_backend::tool::host_runtime::HostError;
+
+    let mut req = request_with_messages("sys", vec![], &ModelRef::new("test/model"), vec![], None);
+    req.temperature = Some(0.2);
+    let mut st = ChatParamsState::new(&mut req);
+    let scope = ChatParamsScope::ParamsOnly;
+    assert!(st.project(scope, &[]).get("top_p").is_none());
+    let err = st
+        .apply_patch(scope, json!({"temperature": 0.5, "top_p": 0.25}))
+        .unwrap_err();
+    assert!(matches!(err, HostError::InvalidInput(m) if m.contains("top_p")));
+    assert_eq!(req.temperature, Some(0.2));
+}
+
 async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let prepared = prepare_package(BundleSource::new(
         "plugin",
@@ -1358,6 +1376,7 @@ async fn hooks_and_scope_suite_1() {
     tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact().await;
     command_execute_before_mutates_text_before_user_message_is_admitted().await;
     text_complete_replaces_assistant_text_before_projection_finishes().await;
+    chat_params_rejects_a_top_p_patch_and_keeps_the_request();
 }
 
 #[tokio::test]

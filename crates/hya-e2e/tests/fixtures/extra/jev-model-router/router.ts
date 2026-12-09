@@ -62,7 +62,6 @@ export interface WireRequest {
   messages: unknown[];
   tools: unknown[];
   temperature?: number | null;
-  top_p?: number | null;
   max_output_tokens?: number | null;
   reasoning_effort?: string | null;
   extra?: Record<string, string>;

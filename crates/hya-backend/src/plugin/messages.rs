@@ -529,8 +529,6 @@ pub struct WireCompletionRequest<'a> {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
-    pub top_p: Option<f32>,
-    #[serde(default)]
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub reasoning_effort: Option<Cow<'a, str>>,
@@ -552,9 +550,6 @@ pub struct ChatParamsPatch {
     #[serde(default, deserialize_with = "present")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<Option<f32>>,
-    #[serde(default, deserialize_with = "present")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<Option<f32>>,
     #[serde(default, deserialize_with = "present")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<Option<u32>>,
@@ -720,6 +715,11 @@ impl<'de> Deserialize<'de> for ChatParamsOutcomeWire {
         let patch = match (patch, request) {
             (Some(p), None) => p,
             (None, Some(mut r)) => {
+                if r.remove("top_p").is_some_and(|v| !v.is_null()) {
+                    return Err(serde::de::Error::custom(
+                        "chat.params field top_p is unsupported",
+                    ));
+                }
                 if let Some(v) = r.remove("reasoning")
                     && !v.is_null()
                 {
@@ -736,7 +736,6 @@ impl<'de> Deserialize<'de> for ChatParamsOutcomeWire {
                             | "messages"
                             | "tools"
                             | "temperature"
-                            | "top_p"
                             | "max_output_tokens"
                             | "reasoning_effort"
                             | "extra"
