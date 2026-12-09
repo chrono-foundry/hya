@@ -31,7 +31,9 @@ tui:
     - tui.transcript.embed
 ```
 
-Use `@hya/tui-sdk` and relative JavaScript, TypeScript, or JSON imports that resolve inside your extension's materialized directory. Dynamic imports require literal paths. Import attributes, Bun macros, absolute paths, and symlinks that lead outside the directory fail during bundling, including when the OS sandbox is disabled.
+Use `@hya/tui-sdk` and relative JavaScript, TypeScript, or JSON imports inside your extension's materialized directory. Use literal paths for dynamic imports so Bun can bundle them. When a JavaScript specifier has no matching file, `.js` can resolve to `.ts` or `.tsx`, `.jsx` to `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`. The extension host rejects import attributes, external imports, absolute paths, and symlinks that leave the source directory. Bun's `node_modules` macro restriction applies even when the OS sandbox is disabled.
+
+For classic JSX in `.tsx` and `.jsx`, place a strict JSON `tsconfig.json` at the root of the materialized extension and include it in the bundle assets. Set `compilerOptions.jsx` to `"react"` and set `jsxFactory` and `jsxFragmentFactory` as needed. The extension host reads only these JSX settings from the file.
 
 Import `defineTuiExtension` and `transcriptNode` from `@hya/tui-sdk` (bundled automatically by the extension host—no `npm install` needed at runtime):
 
@@ -207,7 +209,7 @@ Declare only the permissions your extension uses (inspect active permissions any
 
 Remote extensions the backend marks as first-party can start automatically. Other remote extensions start `blocked` until you run `/extensions enable <bundle-id>` while connected to that backend. Enable preferences are backend-specific, and `/extensions trust` applies only to local extensions.
 
-The extension cache stores local sources under `tui-extensions/local/<digest>/` and remote sources under `tui-extensions/remote/<backend-hash>/<digest>/`. After upgrading from the legacy top-level cache layout, the TUI fetches sources into the scoped cache as needed.
+The extension cache stores local sources under `tui-extensions/local/node_modules/<digest>/` and remote sources under `tui-extensions/remote/<backend-hash>/node_modules/<digest>/`. After upgrading, the TUI fetches sources into the new layout as needed.
 
 ## Live Browser Preview & Testing
 

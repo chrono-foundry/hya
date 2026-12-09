@@ -57,7 +57,7 @@ export function parseCatalogEntry(value: unknown): CatalogExtension | string {
 export function locateSdk(from = resolve(packageRoot, "src/extensions")): InstalledSdk | undefined { for (const name of ["tui-sdk", "hya-tui-sdk"]) { const dir = resolve(from, "../../..", name); try { const m = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: unknown }; if (typeof m.version === "string" && existsSync(join(dir, "src/main.ts"))) { let mt = 0; try { mt = Math.floor(statSync(join(dir, "src/runtime.ts")).mtimeMs) } catch {} return { dir, version: m.version, cacheTag: `${m.version}-${mt}` } } } catch {} } return undefined }
 const remoteBackendKey = (remote: string) => sha256(remote).slice(0, 16)
 // Legacy top-level digests may belong to any backend. Only use scoped caches.
-export const extensionCacheDir = (root: string, remote: false | string = false) => remote === false ? join(root, "local") : join(root, "remote", remoteBackendKey(remote))
+export const extensionCacheDir = (root: string, remote: false | string = false) => remote === false ? join(root, "local", "node_modules") : join(root, "remote", remoteBackendKey(remote), "node_modules")
 // The fixed backend prefix keeps slashes in the backend identity and bundle ID from aliasing.
 export const enabledKey = (id: string, remote: false | string) => remote === false ? id : `remote:${remoteBackendKey(remote)}/${id}`
 export const sdkCompatible = (req: string, has: string) => { const [maj, min = 0] = req.split(".").map(Number), [hMaj, hMin = 0] = has.split(".").map(Number); return maj === extensionSdkMajor && hMaj === extensionSdkMajor && Number.isInteger(min) && min <= hMin }

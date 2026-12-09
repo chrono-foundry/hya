@@ -56,7 +56,7 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
 }
 
 describe("extension VM isolation", () => {
-  test("rejects import attributes before bundling extension source", async () => {
+  test("rejects import attributes on otherwise supported modules", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-attributes-"));
     try {
       const entry = join(dir, "main.ts");
@@ -74,14 +74,38 @@ describe("extension VM isolation", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("rejects a symlink whose canonical path leaves the extension directory", async () => {
+  test("rejects asset loader attributes and leaves external files out of the bundle", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "hya-sdk-asset-attrs-"));
+    try {
+      const root = join(parent, "extension"), entry = join(root, "main.ts");
+      mkdirSync(root);
+      writeFileSync(join(parent, "outside.txt"), "outside");
+      writeFileSync(join(root, "asset.txt"), "inside");
+      symlinkSync(join(parent, "outside.txt"), join(root, "linked.txt"));
+      for (const type of ["text", "file", "toml", "wasm", "sqlite"]) {
+        writeFileSync(entry, `import data from "./asset.txt" with { type: "${type}" }; export default data;`);
+        const sqlite = type === "sqlite";
+        await expect(bundleExtension(entry)).rejects.toThrow(sqlite ? "external imports are not supported" : "unsupported extension module type");
+        writeFileSync(entry, `import data from "./linked.txt" with { type: "${type}" }; export default data;`);
+        await expect(bundleExtension(entry)).rejects.toThrow(sqlite ? "external imports are not supported" : "outside the extension or SDK directory");
+      }
+    } finally { rmSync(parent, { recursive: true, force: true }); }
+  });
+
+  test("confines remapped specifiers and tsconfig.json to the extension directory", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-symlink-"));
     try {
-      const root = join(dir, "extension"), entry = join(root, "main.ts"), empty = join(dir, "empty.ts");
+      const root = join(dir, "extension"), entry = join(root, "main.ts"), outside = join(dir, "outside.ts");
       mkdirSync(root);
-      writeFileSync(empty, "");
-      symlinkSync(empty, join(root, "helper.ts"));
-      writeFileSync(entry, 'import "./helper"; export default {};');
+      writeFileSync(outside, "export default 'outside';");
+      symlinkSync(outside, join(root, "helper.ts"));
+      for (const specifier of ["./helper", "./helper.js", "../outside.js"]) {
+        writeFileSync(entry, `import value from "${specifier}"; export default value;`);
+        await expect(bundleExtension(entry)).rejects.toThrow("outside the extension or SDK directory");
+      }
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), "{}");
+      symlinkSync(join(dir, "tsconfig.json"), join(root, "tsconfig.json"));
       await expect(bundleExtension(entry)).rejects.toThrow("outside the extension or SDK directory");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
