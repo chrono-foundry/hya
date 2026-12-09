@@ -787,6 +787,45 @@ async fn read_timeout_interrupts_only_its_own_connection() {
     }
 }
 
+/// A read whose caller drops it mid-statement interrupts that statement and
+/// frees its connection, so abandoned reads cannot pin the interactive pool.
+#[tokio::test]
+async fn dropped_read_releases_its_interactive_connection() {
+    const RUNAWAY: &str = "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n \
+                           WHERE i < 1000000000) SELECT sum(i) FROM n";
+    let (_db, store) = Db::open().await;
+    for _ in 0..store.interactive_reads.options().get_max_connections() {
+        let mut read = Box::pin(store.with_interactive_reads(store.run_read_with_timeout(
+            "abandoned",
+            Duration::from_secs(60),
+            async |conn| {
+                Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                    .fetch_one(conn)
+                    .await?)
+            },
+        )));
+        // Let the statement start, then drop the caller well before its bound.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut read)
+                .await
+                .is_err()
+        );
+        drop(read);
+    }
+    let probe = store
+        .with_interactive_reads(store.run_read_with_timeout(
+            "probe",
+            Duration::from_secs(5),
+            async |conn| {
+                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                    .fetch_one(conn)
+                    .await?)
+            },
+        ))
+        .await;
+    assert_eq!(probe.unwrap(), 1);
+}
+
 #[tokio::test]
 #[ignore = "serial release baseline"]
 async fn read_in_code_project_changes() {

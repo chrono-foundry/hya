@@ -140,6 +140,30 @@ struct RawSqliteHandle(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
 // SAFETY: SQLite allows `sqlite3_interrupt` from any thread.
 unsafe impl Send for RawSqliteHandle {}
 
+/// A reader connection whose statement is interrupted, and the connection
+/// closed, if the read is dropped before it finishes: by a timeout or by its
+/// caller going away. Otherwise the abandoned statement would keep running and
+/// hold the connection's pool slot.
+struct BoundedReader {
+    conn: sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    handle: RawSqliteHandle,
+    interrupt_on_drop: bool,
+}
+
+impl Drop for BoundedReader {
+    fn drop(&mut self) {
+        if self.interrupt_on_drop {
+            // Abort a runaway VM step so its WAL read mark is released.
+            // SAFETY: `conn` keeps the connection open, and SQLite allows
+            // `sqlite3_interrupt` from any thread.
+            unsafe { libsqlite3_sys::sqlite3_interrupt(self.handle.0.as_ptr()) };
+            // The interrupt stays in effect while any statement of this
+            // connection is still active, so no other read may reuse it.
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 impl SessionStore {
     /// Configure the estimated projection heap budget before starting runtime work.
     /// All clones of this store share the budget.
@@ -830,32 +854,24 @@ impl SessionStore {
         read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        // Held outside the timed future so a timeout can interrupt this
-        // connection's statement before the connection is released.
-        let mut reader = None;
+        let interrupt = self.write_queue.is_some() || self.read_only;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
             let mut conn = pool.acquire().await?;
             let handle = RawSqliteHandle(conn.lock_handle().await?.as_raw_handle());
-            let (conn, _) = reader.insert((conn, handle));
-            read(conn).await
+            let mut reader = BoundedReader {
+                conn,
+                handle,
+                interrupt_on_drop: interrupt,
+            };
+            let value = read(&mut reader.conn).await;
+            reader.interrupt_on_drop = false;
+            value
         })
         .await;
         match result {
             Err(_) => {
                 self.preferences.invalidate_all();
-                // A timeout during acquisition has no statement to interrupt.
-                if let Some((mut conn, handle)) = reader
-                    && (self.write_queue.is_some() || self.read_only)
-                {
-                    // Abort a runaway VM step so its WAL read mark is released.
-                    // SAFETY: `conn` keeps the connection open, and SQLite allows
-                    // `sqlite3_interrupt` from any thread.
-                    unsafe { libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr()) };
-                    // The interrupt stays in effect while any statement of this
-                    // connection is still active, so no other read may reuse it.
-                    conn.close_on_drop();
-                }
                 Err(StoreError::StorageTimeout { operation, timeout })
             }
             Ok(Err(error)) => {
