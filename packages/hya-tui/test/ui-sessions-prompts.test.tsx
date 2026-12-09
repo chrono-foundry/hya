@@ -3,6 +3,7 @@ import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
 import { promptArmMs, statusLineShown } from "../src/state/store"
 import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
+import { errorResponse } from "./support/mockBackend"
 
 let app: RenderedApp | undefined
 afterEach(async () => { await app?.dispose(); app = undefined })
@@ -149,6 +150,102 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.submit("ship it")
     await app.waitForGone("Release note?")
     expect(app.backend.calls.find((c) => c.path === "/v2/interactions/q-2/respond")?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+  })
+
+  test.each(["/answer", "switching sessions"] as const)("keeps both multi-question drafts after %s", async (route) => {
+    const otherSession = route === "/answer" ? "s1" : "s2"
+    const other = { ...multiQuestionAsk, id: "q-other", session: otherSession }
+    app = await renderApp({
+      seed: { sessions: [promptSession, { ...promptSession, id: "s2" }], interactions: [multiQuestionAsk, other] },
+      startup: { continue: false, session: "s1" },
+    })
+    await app.waitForText("Question 1/2")
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+
+    if (route === "/answer") await app.controller.submit("/answer q-other Staging")
+    else {
+      await app.controller.submit("/open s2")
+      await app.waitForText("Question 1/2")
+      await app.submit("Staging")
+      await app.waitForText("Question 2/2")
+      await app.controller.submit("/open s1")
+    }
+
+    await app.render()
+    expect(app.frame()).toContain("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    await app.controller.submit("/answer q-other hold")
+    expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).map((c) => [c.path, c.body])).toEqual([
+      ["/v2/interactions/q-2/respond", { question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }],
+      ["/v2/interactions/q-other/respond", { question: { answers: [{ labels: ["Staging"] }, { labels: ["hold"] }] } }],
+    ])
+    expect(app.store.state.questionAnswers).toEqual({})
+  })
+
+  test.each(["rejection", "a resolution event", "an interaction refresh"] as const)("clears only the resolved ask's draft after %s", async (route) => {
+    const other = { ...multiQuestionAsk, id: "q-other" }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: [multiQuestionAsk, other] } })
+    await app.controller.submit("/answer q-2 Production")
+    await app.controller.submit("/answer q-other Staging")
+    await app.waitForText("Question 2/2")
+
+    if (route === "rejection") await app.press("ESCAPE")
+    else {
+      app.backend.interactions = [other]
+      if (route === "a resolution event") app.backend.emitSession("s1", { interactionResolved: { request: "q-2" } })
+      else app.backend.emitSessionFrame("s1", { resync: { lastSeq: "0" } })
+    }
+
+    await app.waitFor(() => app!.store.state.interactions.every((i) => i.id !== "q-2"), "resolved question removed")
+    await app.waitFor(() => app!.store.state.questionAnswers["q-2"] === undefined, "resolved draft removed")
+    expect(app.store.state.questionAnswers).toEqual({ "q-other": ["Staging"] })
+    await app.waitForText("Question 2/2")
+  })
+
+  test("rejects custom text before advancing an option-only question", async () => {
+    const optionOnly = { ...multiQuestionAsk, payload: { questions: [
+      { ...multiQuestionAsk.payload.questions[0]!, custom: false },
+      multiQuestionAsk.payload.questions[1]!,
+    ] } }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: [optionOnly] } })
+    await app.waitForText("Question 1/2")
+    const offeredOther = app.frame().includes("Other…")
+    await app.submit("canary")
+    expect(app.store.state.status).toBe("Choose one of the listed options")
+    await app.waitForText("Choose one of the listed options")
+    expect(app.frame()).toContain("Question 1/2")
+    expect(offeredOther).toBe(false)
+    await app.controller.submit("/answer q-2 canary")
+    expect(app.store.state.status).toBe("Choose one of the listed options")
+    expect(app.backend.calls.some((c) => c.path.endsWith("/respond"))).toBe(false)
+    await app.submit("Staging")
+    await app.waitForText("Question 2/2")
+  })
+
+  test.each(["a transport error", "an HTTP 400"] as const)("retries the last question with earlier answers after %s", async (failure) => {
+    let attempts = 0
+    app = await renderApp({ seed: {
+      sessions: [promptSession], interactions: [multiQuestionAsk],
+      onRequest: (method, path) => {
+        if (failure === "a transport error" && attempts === 1 && method === "GET" && path === "/v2/interactions") throw new TypeError("fetch failed")
+        if (method !== "POST" || path !== "/v2/interactions/q-2/respond" || ++attempts !== 1) return undefined
+        if (failure === "a transport error") throw new TypeError("fetch failed")
+        return errorResponse(400, "invalid_argument", "answer rejected")
+      },
+    } })
+    await app.waitForText("Question 1/2")
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    expect(app.store.state.status).toStartWith("Answer failed:")
+    await app.render()
+    expect(app.frame()).toContain("Question 2/2")
+
+    await app.controller.submit("/answer q-2 ship it")
+    await app.waitForGone("Release note?")
+    const body = { question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }
+    expect(app.backend.calls.filter((c) => c.path === "/v2/interactions/q-2/respond").map((c) => c.body)).toEqual([body, body])
   })
 
   test("renders grouped permission prompt and handles group approval", async () => {

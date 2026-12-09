@@ -27,7 +27,14 @@ export function StatusLine(props: { width: number }) {
   return <box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none"><For each={line().left}>{(p, i) => <><Show when={i() > 0}><span style={{ fg: colors.border }}>{separator}</span></Show><span style={{ fg: segColor(p.tone) }}>{p.text}</span></>}</For><Show when={line().right}>{(r) => <span style={{ fg: segColor(r().tone) }}>{" ".repeat(gap()) + r().text}</span>}</Show></text></box>
 }
 
-const promptHint = (v: PromptView, draft: boolean, mode: string) => v.group && !draft ? "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details" : (() => { const n = v.group ? 6 : v.options.length; return draft ? (v.kind === "question" ? `Enter sends the input as the answer · ${v.id}` : `Clear the input to answer with 1-${n} · or /approve ${v.id}`) : (v.kind === "question" ? `1-${n} or ↑↓ Enter · type an answer + Enter · Esc rejects · ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`) })()
+const promptHint = (v: PromptView, draft: boolean, mode: string) => {
+  if (v.group && !draft) return "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details"
+  const n = v.group ? 6 : v.options.length
+  if (v.kind === "permission") return draft ? `Clear the input to answer with 1-${n} · or /approve ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`
+  const custom = v.options.some((o) => o.choice.kind === "other")
+  if (draft) return `${custom ? "Enter sends the input as the answer" : "Enter accepts a listed option"} · ${v.id}`
+  return `1-${n} or ↑↓ Enter${custom ? " · type an answer + Enter" : ""} · Esc rejects · ${v.id}`
+}
 function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["group"]> }) {
   const { ui } = useApp(); let scroll: ScrollBoxRenderable | undefined
   const page = (d: -1 | 1) => { if (!scroll || scroll.scrollHeight <= scroll.viewport.height) return false; scroll.scrollBy(d * pageStep(scroll.viewport.height)); return true }

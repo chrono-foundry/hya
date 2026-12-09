@@ -13,7 +13,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
 import type { ExitMetadata } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, isQuestion, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController, errorText, serverStateText } from "../views/views"
@@ -738,13 +738,34 @@ export async function resolvePastedPaths(paths: readonly PastedPath[], ctx: { ch
 }
 export async function answerPrompt({ store, client }: { store: AppStore; client: HyaClient }, interaction: Interaction, choice: PromptChoice) {
   const t = interaction.title, decided = choice.kind === "group" ? (choice.response.decision === "PERMISSION_GROUP_DECISION_DENY_GROUP" ? `Denied group · ${t}` : choice.response.decision === "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" ? `Reviewing individually · ${t}` : `Allowed · ${choice.response.scope.slice(15).toLowerCase()} · ${t}`) : choice.kind === "allowOnce" ? `Allowed once · ${t}` : choice.kind === "allowAlways" ? `Always allowed · ${t}` : choice.kind === "deny" ? `Denied · ${t}` : choice.kind === "answer" ? `Answered · ${choice.answer}` : choice.kind === "reject" ? "Rejected the question" : "Type the answer in the input · Enter sends it"
-  const kept = store.state.questionAnswers, prior = choice.kind === "answer" && kept?.id === interaction.id ? kept.answers : [], count = questionsOf(interaction).length
-  if (choice.kind === "answer" && prior.length + 1 < count) { batch(() => { store.set("questionAnswers", { id: interaction.id, answers: [...prior, choice.answer] }); store.set("promptSelection", undefined); store.set("status", `Answered ${prior.length + 1} of ${count} · ${choice.answer}`) }); return }
-  const body = respondBody(choice, prior); if (!body) { store.set("status", decided); return }
-  if (kept?.id === interaction.id) store.set("questionAnswers", undefined)
-  store.resolveInteraction(interaction.id)
-  try { const r = await client.respondInteraction(interaction.id, body); store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided) }
-  catch (e) { store.unresolveInteraction(interaction.id); store.set("status", `Answer failed: ${String(e)}`); await client.listInteractions().then((r) => store.setInteractions(r)).catch(() => undefined) }
+  const id = interaction.id, prior = store.state.questionAnswers[id] ?? []
+  if (choice.kind === "answer") {
+    const questions = questionsOf(interaction), required = requiredQuestionOptions(questions[prior.length])
+    if (required.length && !required.includes(choice.answer)) {
+      store.set("status", "Choose one of the listed options")
+      return
+    }
+    if (prior.length + 1 < questions.length) {
+      batch(() => {
+        store.set("questionAnswers", { ...store.state.questionAnswers, [id]: [...prior, choice.answer] })
+        if (store.state.promptSelection?.id === id) store.set("promptSelection", undefined)
+        store.set("status", `Answered ${prior.length + 1} of ${questions.length} · ${choice.answer}`)
+      })
+      return
+    }
+  }
+  const body = respondBody(choice, prior)
+  if (!body) { store.set("status", decided); return }
+  if (!store.beginInteractionResponse(id)) return
+  try {
+    const r = await client.respondInteraction(id, body)
+    store.resolveInteraction(id)
+    store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
+  } catch (e) {
+    store.unresolveInteraction(interaction)
+    store.set("status", `Answer failed: ${String(e)}`)
+    await client.listInteractions().then((r) => store.setInteractions(r)).catch(() => undefined)
+  }
 }
 export async function pagePromptMembers({ store, client }: { store: AppStore; client: HyaClient }, id: string, action: "toggle" | "next") {
   const prev = store.state.promptMemberPage, page = prev?.id === id ? prev : undefined
@@ -973,7 +994,10 @@ export function createController({ client, store, directory, remote: startedRemo
     reviewPending: () => void reviewPending().catch((e: unknown) => status(`Review failed: ${String(e)}`)),
     cancelTurn: () => void turns.cancel().catch((e: unknown) => status(`Cancel failed: ${String(e)}`)),
     toBackground: () => toBackground({ store, client, actions }),
-    answer: (i: Interaction, c: PromptChoice) => void answerPrompt({ store, client }, i, c).then(() => { if (c.kind !== "other") scheduleRefresh() }),
+    answer: (i: Interaction, c: PromptChoice) => {
+      const run = () => answerPrompt({ store, client }, i, c)
+      void (isQuestion(i) ? reported(run) : run()).then(() => { if (c.kind !== "other") scheduleRefresh() })
+    },
     pagePromptMembers: (id: string, a: "toggle" | "next") => void pagePromptMembers({ store, client }, id, a),
     findFiles: async (q: string) => rankPaths(await client.findFiles(findPattern(q), 50), q, fileSuggestionLimit),
     pastePaths: (paths: readonly PastedPath[]) => resolvePastedPaths(paths, { chips, remote: backend.remote, workdir: store.state.selected?.workdir || directory, roots: activeProject(store.state)?.roots ?? [], existsOnBackend: (p) => { const s = backendScope(p); return s ? client.readFile(p, { directory: s, maxBytes: 1 }).then(Boolean, () => false) : Promise.resolve(false) }, resizeImages: store.state.structure.composer.paste.image_resize, ssh: inSshSession(env) }),
