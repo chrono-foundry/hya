@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
 use hya_backend::app::config::{
-    ModelEntryOverride, remove_model_entry, set_model_entry, upsert_provider_entry,
+    ModelEntryOverride, ensure_oauth_provider, remove_model_entry, set_model_entry,
+    upsert_provider_entry,
 };
 use hya_backend::engine::AgentOrigin;
 use hya_native_v3_wire::domain::ModelRef;
@@ -106,6 +107,50 @@ fn concurrent_agent_and_provider_edits_update_their_respective_files() -> anyhow
         std::fs::read_to_string(path.with_file_name("models.toml"))?.contains("[providers.gw]")
     );
     assert!(text.contains("model = \"gw/model\""));
+    std::fs::remove_dir_all(
+        path.parent()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn oauth_login_keeps_existing_provider_entry() -> anyhow::Result<()> {
+    let path = config_path()?;
+    let models_path = path.with_file_name("models.toml");
+    let models = r#"schema_version = 1
+[providers.anthropic]
+kind = "anthropic-compatible"
+base_url = "https://corp-proxy.example/v1"
+models = ["claude-sonnet-4-6"]
+"#;
+    std::fs::write(&models_path, models)?;
+    let existing = ensure_oauth_provider(
+        &path,
+        "anthropic",
+        "anthropic",
+        "https://api.anthropic.com/v1",
+    )?;
+    assert_eq!(std::fs::read_to_string(&models_path)?, models);
+    assert_eq!(
+        existing,
+        (
+            Some("anthropic-compatible".into()),
+            Some("https://corp-proxy.example/v1".into())
+        )
+    );
+
+    let created = ensure_oauth_provider(&path, "codex", "openai", "https://chatgpt.example/v1")?;
+    assert_eq!(
+        created,
+        (
+            Some("openai".into()),
+            Some("https://chatgpt.example/v1".into())
+        )
+    );
+    assert!(std::fs::read_to_string(&models_path)?.ends_with(
+        "[providers.codex]\nkind = \"openai\"\nbase_url = \"https://chatgpt.example/v1\"\nmodels = []\n"
+    ));
     std::fs::remove_dir_all(
         path.parent()
             .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?,

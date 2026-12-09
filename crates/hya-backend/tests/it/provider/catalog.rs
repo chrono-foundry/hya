@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hya_backend::provider::{
-    Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel, ModelCatalogSource,
+    Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel, ModelCatalogSource, ModelCost,
     OpenAiChatProtocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
     ProviderCatalogSource, ProviderCatalogState, ProviderModel, parse_catalog_payload,
     valid_provider_id,
@@ -333,4 +333,40 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
             "{payload}"
         );
     }
+}
+
+#[test]
+fn catalog_discovery_drops_invalid_prices() {
+    let rows = parse_catalog_payload(
+        &OpenAiChatProtocol,
+        &json!({"data": [
+            {"id": "negative", "pricing": {"prompt": "-1", "completion": "-1"}},
+            {"id": "nan", "pricing": {"prompt": "NaN", "completion": "0.000002"}},
+            {"id": "inf", "pricing": {"prompt": "0.000001", "completion": "inf"}},
+            {"id": "negative-cost", "cost": {"input": -5.0, "output": 7.5}},
+            {"id": "bad-cache", "pricing": {
+                "prompt": "0.000001", "completion": "0.000002", "input_cache_read": "-1"
+            }}
+        ]}),
+    )
+    .unwrap();
+    let costs: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.cost)).collect();
+    assert_eq!(
+        costs,
+        [
+            ("negative", None),
+            ("nan", None),
+            ("inf", None),
+            ("negative-cost", None),
+            (
+                "bad-cache",
+                Some(ModelCost {
+                    input: 1.0,
+                    output: 2.0,
+                    cache_read: None,
+                    cache_write: None,
+                })
+            ),
+        ]
+    );
 }

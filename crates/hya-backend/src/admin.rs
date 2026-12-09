@@ -1467,6 +1467,23 @@ fn provider_auth_label(id: &str, inline_api_key: bool, json: bool) -> Result<&'s
     Ok(if json { a } else { b })
 }
 
+pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
+    let provider_url = r
+        .provider_base_url
+        .as_ref()
+        .map_or_else(String::new, |url| format!(" (base_url: {url})"));
+    format!(
+        "Saved OAuth credentials for provider '{}' ({}) as account {}, now active.\n  auth:   {}\n  config: {}{provider_url}\n  endpoint: {} (kind: {})",
+        r.provider,
+        r.oauth_type,
+        r.account,
+        r.auth_path.display(),
+        r.config_path.display(),
+        r.endpoint,
+        r.kind,
+    )
+}
+
 pub(crate) async fn cmd_auth(
     cmd: AuthCommand,
     db: &str,
@@ -1515,16 +1532,7 @@ pub(crate) async fn cmd_auth(
             let r = oauth::login(opts, &kinds)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!(
-                "Saved OAuth credentials for provider '{}' ({}) as account {}, now active.\n  auth:   {}\n  config: {} (kind: {}, base_url: {})",
-                r.provider,
-                r.oauth_type,
-                r.account,
-                r.auth_path.display(),
-                r.config_path.display(),
-                r.kind,
-                r.base_url
-            );
+            println!("{}", oauth_login_summary(&r));
             if r.models_from_catalog {
                 println!(
                     "  catalog preview: {} models (preferred {}/{})",
@@ -2040,7 +2048,7 @@ pub(crate) async fn cmd_provider(
             config::remove_provider_entry(&active_config_path(), &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             auth::remove_token(&id)?;
-            model_cache::store_provider_or_warn(&id, &[]).await;
+            model_cache::remove_provider(&id)?;
             println!("Removed provider `{id}`");
             for path in config::provider_model_references(&id)? {
                 println!("warning: `{path}` in config.toml still names a model of `{id}`");

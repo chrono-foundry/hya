@@ -112,17 +112,27 @@ pub(crate) fn atomic_replace(
     body: &str,
     perms: Option<fs::Permissions>,
 ) -> anyhow::Result<()> {
+    stage_replace(path, body.as_bytes(), perms)?
+        .persist(path)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(super) fn stage_replace(
+    path: &Path,
+    body: &[u8],
+    perms: Option<fs::Permissions>,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(body.as_bytes())?;
+    tmp.write_all(body)?;
     if let Some(p) = perms {
         fs::set_permissions(tmp.path(), p)?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok(tmp)
 }
