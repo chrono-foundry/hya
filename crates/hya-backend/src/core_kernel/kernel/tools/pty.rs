@@ -31,7 +31,7 @@ impl Pty {
     /// as its controlling terminal; do not also set a process group on it.
     pub(super) fn attach(cmd: &mut Command) -> io::Result<Self> {
         let (mut m, mut s) = (-1, -1);
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: ROWS,
             ws_col: COLS,
             ws_xpixel: 0,
@@ -43,8 +43,8 @@ impl Pty {
                 &raw mut m,
                 &raw mut s,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &raw const ws,
+                std::ptr::null_mut::<libc::termios>() as _,
+                (&raw mut ws) as _,
             )
         } == -1
         {
@@ -62,7 +62,8 @@ impl Pty {
         // only async-signal-safe functions.
         unsafe {
             cmd.as_std_mut().pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                #[allow(clippy::useless_conversion)]
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())

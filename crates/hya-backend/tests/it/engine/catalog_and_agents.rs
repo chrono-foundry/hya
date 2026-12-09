@@ -52,7 +52,9 @@ use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_backend::store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
+#[cfg(target_os = "linux")]
+use hya_backend::store::StoreHealth;
+use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::{
     AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
@@ -4894,6 +4896,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
+    #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
     agent_model_configuration_session_override_and_model_selection().await;
     category_routing_resolution_failover_and_child_execution().await;

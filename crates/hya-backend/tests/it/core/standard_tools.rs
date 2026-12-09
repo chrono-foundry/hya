@@ -1841,6 +1841,7 @@ async fn standard_tools_suite_4() {
 #[tokio::test]
 async fn standard_tools_suite_5() {
     bash_budgeted_completion_follows_shell_exit().await;
+    #[cfg(target_os = "linux")]
     bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
     bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
     bash_stops_at_the_capture_cap_and_prunes_old_spills().await;

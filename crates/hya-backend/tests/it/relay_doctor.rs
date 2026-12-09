@@ -87,8 +87,8 @@ async fn relay_doctor_hidden_prompt(signal: Option<libc::c_int>) -> TestResult {
             &raw mut master,
             &raw mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut::<libc::termios>() as _,
+            std::ptr::null_mut::<libc::winsize>() as _,
         )
     } != 0
     {

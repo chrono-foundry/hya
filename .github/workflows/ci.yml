@@ -153,6 +153,37 @@ jobs:
       - name: clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets --features xtask/codegen -- -D warnings
+      # Cross-target type and lint check for macOS (`aarch64-apple-darwin`) so
+      # platform-specific `libc`/`cfg` divergences fail the PR gate instead of
+      # tag-only `release.yml`. `cargo clippy` emits metadata only and never
+      # links C archives, so stub `cc`/`ar` satisfy `-sys` build scripts.
+      - name: clippy (aarch64-apple-darwin)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin
+          stub="${RUNNER_TEMP:-/tmp}/hya-darwin-stub"
+          mkdir -p "$stub"
+          cat > "$stub/cc" <<'EOF'
+          #!/usr/bin/env bash
+          out=""
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -o) out="$2"; shift 2 ;;
+              -o*) out="${1#-o}"; shift ;;
+              *) shift ;;
+            esac
+          done
+          [[ -z "$out" ]] || { mkdir -p "$(dirname "$out")" && : > "$out"; }
+          EOF
+          cat > "$stub/ar" <<'EOF'
+          #!/usr/bin/env bash
+          [[ $# -lt 2 ]] || { mkdir -p "$(dirname "$2")" && : > "$2"; }
+          EOF
+          chmod +x "$stub/cc" "$stub/ar"
+          CC_aarch64_apple_darwin="$stub/cc" AR_aarch64_apple_darwin="$stub/ar" \
+            cargo clippy --locked --workspace --all-targets --features xtask/codegen --target aarch64-apple-darwin -- -D warnings
 
   build-bin:
     needs: changes

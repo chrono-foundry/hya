@@ -5929,6 +5929,7 @@ async fn kernel_suite_7() {
     file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git().await;
     outside_edits_between_rounds_and_during_shell().await;
     file_stamps_survive_reopening_the_database().await;
+    #[cfg(target_os = "linux")]
     independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart().await;
     dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt().await;
 }
