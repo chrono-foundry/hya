@@ -97,8 +97,13 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
 
     // Pinned Bun 1.4.2 and `@opentui/core-<target>@0.5.12` (`libopentui`) are
     // provisioned by scripts/hya-install.sh (and reused by `hya update`)
-    // rather than embedded in every release archive.
+    // rather than embedded in every release archive. The archive carries the
+    // pins, since `hya update` runs the installer of the release it replaces.
     stage_bun_programs(&root, pkg, &bun)?;
+    crate::write_file(
+        &pkg.join("lib/hya/runtime-pins.sh"),
+        runtime_pins(&fs::read_to_string(root.join("scripts/hya-install.sh"))?)?,
+    )?;
 
     let tui = pkg.join("lib/hya/tui");
     crate::copy_file(
@@ -164,6 +169,18 @@ fn opentui_native_pkg(target: &str) -> Result<(&'static str, &'static str)> {
         "x86_64-apple-darwin" => Ok(("@opentui/core-darwin-x64", "libopentui.dylib")),
         other => bail!("unsupported release target '{other}' for OpenTUI native library"),
     }
+}
+
+/// The `# BEGIN runtime pins` … `# END runtime pins` block of the installer.
+fn runtime_pins(installer: &str) -> Result<&str> {
+    const END: &str = "# END runtime pins\n";
+    let begin = installer
+        .find("# BEGIN runtime pins")
+        .context("scripts/hya-install.sh has no `# BEGIN runtime pins` line")?;
+    let len = installer[begin..]
+        .find(END)
+        .context("scripts/hya-install.sh has no `# END runtime pins` line")?;
+    Ok(&installer[begin..begin + len + END.len()])
 }
 
 fn stage_binaries(binaries: &Path, package: &Path) -> Result<()> {
@@ -375,6 +392,19 @@ mod tests {
             fs::write(bins.join("hya"), build).unwrap();
             stage_binaries(&bins, &pkg).unwrap();
             assert_eq!(fs::read_to_string(pkg.join("bin/hya")).unwrap(), build);
+        }
+    }
+
+    #[test]
+    fn runtime_pins_hold_the_installer_pins() {
+        let pins = runtime_pins(include_str!("../../../scripts/hya-install.sh")).unwrap();
+        for def in [
+            "bun_version=",
+            "opentui_version=",
+            "bun_asset_for_target()",
+            "opentui_asset_for_target()",
+        ] {
+            assert!(pins.contains(def), "{def} missing from:\n{pins}");
         }
     }
 

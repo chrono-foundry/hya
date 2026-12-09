@@ -848,3 +848,283 @@ async fn update_preserves_explicit_and_implicit_profile_precedence_and_custom_db
         "custom --db daemon inherited updater's HYA_PROFILE/HYA_CONFIG"
     );
 }
+
+/// An isolated update environment: a release mirror, a bundle mirror and XDG dirs.
+struct UpdateEnv {
+    _scratch: tempfile::TempDir,
+    root: std::path::PathBuf,
+    prefix: std::path::PathBuf,
+    releases: std::path::PathBuf,
+    mirror: std::path::PathBuf,
+}
+
+impl UpdateEnv {
+    fn new() -> Self {
+        // Inside the target dir, so a test can hard-link the hya binary into the prefix.
+        let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        Self {
+            prefix: root.join("prefix"),
+            releases: root.join("releases"),
+            mirror: root.join("registry"),
+            root,
+            _scratch: scratch,
+        }
+    }
+    fn hya(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        let url = |p: &Path| reqwest::Url::from_directory_path(p).unwrap().to_string();
+        cmd.arg("--db")
+            .arg(self.root.join("daemon.db"))
+            .current_dir(&self.root)
+            .env("HYA_TEST_REAL_HYA", hya_bin())
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env("HYA_TARGET", hya_backend::version::TARGET)
+            .env("HYA_RELEASES_URL", url(&self.releases))
+            .env(
+                "HYA_BUN_RELEASES_URL",
+                url(&self.root.join("no-bun-mirror")),
+            )
+            .env(
+                "HYA_OPENTUI_TARBALL_URL",
+                reqwest::Url::from_file_path(self.root.join("no-opentui-mirror.tgz"))
+                    .unwrap()
+                    .to_string(),
+            )
+            .env_remove("HYA_BUN_PATH")
+            .env_remove("HYA_REUSE_BUN_PATH")
+            .env_remove("HYA_OPENTUI_PATH")
+            .env_remove("HYA_REUSE_OPENTUI_PATH")
+            .env_remove("HYA_HOME")
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"));
+        cmd
+    }
+    fn registry_url(&self) -> String {
+        reqwest::Url::from_directory_path(&self.mirror)
+            .unwrap()
+            .to_string()
+    }
+    /// `hya update --prefix` run by the test's hya binary.
+    fn update(&self, version: &str) -> Output {
+        self.hya(Path::new(&hya_bin()))
+            .args(["update", "--version", version, "--registry"])
+            .arg(self.registry_url())
+            .arg("--prefix")
+            .arg(&self.prefix)
+            .output()
+            .unwrap()
+    }
+    /// Seed `test/first` built for another target and publish its ABI v3 replacement.
+    async fn seed_first(&self) -> BundleRegistry {
+        let path = self.root.join("data/hya/bundles/registry.sqlite3");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        seed_incompatible(&path, "test/first").await;
+        publish(&self.mirror, "first", &native_package("test/first"));
+        registry
+    }
+    /// Release `version` with `script` as its `bin/hya`.
+    fn release_with_script(&self, version: &str, script: &str) {
+        release(
+            &self.releases,
+            version,
+            false,
+            ReleaseFormat::TarXzWithoutBun,
+        );
+        let name = format!("hya-{version}-{}", hya_backend::version::TARGET);
+        executable(&self.releases.join(&name).join("bin/hya"), script);
+        let dir = self.releases.join(format!("download/v{version}"));
+        let filename = format!("{name}.tar.xz");
+        succeeded(
+            Command::new("tar")
+                .arg("-cJf")
+                .arg(dir.join(&filename))
+                .arg(&name)
+                .current_dir(&self.releases)
+                .output()
+                .unwrap(),
+        );
+        write(
+            &dir.join("SHA256SUMS"),
+            format!(
+                "{}  {filename}\n",
+                digest_bytes(&fs::read(dir.join(&filename)).unwrap())
+            ),
+        );
+    }
+    fn stage_dirs(&self) -> Vec<String> {
+        fs::read_dir(&self.prefix)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".hya-update-stage."))
+            .collect()
+    }
+}
+
+async fn first_abi(registry: &BundleRegistry) -> String {
+    let snap = registry.snapshot_with_catalogs().await.unwrap();
+    let loaded = snap
+        .bundles
+        .iter()
+        .find(|l| l.record.bundle_id == "test/first")
+        .unwrap();
+    let artifact = loaded.prepared.bundles()[0]
+        .runtime()
+        .unwrap()
+        .native_artifact
+        .clone()
+        .unwrap();
+    format!("{}/abi{}", artifact.target, artifact.abi_version)
+}
+
+#[tokio::test]
+async fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
+    let env = UpdateEnv::new();
+    release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(env.update("9.9.1"));
+    let bin = env.prefix.join("bin/hya");
+    let original = fs::read(&bin).unwrap();
+    // Killed after swapping bin/hya in, before lib/hya.
+    let stage = env.prefix.join(".hya-update-stage.1");
+    write(&stage.join("swap.list"), "bin/hya\nlib/hya\n");
+    write(&stage.join("lib/hya/tui-web/build"), "9.9.2");
+    fs::create_dir_all(stage.join("bin")).unwrap();
+    fs::create_dir_all(stage.join("previous/bin")).unwrap();
+    fs::rename(&bin, stage.join("previous/bin/hya")).unwrap();
+    executable(&bin, "#!/bin/sh\nexit 1\n");
+
+    let out = env.update("9.9.1");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("already installed"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    succeeded(out);
+    assert_eq!(fs::read(&bin).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "9.9.1"
+    );
+    assert!(env.stage_dirs().is_empty());
+}
+
+#[test]
+fn installed_hya_recovers_an_interrupted_runtime_swap() {
+    let env = UpdateEnv::new();
+    let (version, target) = (env!("CARGO_PKG_VERSION"), hya_backend::version::TARGET);
+    let bin = env.prefix.join("bin/hya");
+    let stage = env.prefix.join(".hya-update-stage.1");
+    let previous = stage.join("previous");
+    // The new binary is live, but the old runtime was moved aside before its replacement.
+    write(&stage.join("swap.list"), "bin/hya\nlib/hya\n");
+    write(&stage.join("lib/hya/tui-web/build"), "incoming");
+    write(&previous.join("lib/hya/tui-web/build"), "original");
+    fs::create_dir_all(stage.join("bin")).unwrap();
+    fs::create_dir_all(env.prefix.join("lib")).unwrap();
+    let old_bin = previous.join("bin/hya");
+    fs::create_dir_all(old_bin.parent().unwrap()).unwrap();
+    fs::hard_link(hya_bin(), &old_bin).unwrap();
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(&old_bin, &bin).unwrap();
+    let old_inode = fs::metadata(&old_bin).unwrap().ino();
+    // A retry sees the restored release as already installed and needs no archive.
+    write(
+        &env.releases.join(format!("download/v{version}/SHA256SUMS")),
+        format!("{}  hya-{version}-{target}.tar.gz\n", "0".repeat(64)),
+    );
+
+    let out = env
+        .hya(&bin)
+        .args(["update", "--version", version])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already installed"));
+    assert_eq!(fs::metadata(&bin).unwrap().ino(), old_inode);
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "original"
+    );
+    assert!(env.stage_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn self_update_of_the_installed_release_replaces_old_abi_native_bundles() {
+    let env = UpdateEnv::new();
+    let (version, target) = (env!("CARGO_PKG_VERSION"), hya_backend::version::TARGET);
+    let bin = env.prefix.join("bin/hya");
+    fs::create_dir_all(env.prefix.join("lib/hya")).unwrap();
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::hard_link(hya_bin(), &bin).unwrap();
+    // The installer reports "already installed" before it downloads the archive.
+    write(
+        &env.releases.join(format!("download/v{version}/SHA256SUMS")),
+        format!("{}  hya-{version}-{target}.tar.gz\n", "0".repeat(64)),
+    );
+    let registry = env.seed_first().await;
+
+    let out = env
+        .hya(&bin)
+        .args(["update", "--version", version, "--registry"])
+        .arg(env.registry_url())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("already installed"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    succeeded(out);
+    assert_eq!(first_abi(&registry).await, format!("{target}/abi3"));
+}
+
+#[tokio::test]
+async fn update_keeps_the_new_release_when_the_preflight_fails_after_the_registry_commit() {
+    let env = UpdateEnv::new();
+    release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(env.update("9.9.1"));
+    let registry = env.seed_first().await;
+    // The staged preflight commits the registry and gets the final go-ahead, then fails.
+    let script = "#!/bin/sh\ncase \"$*\" in\n*update-preflight*) \"$HYA_TEST_REAL_HYA\" \"$@\"; exit 9;;\n--version) echo 'hya 9.9.2';;\n*) exit 1;;\nesac\n";
+    env.release_with_script("9.9.2", script);
+
+    let out = env.update("9.9.2");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    succeeded(out);
+    assert!(
+        stderr.contains("after the bundle registry commit"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("bin/hya")).unwrap(),
+        script
+    );
+    assert_eq!(
+        first_abi(&registry).await,
+        format!("{}/abi3", hya_backend::version::TARGET)
+    );
+    assert!(env.stage_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn update_removes_stale_stage_dirs_that_never_started_a_swap() {
+    let env = UpdateEnv::new();
+    release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
+    succeeded(env.update("9.9.1"));
+    write(
+        &env.prefix.join(".hya-update-stage.1/previous/bin/hya"),
+        "stale",
+    );
+
+    succeeded(env.update("9.9.1"));
+    assert!(env.stage_dirs().is_empty());
+}
