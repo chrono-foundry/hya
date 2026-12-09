@@ -82,7 +82,8 @@ allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 
 Common `Tool(pattern)` matchers:
 
-- **Shell commands:** `Bash(git status)` (exact), `Bash(cargo check *)` (prefix glob), or `Bash(re:^git (status|diff)$)` (regex). A chained command (`;`, `&&`, `|`, newline) is allowed only if each part matches an allow rule. A command with a command or process substitution, a subshell, a redirection, or an unquoted `#` comment is allowed only by an exact or regex rule for the whole command. Deny and ask rules match every part, including the commands inside substitutions.
+- **Shell commands:** `Bash(git status)` (exact), `Bash(cargo check *)` (prefix glob), or `Bash(re:^git (status|diff)$)` (regex). A chained command (`;`, `&&`, `|`, newline) is allowed only if each part matches an allow rule. A command with a command or process substitution, a subshell, a redirection, or an unquoted `#` comment is allowed only by an exact or regex rule for the whole command. Deny and ask rules match every part, including the commands inside substitutions. A `#` inside a parameter word (`${...}`) is literal. A parameter word with a command separator that is unquoted within the word also requires an exact or regex rule, and Hya checks its parts against deny and ask rules.
+- **Shell syntax Hya cannot analyze:** Bash 5.3 brace command substitutions (`${ command; }` and `${|command; }`), legacy `$[...]` arithmetic, unterminated expansions and substitutions, and substitution nesting beyond the scanner limit require approval even in bypass mode. Any active Bash deny rule blocks these commands. A Bash ask rule also matches them, and Bash allow rules cannot grant automatic approval.
 - **Files & external folders:** `Read(.env)`, `Edit(src/*)`, `Write(CHANGELOG.md)`, `ExternalDir(/tmp/artifacts)`.
 - **Web, Skills & MCP:** `WebFetch(domain:docs.rs)`, `WebSearch`, `Skill(deploy)`, `mcp__github__*` (all tools on a server) or `Mcp(github:list_issues)` (one tool).
 

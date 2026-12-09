@@ -778,11 +778,39 @@ fn brace_command_substitution_requires_explicit_allow_and_keeps_deny() {
             "{cmd:?}"
         );
     }
-    for cmd in ["git diff '${ echo hidden; }'", "git diff ${x:-a|b}"] {
+    for cmd in [
+        "git diff '${ echo hidden; }'",
+        "git diff ${x:-'a|b'}",
+        r#"git diff "${x:-a}""#,
+    ] {
         let resource = Resource::Command(cmd.into());
         assert_eq!(
             rules.evaluate_resource(&Action::Bash, &resource, None),
             Mode::Allow,
+            "{cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn parameter_word_separators_require_explicit_allow_and_keep_deny() {
+    let allow_only = policy(&["Bash(git diff *)"], &[]);
+    let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
+    for cmd in ["git diff ${x:-a|b}", "git diff ${x:- #; echo hidden; }"] {
+        assert_eq!(
+            allow_only.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+            Mode::Ask,
+            "{cmd:?}"
+        );
+    }
+    for cmd in [
+        "git diff ${x:- #; echo hidden; }",
+        r#"git diff "${x:-$(echo hidden)}""#,
+        "X=${x:-a echo hidden }",
+    ] {
+        assert_eq!(
+            rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+            Mode::Deny,
             "{cmd:?}"
         );
     }
@@ -819,6 +847,109 @@ fn deeply_nested_parameter_expansion_keeps_deny() {
                 expected,
                 "{depth} levels, suffix {suffix:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn shell_expansion_ambiguity_keeps_deny() {
+    let mut failures = Vec::new();
+    let alternating = |n| format!("{}x{}", "${x:-$(echo ".repeat(n), ")}".repeat(n));
+    let cases = [
+        ("F1", "git diff $${x; hidden; echo }".into()),
+        ("F1", "git diff || git diff $[ ${x ]; hidden; echo }".into()),
+        ("F1", "X=$${a hidden }".into()),
+        ("F2", r##"git diff "${x:-'"'}"; hidden #'"##.into()),
+        ("F2", r##"git diff "${x:-" #"}"; hidden"##.into()),
+        ("F3", "git diff ${HOME:-${ #}}; hidden".into()),
+        ("F3", "git diff || git diff ${ #}; hidden".into()),
+        ("F3", r#"git diff "${HOME:-${ a}}"; hidden; : "x""#.into()),
+        ("F4", r#"git diff "${ { echo a; } }"; hidden; : "x""#.into()),
+        (
+            "F4",
+            r#"git diff "${ if true; then echo a; fi }"; hidden; : "x""#.into(),
+        ),
+        (
+            "F4",
+            r#"git diff "${ case x in a) ;; }) : ;; esac; hidden; }""#.into(),
+        ),
+        ("F5", format!("git diff {}; hidden", alternating(31))),
+        ("F5", format!("git diff {}; hidden", alternating(32))),
+        ("F5", format!("X={} hidden", alternating(16))),
+        ("F5", format!("X={} hidden", alternating(17))),
+    ];
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        let rules = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode,
+            allow: if default_mode == PermissionModel::Default {
+                vec!["Bash(git diff *)".into()]
+            } else {
+                vec![]
+            },
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for (index, (finding, cmd)) in cases.iter().enumerate() {
+            let mode = rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None);
+            println!("{finding} case {} {default_mode:?}: {mode:?}", index + 1);
+            if mode != Mode::Deny {
+                failures.push(format!(
+                    "{finding} case {} {default_mode:?}: {mode:?}",
+                    index + 1
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
+    let alternating = |n| format!("git diff {}x{}", "${x:-$(echo ".repeat(n), ")}".repeat(n));
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        for (cmd, unanalyzable) in [
+            ("git diff ${ echo a; }".to_owned(), true),
+            (r#"git diff "${x:-unclosed""#.to_owned(), true),
+            (alternating(32), false),
+            (alternating(33), true),
+        ] {
+            let resource = Resource::Command(cmd.clone());
+            for (denies, asks, expected) in [
+                (
+                    vec!["Read(*)"],
+                    vec![],
+                    if unanalyzable { Mode::Ask } else { Mode::Allow },
+                ),
+                (
+                    vec!["Read(*)"],
+                    vec!["Bash(other*)"],
+                    if unanalyzable { Mode::Ask } else { Mode::Allow },
+                ),
+                (
+                    vec!["Bash(other*)"],
+                    vec!["Bash(other*)"],
+                    if unanalyzable {
+                        Mode::Deny
+                    } else {
+                        Mode::Allow
+                    },
+                ),
+            ] {
+                let rules = PermissionPolicy::compile(PermissionRuleSpec {
+                    default_mode,
+                    allow: vec![format!("Bash({cmd})"), "Bash(re:^git diff )".into()],
+                    deny: denies.into_iter().map(str::to_owned).collect(),
+                    ask: asks.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    rules.evaluate_resource(&Action::Bash, &resource, None),
+                    expected,
+                    "{default_mode:?}: {cmd:?}"
+                );
+            }
         }
     }
 }
