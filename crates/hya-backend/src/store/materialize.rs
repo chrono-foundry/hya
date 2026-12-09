@@ -291,4 +291,59 @@ mod tests {
             assert_eq!(row.try_get::<String, _>("kind").unwrap(), expected_kind);
         }
     }
+
+    // A bundle-appended second SessionCreated must not make the projection
+    // disagree with the first-wins session row and project listing.
+    #[tokio::test]
+    async fn duplicate_session_created_keeps_projection_and_session_row_in_agreement() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (root, child) = (SessionId::new(), SessionId::new());
+        let (p1, p2) = (
+            hya_native_v3_wire::domain::ProjectId::new(),
+            hya_native_v3_wire::domain::ProjectId::new(),
+        );
+        let created = |session, parent, workdir: &str, project| Event::SessionCreated {
+            session,
+            parent,
+            agent: AgentName::new("build"),
+            model: ModelRef::new("fake"),
+            workdir: workdir.into(),
+            project: Some(project),
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
+        };
+        store
+            .append_event(root, &created(root, None, "/repo", p1))
+            .await
+            .unwrap();
+        store
+            .append_event(child, &created(child, Some(root), "/repo", p1))
+            .await
+            .unwrap();
+        store
+            .append_events(child, vec![created(child, None, "/other", p2)])
+            .await
+            .unwrap();
+        let proj = store.read_projection(child).await.unwrap();
+        let row = sqlx::query("SELECT workdir FROM session WHERE id = ?")
+            .bind(child.storage_key())
+            .fetch_one(&store.read_pool)
+            .await
+            .unwrap();
+        let store = &store;
+        let listed = |p| async move {
+            store
+                .list_sessions_in(Some(p))
+                .await
+                .unwrap()
+                .iter()
+                .any(|i| i.session == child)
+        };
+        assert_eq!(proj.session.parent, Some(root));
+        assert_eq!(proj.session.project, Some(p1));
+        assert_eq!(
+            proj.session.workdir.as_deref(),
+            Some(row.try_get::<String, _>("workdir").unwrap().as_str())
+        );
+        assert!(listed(p1).await && !listed(p2).await);
+    }
 }

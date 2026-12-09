@@ -15,13 +15,13 @@ use crate::engine::{
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
-use crate::tool::host_runtime::HookPoint;
+use crate::tool::host_runtime::{HookPoint, HostRuntime};
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
-    dispatch::host::turn_runner,
+    dispatch::host::{session_store, turn_runner},
     rpc::{CallError, Encoded, Method, WireMessage},
     wire::host as h,
 };
@@ -207,14 +207,21 @@ impl Fixture {
         method: Method<I, O>,
         input: I,
     ) -> Packet<O, Attachment> {
+        self.rpc_packet(method, Packet::new(input)).await.unwrap()
+    }
+
+    async fn rpc_packet<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        input: Packet<I, Attachment>,
+    ) -> Result<Packet<O, Attachment>, CallError> {
         relay(
             &self.loaded.client(),
             701,
             (method.id.interface << 16) | method.id.method,
-            Packet::new(input),
+            input,
         )
         .await
-        .unwrap()
     }
 }
 
@@ -278,6 +285,171 @@ async fn service_calls(peer: &V3Client) -> (u64, u64) {
             .unwrap()
             .message;
     (counts.handle, counts.readiness_handle)
+}
+
+#[tokio::test]
+async fn shutdown_sources_bounds_hanging_native_service_stop() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    let bundle = &prepared().bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+    let key = (
+        ID.to_owned(),
+        fingerprint(bundle, &config, false).unwrap(),
+        false,
+    );
+    let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    let loaded = native.loaded.get_if_loaded().unwrap();
+    let report = loaded.shutdown_result();
+    let peer = loaded.client();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 17, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+
+    let shutdown = tokio::spawn(async move { runtime.shutdown_sources().await });
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 18, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    // Advance the host teardown timer only after the fixture has entered Stop.
+    tokio::time::pause();
+    tokio::time::advance(crate::tool_loader::TEARDOWN_DEADLINE).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("hung Service.Stop blocked runtime shutdown past the teardown deadline")
+        })
+        .unwrap();
+
+    let report = report.borrow();
+    let report = report.as_ref().unwrap();
+    assert_eq!(report.finish_status, Some(STATUS_OK));
+    assert!(report.service_errors.is_empty());
+}
+
+#[tokio::test]
+async fn append_batch_creates_child_session_with_parent_extension() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let child = SessionId::new();
+    let mut pkt = Packet::new(h::AppendBatchRequest::default());
+    let payload = pkt
+        .attach(Attachment::Bytes {
+            media: MEDIA_JSON,
+            data: b"{}".to_vec(),
+        })
+        .unwrap();
+    pkt.message.events = vec![
+        h::EventWrite {
+            session: child.to_string(),
+            event: Some(child_created(&f)),
+            capability: None,
+        },
+        h::EventWrite {
+            session: f.session(),
+            event: Some(w::Event {
+                payload: Some(w::event::Payload::Extension(w::EventExtension {
+                    bundle: ID.into(),
+                    kind: "member_spawned".into(),
+                    payload: Some(payload),
+                })),
+            }),
+            capability: None,
+        },
+    ];
+    let reply = f
+        .rpc_packet(session_store::APPEND_BATCH, pkt)
+        .await
+        .unwrap();
+    assert_eq!(reply.message.envelopes.len(), 2);
+    let child = f.host.session_metadata(child).await.unwrap().unwrap();
+    assert_eq!(child.parent, Some(f.root));
+    assert!(f.engine.store().replay(f.root).await.unwrap().iter().any(|envelope| {
+        matches!(&envelope.event, Event::Extension { bundle, kind, .. } if bundle == ID && kind == "member_spawned")
+    }));
+}
+
+#[tokio::test]
+async fn session_store_rejects_duplicate_session_creates_before_writing() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let store = f.engine.store();
+    let existing = SessionId::new();
+    let reply = f
+        .rpc(
+            session_store::APPEND_EVENTS,
+            h::AppendEventsRequest {
+                session: existing.to_string(),
+                events: vec![child_created(&f)],
+                fence: None,
+            },
+        )
+        .await;
+    assert_eq!(reply.message.envelopes.len(), 1);
+    for batch in [false, true] {
+        let new_session = SessionId::new();
+        for (target, count) in [(existing, 1), (new_session, 2)] {
+            let created = child_created(&f);
+            let error = if batch {
+                f.rpc_packet(
+                    session_store::APPEND_BATCH,
+                    Packet::new(h::AppendBatchRequest {
+                        events: (0..count)
+                            .map(|_| h::EventWrite {
+                                session: target.to_string(),
+                                event: Some(created.clone()),
+                                capability: None,
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_err()
+            } else {
+                f.rpc_packet(
+                    session_store::APPEND_EVENTS,
+                    Packet::new(h::AppendEventsRequest {
+                        session: target.to_string(),
+                        events: vec![created; count],
+                        fence: None,
+                    }),
+                )
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(error.code, STATUS_PERMISSION_DENIED, "{error}");
+        }
+        assert_eq!(store.replay(existing).await.unwrap().len(), 1);
+        assert!(!store.session_exists(new_session).await.unwrap());
+        assert!(store.replay(new_session).await.unwrap().is_empty());
+    }
+}
+
+fn child_created(f: &Fixture) -> w::Event {
+    w::Event {
+        payload: Some(w::event::Payload::SessionCreated(w::SessionCreated {
+            parent: Some(f.session()),
+            agent: "worker".into(),
+            model: Some(w::ModelRef {
+                provider: "fake".into(),
+                model: "fake".into(),
+                ..Default::default()
+            }),
+            workdir: f._dir.path().as_os_str().as_encoded_bytes().to_vec(),
+            project: Some(f.project.to_string()),
+            kind: w::SessionKind::Project as i32,
+        })),
+    }
 }
 
 #[tokio::test]
@@ -402,6 +574,66 @@ async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
     assert_eq!(service_calls(&peer).await, (0, 0));
     drop(retired_native);
     loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn start_finishing_after_retired_stop_gave_up_stops_the_service() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = Arc::new(
+        InstalledBundleRefresh::new(path)
+            .with_config_file(f._dir.path().join("config.toml"))
+            .with_host_runtime(f.host.clone())
+            .with_defer_cached_services(true),
+    );
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    let loaded = native.loaded.get_or_load_async().await.unwrap();
+    let report = loaded.shutdown_result();
+    let peer = loaded.client();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 19, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+
+    let start = {
+        let native = Arc::clone(&native);
+        tokio::spawn(async move { native.start_services().await })
+    };
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 20, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    // Retire while Start is in flight; the stop gives up waiting for the lifecycle lock.
+    native.retire();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    native.services[0]
+        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
+        .await
+        .unwrap_err();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 21, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), start)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(service_calls(&peer).await, (1, 1));
+
+    drop(native);
+    loaded.shutdown().await;
+    let report = report.borrow();
+    let report = report.as_ref().unwrap();
+    assert_eq!(report.finish_status, Some(STATUS_OK));
+    assert!(report.service_errors.is_empty());
 }
 
 #[tokio::test]

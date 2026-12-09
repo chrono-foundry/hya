@@ -739,6 +739,8 @@ struct OutboundState {
     accepting: bool,
     callable: bool,
     active: HashMap<u64, Pending>,
+    /// `cancel_calls` running outside the lock; `drained` waits for them.
+    cancelling: usize,
 }
 
 pub(super) struct Outbound {
@@ -844,6 +846,7 @@ impl Outbound {
                 accepting: true,
                 callable: true,
                 active: HashMap::new(),
+                cancelling: 0,
             }),
         }
     }
@@ -988,15 +991,17 @@ impl Outbound {
             }
         }
         let mut st = lock(&self.state);
+        let mut deferred = None;
         if let Some(p) = st.active.get_mut(&id) {
             (p.returned, p.cancel_token) = (true, cancel);
             if p.completed {
                 st.active.remove(&id);
                 self.changed.notify_waiters();
             } else if p.cancelled {
-                self.signal_cancel(id, p.cancel_token);
+                deferred = self.signal_cancel(id, p.cancel_token);
             }
         }
+        self.cancel_calls(st, deferred.into_iter().collect());
         Ok(Call {
             id,
             result,
@@ -1015,44 +1020,69 @@ impl Outbound {
         }
     }
 
-    fn signal_cancel(&self, id: u64, token: ffi::Cancel) {
-        if let Some(c) = self
-            .table
-            .cancel_call
-            .filter(|_| self.table.invoke.is_some())
-        {
-            unsafe { c(self.table.ctx, id) };
-        } else if let Some(c) = self.table.cancel.filter(|_| token != 0) {
+    /// Called under `state`. A legacy token is valid only through completion,
+    /// so it is signalled here. A `cancel_call` id is returned for
+    /// `cancel_calls` after `state` is released: that callback may wait on a
+    /// bundle lock held across `complete`, which takes `state`.
+    fn signal_cancel(&self, id: u64, token: ffi::Cancel) -> Option<u64> {
+        if self.table.cancel_call.is_some() && self.table.invoke.is_some() {
+            return Some(id);
+        }
+        if let Some(c) = self.table.cancel.filter(|_| token != 0) {
             unsafe { c(self.table.ctx, token) };
         }
+        None
     }
 
-    fn cancel_entry(&self, id: u64, p: &mut Pending) {
-        if !p.completed && !p.cancelled {
-            p.cancelled = true;
-            if p.returned {
-                self.signal_cancel(id, p.cancel_token);
-            }
+    /// Release `state`, then signal `ids`. `drained` waits for this, so
+    /// `finish` never races a `cancel_call`.
+    fn cancel_calls(&self, mut st: std::sync::MutexGuard<'_, OutboundState>, ids: Vec<u64>) {
+        let Some(c) = self.table.cancel_call.filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        st.cancelling += 1;
+        drop(st);
+        for id in ids {
+            unsafe { c(self.table.ctx, id) };
         }
+        lock(&self.state).cancelling -= 1;
+        self.changed.notify_waiters();
+    }
+
+    fn cancel_entry(&self, id: u64, p: &mut Pending) -> Option<u64> {
+        if p.completed || p.cancelled {
+            return None;
+        }
+        p.cancelled = true;
+        p.returned
+            .then(|| self.signal_cancel(id, p.cancel_token))
+            .flatten()
     }
 
     pub(super) fn cancel(&self, id: u64) {
-        if let Some(p) = lock(&self.state).active.get_mut(&id) {
-            self.cancel_entry(id, p);
-        }
+        let mut st = lock(&self.state);
+        let deferred = st
+            .active
+            .get_mut(&id)
+            .and_then(|p| self.cancel_entry(id, p));
+        self.cancel_calls(st, deferred.into_iter().collect());
     }
 
     pub(super) fn close(&self) {
         let mut st = lock(&self.state);
         st.accepting = false;
-        for (&id, p) in &mut st.active {
-            self.cancel_entry(id, p);
-        }
+        let deferred = st
+            .active
+            .iter_mut()
+            .filter_map(|(&id, p)| self.cancel_entry(id, p))
+            .collect();
+        self.cancel_calls(st, deferred);
     }
 
     pub(super) async fn drained(&self) {
         wait_notify(&self.changed, || {
-            lock(&self.state).active.is_empty().then_some(())
+            let st = lock(&self.state);
+            (st.active.is_empty() && st.cancelling == 0).then_some(())
         })
         .await;
     }

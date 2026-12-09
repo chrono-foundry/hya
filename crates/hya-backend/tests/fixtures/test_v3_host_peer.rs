@@ -52,6 +52,11 @@ struct Observer {
     governor_granted: AtomicBool,
     service_calls: Mutex<HashMap<u64, (u64, u64)>>,
     fail_next_start: AtomicBool,
+    hang_service_stop: AtomicBool,
+    service_stop_entered: tokio::sync::Notify,
+    hold_service_start: AtomicBool,
+    service_start_entered: tokio::sync::Notify,
+    release_service_start: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -452,6 +457,10 @@ async fn serve(
                 .entry(request.message.handle)
                 .or_default()
                 .0 += 1;
+            if observer.hold_service_start.swap(false, Ordering::Relaxed) {
+                observer.service_start_entered.notify_one();
+                observer.release_service_start.notified().await;
+            }
             if observer.fail_next_start.swap(false, Ordering::Relaxed) {
                 return Response::status(STATUS_FAILED_PRECONDITION);
             }
@@ -484,6 +493,11 @@ async fn serve(
                 .take_packet()
                 .decode::<b::StopRequest>(encoding)
                 .unwrap();
+            if observer.hang_service_stop.swap(false, Ordering::Relaxed) {
+                observer.service_stop_entered.notify_one();
+                req.cancelled().await;
+                return Response::status(STATUS_CANCELLED);
+            }
             let mut calls = observer.service_calls.lock().unwrap();
             let (starts, stops) = calls.entry(request.message.handle).or_default();
             *stops += 1;
@@ -566,6 +580,26 @@ async fn serve(
         }
         (703, 16) => {
             observer.fail_next_start.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 17) => {
+            observer.hang_service_stop.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 18) => {
+            observer.service_stop_entered.notified().await;
+            Response::ok(Vec::new())
+        }
+        (703, 19) => {
+            observer.hold_service_start.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 20) => {
+            observer.service_start_entered.notified().await;
+            Response::ok(Vec::new())
+        }
+        (703, 21) => {
+            observer.release_service_start.notify_one();
             Response::ok(Vec::new())
         }
         (703, method) => {

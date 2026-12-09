@@ -54,8 +54,8 @@ async fn sdk_example_uses_real_tool_conduit() {
         .unwrap();
     let conduit = client.take_conduit(id).unwrap();
     let exercise = async {
-        let calls = [(11, "echo"), (12, "panic"), (13, "wait")].map(|(token, operation)| {
-            b::ToolBatchItem {
+        let calls = [(11, "echo"), (12, "panic"), (13, "wait"), (14, "oversize")].map(
+            |(token, operation)| b::ToolBatchItem {
                 context_token: token,
                 operation_id: operation.into(),
                 call: Some(wire::ToolInvocation {
@@ -64,8 +64,8 @@ async fn sdk_example_uses_real_tool_conduit() {
                     ..Default::default()
                 }),
                 ..Default::default()
-            }
-        });
+            },
+        );
         let submit = client
             .call(
                 tool::SUBMIT_BATCH,
@@ -97,7 +97,7 @@ async fn sdk_example_uses_real_tool_conduit() {
             .unwrap();
 
         let mut records = HashMap::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             conduit.wait_readable(0).await.unwrap();
             let batch = conduit.drain_batch(0, 1).unwrap();
             let record = &batch[0];
@@ -113,6 +113,12 @@ async fn sdk_example_uses_real_tool_conduit() {
                     br#"{"managed":true}"#
                 );
             }
+            if record.header.stream_id == 14 {
+                assert_eq!(
+                    record.payload.as_ref().unwrap().bytes(),
+                    b"tool output exceeds completion record cap"
+                );
+            }
         }
         assert_eq!(
             records,
@@ -120,6 +126,8 @@ async fn sdk_example_uses_real_tool_conduit() {
                 (11, ffi::STATUS_OK),
                 (12, ffi::STATUS_INTERNAL),
                 (13, ffi::STATUS_CANCELLED),
+                // Oversized output fails the call without triggering overload recovery.
+                (14, ffi::STATUS_FAILED_PRECONDITION),
             ])
         );
         assert!(conduit.drain_batch(0, 1).unwrap().is_empty());

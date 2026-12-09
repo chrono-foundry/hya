@@ -472,6 +472,10 @@ impl Projection {
                 kind,
             } => {
                 let s = &mut self.session;
+                // First wins, like the session row and index built from it.
+                if s.id.is_some() {
+                    return;
+                }
                 s.id = Some(*session);
                 s.parent = *parent;
                 s.agent = Some(agent.clone());
