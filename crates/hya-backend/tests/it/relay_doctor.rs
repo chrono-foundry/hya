@@ -1,6 +1,4 @@
-//! Smoke CLI wiring test for `hya relay doctor` exit codes and JSON output.
-//! Target parsing, redaction, stdin/argv warnings, and report formatting live
-//! in `src/relay_doctor.rs` unit tests.
+//! CLI wiring tests for `hya relay doctor`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -45,6 +43,60 @@ async fn relay_doctor_cli_exits_0_when_reachable_and_1_when_unreachable() -> Tes
     let report: Value = serde_json::from_slice(&down.stdout)?;
     assert_eq!(report["reachable"], false);
     assert!(report["recommended_transport"].is_null());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_doctor_hides_interactive_stdin_and_restores_echo() -> TestResult {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: Both out pointers are valid. The remaining arguments are optional.
+    if unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: openpty returned two fresh, owned descriptors.
+    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    let attrs = || {
+        // SAFETY: tcgetattr fills the valid termios buffer for the open slave.
+        unsafe {
+            let mut attrs = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &raw mut attrs), 0);
+            attrs
+        }
+    };
+    assert_ne!(attrs().c_lflag & libc::ECHO, 0);
+    let mut doctor = tokio::process::Command::new(hya_bin())
+        .args(["relay", "doctor", "-"])
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = doctor.stderr.take().unwrap();
+    let mut prompt = [0; b"Relay link or proxy URL (input hidden): ".len()];
+    tokio::time::timeout(Duration::from_secs(5), stderr.read_exact(&mut prompt)).await??;
+    assert_eq!(&prompt, b"Relay link or proxy URL (input hidden): ");
+    assert_eq!(attrs().c_lflag & libc::ECHO, 0);
+
+    master.write_all(b"hya://relay.example/aaaaaaaaaaaaaaaaaaaaaaaaaa#pretend-secret\n")?;
+    let mut error = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stderr.read_to_string(&mut error)).await??;
+    assert!(!doctor.wait().await?.success());
+    assert!(error.contains("invalid relay link"), "{error}");
+    assert!(!error.contains("pretend-secret"), "{error}");
+    assert_ne!(attrs().c_lflag & libc::ECHO, 0);
     Ok(())
 }
 
@@ -101,6 +153,11 @@ async fn relay_doctor_measure_idle_reports_the_proxy_idle_cut() -> TestResult {
         let report: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(report["idle"]["survived_secs"], 5, "{report}");
         assert_eq!(report["idle"]["cut_secs"], 10, "{report}");
+        assert_eq!(
+            report["idle"]["scope"],
+            "Doctor sends no application traffic between health probes and disables its own relay heartbeat and HTTP/2 keepalive probes. The daemon can still send relay heartbeats on its leg. The relay and intermediaries may still send transport keepalives."
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
         TestResult::Ok(())
     }
     .await;

@@ -21,7 +21,7 @@ use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
 use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
 use crate::relay_net::proto::RelayErrorCode;
-use crate::relay_net::proxy::ProxyLimits;
+use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
 use crate::relay_net::transport::ChunkTransport;
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
@@ -34,6 +34,7 @@ pub(crate) const LINK_MARKER: &str = "hya relay link:";
 pub(crate) const ARGV_WARNING: &str = "the relay link was given as an argument, so it is visible in process listings; pass `-` and write it to stdin, or set HYA_RELAY_LINK";
 const OFFLINE_MSG: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
 const UNAUTH_MSG: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya relay bridge --json`, or HYA_SERVER_TOKEN for `hya attach`)";
+const IDLE_SCOPE: &str = "Doctor sends no application traffic between health probes and disables its own relay heartbeat and HTTP/2 keepalive probes. The daemon can still send relay heartbeats on its leg. The relay and intermediaries may still send transport keepalives.";
 
 pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) fn stderr_log() -> Log {
@@ -70,21 +71,28 @@ pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
             format!("{flag}: no relay link: pass `-` to read it from stdin (recommended), set {LINK_ENV}, or give it as an argument")
         })?,
         LinkSource::Stdin => {
-            let (stdin, mut line) = (std::io::stdin(), String::new());
-            if stdin.is_terminal() {
-                eprint!("Relay link (input hidden): ");
-                let _ = std::io::stderr().flush();
-                let _e = crate::admin::EchoOff::new();
-                stdin.lock().read_line(&mut line)?;
-                eprintln!();
-            } else {
-                stdin.lock().read_line(&mut line)?;
-            }
+            let line = read_target_line("Relay link")?;
             ensure!(!line.trim().is_empty(), "no relay link on stdin");
             line
         }
     };
     RelayLink::parse(text.trim()).map_err(|e| anyhow::anyhow!("{flag}: invalid relay link: {e}"))
+}
+
+fn read_target_line(prompt: &str) -> Result<String> {
+    let (stdin, mut line) = (std::io::stdin(), String::new());
+    if stdin.is_terminal() {
+        let echo = crate::admin::EchoOff::new();
+        eprint!("{prompt} (input hidden): ");
+        std::io::stderr().flush()?;
+        let read = stdin.lock().read_line(&mut line);
+        drop(echo);
+        eprintln!();
+        read?;
+    } else {
+        stdin.lock().read_line(&mut line)?;
+    }
+    Ok(line)
 }
 
 pub(crate) fn parse_transport(t: &str) -> Result<Transport> {
@@ -588,8 +596,7 @@ pub(crate) async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
 
 pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
     let raw = if args.target == "-" {
-        let mut l = String::new();
-        std::io::stdin().lock().read_line(&mut l)?;
+        let l = read_target_line("Relay link or proxy URL")?;
         ensure!(!l.trim().is_empty(), "no relay link or proxy URL on stdin");
         l.trim().to_owned()
     } else {
@@ -678,7 +685,8 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         Err(f) => jobj! { "ok": false, "kind": format!("{:?}", f.kind), "detail": f.detail },
     };
     if args.json {
-        let ij = idle.map(|(s, c)| jobj! { "survived_secs": s, "cut_secs": c });
+        let ij =
+            idle.map(|(s, c)| jobj! { "survived_secs": s, "cut_secs": c, "scope": IDLE_SCOPE });
         crate::admin::print_json(
             &jobj! { "target": shown, "secure": addr.is_secure(), "reachable": reach, "grpc": pj(&grpc), "ws": pj(&ws), "prefix_ok": prefix_ok, "recommended_transport": rec, "advice": advice, "idle": ij },
         )?;
@@ -701,23 +709,26 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
         advice.iter().for_each(|a| println!("advice: {a}"));
         if let Some((s, cut)) = idle {
             let m = match cut {
-                Some(c) => format!("a tunnel survived {s}s idle and was cut within {c}s idle"),
+                Some(c) => format!(
+                    "a tunnel survived {s}s idle and the relay reported a stream idle timeout within {c}s"
+                ),
                 None => {
                     format!("a tunnel survived {s}s idle without a cut (the longest gap tried)")
                 }
             };
             println!("idle measurement: {m}");
+            println!("idle measurement scope: {IDLE_SCOPE}");
         }
     }
     Ok(i32::from(!reach))
 }
 
-/// Silent gaps `--measure-idle` tries, in order, on one tunnel.
+/// Gaps between application probes that `--measure-idle` tries on one tunnel.
 const IDLE_GAPS_SECS: [u64; 6] = [5, 10, 20, 40, 80, 120];
 
-/// Opens a Noise tunnel to the remote backend with heartbeats off, then stays
-/// silent for growing gaps, probing `GET /v2/health` after each. Returns the
-/// longest gap survived and the first gap that cut the tunnel.
+/// Opens a Noise tunnel with doctor's heartbeat probes disabled and checks
+/// `GET /v2/health` after growing gaps. Returns the longest gap survived and
+/// the first gap in which the relay reported a stream idle timeout.
 async fn measure_idle(
     link: &RelayLink,
     cfg: ClientConfig,
@@ -788,24 +799,28 @@ async fn probe_idle(
         tokio::select! {
             biased;
             closed = &mut conn => {
-                if let Err(error) = closed.context("the idle tunnel task failed")? {
-                    use std::io::{Error as IoError, ErrorKind};
-                    let error = anyhow::Error::new(error);
-                    // The relay closes idle streams with a transport-level timeout.
-                    let transport_closed = error.chain().any(|cause| {
-                        cause.downcast_ref::<IoError>().is_some_and(|io| {
-                            matches!(
-                                io.kind(),
-                                ErrorKind::UnexpectedEof | ErrorKind::ConnectionAborted
-                                    | ErrorKind::ConnectionReset | ErrorKind::TimedOut
-                            )
-                        })
-                    });
-                    if !transport_closed {
-                        return Err(error.context("the tunnel failed during the idle gap"));
-                    }
+                let context = format!("idle measurement inconclusive: the tunnel closed during the {gap}s idle gap after surviving {survived}s");
+                let Err(error) = closed.context("the idle tunnel task failed")? else {
+                    bail!(context);
+                };
+                let error = anyhow::Error::new(error);
+                // Noise wraps the relay status in io::Error. Its Error::source
+                // skips that inner error, so inspect it with get_ref.
+                let stream_idle = error.chain().any(|cause| {
+                    let tunnel_error = cause
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::get_ref)
+                        .and_then(|inner| inner.downcast_ref::<TunnelError>());
+                    matches!(
+                        tunnel_error,
+                        Some(TunnelError::Relay { code: RelayErrorCode::DeadlineExceeded, message })
+                            if message == STREAM_IDLE_MESSAGE
+                    )
+                });
+                if stream_idle {
+                    return Ok((survived, Some(gap)));
                 }
-                return Ok((survived, Some(gap)));
+                return Err(error.context(context));
             }
             () = tokio::time::sleep(Duration::from_secs(gap)) => {}
         }
@@ -1071,7 +1086,7 @@ pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    async fn read_health_request(server: &mut tokio::io::DuplexStream) {
+    async fn read_health_request(server: &mut (impl tokio::io::AsyncRead + Unpin)) {
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             request.push(server.read_u8().await.unwrap());
@@ -1157,6 +1172,91 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "the remote backend health probe timed out"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_distinguishes_stream_idle_from_other_relay_errors() {
+        use crate::relay_net::keys::{Psk, StaticKeypair};
+        use crate::relay_net::link::RoomId;
+        use crate::relay_net::proto::{Chunk, RelayError, chunk::Frame};
+        use crate::relay_net::transport::ChanTransport;
+        use tokio::sync::mpsc;
+        use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
+
+        for (code, message) in [
+            (RelayErrorCode::DeadlineExceeded, "stream idle"),
+            (RelayErrorCode::Unavailable, "the proxy is shutting down"),
+            (RelayErrorCode::NotFound, "room is offline"),
+            (RelayErrorCode::DeadlineExceeded, "peer stalled"),
+        ] {
+            let (to_client, client_rx) = mpsc::channel(4);
+            let (to_host, host_rx) = mpsc::channel(4);
+            let client_leg =
+                ChanTransport::basic(to_host, Box::pin(ReceiverStream::new(client_rx).map(Ok)));
+            let host_leg = ChanTransport::basic(
+                to_client.clone(),
+                Box::pin(ReceiverStream::new(host_rx).map(Ok)),
+            );
+            let keys = StaticKeypair::from_secret([1; 32]).unwrap();
+            let room = RoomId::from_ed25519(&[3; 32]);
+            let psk = Psk::from_bytes([2; 32]);
+            let (client, host) = tokio::join!(
+                NoiseStream::initiate(
+                    client_leg,
+                    &room,
+                    keys.public(),
+                    &psk,
+                    TunnelConfig::default()
+                ),
+                NoiseStream::respond(host_leg, &room, &keys, &psk, TunnelConfig::default()),
+            );
+            let mut host = host.unwrap();
+            let serve = async {
+                read_health_request(&mut host).await;
+                host.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                to_client
+                    .send(Chunk {
+                        frame: Some(Frame::Error(RelayError::new(code, message))),
+                    })
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) =
+                tokio::join!(probe_idle(client.unwrap(), Duration::from_secs(3)), serve);
+            if message == "stream idle" {
+                assert_eq!(result.unwrap(), (0, Some(5)));
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains("idle measurement inconclusive")
+                        && error.contains("5s idle gap")
+                        && error.contains(message),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_reports_unexplained_disconnect_as_inconclusive() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let serve = async move {
+            read_health_request(&mut server).await;
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+
+        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "idle measurement inconclusive: the tunnel closed during the 5s idle gap after surviving 0s"
         );
     }
 
