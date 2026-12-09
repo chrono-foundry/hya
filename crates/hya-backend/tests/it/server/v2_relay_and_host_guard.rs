@@ -274,6 +274,112 @@ async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn loopback_grpc_streams_refuse_browser_metadata() {
+    use pb::{events_client::EventsClient, pty_client::PtyClient, session_client::SessionClient};
+    use tonic::{Code, Request, Status};
+
+    fn with_metadata<T>(message: T, name: &'static str, value: &str) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(name, value.parse().unwrap());
+        request
+    }
+
+    let server = build(
+        base_state()
+            .await
+            .with_allowed_hosts(HostPolicy::loopback())
+            .build(),
+    );
+    let (addr, _task) = serve_server(&server, std::future::pending()).await;
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .timeout(WAIT)
+        .connect()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let session = SessionClient::new(ch.clone())
+        .create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(cwd.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap()
+        .id;
+    let mut pty_client = PtyClient::new(ch.clone());
+    let pty = pty_client
+        .create_pty(pb::CreatePtyRequest {
+            directory: cwd,
+            shell: "/bin/sh".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+
+    let mut events = EventsClient::new(ch);
+    // Mode alone is valid on loopback. Origin and site each trigger the guard.
+    for (name, value, expected) in [
+        ("sec-fetch-mode", "cors", Code::Ok),
+        ("origin", "https://evil.example", Code::PermissionDenied),
+        ("sec-fetch-site", "cross-site", Code::PermissionDenied),
+    ] {
+        let global = events
+            .stream_global_events(with_metadata(
+                pb::StreamGlobalEventsRequest::default(),
+                name,
+                value,
+            ))
+            .await;
+        let session = events
+            .stream_session_events(with_metadata(
+                pb::StreamSessionEventsRequest {
+                    session: session.clone(),
+                    ..Default::default()
+                },
+                name,
+                value,
+            ))
+            .await;
+        let attach = pb::PtyClientFrame {
+            frame: Some(pb::pty_client_frame::Frame::Attach(pb::PtyAttach {
+                id: pty.clone(),
+                token: String::new(),
+            })),
+        };
+        let pty = pty_client
+            .stream_pty(with_metadata(
+                futures::stream::once(async { attach }),
+                name,
+                value,
+            ))
+            .await;
+        for (rpc, status) in [
+            ("StreamGlobalEvents", global.err()),
+            ("StreamSessionEvents", session.err()),
+            ("StreamPty", pty.err()),
+        ] {
+            assert_eq!(
+                status.as_ref().map_or(Code::Ok, Status::code),
+                expected,
+                "{rpc} with {name}: {value}"
+            );
+        }
+    }
+    pty_client
+        .delete_pty(pb::DeletePtyRequest { id: pty })
+        .await
+        .unwrap();
+}
+
 // ---- Relay Proxy & Backend Fixtures ----
 
 struct Relay {

@@ -380,7 +380,6 @@ fn check_host(
 ) -> Result<Option<String>, String> {
     let relay = Origin::of(ext) == Origin::Relay;
     // No browser may drive the daemon (no CORS, no token): any web page can reach loopback.
-    // gRPC handlers reach this check through `admit`.
     if !grpc && is_browser(h, relay) {
         return Err("request refused: browser requests are not accepted".into());
     }
@@ -402,8 +401,13 @@ fn check_host(
             Ok(None)
         };
     }
-    if grpc && relay && is_browser(h, relay) {
-        return Err("browser requests are not accepted over the relay".into());
+    // Reject browser metadata before dispatching any gRPC handler, including streams.
+    if grpc && is_browser(h, relay) {
+        return Err(if relay {
+            "browser requests are not accepted over the relay".into()
+        } else {
+            "request refused: browser requests are not accepted".into()
+        });
     }
     if let Some(bad) = names.iter().find(|n| !policy.allows(n)) {
         let shown: String = bad.chars().filter(|c| !c.is_control()).take(64).collect();
