@@ -271,6 +271,12 @@ async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        err.metadata()
+            .get("x-hya-error-code")
+            .map(|value| value.to_str().unwrap()),
+        Some("permission_denied")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -372,6 +378,16 @@ async fn loopback_grpc_streams_refuse_browser_metadata() {
                 expected,
                 "{rpc} with {name}: {value}"
             );
+            if let Some(status) = status {
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get("x-hya-error-code")
+                        .map(|value| value.to_str().unwrap()),
+                    Some("permission_denied"),
+                    "{rpc} with {name}: {value}"
+                );
+            }
         }
     }
     pty_client

@@ -492,24 +492,10 @@ where
             req.extensions(),
             true,
         )
-        .map_err(|m| ("7", m))
-        .and_then(|f| {
-            v2::removed_directory_header(req.headers())
-                .map(|()| f)
-                .map_err(|_| ("3", v2::REMOVED_DIRECTORY_HEADER_MESSAGE.to_owned()))
-        });
+        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
+        .and_then(|first| v2::removed_directory_header(req.headers()).map(|()| first));
         match res {
-            Err((st, msg)) => {
-                let mut resp = axum::http::Response::new(RB::default());
-                let h = resp.headers_mut();
-                h.insert("content-type", HeaderValue::from_static("application/grpc"));
-                h.insert("grpc-status", HeaderValue::from_static(st));
-                let enc = percent_encode(&msg, |b| (0x20..0x7f).contains(&b) && b != b'%');
-                if let Ok(v) = HeaderValue::from_str(&enc) {
-                    h.insert("grpc-message", v);
-                }
-                Box::pin(async move { Ok(resp) })
-            }
+            Err(err) => Box::pin(async move { Ok(err.grpc_status().into_http()) }),
             Ok(first) => {
                 if let Some(v) = first.and_then(|n| HeaderValue::from_str(&n).ok()) {
                     req.extensions_mut().insert(GrpcAuthority(v));
