@@ -68,15 +68,17 @@ pub(crate) fn state_dir() -> PathBuf {
     dir
 }
 
-/// Creates `dir` owner-only and narrows it if it already exists wider: state
-/// dirs hold session databases, server logs and unauthenticated server URLs.
+/// Creates `dir` owner-only and narrows existing directories owned by this user.
+/// State directories hold session databases, logs and unauthenticated server URLs.
 fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+    let metadata = std::fs::metadata(dir)?;
+    // SAFETY: geteuid only reads process attributes.
+    if metadata.mode() & 0o077 != 0 && metadata.uid() == unsafe { libc::geteuid() } {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())

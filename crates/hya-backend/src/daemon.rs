@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -418,16 +418,21 @@ pub(crate) async fn start_with_relay(
 }
 
 pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
-    if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
-        let mut r = log.as_os_str().to_owned();
-        r.push(".1");
-        let _ = std::fs::rename(log, r);
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).mode(0o600);
+    let file = options.open(log)?;
+    let metadata = file.metadata()?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)
+    if metadata.len() > 4 * 1024 * 1024 {
+        let mut rotated = log.as_os_str().to_owned();
+        rotated.push(".1");
+        if std::fs::rename(log, rotated).is_ok() {
+            return options.open(log);
+        }
+    }
+    Ok(file)
 }
 
 fn spawn(spec: &DaemonSpec, r: &RelayFlags, log: &Path) -> Result<(Child, OwnedFd)> {
@@ -1127,6 +1132,35 @@ pub(crate) async fn cmd_server_action(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_log_restricts_existing_logs_including_on_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, len) in [
+            ("sessions.db.server.log", 20),
+            ("hya.log", 4 * 1024 * 1024 + 1),
+        ] {
+            let path = dir.path().join(name);
+            let original = std::fs::File::create(&path).unwrap();
+            original.set_len(len).unwrap();
+            original
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+
+            let mut log = open_log(&path).unwrap();
+            let metadata = log.metadata().unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{name}");
+            if name == "hya.log" {
+                assert_eq!(metadata.len(), 0);
+                let rotated = std::fs::metadata(dir.path().join("hya.log.1")).unwrap();
+                assert_eq!(rotated.len(), len);
+                assert_eq!(rotated.permissions().mode() & 0o777, 0o600);
+            } else {
+                assert_eq!(metadata.len(), len);
+            }
+            log.write_all(b"new entry\n").unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn lock_paths_probe_and_ready_pipe() {

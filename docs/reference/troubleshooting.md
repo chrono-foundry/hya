@@ -32,13 +32,13 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **Data** | `auth.json` | Saved API keys and OAuth tokens (`0600` file mode inside a `0700` directory). |
 | **Data** | `auth-registrations.json` | Issued OAuth client registrations preserved across `hya auth logout` (removed by `--forget`). |
 | **Data** | `bundles/{registry.sqlite3,archives/,native/}` | Installed user bundles, verified `.hyabundle` archives (keep `archives/` with `registry.sqlite3` when backing up), and extracted native libraries. |
-| **State** | `profiles/<name>/` | Everything below, for a non-default configuration profile (`hya --profile <name>`); `default` uses the state directory itself. Hya creates the state directory and each profile directory `0700` and narrows them to `0700` if they are wider. |
+| **State** | `profiles/<name>/` | Everything below, for a non-default configuration profile (`hya --profile <name>`); `default` uses the state directory itself. Hya creates the state directory and each profile directory with mode `0700` and narrows wider directories that the current user owns. |
 | **State** | `sessions.db` | SQLite WAL event log and registered Projects (`--db` overrides this path). The server makes it and its `-wal`/`-shm` files `0600`, also narrowing an existing database. |
-| **State** | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery metadata, single-writer OS lock, and daemon log (`0600`; follow `--db`). |
+| **State** | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery metadata, single-writer OS lock, and daemon log (`0600`; follow `--db`). Hya narrows an existing daemon log when it opens it, before any rotation. |
 | **State** | `sessions.db.relay-identity.json` | Relay room identity and pre-shared key (`0600`; follows `--db`). |
 | **State** | `tui-state.json` | Interactive TUI state (theme, `/keybind` overrides, pane layout, extension trust). |
 | **State** | `prompt-history/<hash>.jsonl` | TUI prompt history per launch directory (`0600`; stored under `<state>/prompt-history/` for `default` and `<state>/profiles/<name>/prompt-history/` for non-default profiles; see [Prompt history](../guide/interactive.md#prompt-history)). |
-| **State** | `hya.log` | Terminal launcher and WebUI host log (`0600`; rotates at 4 MiB). |
+| **State** | `hya.log` | Terminal launcher and WebUI host log (`0600`; rotates at 4 MiB). Hya narrows an existing log when it opens it, before any rotation. |
 | **Cache** | `models-registry.json`, `models-discovered/` | Cached `models.dev` catalog and per-provider `/models` discovery results. |
 | **Cache** | `registry/`, `scratch/<session_id>/` | Verified bundle download cache and temporary `--temp` session directories. |
 
