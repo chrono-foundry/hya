@@ -95,12 +95,18 @@ enum StoredAccount {
 }
 
 impl StoredAccount {
-    fn from_cred_with_meta(
+    fn from_cred_with_meta<'a>(
         cred: &AC,
         label: Option<String>,
         base_url: Option<String>,
-        headers: BTreeMap<String, String>,
+        header_entries: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Self {
+        let mut headers = BTreeMap::<String, String>::new();
+        // Keep the last spelling and value, matching HeaderMap insertion order.
+        for (name, value) in header_entries {
+            headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            headers.insert(name.clone(), value.clone());
+        }
         match cred {
             AC::Api { token } => Self::SignedIn(StoredCred::Api {
                 token: token.clone(),
@@ -822,8 +828,11 @@ impl JsonFileCredentialStore {
                 // A replaced account keeps the metadata this call does not set.
                 let stored = match s.map.get(&id) {
                     Some(old) => {
-                        let mut headers = old.headers().cloned().unwrap_or_default();
-                        headers.extend(stored.headers().cloned().unwrap_or_default());
+                        let headers = old
+                            .headers()
+                            .into_iter()
+                            .flatten()
+                            .chain(stored.headers().into_iter().flatten());
                         StoredAccount::from_cred_with_meta(
                             cred,
                             stored.label().or(old.label()).map(str::to_owned),
@@ -862,12 +871,8 @@ impl JsonFileCredentialStore {
             }
             None => None,
         };
-        let stored = StoredAccount::from_cred_with_meta(
-            cred,
-            opts.label.clone(),
-            base_url,
-            opts.headers.clone(),
-        );
+        let stored =
+            StoredAccount::from_cred_with_meta(cred, opts.label.clone(), base_url, &opts.headers);
         // Validate credential payload before mutating disk state.
         stored.to_parts()?;
         self.edit(p, false, |cur| {
@@ -882,7 +887,7 @@ impl JsonFileCredentialStore {
         accept: impl FnOnce(Option<&AC>) -> bool,
     ) -> io::Result<Option<u32>> {
         let opts = SaveAccountOptions::default();
-        let stored = StoredAccount::from_cred_with_meta(cred, None, None, BTreeMap::new());
+        let stored = StoredAccount::from_cred_with_meta(cred, None, None, std::iter::empty());
         stored.to_parts()?;
         self.edit(p, false, |cur| {
             let existing = cur
@@ -1066,7 +1071,7 @@ impl JsonFileCredentialStore {
                     (
                         existing.label().map(str::to_owned),
                         existing.base_url().map(str::to_owned),
-                        existing.headers().cloned().unwrap_or_default(),
+                        existing.headers(),
                     )
                 })
                 .unwrap_or_default();
@@ -1074,7 +1079,7 @@ impl JsonFileCredentialStore {
                 cred,
                 label_override.or(old_label),
                 base_url_override.or(old_base_url),
-                old_headers,
+                old_headers.into_iter().flatten(),
             );
             stored.to_parts()?;
             s.map.insert(id, stored);
@@ -2021,6 +2026,103 @@ mod tests {
         assert!(plain.headers.is_empty());
         assert_eq!(plain.credential.access_token(), "sk-plain-2");
         assert!(plain.active);
+    }
+
+    #[test]
+    fn replace_or_insert_overrides_account_headers_case_insensitively() {
+        use reqwest::header::{HeaderMap, HeaderName};
+
+        for (old_name, new_name) in [
+            ("x-relay-tenant", "X-Relay-Tenant"),
+            ("X-Relay-Tenant", "x-relay-tenant"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+            let id = store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "old".into(),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::InsertNew,
+                        label: Some("work".into()),
+                        headers: BTreeMap::from([
+                            (old_name.into(), "old".into()),
+                            ("X-Other".into(), "keep".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .save_account(
+                        "openai",
+                        &AC::Api {
+                            token: "new".into()
+                        },
+                        SaveAccountOptions {
+                            label: Some("work".into()),
+                            headers: BTreeMap::from([(new_name.into(), "new".into())]),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                id
+            );
+
+            let account = store.accounts("openai").unwrap().remove(0);
+            let mut effective = HeaderMap::new();
+            for (name, value) in &account.headers {
+                effective.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            assert_eq!(
+                effective["x-relay-tenant"], "new",
+                "{old_name} -> {new_name}"
+            );
+            assert_eq!(
+                account.headers,
+                BTreeMap::from([
+                    (new_name.into(), "new".into()),
+                    ("X-Other".into(), "keep".into()),
+                ]),
+                "{old_name} -> {new_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_account_deduplicates_incoming_header_names_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        for mode in [SaveAccountMode::InsertNew, SaveAccountMode::ReplaceOrInsert] {
+            store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "key".into(),
+                    },
+                    SaveAccountOptions {
+                        mode,
+                        label: Some("work".into()),
+                        headers: BTreeMap::from([
+                            ("X-Relay-Tenant".into(), "first".into()),
+                            ("x-relay-tenant".into(), "last".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                store.accounts("openai").unwrap()[0].headers,
+                BTreeMap::from([("x-relay-tenant".into(), "last".into())]),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
