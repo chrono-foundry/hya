@@ -1,5 +1,6 @@
 //! `models.toml` parsing, provider route planning, discovery, and live catalog splicing.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use crate::app::{
         AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, SignedOutCredential,
         cached_auth_file, merge_account_headers,
     },
-    model_cache::{self as mc, CachedModel},
+    model_cache::{self as mc, CachedModel, CatalogScope},
     provider_kinds::ProviderKinds,
 };
 use crate::provider::{
@@ -100,6 +101,7 @@ struct ProviderCred {
     token: Option<String>,
     account_id: Option<String>,
     oauth_type: Option<String>,
+    catalog_scope: Option<CatalogScope>,
 }
 #[derive(Clone)]
 pub struct PendingCatalogDiscovery {
@@ -121,6 +123,7 @@ pub(crate) struct DiscoveryResult {
     auth: PAS,
     result: PCR,
     rows: Option<Vec<CachedModel>>,
+    scope: Option<CatalogScope>,
     error: Option<String>,
 }
 pub(crate) struct ProviderRebuild {
@@ -477,6 +480,10 @@ impl ProviderCred {
             PAS::Unauthenticated
         }
     }
+    fn cached_models(&self, id: &str) -> Option<Vec<CachedModel>> {
+        mc::read_provider(id, self.catalog_scope.as_ref()?)
+    }
+
     fn route(&self) -> Option<RouteCredential> {
         self.token.as_deref().map(|t| {
             RouteCredential::new(t, self.account_id.clone())
@@ -522,20 +529,43 @@ fn configured_token(p: &ParsedProvider) -> anyhow::Result<Option<String>> {
 
 fn resolve_cred(p: &ParsedProvider) -> anyhow::Result<ProviderCred> {
     if let Some(path) = crate::app::auth::auth_file_path()
-        && let Some(c) = JsonFileCredentialStore::new(path.clone()).load(&p.id)?
+        && let Some(account) =
+            JsonFileCredentialStore::new(path.clone()).load_active_account(&p.id)?
     {
-        let (tok, o) = (c.access_token().trim(), c.oauth());
-        return Ok(ProviderCred {
+        let (tok, o) = (
+            account.credential.access_token().trim(),
+            account.credential.oauth(),
+        );
+        let mut cred = ProviderCred {
             saved: Some(path),
             token: (!tok.is_empty()).then(|| tok.into()),
             account_id: o.and_then(|o| o.account_id.clone()),
             oauth_type: o.filter(|_| !tok.is_empty()).map(|o| o.oauth_type.clone()),
-        });
+            catalog_scope: None,
+        };
+        if account.credential.signed_in() {
+            let (url, headers) =
+                p.discovery_endpoint(Some((account.base_url.as_deref(), &account.headers)));
+            cred.catalog_scope = Some(CatalogScope::new(
+                &p.kind,
+                url,
+                &headers,
+                saved_catalog_credential(&account.credential).as_ref(),
+            ));
+        }
+        return Ok(cred);
     }
-    Ok(ProviderCred {
+    let mut cred = ProviderCred {
         token: configured_token(p)?,
         ..Default::default()
-    })
+    };
+    cred.catalog_scope = Some(CatalogScope::new(
+        &p.kind,
+        &p.base_url,
+        &p.headers,
+        cred.route().as_ref(),
+    ));
+    Ok(cred)
 }
 
 fn parse_model_entry(
@@ -777,6 +807,19 @@ fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
 }
 
 impl ParsedProvider {
+    fn discovery_endpoint<'a>(
+        &'a self,
+        account: Option<(Option<&'a str>, &'a BTreeMap<String, String>)>,
+    ) -> (&'a str, Cow<'a, BTreeMap<String, String>>) {
+        match account {
+            Some((url, headers)) => (
+                url.unwrap_or(&self.base_url),
+                Cow::Owned(merge_account_headers(self.headers.iter().chain(headers))),
+            ),
+            None => (&self.base_url, Cow::Borrowed(&self.headers)),
+        }
+    }
+
     fn includes(&self, id: &str) -> bool {
         (self.include.is_empty() || self.include.iter().any(|g| matches_glob(g, id)))
             && !self.exclude.iter().any(|g| matches_glob(g, id))
@@ -1431,6 +1474,15 @@ async fn refresh_saved_oauth(
     Ok((entry, route))
 }
 
+fn saved_catalog_credential(credential: &AuthCredential) -> Option<RouteCredential> {
+    let token = credential.access_token();
+    let oauth = credential.oauth();
+    (!token.is_empty()).then(|| {
+        RouteCredential::new(token, oauth.and_then(|o| o.account_id.clone()))
+            .with_oauth_type(oauth.map(|o| o.oauth_type.clone()))
+    })
+}
+
 async fn resolve_saved_route(
     kinds: &ProviderKinds,
     auth: &CachedAuth,
@@ -1438,8 +1490,8 @@ async fn resolve_saved_route(
     entry: Arc<CachedCredential>,
 ) -> Result<(Arc<CachedCredential>, Option<RouteCredential>), OAuthError> {
     match entry.credential() {
-        AuthCredential::Api { token } => {
-            let route = (!token.is_empty()).then(|| RouteCredential::new(token.clone(), None));
+        AuthCredential::Api { .. } => {
+            let route = saved_catalog_credential(entry.credential());
             Ok((entry, route))
         }
         AuthCredential::OAuth(oauth) => {
@@ -1468,12 +1520,13 @@ async fn discover(
         auth,
         result,
         rows,
+        scope: None,
         error,
     };
     let (entry, cur) = if let Some(path) = &cred.saved {
         let auth = cached_auth_file(path.clone());
-        let route = match auth.credential_for(&p.id, None, false) {
-            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry).await,
+        let entry = match auth.credential_for(&p.id, None, false) {
+            Ok(Some(entry)) => entry,
             Ok(None) => {
                 return mk(
                     PAS::AuthRequired,
@@ -1482,12 +1535,19 @@ async fn discover(
                     Some("saved credential is no longer available".into()),
                 );
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                let status = if e.get_ref().is_some_and(|e| e.is::<SignedOutCredential>()) {
+                    PAS::AuthRequired
+                } else {
+                    cred.status()
+                };
+                return mk(status, PCR::Unavailable, None, Some(e.to_string()));
+            }
         };
-        match route {
+        match resolve_saved_route(kinds, &auth, &p.id, Arc::clone(&entry)).await {
             Ok((entry, route)) => (Some(entry), route),
             Err(e) => {
-                let auth = match &e {
+                let status = match &e {
                     OAuthError::NeedsLogin { .. } => PAS::AuthRequired,
                     OAuthError::Io(e)
                         if e.get_ref().is_some_and(|e| e.is::<SignedOutCredential>()) =>
@@ -1496,12 +1556,23 @@ async fn discover(
                     }
                     _ => cred.status(),
                 };
-                return mk(
-                    auth,
-                    PCR::Unavailable,
-                    None,
-                    Some(map_oauth_err(e).to_string()),
+                let (url, headers) =
+                    p.discovery_endpoint(Some((entry.base_url(), entry.headers())));
+                let scope = CatalogScope::new(
+                    &p.kind,
+                    url,
+                    &headers,
+                    saved_catalog_credential(entry.credential()).as_ref(),
                 );
+                return DiscoveryResult {
+                    scope: Some(scope),
+                    ..mk(
+                        status,
+                        PCR::Unavailable,
+                        None,
+                        Some(map_oauth_err(e).to_string()),
+                    )
+                };
             }
         }
     } else {
@@ -1510,28 +1581,20 @@ async fn discover(
     let subscription_auth = kinds
         .process_provider(pr.kind())
         .is_some_and(|pk| pk.supports_subscription_auth());
-    let base_url = entry
-        .as_deref()
-        .and_then(CachedCredential::base_url)
-        .unwrap_or(&p.base_url);
-    let headers = entry
-        .as_ref()
-        .map(|entry| merge_account_headers(p.headers.iter().chain(entry.headers())));
+    let (base_url, headers) =
+        p.discovery_endpoint(entry.as_deref().map(|e| (e.base_url(), e.headers())));
+    let scope = CatalogScope::new(&p.kind, base_url, &headers, cur.as_ref());
+    let mk_scoped = |auth, result, rows, error| DiscoveryResult {
+        scope: Some(scope.clone()),
+        ..mk(auth, result, rows, error)
+    };
     let ts = mc::now_ms();
-    let fut = discover_raw(
-        kinds,
-        &p.id,
-        Some(&p.kind),
-        pr,
-        base_url,
-        cur,
-        headers.as_ref().unwrap_or(&p.headers),
-    );
+    let fut = discover_raw(kinds, &p.id, Some(&p.kind), pr, base_url, cur, &headers);
     let outcome = if is_local(&p.id) {
         match tokio::time::timeout(Duration::from_millis(200), fut).await {
             Ok(o) => o,
             Err(_) => {
-                return mk(
+                return mk_scoped(
                     cred.status(),
                     PCR::Unavailable,
                     None,
@@ -1561,10 +1624,10 @@ async fn discover(
             } else {
                 PCR::Models
             };
-            mk(pa(auth), res, Some(rows), None)
+            mk_scoped(pa(auth), res, Some(rows), None)
         }
-        PDO::Empty { auth } => mk(pa(auth), PCR::Empty, Some(Vec::new()), None),
-        PDO::AuthRequired => mk(
+        PDO::Empty { auth } => mk_scoped(pa(auth), PCR::Empty, Some(Vec::new()), None),
+        PDO::AuthRequired => mk_scoped(
             PAS::AuthRequired,
             PCR::Unavailable,
             Some(Vec::new()),
@@ -1577,13 +1640,13 @@ async fn discover(
                 .into(),
             ),
         ),
-        PDO::AuthRejected => mk(
+        PDO::AuthRejected => mk_scoped(
             PAS::AuthRejected,
             PCR::Unavailable,
             Some(Vec::new()),
             Some("the provider rejected the API key (HTTP 401/403)".into()),
         ),
-        PDO::Unsupported { .. } => mk(
+        PDO::Unsupported { .. } => mk_scoped(
             cred.status(),
             PCR::Unsupported,
             None,
@@ -1598,7 +1661,7 @@ async fn discover(
             } else {
                 PCR::Unavailable
             };
-            mk(cred.status(), r, None, Some(error.to_string()))
+            mk_scoped(cred.status(), r, None, Some(error.to_string()))
         }
     }
 }
@@ -1631,9 +1694,15 @@ pub(crate) async fn probe_provider(
     Ok(discover(kinds, &p, &cred, pr).await)
 }
 
+impl DiscoveryResult {
+    fn cached_models(&self, id: &str) -> Option<Vec<CachedModel>> {
+        mc::read_provider(id, self.scope.as_ref()?)
+    }
+}
+
 pub(crate) async fn store_discovery(id: &str, d: &DiscoveryResult) {
-    if let Some(rows) = &d.rows {
-        mc::store_provider_or_warn(id, rows).await;
+    if let (Some(scope), Some(rows)) = (&d.scope, &d.rows) {
+        mc::store_provider_or_warn(id, scope, rows).await;
     }
 }
 
@@ -1857,35 +1926,39 @@ pub async fn resolve(
     )?;
     let mcp = resolve_mcp(&file)?;
     let (local, implicit_local) = prep_local(&mut models);
-    let mut providers =
-        resolve_providers_filtered(&models, file.provider_retry.as_ref(), None, true)?;
-    let mut cache = if providers.is_empty() {
-        BTreeMap::new()
-    } else {
-        mc::read_all_or_empty().await
-    };
-    let filtered_reg = providers.iter().any(|p| !is_local(&p.id));
+    let declared = resolve_providers_filtered(&models, file.provider_retry.as_ref(), None, true)?;
+    let filtered_reg = declared.iter().any(|p| !is_local(&p.id));
+    let (mut providers, mut plans) = (Vec::with_capacity(declared.len()), Vec::new());
+    for p in declared {
+        match prepare_provider(&p, kinds)? {
+            Ok((cred, pr)) => {
+                let cached = cred.cached_models(&p.id);
+                providers.push((p, cred, pr, cached));
+            }
+            Err(pl) => plans.push(pl),
+        }
+    }
     if filtered_reg {
         let mut fams = BTreeSet::from(["deepseek"]);
-        for p in providers.iter().filter(|p| !implicit_local.contains(&p.id)) {
-            if let Some(pr) = kinds.protocol(&p.kind) {
-                fams.extend([p.id.as_str(), pr.kind()]);
-                fams.extend(
-                    p.models
-                        .iter()
-                        .filter_map(|m| kinds.protocol(&m.kind))
-                        .map(|pr| pr.kind()),
-                );
-                fams.extend(
-                    cache
-                        .get(&p.id)
-                        .into_iter()
-                        .flatten()
-                        .map(|r| r.id.trim())
-                        .chain(p.models.iter().map(|m| m.id.as_str()))
-                        .filter_map(|id| id.split_once('/').map(|(v, _)| v)),
-                );
-            }
+        for (p, _, pr, cached) in providers
+            .iter()
+            .filter(|(p, ..)| !implicit_local.contains(&p.id))
+        {
+            fams.extend([p.id.as_str(), pr.kind()]);
+            fams.extend(
+                p.models
+                    .iter()
+                    .filter_map(|m| kinds.protocol(&m.kind))
+                    .map(|pr| pr.kind()),
+            );
+            fams.extend(
+                cached
+                    .iter()
+                    .flatten()
+                    .map(|r| r.id.trim())
+                    .chain(p.models.iter().map(|m| m.id.as_str()))
+                    .filter_map(|id| id.split_once('/').map(|(v, _)| v)),
+            );
         }
         let reg = mc::startup_registry(
             models.catalog.models_dev,
@@ -1894,23 +1967,15 @@ pub async fn resolve(
         )
         .await
         .map(Arc::new);
-        for p in providers
+        for (p, ..) in providers
             .iter_mut()
-            .filter(|p| !implicit_local.contains(&p.id))
+            .filter(|(p, ..)| !implicit_local.contains(&p.id))
         {
             p.registry.clone_from(&reg);
         }
     }
-    let (mut plans, mut pending_discovery) = (Vec::new(), Vec::new());
-    for mut p in providers {
-        let (cred, pr) = match prepare_provider(&p, kinds)? {
-            Ok(x) => x,
-            Err(pl) => {
-                plans.push(pl);
-                continue;
-            }
-        };
-        let cached = cache.remove(&p.id);
+    let mut pending_discovery = Vec::new();
+    for (mut p, cred, pr, cached) in providers {
         p.auth_disc = cached.is_some();
         let (cached, implicit, fetch) = (
             cached.unwrap_or_default(),
@@ -1981,34 +2046,31 @@ pub(crate) async fn refresh_pending_catalogs(
     cur_router: &ProviderRouter,
 ) -> anyhow::Result<(ProviderRouter, Arc<Snap>)> {
     let replaced: BTreeSet<_> = pending.iter().map(|e| e.provider_id.clone()).collect();
-    let (mut cache, sem) = (
-        mc::read_all_or_empty().await,
-        Arc::new(tokio::sync::Semaphore::new(4)),
-    );
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let (mut prep, mut plans) = (
         Vec::with_capacity(pending.len()),
         Vec::with_capacity(pending.len()),
     );
     for e in pending {
         match prepare_provider(&e.provider, &e.kinds)? {
-            Ok((cred, pr)) => {
-                let cached = cache.remove(&e.provider_id).unwrap_or_default();
-                prep.push((e, cred, pr, cached));
-            }
+            Ok((cred, pr)) => prep.push((e, cred, pr)),
             Err(pl) => plans.push(pl),
         }
     }
-    let disc = futures::future::join_all(prep.into_iter().map(|(e, cred, pr, c)| {
+    let disc = futures::future::join_all(prep.into_iter().map(|(e, cred, pr)| {
         let sem = Arc::clone(&sem);
         async move {
             let _p = sem.acquire_owned().await.ok();
             let d = discover(&e.kinds, &e.provider, &cred, Arc::clone(&pr)).await;
-            (e, cred, pr, c, d)
+            (e, cred, pr, d)
         }
     }))
     .await;
     let mut full_reg: Option<Option<Arc<ModelRegistry>>> = None;
-    for (mut e, cred, pr, cached, d) in disc {
+    for (mut e, cred, pr, d) in disc {
+        let cached = d.cached_models(&e.provider_id);
+        e.provider.auth_disc = cached.is_some();
+        let cached = cached.unwrap_or_default();
         if e.implicit && d.model_count() == 0 && cached.is_empty() {
             continue;
         }
@@ -2078,11 +2140,8 @@ pub(crate) async fn rebuild_providers(
         Some(ids) => replaced.extend(ids.iter().cloned()),
         None => replaced.extend(cur.providers().iter().map(|s| s.provider_id.clone())),
     }
-    let (mut cache, mut plans, mut discovery) = (
-        mc::read_all_or_empty().await,
-        Vec::with_capacity(selected.len()),
-        BTreeMap::new(),
-    );
+    let mut plans = Vec::with_capacity(selected.len());
+    let mut discovery = BTreeMap::new();
     for mut p in selected {
         let (cred, pr) = match prepare_provider(&p, kinds)? {
             Ok(x) => x,
@@ -2091,7 +2150,7 @@ pub(crate) async fn rebuild_providers(
                 continue;
             }
         };
-        let cached = cache.remove(&p.id);
+        let cached = cred.cached_models(&p.id);
         p.auth_disc = cached.is_some();
         let mut cached = cached.unwrap_or_default();
         let fetch = (local || !is_local(&p.id))
@@ -2105,6 +2164,10 @@ pub(crate) async fn rebuild_providers(
             store_discovery(&p.id, &d).await;
             if let Some(rows) = &d.rows {
                 cached = rows.clone();
+            } else if d.scope != cred.catalog_scope {
+                let matching_cache = d.cached_models(&p.id);
+                p.auth_disc = matching_cache.is_some();
+                cached = matching_cache.unwrap_or_default();
             }
             Some(d)
         } else {

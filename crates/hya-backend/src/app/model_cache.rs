@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::provider::registry::{
     ModelRegistry, parse_models_dev_json, parse_models_dev_json_for_families,
 };
-use crate::provider::{DiscoveredModel, ModelCost, valid_provider_id};
+use crate::provider::{
+    DiscoveredModel, ExposeSecret as _, ModelCost, RouteCredential, valid_provider_id,
+};
 
 const DISCOVERY_DIR: &str = "models-discovered";
 const REGISTRY_FILE: &str = "models-registry.json";
@@ -86,47 +89,91 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub(crate) async fn read_all_or_empty() -> BTreeMap<String, Vec<CachedModel>> {
-    let mut out = BTreeMap::new();
-    let Some(root) = crate::version::paths::cache_dir() else {
-        return out;
-    };
-    let Ok(entries) = std::fs::read_dir(root.join(DISCOVERY_DIR)) else {
-        return out;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|n| n.strip_suffix(".json"))
-            .filter(|id| valid_provider_id(id))
-        else {
-            continue;
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CatalogScope(String);
+
+impl CatalogScope {
+    pub fn new(
+        kind: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        credential: Option<&RouteCredential>,
+    ) -> Self {
+        let mut digest = Sha256::new();
+        let mut add = |value: &str| {
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
         };
-        if let Ok(raw) = std::fs::read_to_string(e.path())
-            && let Ok(ms) = serde_json::from_slice(raw.as_bytes())
-        {
-            out.insert(id.to_owned(), ms);
+        add(kind);
+        add(url.trim_end_matches('/'));
+        if let Some(credential) = credential {
+            add("credential");
+            add(credential.token.expose_secret());
+            add(credential.oauth_type.as_deref().unwrap_or_default());
+            add(credential.account_id.as_deref().unwrap_or_default());
+        } else {
+            add("anonymous");
         }
+        for (name, value) in headers {
+            add(name);
+            add(value);
+        }
+        Self(format!("{:x}", digest.finalize()))
     }
-    out
 }
 
-pub async fn store_provider_or_warn(provider_id: &str, models: &[CachedModel]) {
+#[derive(Deserialize, Serialize)]
+struct ProviderCatalogCache<T> {
+    scope: CatalogScope,
+    models: T,
+}
+
+fn provider_path(provider_id: &str) -> Option<PathBuf> {
     if !valid_provider_id(provider_id) {
-        return;
+        return None;
     }
-    let Some(root) = crate::version::paths::cache_dir() else {
+    Some(
+        crate::version::paths::cache_dir()?
+            .join(DISCOVERY_DIR)
+            .join(format!("{provider_id}.json")),
+    )
+}
+
+pub(crate) fn read_provider(provider_id: &str, scope: &CatalogScope) -> Option<Vec<CachedModel>> {
+    let raw = std::fs::read(provider_path(provider_id)?).ok()?;
+    // Older catalogs lack a scope, so their account cannot be determined.
+    let cache: ProviderCatalogCache<Vec<CachedModel>> = serde_json::from_slice(&raw).ok()?;
+    (cache.scope == *scope).then_some(cache.models)
+}
+
+pub async fn store_provider_or_warn(
+    provider_id: &str,
+    scope: &CatalogScope,
+    models: &[CachedModel],
+) {
+    let Some(path) = provider_path(provider_id) else {
         return;
     };
-    let path = root.join(DISCOVERY_DIR).join(format!("{provider_id}.json"));
-    let Ok(json) = serde_json::to_string_pretty(models) else {
+    let Ok(json) = serde_json::to_string_pretty(&ProviderCatalogCache {
+        scope: scope.clone(),
+        models,
+    }) else {
         return;
     };
     let _ = tokio::task::spawn_blocking(move || {
         crate::app::agent_model_config::atomic_replace(&path, &json, None)
     })
     .await;
+}
+
+pub(crate) fn remove_provider(provider_id: &str) -> std::io::Result<()> {
+    if let Some(path) = provider_path(provider_id)
+        && let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn reg_path(enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> {

@@ -779,6 +779,13 @@ impl JsonFileCredentialStore {
         self.read_provider(p, |s| s.map(|s| s.map[&s.active].to_cred()).transpose())
     }
 
+    pub(crate) fn load_active_account(&self, p: &str) -> io::Result<Option<SavedAccount>> {
+        self.read_provider(p, |s| {
+            s.map(|s| s.map[&s.active].to_saved_account(s.active, s.active))
+                .transpose()
+        })
+    }
+
     /// Advisory snapshot for read-only previews. Writers must recheck under the store lock.
     pub(crate) fn preview(&self, p: &str) -> io::Result<Option<AC>> {
         validate_provider_id(p)?;

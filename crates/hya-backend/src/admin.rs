@@ -1921,7 +1921,7 @@ pub(crate) async fn cmd_provider(
             config::remove_provider_entry(&active_config_path(), &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             auth::remove_token(&id)?;
-            model_cache::store_provider_or_warn(&id, &[]).await;
+            model_cache::remove_provider(&id)?;
             println!("Removed provider `{id}`");
             for path in config::provider_model_references(&id)? {
                 println!("warning: `{path}` in config.toml still names a model of `{id}`");
