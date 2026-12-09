@@ -191,6 +191,16 @@ pub(crate) async fn login(
         timeout: opts.timeout,
     };
     let cred = flow.login(req, default_oauth_http()?).await?;
+    if let (Some(account), Some(was)) = (selected.as_ref(), identity) {
+        let now = crate::app::auth::account_identity(&cred);
+        if now.as_ref() != Some(&was) {
+            return Err(OAuthError::Protocol(format!(
+                "signed in as `{}`, but account {} of `{p}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account",
+                now.unwrap_or_else(|| "an unidentified account".into()),
+                account.id
+            )));
+        }
+    }
     let auth_cred = AuthCredential::OAuth(cred.clone());
     let kind = protocol.kind().to_owned();
     let base_url = opts
@@ -210,16 +220,6 @@ pub(crate) async fn login(
     }
     let account = match selected {
         Some(a) => {
-            if let Some(was) = identity {
-                let now = crate::app::auth::account_identity(&cred);
-                if now.as_ref() != Some(&was) {
-                    return Err(OAuthError::Protocol(format!(
-                        "signed in as `{}`, but account {} of `{p}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account",
-                        now.unwrap_or_else(|| "an unidentified account".into()),
-                        a.id
-                    )));
-                }
-            }
             if !store.replace_account_with_meta(
                 p,
                 a.id,
@@ -533,6 +533,10 @@ pub(crate) fn oauth_status_in(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::provider::{
+        CompletionRequest, Decoder, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort,
+    };
+    use hya_native_v3_wire::domain::{MessageId, SessionId};
 
     #[test]
     fn expiry_skew_and_jwt_email() {
@@ -553,6 +557,21 @@ mod tests {
     }
 
     struct DummyFlow;
+
+    impl DummyFlow {
+        fn credential(&self, account_id: &str) -> OAuthCredential {
+            OAuthCredential {
+                oauth_type: self.oauth_type().into(),
+                client_id: None,
+                access_token: "fixture-access".into(),
+                refresh_token: "fixture-refresh".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                account_id: Some(account_id.into()),
+                id_token: None,
+            }
+        }
+    }
+
     impl ProviderAuthFlow for DummyFlow {
         fn oauth_type(&self) -> &'static str {
             "flow"
@@ -568,7 +587,7 @@ mod tests {
             _request: OAuthLoginRequest,
             _http: Arc<dyn OAuthHttpClient>,
         ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
-            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+            Box::pin(async { Ok(DummyFlow.credential("other-account")) })
         }
         fn refresh(
             &self,
@@ -577,6 +596,88 @@ mod tests {
         ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
             Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
         }
+    }
+
+    impl Protocol for DummyFlow {
+        fn kind(&self) -> &str {
+            "test-oauth"
+        }
+
+        fn description(&self) -> &str {
+            "Test OAuth provider"
+        }
+
+        fn encode(&self, _: &CompletionRequest) -> Result<serde_json::Value, ProviderError> {
+            unreachable!("OAuth test does not run inference")
+        }
+
+        fn decoder(
+            &self,
+            _: SessionId,
+            _: MessageId,
+            _: Option<ReasoningEffort>,
+        ) -> Box<dyn Decoder> {
+            unreachable!("OAuth test does not run inference")
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_login_leaves_provider_config_and_credentials_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_path = dir.path().join("models.toml");
+        let models_before = "schema_version = 1\n";
+        std::fs::write(&models_path, models_before).unwrap();
+        let auth_path = crate::app::auth::auth_file_in(dir.path());
+        let store = JsonFileCredentialStore::new(auth_path.clone());
+        let account = store
+            .save_account(
+                "oauth-test",
+                &AuthCredential::OAuth(DummyFlow.credential("selected-account")),
+                Default::default(),
+            )
+            .unwrap();
+        let auth_before = std::fs::read(&auth_path).unwrap();
+        let mut kinds = ProviderKinds::core();
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(DummyFlow),
+                    auth_flow: Some(Arc::new(DummyFlow)),
+                },
+            )
+            .unwrap();
+
+        let error = login(
+            OAuthLoginOptions {
+                provider: "oauth-test".into(),
+                oauth_type: DummyFlow.oauth_type().into(),
+                account: Some(account),
+                new_account: false,
+                label: None,
+                loopback: false,
+                browser: Some(false),
+                model: None,
+                base_url: None,
+                auth_dir: Some(dir.path().into()),
+                config_path: Some(dir.path().join("config.toml")),
+                timeout: Duration::from_secs(1),
+            },
+            &kinds,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(error, OAuthError::Protocol(message) if message.contains(
+                &format!("signed in as `other-account`, but account {account} of `oauth-test` is `selected-account`; nothing was saved")
+            ))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&models_path).unwrap(),
+            models_before
+        );
+        assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
     }
 
     #[tokio::test]
