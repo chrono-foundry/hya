@@ -146,16 +146,26 @@ fn find_bun_on_path(path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .flat_map(|d| BUN_NAMES.iter().map(move |n| d.join(n)))
         .find(|candidate| {
+            if !candidate.is_file() {
+                return false;
+            }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt as _;
-                candidate
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt as _;
+
+                let Ok(path) = CString::new(candidate.as_os_str().as_bytes()) else {
+                    return false;
+                };
+                // SAFETY: path points to a valid NUL-terminated string for the call.
+                let result = unsafe {
+                    libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+                };
+                result == 0
             }
             #[cfg(not(unix))]
             {
-                candidate.is_file()
+                true
             }
         })
 }
@@ -280,9 +290,19 @@ mod tests {
             fs::set_permissions(bun, fs::Permissions::from_mode(mode)).unwrap();
         }
         let path = std::env::join_paths([first.path(), second.path()]).unwrap();
-        assert_eq!(find_bun_on_path(&path), Some(second_bun.clone()));
+        assert_eq!(find_bun_on_path(&path).as_ref(), Some(&second_bun));
 
-        fs::set_permissions(second_bun, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&second_bun, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(find_bun_on_path(&path), None);
+
+        // Root can execute a file with any execute bit set.
+        // SAFETY: geteuid has no arguments or preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&first_bun, fs::Permissions::from_mode(0o655)).unwrap();
+            fs::set_permissions(&second_bun, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(find_bun_on_path(&path), Some(second_bun));
+            let path = std::env::join_paths([first.path()]).unwrap();
+            assert_eq!(find_bun_on_path(&path), None);
+        }
     }
 }
