@@ -749,3 +749,76 @@ fn hash_inside_parameter_expansion_is_not_a_comment() {
     let (plane, _rx) = PermissionPlane::new(rules);
     assert_eq!(plane.evaluate_invocation(&input).mode, Mode::Deny);
 }
+
+#[test]
+fn brace_command_substitution_requires_explicit_allow_and_keeps_deny() {
+    let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
+    let allow_only = policy(&["Bash(git diff *)"], &[]);
+    for cmd in [
+        "git diff ${ echo hidden; }",
+        "git diff ${| echo hidden; }",
+        "git diff ${\techo hidden; }",
+        "git diff ${\necho hidden\n}",
+        r#"git diff "${ echo hidden; }""#,
+        "git diff ${x:-${| echo hidden; }}",
+        "git diff $(echo ${| printf '}'; echo hidden; })",
+        r#"git diff "${ printf }; echo hidden; }""#,
+        "git diff ${ printf {; }; echo hidden",
+        "git diff ${| echo visible; }; echo hidden",
+    ] {
+        let resource = Resource::Command(cmd.into());
+        assert_eq!(
+            rules.evaluate_resource(&Action::Bash, &resource, None),
+            Mode::Deny,
+            "{cmd:?}"
+        );
+        assert_eq!(
+            allow_only.evaluate_resource(&Action::Bash, &resource, None),
+            Mode::Ask,
+            "{cmd:?}"
+        );
+    }
+    for cmd in ["git diff '${ echo hidden; }'", "git diff ${x:-a|b}"] {
+        let resource = Resource::Command(cmd.into());
+        assert_eq!(
+            rules.evaluate_resource(&Action::Bash, &resource, None),
+            Mode::Allow,
+            "{cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn env_prefix_with_parameter_expansion_keeps_deny() {
+    let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
+    for cmd in [
+        "X=1 echo hidden",
+        "X=${x:-a} echo hidden",
+        "X=${x:- #} echo hidden",
+        "git diff; X=${x:- #} echo hidden",
+        "X=${x:-${y:- #}} Y+=${z:- b} echo hidden",
+    ] {
+        let resource = Resource::Command(cmd.into());
+        assert_eq!(
+            rules.evaluate_resource(&Action::Bash, &resource, None),
+            Mode::Deny,
+            "{cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_parameter_expansion_keeps_deny() {
+    let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
+    for depth in [32, 33, 64] {
+        let expansion = format!("{}x{}", "${x:-".repeat(depth), "}".repeat(depth));
+        for (suffix, expected) in [("; echo hidden", Mode::Deny), ("", Mode::Allow)] {
+            let resource = Resource::Command(format!("git diff {expansion}{suffix}"));
+            assert_eq!(
+                rules.evaluate_resource(&Action::Bash, &resource, None),
+                expected,
+                "{depth} levels, suffix {suffix:?}"
+            );
+        }
+    }
+}

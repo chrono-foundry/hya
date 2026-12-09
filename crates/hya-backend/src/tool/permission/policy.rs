@@ -523,6 +523,18 @@ fn step_shell_common<'a>(
         *i += usize::from(next.is_some()) + 1;
         return Some(false);
     }
+    // Bash 5.3 gives `${` a command body when followed by whitespace or `|`.
+    if b == b'$'
+        && next == Some(b'{')
+        && matches!(*quote, None | Some(b'"'))
+        && let Some(marker @ (b' ' | b'\t' | b'\n' | b'|')) = bytes.get(*i + 2)
+    {
+        let body = *i + 2 + usize::from(*marker == b'|');
+        let (sub, end) = find_delim(s, body, b'{', b'}', depth);
+        on_sub(sub);
+        *i = end;
+        return Some(quote.is_some());
+    }
     if let Some(q) = *quote {
         if b == if q == b'$' { b'\'' } else { q } {
             *quote = None;
@@ -678,23 +690,26 @@ fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) 
     if depth > 32 {
         return (&full[open_after..], full.len());
     }
-    let (bytes, mut i, mut nest, mut quote, mut ws) =
-        (full.as_bytes(), open_after, 1usize, None, true);
+    let (bytes, mut i, mut nest, mut quote, mut ws, mut command_start) =
+        (full.as_bytes(), open_after, 1usize, None, true, true);
     while let Some(&b) = bytes.get(i) {
         if let Some(in_q) = step_shell_common(full, &mut i, &mut quote, depth + 1, |_| {}, None) {
             if !in_q {
                 ws = false;
             }
+            command_start = false;
             continue;
         }
         match b {
             b'$' if bytes.get(i + 1) == Some(&b'{') => {
                 i = find_param_end(full, i + 2, depth + 1, &mut |_| {}).unwrap_or(full.len());
                 ws = false;
+                command_start = false;
             }
             b'\x60' => {
                 i = find_backtick(full, i + 1).1;
                 ws = false;
+                command_start = false;
             }
             b'#' if ws => {
                 i += bytes[i..]
@@ -703,21 +718,33 @@ fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) 
                     .unwrap_or(bytes.len() - i);
                 ws = true;
             }
-            c if c == open => {
+            b'(' if open == b'{' => {
+                i = find_delim(full, i + 1, b'(', b')', depth + 1).1;
+                ws = false;
+            }
+            c if c == open
+                && (open != b'{'
+                    || (command_start
+                        && matches!(bytes.get(i + 1), Some(b' ' | b'\t' | b'\n')))) =>
+            {
                 nest += 1;
                 i += 1;
                 ws = true;
             }
-            c if c == close => {
+            c if c == close && (close != b'}' || command_start) => {
                 nest -= 1;
                 if nest == 0 {
                     return (&full[open_after..i], i + 1);
                 }
                 i += 1;
                 ws = false;
+                command_start = false;
             }
             _ => {
                 ws = matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
+                if !matches!(b, b' ' | b'\t') {
+                    command_start = ws;
+                }
                 i += 1;
             }
         }
@@ -735,17 +762,23 @@ fn find_param_end<'a>(
     depth: usize,
     on_sub: &mut impl FnMut(&'a str),
 ) -> Option<usize> {
-    if depth > 32 {
-        return None;
-    }
-    let (bytes, mut i, mut quote) = (full.as_bytes(), open_after, None);
+    let (bytes, mut i, mut quote, mut nest) = (full.as_bytes(), open_after, None, 1usize);
     while let Some(&b) = bytes.get(i) {
         if step_shell_common(full, &mut i, &mut quote, depth + 1, &mut *on_sub, None).is_some() {
             continue;
         }
         match (b, bytes.get(i + 1).copied()) {
-            (b'}', _) => return Some(i + 1),
-            (b'$', Some(b'{')) => i = find_param_end(full, i + 2, depth + 1, on_sub)?,
+            (b'}', _) => {
+                nest -= 1;
+                i += 1;
+                if nest == 0 {
+                    return Some(i);
+                }
+            }
+            (b'$', Some(b'{')) => {
+                nest += 1;
+                i += 2;
+            }
             (b'$' | b'<' | b'>', Some(b'(')) => {
                 let (sub, a) = find_delim(full, i + 2, b'(', b')', depth + 1);
                 on_sub(sub);
@@ -816,6 +849,9 @@ fn strip_leading_env(unit: &str) -> Option<&str> {
             }
             match (b, bytes.get(i + 1).copied()) {
                 (b' ' | b'\t', _) => break,
+                (b'$', Some(b'{')) => {
+                    i = find_param_end(unit, i + 2, 0, &mut |_| {}).unwrap_or(unit.len());
+                }
                 (b'$', Some(b'(')) => i = find_delim(unit, i + 2, b'(', b')', 0).1,
                 (b'\x60', _) => i = find_backtick(unit, i + 1).1,
                 _ => i += 1,
