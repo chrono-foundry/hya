@@ -609,4 +609,22 @@ export default defineTuiExtension({ activate(api) {
       expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "running", false]])
     } finally { await m.stopAll() }
   }, 20_000)
+
+  test("a remote extension enable stays scoped when backend paths overlap bundle IDs", async () => {
+    const m = manager(), remote = "https://gw.example"
+    const saved: Record<string, boolean> = {}
+    const opts = { enabled: (key: string) => saved[key], remote, trusted: () => undefined }
+    const files = { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate() {} })` }
+    const original = catalogRow("team/tool", files, [])
+    const other = catalogRow("tool", files, [])
+    try {
+      await m.load([original], opts)
+      saved[m.enabledKey(original.bundleId)] = true
+      await m.load([original], opts)
+      expect(m.list().map((e) => [e.id, e.state])).toEqual([["team/tool", "running"]])
+
+      await m.load([other], { ...opts, remote: `${remote}/team` })
+      expect(m.list().map((e) => [e.id, e.state])).toEqual([["tool", "blocked"]])
+    } finally { await m.stopAll() }
+  }, 20_000)
 })
