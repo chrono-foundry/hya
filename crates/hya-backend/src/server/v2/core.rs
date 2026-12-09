@@ -653,11 +653,27 @@ ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
     pb::InitProjectGitResponse { initialized }
 });
 
-/// Host-side git in a caller-chosen directory: keep repo config from running
-/// an fsmonitor hook (diff calls also pass `--no-ext-diff --no-textconv`).
+/// Host-side git with hooks, optional index writes, and remote transfers disabled.
 fn git_cmd(w: &Path) -> Command {
     let mut c = Command::new("git");
-    c.args(["-c", "core.fsmonitor=false", "-C"]).arg(w);
+    c.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        // Inline submodule diffs omit --no-ext-diff and --no-textconv.
+        "-c",
+        "diff.submodule=short",
+        // Git diff can refresh the index even with optional locks disabled.
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "-C",
+    ])
+    .arg(w)
+    .env("GIT_OPTIONAL_LOCKS", "0")
+    .env("GIT_NO_LAZY_FETCH", "1")
+    // Also block transports on Git versions without GIT_NO_LAZY_FETCH.
+    .env("GIT_ALLOW_PROTOCOL", "");
     c
 }
 fn git_run(w: &Path, args: &[&str]) -> Result<String, V2Error> {
@@ -787,7 +803,7 @@ pub(super) async fn get_vcs_diff(
             }
             for (file, code) in git_status_items(&w, specs)? {
                 // Lossy decoding mangles a non-UTF-8 name; such a file cannot be named here.
-                if code != "??" || !w.join(&file).exists() {
+                if code != "??" || w.join(&file).symlink_metadata().is_err() {
                     continue;
                 }
                 let out = git_cmd(&w)

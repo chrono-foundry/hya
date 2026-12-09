@@ -1139,7 +1139,7 @@
     "/v2/vcs": {
       "get": {
         "operationId": "Project.GetVcsStatus",
-        "summary": "Repository status: branch, head, and changed files.",
+        "summary": "Repository status: branch, head, and changed files. Leaves the index unchanged.",
         "tags": [
           "Project"
         ],

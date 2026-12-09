@@ -7331,7 +7331,7 @@ pub mod project_client {
                 .insert(GrpcMethod::new("hya.v2.Project", "InitProjectGit"));
             self.inner.unary(req, path, codec).await
         }
-        /// Repository status: branch, head, and changed files.
+        /// Repository status: branch, head, and changed files. Leaves the index unchanged.
         /// `project_untrusted` when the directory's checkout trust is `none`.
         ///
         /// hya.http: GET /v2/vcs
@@ -7358,6 +7358,8 @@ pub mod project_client {
         }
         /// Unified diff of working-tree changes.
         /// The repository's external diff and textconv drivers are not run.
+        /// Reports submodule changes as gitlink diffs and leaves the index unchanged.
+        /// Returns an error when a required Git object is unavailable locally.
         /// `project_untrusted` when the directory's checkout trust is `none`.
         ///
         /// hya.http: GET /v2/vcs/diff
