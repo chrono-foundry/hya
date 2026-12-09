@@ -364,7 +364,7 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
         .map_err(|e| match program.as_str() {
             "bun" if prog == Path::new("bun") && e.kind() == std::io::ErrorKind::NotFound => {
                 invalid(format!(
-                    "run self-check `{shown}`: Bun not found on PATH: {e}"
+                    "run self-check `{shown}`: could not start `bun` from PATH: {e}"
                 ))
             }
             "bun" => invalid(format!(
