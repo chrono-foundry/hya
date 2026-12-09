@@ -1104,9 +1104,18 @@ impl SessionEngine {
                 self.restore_file(session, f.path, f.saved, f.restored, f.observed)
                     .await
             } else {
+                let error = if f.error.is_none() && !f.restored.restorable() && f.saved.restorable()
+                {
+                    verify_restore_snapshot(Path::new(&f.path), &f.saved)
+                        .await
+                        .err()
+                } else {
+                    f.error
+                };
                 FileRestore {
                     restored: f.saved,
                     saved: f.restored,
+                    error,
                     ..f
                 }
             });

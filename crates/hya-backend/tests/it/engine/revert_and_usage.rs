@@ -319,6 +319,37 @@ async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions
 }
 
 #[tokio::test]
+async fn redo_detects_an_edit_after_undo_skips_an_oversized_preimage() {
+    let dir = support::TestDir::new("revert-omitted-edit");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, vec![b'x'; 3 * 1024 * 1024]).unwrap();
+    let script = tool_turn("write", json!({"path": "file.txt", "content": "one"}));
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("write the file").await;
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
+    assert!(undo.files[0].saved.restorable());
+    assert!(undo.files[0].error.is_none());
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    std::fs::write(&file, "edited").unwrap();
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("edited"));
+    assert!(
+        redo[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("file changed")),
+        "{redo:?}"
+    );
+}
+
+#[tokio::test]
 async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
     let dir = support::TestDir::new("revert-omitted-preimage");
     let root = dir.path().canonicalize().unwrap();
