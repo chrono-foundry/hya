@@ -316,7 +316,7 @@ Loaded only from registered Project roots with saved `trust = "all"` (`trust = "
 - **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
-  - Shared `.hya/config.toml` cannot select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`.
+  - Neither file can select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`. A bypass preset set in your own base config still applies when a Project file selects a profile without a preset.
   - Under `bundles.builtin`, Project files may only add known first-party IDs to `enable` (cannot change `profile` or set `disable`).
   - Under `plugins.<id>`, Project files may only set `enabled` and `config` for plugins already declared by the user or a Project plugin manifest.
 
@@ -443,7 +443,7 @@ models = ["qwen3-coder:30b"]
 | `additional_directories` | `string[]` | `[]` | Extra absolute directories granted workspace read/search access. |
 | `remembered` | `RememberedRule[]` | `[]` | Daemon-managed `"Always allow"` entries (`{rule, action, pattern?}`). |
 | `[presets.<name>]` | `table` | — | Named policy (`default_mode`, `bypass_ignores_deny`, `allow`, `ask`, `deny`, `additional_directories`) selected via `permission_preset`. |
-| `[projects."<canonical-path>"]` | `table` | — | Per-root policy with preset fields plus `trust` (`"none" \| "limited" \| "all"`), `updated_at`, and `remembered`. |
+| `[projects."<canonical-path>"]` | `table` | — | Per-root policy with preset fields plus `trust` (`"none" \| "limited" \| "all"`), `updated_at`, and `remembered`. A key that no longer resolves, or that resolves to a root another key names exactly, is kept as written, logs a warning, and applies to no Project. |
 
 Global baseline rules:
 

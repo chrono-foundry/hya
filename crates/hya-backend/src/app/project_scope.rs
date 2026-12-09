@@ -70,6 +70,7 @@ pub(crate) struct RuntimePermissions {
     mode_override: Option<PermissionModel>,
     global: PermissionPlane,
     published: Mutex<Arc<PermissionsFile>>,
+    policy_error: Mutex<Option<String>>,
     remembered: tokio::sync::Mutex<RememberedSelectors>,
 }
 #[derive(Default)]
@@ -111,6 +112,7 @@ impl RuntimePermissions {
             mode_override,
             global,
             published: Mutex::new(snapshot),
+            policy_error: Mutex::new(None),
             remembered: Default::default(),
         }
     }
@@ -128,11 +130,21 @@ impl RuntimePermissions {
                 Ok(policy) => {
                     self.global.replace_policy(policy);
                     *pub_guard = snap;
+                    *lock_unpoison(&self.policy_error) = None;
                 }
-                Err(e) => tracing::warn!(%e, "retaining last valid permission policy"),
+                Err(e) => {
+                    tracing::warn!(%e, "retaining last valid permission policy");
+                    *lock_unpoison(&self.policy_error) = Some(format!("{e:#}"));
+                }
             }
         }
         pub_guard.clone()
+    }
+    /// Why the enforced policy is not the one in permissions.toml, if it is not.
+    fn load_error(&self) -> Option<String> {
+        self.store
+            .load_error()
+            .or_else(|| lock_unpoison(&self.policy_error).clone())
     }
     pub(crate) async fn refresh_global(&self) -> anyhow::Result<Arc<PermissionsFile>> {
         let mut rem = self.remembered.lock().await;
@@ -1111,6 +1123,11 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     fn diagnostics<'a>(&'a self, scope: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
             let mut lines = self.installed.diagnostics();
+            if let Some(e) = self.permissions.as_ref().and_then(|p| p.load_error()) {
+                lines.push(format!(
+                    "permissions.toml invalid; enforcing last valid policy: {e}"
+                ));
+            }
             if matches!(scope, CatalogScope::Project { .. }) {
                 lines.extend(
                     self.scope_state(&scope.key())

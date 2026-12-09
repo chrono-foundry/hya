@@ -116,6 +116,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | **Hya uses `hya/offline` and echoes prompts back** | No live provider credentials were detected. Open **`/key`** in the TUI (or run `hya provider list` and `hya auth list`) to connect an API key or OAuth account. If using `{env:VAR}` in `models.toml`, ensure the variable is exported *before* the daemon starts, then run `hya server restart`. |
 | **`unknown provider for model` or `401` auth errors** | Run `hya model list --refresh` to sync available `provider/model` IDs, `hya config validate` to catch `models.toml` typos, and `hya auth login <provider>` (or `/key`) to refresh an expired or invalid credential. |
 | **Edits or `bash` commands fail immediately in `hya exec` / `goal` / `loop`** | Headless runs have no interactive user to answer `"ask"` prompts, so unapproved writes and shell commands are denied automatically. Add narrow `allow` rules in `permissions.toml` (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)), or pass `--yolo` only inside an isolated container. |
+| **Edits to `permissions.toml` have no effect** | The running daemon keeps enforcing the last valid file if it cannot read, parse, or validate the current one. The scope catalog diagnostics then report `permissions.toml invalid; enforcing last valid policy: <error>` until the file is fixed; `hya config validate` shows the same error. |
 
 ### Network, `403` host check, remote relay & WSL 2
 
