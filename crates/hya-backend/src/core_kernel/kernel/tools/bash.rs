@@ -12,7 +12,10 @@ use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
+use std::os::unix::{
+    fs::{OpenOptionsExt as _, PermissionsExt as _},
+    process::ExitStatusExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
@@ -116,11 +119,12 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         };
         return start_background(ctx, command, &cwd, &wd, opts, dl).await;
     }
-    let tmp = tempfile::Builder::new().prefix("hya-bash-").tempdir()?;
+    let tmp = private_tempdir("hya-bash-")?;
     let path = tmp.path().join("output");
     let file = OpenOptions::new()
         .append(true)
         .create_new(true)
+        .mode(0o600)
         .open(&path)?;
     let mut proc = Command::new(SHELL.as_path());
     proc.arg("-c")
@@ -231,20 +235,11 @@ async fn start_background(
     })?;
     let hub = jobs::hub();
     let id = hub.reserve_id(session).map_err(ToolError::Input)?;
-    let dir = wd.join(".hya/jobs");
-    let log = dir.join(format!("{id}.log"));
-    let file = {
-        let log = log.clone();
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&dir)?;
-            OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&log)
-        })
-        .await
-        .map_err(io::Error::other)??
+    let (log, file) = {
+        let (wd, name) = (wd.to_path_buf(), format!("{id}.log"));
+        tokio::task::spawn_blocking(move || open_background_log(&wd, &name))
+            .await
+            .map_err(io::Error::other)??
     };
     let mut proc = Command::new(SHELL.as_path());
     proc.arg("-c")
@@ -316,6 +311,50 @@ async fn start_background(
         "output": note,
         "metadata": {"cwd": cwd_s, "truncated": false, "background": true, "jobId": id, "pgid": pgid, "logPath": lp, "tty": tty, "notify": pattern},
     }))
+}
+
+/// Creates `.hya/jobs/<name>` without following a symlink at any level. When
+/// `.hya` or `.hya/jobs` cannot be opened that way, the log goes to a kept
+/// owner-only temporary directory instead.
+fn open_background_log(wd: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    let jobs = File::open(wd).and_then(|wd| open_dir_at(&open_dir_at(&wd, c".hya")?, c"jobs"));
+    let Ok(dir) = jobs else {
+        let tmp = private_tempdir("hya-bash-job-")?;
+        let path = tmp.path().join(name);
+        let file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let _ = tmp.keep();
+        return Ok((path, file));
+    };
+    let c_name = CString::new(name)?;
+    let fd = cvt(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_APPEND
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    })?;
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok((wd.join(".hya/jobs").join(name), unsafe {
+        File::from_raw_fd(fd)
+    }))
+}
+
+/// A temporary directory only its owner can enter, whatever the umask.
+fn private_tempdir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 fn quoted(p: &Path) -> String {

@@ -2442,6 +2442,70 @@ async fn bash_does_not_spill_through_symlinked_output_dirs() {
         let path = PathBuf::from(result["metadata"]["outputPath"].as_str().unwrap());
         assert!(!path.starts_with(dir.path()) && !path.starts_with(target.path()));
         assert_eq!(std::fs::read(&path).unwrap(), [0; 40_000]);
+        assert_owner_only(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+/// `path` and its parent directory grant no group or other access.
+fn assert_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for p in [path, path.parent().unwrap()] {
+        let mode = std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{} has mode {mode:o}", p.display());
+    }
+}
+
+#[tokio::test]
+async fn bash_background_does_not_log_through_symlinked_job_dirs() {
+    use hya_backend::tool::jobs;
+    let bash = builtin_tool("bash");
+    for link in [None, Some(".hya"), Some(".hya/jobs")] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let target = super::support::TestDir::new("kernel-tool-target");
+        match link {
+            Some(".hya") => std::os::unix::fs::symlink(target.path(), dir.path().join(".hya")),
+            Some(l) => {
+                std::fs::create_dir(dir.path().join(".hya")).unwrap();
+                std::os::unix::fs::symlink(target.path(), dir.path().join(l))
+            }
+            None => Ok(()),
+        }
+        .unwrap();
+        let session = SessionId::new();
+        let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+        ctx.session = Some(session);
+        let out = bash
+            .execute(
+                &ctx,
+                json!({"command": "echo secret-job-output", "background": true}),
+            )
+            .await
+            .unwrap();
+        let id = out["job_id"].as_str().unwrap().to_owned();
+        let (_, finished) = jobs::hub()
+            .wait(
+                session,
+                Some(std::slice::from_ref(&id)),
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(finished.len(), 1, "{link:?}");
+        let path = PathBuf::from(out["metadata"]["logPath"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "secret-job-output\n",
+            "{link:?}"
+        );
+        let Some(link) = link else {
+            assert_eq!(path, dir.path().join(format!(".hya/jobs/{id}.log")));
+            continue;
+        };
+        let planted: Vec<_> = std::fs::read_dir(target.path()).unwrap().collect();
+        assert!(planted.is_empty(), "{link}: {planted:?}");
+        assert!(!path.starts_with(dir.path()) && !path.starts_with(target.path()));
+        assert_owner_only(&path);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

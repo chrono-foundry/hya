@@ -38,7 +38,9 @@ captured so far with a timeout message. In tool results, `exit_code` is `null`,
 above 30,000 bytes include an excerpt and a path to the full output in
 `.hya/tool-output/`. Bash removes these output files after 7 days. If `.hya` or
 `.hya/tool-output` is a symlink, Bash writes nothing through it: the full output
-stays in a private temporary file, and `metadata.outputPath` points there.
+stays in an owner-only (`0700` directory, `0600` file) temporary file in the OS
+temporary directory, and `metadata.outputPath` points there. Bash does not remove
+that file; the 7-day cleanup covers only `.hya/tool-output/`.
 
 Foreground Bash captures stdout and stderr through a pipe and saves at most 64 MiB
 (67,108,864 bytes). If output exceeds the cap, Bash stops the running command's
@@ -63,6 +65,9 @@ background job: `{"command":"npm run dev","background":true}`. The call returns 
 the job id in `job_id` and in `metadata.jobId`, the process group in `metadata.pgid`, and the
 output file in `metadata.logPath`. The command's stdout and stderr go to
 `.hya/jobs/<id>.log` in the session's working directory, so `read` and `grep` can open it.
+If `.hya` or `.hya/jobs` is a symlink, Bash writes nothing through it: the log goes to an
+owner-only (`0700` directory, `0600` file) temporary file in the OS temporary directory,
+which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
 - **Lifetime.** A job runs until it exits, the model stops it, or its `timeout` passes. A
