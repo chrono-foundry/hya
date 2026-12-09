@@ -7,8 +7,8 @@ use super::{
 use crate::core_kernel::output_cap::{
     json_char_len, serialized_string_len, serialized_string_len_within,
 };
-use crate::tool::handle::HandleError;
-use crate::tool::path::display_path;
+use crate::tool::handle::{HandleError, HandleRef, HandleRouter, Projection};
+use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use memchr::memchr_iter;
@@ -51,7 +51,25 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         "offset must be a positive 1-based integer"
     );
     ensure!(limit != Some(0), "limit must be a positive integer");
-    match ctx.handles().resolve_uri(ctx.session, &path).await {
+    let handles = ctx.handles();
+    if path.starts_with("local://") {
+        let handle: HandleRef = path.parse().map_err(map_handle_error)?;
+        if handle.projection() == &Projection::Whole {
+            ctx.permission
+                .assert(Action::Read, Resource::Path(path.clone()))
+                .await?;
+            check_cancel(ctx)?;
+            let cancel = ctx.cancel.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                read_local(&handles, &handle, &path, offset, limit, &cancel)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            check_cancel(ctx)?;
+            return result;
+        }
+    }
+    match handles.resolve_uri(ctx.session, &path).await {
         Ok(r) => {
             check_cancel(ctx)?;
             ctx.permission
@@ -83,6 +101,21 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             .map_err(io::Error::other)?;
     check_cancel(ctx)?;
     res
+}
+
+fn read_local(
+    handles: &HandleRouter,
+    handle: &HandleRef,
+    uri: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    let target = handles
+        .local_read_target(handle)
+        .map_err(map_handle_error)?;
+    let file = open_read_file(&target, uri, &fs::metadata(&target)?)?;
+    read_text(file, uri, uri, offset, limit, cancel)
 }
 
 fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
@@ -148,24 +181,7 @@ fn read_path(
     if meta.is_dir() {
         return read_dir(path, title, offset, limit, cancel);
     }
-    let not_regular = || ToolError::Input(format!("{title} is not a regular file"));
-    if !meta.is_file() {
-        return Err(not_regular());
-    }
-    // O_NONBLOCK: a FIFO swapped in after the check must not block open(2).
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let file = fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(not_regular());
-    }
+    let file = open_read_file(path, title, &meta)?;
     let mut rdr = BufReader::with_capacity(64 * 1024, file);
     let b = rdr.fill_buf()?;
     if cancel.is_cancelled() {
@@ -200,6 +216,31 @@ fn read_path(
             json!({"title": title, "output": format!("Image file ({mime}, {size} bytes)."), "metadata": {"path": disp, "truncated": false}, "attachments": [{"type": "file", "mime": mime, "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes))}]})
         });
     }
+    read_text(rdr, title, &display_path(path), offset, limit, cancel)
+}
+
+fn open_read_file(
+    path: &Path,
+    title: &str,
+    metadata: &fs::Metadata,
+) -> Result<fs::File, ToolError> {
+    open_regular_file(path, metadata).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            ToolError::Input(format!("{title} is not a regular file"))
+        } else {
+            e.into()
+        }
+    })
+}
+
+fn read_text(
+    mut rdr: impl io::Read,
+    title: &str,
+    target: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
     let start = offset.unwrap_or(1) - 1;
     let end = start.saturating_add(limit.unwrap_or(usize::MAX));
     // Read in chunks, not lines: a newline-free file must not be buffered whole.
@@ -244,7 +285,7 @@ fn read_path(
         carry = n - done;
     }
     total += usize::from(open_line);
-    format_text(title, &display_path(path), &kept, total, offset, limit)
+    format_text(title, target, &kept, total, offset, limit)
 }
 
 fn read_dir(
@@ -367,4 +408,33 @@ fn format_text(
     cap(
         json!({"title": title, "output": output, "metadata": {"path": target, "lineStart": start, "lineEnd": end, "totalLines": total, "truncated": truncated, "nextOffset": next}}),
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::test_alloc::LIVE_PEAK;
+
+    #[test]
+    fn local_read_bounds_allocations_for_newline_free_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".hya/local")).unwrap();
+        fs::File::create(root.join(".hya/local/large.txt"))
+            .unwrap()
+            .set_len(32 << 20)
+            .unwrap();
+        let handles = HandleRouter::new(root);
+        let uri = "local://large.txt";
+        let r = uri.parse().unwrap();
+        let cancel = CancellationToken::new();
+        LIVE_PEAK.set(Some((0, 0)));
+        let result = read_local(&handles, &r, uri, None, Some(1), &cancel);
+        let (_, peak) = LIVE_PEAK.replace(None).unwrap();
+        let result = result.unwrap();
+        assert!(peak < 1 << 20, "paged read allocated {peak} bytes at peak");
+        assert_eq!(result["metadata"]["totalLines"], 1);
+        assert_eq!(result["metadata"]["truncated"], true);
+    }
 }

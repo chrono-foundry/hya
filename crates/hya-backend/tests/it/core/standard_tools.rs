@@ -1018,6 +1018,104 @@ async fn read_refuses_special_files_and_bounds_newline_free_files() {
     assert!(serde_json::to_vec(&res["output"]).unwrap().len() <= 50 * 1024);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_read_refuses_fifos() {
+    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let fifo = root.join(".hya/local/pipe");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a NUL-terminated path in the test directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    // Keep the FIFO open until both calls finish. Release a blocked read on regression.
+    let (done, release) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let _writer = writer;
+        let _ = release.recv_timeout(Duration::from_secs(3));
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let whole = builtin("read")
+            .execute(&ctx, json!({"path": "local://pipe"}))
+            .await;
+        let projected = ctx
+            .handles()
+            .resolve_uri(ctx.session, "local://pipe?head=1")
+            .await;
+        (whole, projected)
+    })
+    .await;
+    drop(done);
+    watchdog.join().unwrap();
+
+    let (whole, projected) = result.expect("local FIFO reads should not wait for EOF");
+    assert!(
+        whole
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file")
+    );
+    assert!(
+        projected
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file")
+    );
+}
+
+#[tokio::test]
+async fn local_read_pages_files_above_the_uri_body_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+    let path = root.join(".hya/local/large.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"first\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    let uri = "local://large.txt";
+    let page = builtin("read")
+        .execute(&ctx, json!({"path": uri, "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(page["title"], uri);
+    assert_eq!(page["metadata"]["path"], uri);
+    assert_eq!(page["metadata"]["totalLines"], 2);
+    assert_eq!(page["metadata"]["nextOffset"], 2);
+    assert!(page["output"].as_str().unwrap().starts_with("first\n\n"));
+    for uri in [uri, "local://large.txt?head=1"] {
+        let error = ctx
+            .handles()
+            .resolve_uri(ctx.session, uri)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("16777216 byte local URI body limit")
+        );
+    }
+}
+
 async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

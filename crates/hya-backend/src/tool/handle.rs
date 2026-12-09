@@ -3,8 +3,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::OpenOptions,
-    io::Write as _,
+    fs::{self, OpenOptions},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -22,10 +22,12 @@ use thiserror::Error;
 
 use crate::tool::{
     SkillPlane,
+    path::open_regular_file,
     tool::{Tool, ToolCtx, ToolError, ToolResultPolicy},
 };
 
 static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_LOCAL_BODY: u64 = 16 * 1024 * 1024;
 
 str_enum! { #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum HandleScheme { Artifact => "artifact", Skill => "skill", Local => "local" } }
 
@@ -661,7 +663,15 @@ impl HandleRouter {
     ) -> Result<ResolvedHandle, HandleError> {
         let (s, h) = self.lookup_dynamic(uri)?;
         let Some(h) = h else {
-            let c = self.resolve(&uri.parse()?)?;
+            let r: HandleRef = uri.parse()?;
+            let c = if r.scheme() == HandleScheme::Local {
+                let router = self.clone();
+                tokio::task::spawn_blocking(move || router.resolve(&r))
+                    .await
+                    .map_err(io::Error::other)??
+            } else {
+                self.resolve(&r)?
+            };
             return Ok(ResolvedHandle {
                 body: c.body,
                 scheme: c.scheme.as_str().into(),
@@ -711,18 +721,27 @@ impl HandleRouter {
                 "text/markdown".into(),
             ),
             HandleScheme::Local => {
-                self.check_local_root()?;
-                let target = self.local_root.join(r.path());
-                if !target.exists() {
-                    return Err(HandleError::NotFound(format!("local://{}", r.path())));
+                let target = self.local_read_target(r)?;
+                let metadata = fs::metadata(&target)?;
+                let file = open_regular_file(&target, &metadata)?;
+                let too_large = || {
+                    HandleError::Handler(format!(
+                        "{r} is larger than the {MAX_LOCAL_BODY} byte local URI body limit"
+                    ))
+                };
+                if metadata.len() > MAX_LOCAL_BODY {
+                    return Err(too_large());
                 }
-                if !target
-                    .canonicalize()?
-                    .starts_with(self.local_root.canonicalize()?)
-                {
-                    return Err(HandleError::MalformedPath(r.path().into()));
+                let mut body = Vec::new();
+                file.take(MAX_LOCAL_BODY + 1).read_to_end(&mut body)?;
+                if body.len() as u64 > MAX_LOCAL_BODY {
+                    return Err(too_large());
                 }
-                (std::fs::read_to_string(target)?, "text/plain".into())
+                (
+                    String::from_utf8(body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    "text/plain".into(),
+                )
             }
         };
         Ok(HandleContent {
@@ -730,6 +749,20 @@ impl HandleRouter {
             scheme: r.scheme(),
             media_type,
         })
+    }
+    pub(crate) fn local_read_target(&self, r: &HandleRef) -> Result<PathBuf, HandleError> {
+        self.check_local_root()?;
+        let target = match self.local_root.join(r.path()).canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(HandleError::NotFound(format!("local://{}", r.path())));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !target.starts_with(self.local_root.canonicalize()?) {
+            return Err(HandleError::MalformedPath(r.path().into()));
+        }
+        Ok(target)
     }
     pub fn write_target(&self, r: &HandleRef) -> Result<PathBuf, HandleError> {
         if r.scheme() != HandleScheme::Local {
