@@ -49,8 +49,29 @@ async fn relay_doctor_cli_exits_0_when_reachable_and_1_when_unreachable() -> Tes
 #[cfg(unix)]
 #[tokio::test]
 async fn relay_doctor_hides_interactive_stdin_and_restores_echo() -> TestResult {
+    relay_doctor_hidden_prompt(None).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_doctor_restores_echo_after_sigint() -> TestResult {
+    relay_doctor_hidden_prompt(Some(libc::SIGINT)).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_doctor_restores_echo_after_sigterm_or_sighup() -> TestResult {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        relay_doctor_hidden_prompt(Some(signal)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn relay_doctor_hidden_prompt(signal: Option<libc::c_int>) -> TestResult {
     use std::fs::File;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::process::ExitStatusExt as _;
     use tokio::io::AsyncReadExt as _;
 
     let (mut master, mut slave) = (-1, -1);
@@ -78,7 +99,19 @@ async fn relay_doctor_hides_interactive_stdin_and_restores_echo() -> TestResult 
         }
     };
     assert_ne!(attrs().c_lflag & libc::ECHO, 0);
-    let mut doctor = tokio::process::Command::new(hya_bin())
+    let mut command = tokio::process::Command::new(hya_bin());
+    if let Some(signal) = signal {
+        // SAFETY: The child hook only resets a signal disposition using libc.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut doctor = command
         .args(["relay", "doctor", "-"])
         .stdin(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::piped())
@@ -90,13 +123,21 @@ async fn relay_doctor_hides_interactive_stdin_and_restores_echo() -> TestResult 
     assert_eq!(&prompt, b"Relay link or proxy URL (input hidden): ");
     assert_eq!(attrs().c_lflag & libc::ECHO, 0);
 
-    master.write_all(b"hya://relay.example/aaaaaaaaaaaaaaaaaaaaaaaaaa#pretend-secret\n")?;
-    let mut error = String::new();
-    tokio::time::timeout(Duration::from_secs(5), stderr.read_to_string(&mut error)).await??;
-    assert!(!doctor.wait().await?.success());
-    assert!(error.contains("invalid relay link"), "{error}");
-    assert!(!error.contains("pretend-secret"), "{error}");
-    assert_ne!(attrs().c_lflag & libc::ECHO, 0);
+    if let Some(signal) = signal {
+        let pid = i32::try_from(doctor.id().unwrap())?;
+        // SAFETY: pid is the running child that just printed the hidden prompt.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(5), doctor.wait()).await??;
+        assert_eq!(status.signal(), Some(signal));
+    } else {
+        master.write_all(b"hya://relay.example/aaaaaaaaaaaaaaaaaaaaaaaaaa#pretend-secret\n")?;
+        let mut error = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stderr.read_to_string(&mut error)).await??;
+        assert!(!doctor.wait().await?.success());
+        assert!(error.contains("invalid relay link"), "{error}");
+        assert!(!error.contains("pretend-secret"), "{error}");
+    }
+    assert_ne!(attrs().c_lflag & libc::ECHO, 0, "PTY echo stayed disabled");
     Ok(())
 }
 

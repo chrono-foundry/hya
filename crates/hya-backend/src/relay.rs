@@ -82,13 +82,7 @@ pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
 fn read_target_line(prompt: &str) -> Result<String> {
     let (stdin, mut line) = (std::io::stdin(), String::new());
     if stdin.is_terminal() {
-        let echo = crate::admin::EchoOff::new();
-        eprint!("{prompt} (input hidden): ");
-        std::io::stderr().flush()?;
-        let read = stdin.lock().read_line(&mut line);
-        drop(echo);
-        eprintln!();
-        read?;
+        crate::admin::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
     } else {
         stdin.lock().read_line(&mut line)?;
     }
