@@ -776,7 +776,9 @@ async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::
     refresh_daemon(db, Some(id), fb).await
 }
 async fn post_refresh(url: &str, dir: &str) -> anyhow::Result<hya_api::v2::RefreshBundlesResponse> {
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
         .post(format!("{url}/v2/bundles:refresh"))
         .json(&serde_json::json!({ "directory": dir }))
         .timeout(Duration::from_secs(120))

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::domain::context::{
-    ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
+    COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
     tool_attachment_limit_notice, tool_result_text,
 };
 pub use crate::domain::tokens::{TokenAccountingMode, TokenSource};
@@ -237,14 +237,36 @@ impl TokenAccounting {
         if self.mode == TokenAccountingMode::Estimate {
             return est;
         }
-        let anchor = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
-            Message::Assistant {
-                last_round, tokens, ..
-            } => {
-                let u = last_round.as_ref().or(tokens.as_ref())?;
-                (!u.is_zero()).then(|| (i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
+        let marker = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
+            Message::System { id, content } if content.starts_with(COMPACT_CONTEXT_MARKER) => {
+                Some((i, *id))
             }
             _ => None,
+        });
+        let start = marker.map_or(0, |(i, _)| i + 1);
+        let anchor = msgs[start..].iter().enumerate().rev().find_map(|(i, m)| {
+            let Message::Assistant {
+                id,
+                last_round,
+                tokens,
+                ..
+            } = m
+            else {
+                return None;
+            };
+            // The transcript supplies round usage scoped to the active context. For
+            // legacy finish totals, only trust messages created after compaction.
+            let usage = last_round.as_ref().or_else(|| {
+                tokens
+                    .as_ref()
+                    .filter(|_| marker.is_none_or(|(_, marker)| *id > marker))
+            })?;
+            (!usage.is_zero()).then(|| {
+                (
+                    start + i,
+                    usize::try_from(usage.prompt()).unwrap_or(usize::MAX),
+                )
+            })
         });
         let Some((idx, reported)) = anchor else {
             return est;

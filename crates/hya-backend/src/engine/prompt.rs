@@ -95,21 +95,17 @@ fn discover_context_files_uncached(
     home: Option<OsString>,
 ) -> Vec<(String, String)> {
     let start = canon(workdir);
-    let home_path = home.as_ref().map(PathBuf::from);
-    let mut dirs = Vec::new();
-    let mut dir = Some(start.as_path());
-    while let Some(d) = dir {
-        dirs.push(d.to_path_buf());
-        if home_path.as_deref() == Some(d) {
-            break;
-        }
-        dir = d.parent();
-    }
-    let dir_stamps: Vec<_> = dirs.iter().map(|d| (d.clone(), file_stamp(d))).collect();
-    let chain = context_chain(&start);
-    let mut file_stamps = Vec::with_capacity(chain.len());
-    let mut files = Vec::with_capacity(chain.len());
-    for p in chain {
+    let raw_home = home.as_deref().map(Path::new);
+    let canonical_home = raw_home.map(canon);
+    let dirs = context_dirs(&start, [raw_home, canonical_home.as_deref()]);
+    let dir_stamps = dirs
+        .iter()
+        .map(|&d| (d.to_path_buf(), file_stamp(d)))
+        .collect();
+    let chain = dirs.into_iter().rev().map(|dir| dir.join("AGENTS.md"));
+    let mut file_stamps = Vec::new();
+    let mut files = Vec::new();
+    for p in chain.filter(|path| path.is_file()) {
         if let (Some(st), Ok(content)) = (file_stamp(&p), std::fs::read_to_string(&p)) {
             file_stamps.push((p.clone(), st));
             files.push((p.to_string_lossy().into_owned(), content));
@@ -152,41 +148,44 @@ pub(crate) async fn discover_context_files_async(workdir: PathBuf) -> Vec<(Strin
         .unwrap_or_default()
 }
 pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
-    let (start, home) = (
-        canon(workdir),
-        std::env::var_os("HOME").map(|h| canon(Path::new(&h))),
-    );
-    context_chain(&start)
+    let start = canon(workdir);
+    let home = std::env::var_os("HOME");
+    let raw_home = home.as_deref().map(Path::new);
+    let canonical_home = raw_home.map(canon);
+    let homes = [raw_home, canonical_home.as_deref()];
+    context_dirs(&start, homes)
         .into_iter()
-        .filter_map(|path| {
-            let bytes = std::fs::metadata(&path).ok()?.len();
-            let dir = path.parent();
-            let scope = if home.as_deref() == dir {
+        .rev()
+        .filter_map(|dir| {
+            let path = dir.join("AGENTS.md");
+            let metadata = std::fs::metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let scope = if homes.contains(&Some(dir)) {
                 "user"
-            } else if dir == Some(start.as_path()) {
+            } else if dir == start {
                 "project"
             } else {
                 "parent"
             };
-            Some(ContextFileEntry { path, scope, bytes })
+            Some(ContextFileEntry {
+                path,
+                scope,
+                bytes: metadata.len(),
+            })
         })
         .collect()
 }
-fn context_chain(start: &Path) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (mut chain, mut dir) = (Vec::new(), Some(start));
-    while let Some(d) = dir {
-        let p = d.join("AGENTS.md");
-        if p.is_file() {
-            chain.push(p);
-        }
-        if home.as_deref() == Some(d) {
+fn context_dirs<'a>(start: &'a Path, homes: [Option<&Path>; 2]) -> Vec<&'a Path> {
+    let mut dirs = Vec::new();
+    for dir in start.ancestors() {
+        dirs.push(dir);
+        if homes.contains(&Some(dir)) {
             break;
         }
-        dir = d.parent();
     }
-    chain.reverse();
-    chain
+    dirs
 }
 pub(crate) fn render_environment_and_context(
     env: &PromptEnv,
@@ -257,5 +256,33 @@ mod tests {
                 .is_some_and(|(a, b)| a < b)
                 && rendered.matches("## Project context:").count() >= 2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_walk_stops_at_a_symlinked_home() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (real, link) = (root.path().join("real"), root.path().join("link"));
+        assert!(std::fs::create_dir_all(real.join("home/proj")).is_ok());
+        assert!(std::fs::write(real.join("AGENTS.md"), "ABOVE_HOME").is_ok());
+        assert!(std::fs::write(real.join("home/AGENTS.md"), "HOME_AGENTS").is_ok());
+        assert!(std::os::unix::fs::symlink(real.join("home"), &link).is_ok());
+        let files = discover_context_files_uncached(&link.join("proj"), Some(link.into()));
+        let bodies: Vec<_> = files.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(bodies, ["HOME_AGENTS"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_walk_stops_at_a_symlinked_home_for_a_missing_workdir() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (real, home) = (root.path().join("real-home"), root.path().join("home"));
+        assert!(std::fs::create_dir(&real).is_ok());
+        assert!(std::fs::write(root.path().join("AGENTS.md"), "ABOVE_HOME").is_ok());
+        assert!(std::fs::write(real.join("AGENTS.md"), "HOME_AGENTS").is_ok());
+        assert!(std::os::unix::fs::symlink(real, &home).is_ok());
+        let files = discover_context_files_uncached(&home.join("missing"), Some(home.into()));
+        let bodies: Vec<_> = files.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(bodies, ["HOME_AGENTS"]);
     }
 }

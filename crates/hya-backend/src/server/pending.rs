@@ -1274,7 +1274,10 @@ impl QuestionRequests {
                     reply: req.reply,
                 };
                 let view = q_view(&id, &e);
-                inner.lock().await.insert(id, e);
+                let mut map = inner.lock().await;
+                prune_questions(&mut map, &events);
+                map.insert(id, e);
+                drop(map);
                 if let Some(v) = view {
                     let _ = events.send(PendingEvent::QuestionRequested(v));
                 }
@@ -1286,15 +1289,14 @@ impl QuestionRequests {
         self.events.subscribe()
     }
     pub(crate) async fn list(&self) -> Vec<QuestionRequestView> {
-        self.inner
-            .lock()
-            .await
-            .iter()
-            .filter_map(|(id, e)| q_view(id, e))
-            .collect()
+        let mut map = self.inner.lock().await;
+        prune_questions(&mut map, &self.events);
+        map.iter().filter_map(|(id, e)| q_view(id, e)).collect()
     }
     pub(crate) async fn session_for(&self, id: &str) -> Option<SessionId> {
-        self.inner.lock().await.get(id)?.session
+        let mut map = self.inner.lock().await;
+        prune_questions(&mut map, &self.events);
+        map.get(id)?.session
     }
     pub(crate) async fn reply(
         &self,
@@ -1356,14 +1358,28 @@ impl QuestionRequests {
             }
         };
         let ok = e.reply.send_many(build(e.questions)).is_ok();
-        if ok {
-            let _ = self.events.send(PendingEvent::Resolved {
-                session: Some(session),
-                id: id.to_owned(),
-            });
-        }
+        let _ = self.events.send(PendingEvent::Resolved {
+            session: Some(session),
+            id: id.to_owned(),
+        });
         ok
     }
+}
+/// Drops questions whose asker went away, announcing each as resolved.
+fn prune_questions(
+    map: &mut BTreeMap<String, PendingQuestion>,
+    events: &broadcast::Sender<PendingEvent>,
+) {
+    map.retain(|id, e| {
+        let closed = e.reply.is_closed();
+        if closed {
+            let _ = events.send(PendingEvent::Resolved {
+                session: e.session,
+                id: id.clone(),
+            });
+        }
+        !closed
+    });
 }
 fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
     let questions = e

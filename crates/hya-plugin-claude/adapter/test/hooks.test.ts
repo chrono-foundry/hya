@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test"
-import { claudeHookPayload, claudeToolName, firstJsonObject, hookRegistrationsFrom, matcherMatches, parseClaudeHooks, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "../src/hooks"
+import { claudeHookPayload, claudeToolName, firstJsonObject, compileHookMatcher, hookRegistrationsFrom, parseClaudeHooks, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "../src/hooks"
 import { cleanupTempDirs } from "./helpers"
 
 afterEach(cleanupTempDirs)
+
+const matcherMatches = (matcher: string, tool: string) => compileHookMatcher("PreToolUse", matcher)(tool)
 
 test("parseClaudeHooks maps CC events, hooks wrapper, wildcards, drops non-commands, and tolerates malformed docs", () => {
   const hooks = parseClaudeHooks({
@@ -45,7 +47,20 @@ test("matcherMatches and claudeToolName handle wildcards, pipe lists, exact name
   expect(matcherMatches("Bash|Edit", "Edit")).toBe(true)
   expect(matcherMatches("Bash|Edit", "Read")).toBe(false)
   expect(matcherMatches("Read", "Read")).toBe(true)
+  expect(matcherMatches("Edit, Write", "Write")).toBe(true)
+  expect(matcherMatches("Edit, Write", "Edit, Write")).toBe(false)
+  expect(matcherMatches("mcp__memory", "mcp__memory__read")).toBe(false)
   expect([claudeToolName("read"), claudeToolName("bash"), claudeToolName("mcp__db__read"), claudeToolName("customTool")]).toEqual(["Read", "Bash", "mcp__db__read", "customTool"])
+})
+
+test("regex matchers follow Claude Code: unanchored RegExp.test, host matcher omitted, invalid pattern rejected", () => {
+  for (const [m, tool] of [[".*", "Bash"], ["Bash.*", "Bash"], ["mcp__.*", "mcp__github__create_issue"], ["^Notebook", "NotebookEdit"], ["Edit.*", "NotebookEdit"]] as const) expect(matcherMatches(m, tool)).toBe(true)
+  for (const [m, tool] of [["^Notebook", "Edit"], ["^Edit$", "NotebookEdit"], ["mcp__.*", "Bash"]] as const) expect(matcherMatches(m, tool)).toBe(false)
+  const hooks = (...matchers: string[]) => parseClaudeHooks({ PreToolUse: matchers.map((matcher) => ({ matcher, hooks: [{ type: "command", command: "true" }] })) })
+  expect(hookRegistrationsFrom(hooks("Read", ".*"))).toEqual([{ name: "tool.execute.before" }])
+  expect(hookRegistrationsFrom(hooks("mcp__.*"))).toEqual([{ name: "tool.execute.before" }])
+  expect(hookRegistrationsFrom(hooks("Read, Bash"))).toEqual([{ name: "tool.execute.before", matcher: "Read|Bash|read|bash" }])
+  expect(() => hooks("Bash(")).toThrow("PreToolUse")
 })
 
 test("claudeHookPayload builds the CC stdin contract for tool events", () => {

@@ -957,6 +957,277 @@ async fn degraded_reducer_does_not_block_the_runtime_thread() {
     ));
 }
 
+/// Stateful reducer whose async apply never completes, like a hung native bundle.
+struct Hung(Arc<Gated>);
+
+impl crate::store::StatefulReducer for Hung {
+    fn bundle_id(&self) -> &str {
+        self.0.bundle_id()
+    }
+    fn schema_version(&self) -> u32 {
+        self.0.schema_version()
+    }
+    fn observed_bundles(&self) -> &[String] {
+        &[]
+    }
+    fn create_initial(&self, session: SessionId) -> Result<crate::store::ReducerState, StoreError> {
+        self.0.create_initial(session)
+    }
+    fn restore_snapshot(
+        &self,
+        session: SessionId,
+        seq: u64,
+        json: &[u8],
+    ) -> Result<crate::store::ReducerState, StoreError> {
+        self.0.restore_snapshot(session, seq, json)
+    }
+    fn apply_batch(
+        &self,
+        base: crate::store::StateHandle,
+        events: &[&Envelope],
+    ) -> Result<crate::store::ReducerBatch, StoreError> {
+        self.0.apply_batch(base, events)
+    }
+    fn snapshot(
+        &self,
+        handle: crate::store::StateHandle,
+    ) -> Result<Arc<serde_json::value::RawValue>, StoreError> {
+        self.0.snapshot(handle)
+    }
+    fn release_states(&self, _: &[crate::store::StateHandle]) {}
+    fn apply_batch_async<'a>(
+        &'a self,
+        _: crate::store::StateHandle,
+        _: &'a [&'a Envelope],
+    ) -> futures::future::BoxFuture<'a, Result<crate::store::ReducerBatch, StoreError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn hung_reducer_publication_releases_acknowledgement_and_raw_barrier() {
+    let write_timeout = Duration::from_millis(300);
+    let (_db, store, _) = Db::open(write_timeout).await;
+    let session = SessionId::new();
+    store
+        .set_stateful_reducers(vec![Arc::new(Hung(Gated::new("test/hung", 1, None)))])
+        .unwrap();
+    store
+        .append_events(session, title(session, "base".into()))
+        .await
+        .unwrap();
+    // A cached fold makes the extension publish through the reducer.
+    store.read_projection_shared(session).await.unwrap();
+    tokio::time::timeout(write_timeout * 10, async {
+        store
+            .append_events(
+                session,
+                vec![Event::Extension {
+                    session,
+                    bundle: "test/hung".into(),
+                    kind: "hang".into(),
+                    payload: serde_json::Value::Null,
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .begin_transaction()
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("a hung reducer held the acknowledgement or the raw barrier");
+}
+
+/// Stateful reducer that rejects batches holding a `reject` event, and with
+/// `restore` every snapshot restore.
+struct Failing {
+    gated: Arc<Gated>,
+    restore: bool,
+}
+
+impl crate::store::StatefulReducer for Failing {
+    fn bundle_id(&self) -> &str {
+        self.gated.bundle_id()
+    }
+    fn schema_version(&self) -> u32 {
+        self.gated.schema_version()
+    }
+    fn observed_bundles(&self) -> &[String] {
+        &[]
+    }
+    fn create_initial(&self, session: SessionId) -> Result<crate::store::ReducerState, StoreError> {
+        self.gated.create_initial(session)
+    }
+    fn restore_snapshot(
+        &self,
+        session: SessionId,
+        seq: u64,
+        json: &[u8],
+    ) -> Result<crate::store::ReducerState, StoreError> {
+        if self.restore {
+            return Err(StoreError::Reducer("test/broken: restore rejected".into()));
+        }
+        self.gated.restore_snapshot(session, seq, json)
+    }
+    fn apply_batch(
+        &self,
+        base: crate::store::StateHandle,
+        events: &[&Envelope],
+    ) -> Result<crate::store::ReducerBatch, StoreError> {
+        if events
+            .iter()
+            .any(|env| matches!(&env.event, Event::Extension { kind, .. } if kind == "reject"))
+        {
+            return Err(StoreError::Reducer("test/broken: batch rejected".into()));
+        }
+        self.gated.apply_batch(base, events)
+    }
+    fn snapshot(
+        &self,
+        handle: crate::store::StateHandle,
+    ) -> Result<Arc<serde_json::value::RawValue>, StoreError> {
+        self.gated.snapshot(handle)
+    }
+    fn release_states(&self, _: &[crate::store::StateHandle]) {}
+}
+
+/// A working `test/ok` reducer and a `Failing` `test/broken` reducer.
+fn failing_reducers(restore: bool) -> Vec<Arc<dyn crate::store::StatefulReducer>> {
+    vec![
+        Gated::new("test/ok", 1, None),
+        Arc::new(Failing {
+            gated: Gated::new("test/broken", 1, None),
+            restore,
+        }),
+    ]
+}
+
+/// A store that snapshots after every event, with [`failing_reducers`].
+async fn open_with_failing_reducer(restore: bool) -> (Db, SessionStore) {
+    let (db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    let store = store.with_projection_snapshot_interval(1);
+    store
+        .set_stateful_reducers(failing_reducers(restore))
+        .unwrap();
+    (db, store)
+}
+
+/// The title, then one `tick` for each reducer.
+fn core_and_ticks(session: SessionId) -> Vec<Event> {
+    let mut events = title(session, "core".into());
+    events.extend(["test/ok", "test/broken"].map(|bundle| extension(session, bundle, "tick")));
+    events
+}
+
+fn extension(session: SessionId, bundle: &str, kind: &str) -> Event {
+    Event::Extension {
+        session,
+        bundle: bundle.into(),
+        kind: kind.into(),
+        payload: serde_json::Value::Null,
+    }
+}
+
+async fn snapshot_seq(store: &SessionStore, session: SessionId) -> Option<u64> {
+    sqlx::query_scalar::<_, i64>("SELECT last_seq FROM projection_snapshot WHERE session_id = ?")
+        .bind(session.storage_key())
+        .fetch_optional(&store.read_pool)
+        .await
+        .unwrap()
+        .map(|seq| seq as u64)
+}
+
+/// Reads the projection, which must keep the core and `test/ok` but not `test/broken`.
+async fn assert_degraded_read(store: &SessionStore, session: SessionId, last_seq: u64) {
+    let projection = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(projection.last_seq, last_seq);
+    assert_eq!(projection.session.title.as_deref(), Some("core"));
+    assert!(projection.extensions.contains_key("test/ok"));
+    assert!(!projection.extensions.contains_key("test/broken"));
+    assert!(
+        store
+            .write_queue
+            .as_ref()
+            .unwrap()
+            .cached_base(session)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failing_reducer_read_omits_only_its_owner_and_is_never_cached() {
+    let (_db, store) = open_with_failing_reducer(false).await;
+    let session = SessionId::new();
+    let mut events = title(session, "core".into());
+    events.push(extension(session, "test/ok", "tick"));
+    events.push(extension(session, "test/broken", "reject"));
+    let last_seq = store.append_events(session, events).await.unwrap()[2].seq.0;
+    for _ in 0..2 {
+        assert_degraded_read(&store, session, last_seq).await;
+    }
+    assert_eq!(snapshot_seq(&store, session).await, None);
+}
+
+#[tokio::test]
+async fn failing_reducer_publication_drops_the_cached_fold() {
+    let (_db, store) = open_with_failing_reducer(false).await;
+    let session = SessionId::new();
+    let healthy = store
+        .append_events(session, core_and_ticks(session))
+        .await
+        .unwrap()[2]
+        .seq
+        .0;
+    // The healthy fold is cached and snapshotted with the `test/broken` state,
+    // so the rejected extension publishes through the reducers.
+    let projection = store.read_projection_shared(session).await.unwrap();
+    assert!(projection.extensions.contains_key("test/broken"));
+    assert_eq!(snapshot_seq(&store, session).await, Some(healthy));
+    let rejected = store
+        .append_events(session, vec![extension(session, "test/broken", "reject")])
+        .await
+        .unwrap()[0]
+        .seq
+        .0;
+    assert!(
+        store
+            .write_queue
+            .as_ref()
+            .unwrap()
+            .cached_base(session)
+            .is_none()
+    );
+    assert_eq!(snapshot_seq(&store, session).await, Some(healthy));
+    // The refold restores `test/broken` from the snapshot before it fails.
+    assert_degraded_read(&store, session, rejected).await;
+}
+
+#[tokio::test]
+async fn unrestorable_reducer_snapshot_refolds_the_whole_log() {
+    let (_db, store) = open_with_failing_reducer(true).await;
+    let session = SessionId::new();
+    let last_seq = store
+        .append_events(session, core_and_ticks(session))
+        .await
+        .unwrap()[2]
+        .seq
+        .0;
+    store.read_projection_shared(session).await.unwrap();
+    assert_eq!(snapshot_seq(&store, session).await, Some(last_seq));
+    // Same signature with an empty cache: the next read loads the snapshot.
+    store.set_stateful_reducers(failing_reducers(true)).unwrap();
+    let projection = store.read_projection_shared(session).await.unwrap();
+    assert_eq!(projection.last_seq, last_seq);
+    assert_eq!(projection.session.title.as_deref(), Some("core"));
+    assert!(projection.extensions.contains_key("test/ok"));
+    assert!(projection.extensions.contains_key("test/broken"));
+}
+
 #[test]
 fn stale_snapshot_completion_leaves_the_current_slot_owned() {
     let session = SessionId::new();
@@ -1849,10 +2120,7 @@ async fn delete_epoch_rejects_an_in_flight_cold_fold() {
     assert_eq!(prepared.final_seq(), events[0].seq.0);
     assert!(store.delete_session(session).await.unwrap());
     assert!(matches!(
-        queue
-            .finish_fold(session, snapshot, prepared, p, u)
-            .await
-            .unwrap(),
+        queue.finish_fold(session, snapshot, prepared, p, u).await,
         FoldOutcome::Uncached { .. }
     ));
     assert!(store.projections.get(session).is_none());
@@ -2176,10 +2444,7 @@ mod projection_contention {
         let mut append = append;
         let result = tokio::time::timeout(Duration::from_secs(1), &mut append).await;
         resume.send(()).unwrap();
-        assert!(matches!(
-            fold.await.unwrap().unwrap(),
-            FoldOutcome::Uncached { .. }
-        ));
+        assert!(matches!(fold.await.unwrap(), FoldOutcome::Uncached { .. }));
         let events = result
             .expect("append completed while fold was paused")
             .unwrap()

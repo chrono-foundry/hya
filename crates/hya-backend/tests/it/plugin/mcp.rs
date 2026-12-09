@@ -340,7 +340,10 @@ async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
         let client = hya_backend::plugin::mcp::McpClient::connect_classic_sse(&url, &headers)
             .await
             .unwrap();
-        assert_eq!(client.initialize().await.unwrap(), json!({"ok": true}));
+        assert_eq!(
+            client.initialize(Duration::from_secs(2)).await.unwrap(),
+            json!({"ok": true})
+        );
         client.shutdown().await;
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -407,7 +410,7 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
         let client =
             hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &headers).unwrap();
         assert!(
-            matches!(client.initialize().await, Err(hya_backend::plugin::mcp::McpError::Io(message))
+            matches!(client.initialize(Duration::from_secs(2)).await, Err(hya_backend::plugin::mcp::McpError::Io(message))
             if message.contains("redirect"))
         );
     };
@@ -420,6 +423,242 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
     })
     .await
     .unwrap();
+}
+
+/// Answers one HTTP request with `status_and_headers` and `body`.
+async fn respond_once(listener: &tokio::net::TcpListener, status_and_headers: &str, body: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    read_http_head(&mut socket).await;
+    let head = format!(
+        "HTTP/1.1 {status_and_headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    // The client may stop reading once it has seen enough.
+    let _ = socket.write_all(body).await;
+}
+
+/// Server notifications and requests ahead of the response; the last request
+/// reuses the call's id 1.
+const INTERLEAVED_SERVER_MESSAGES: &str = concat!(
+    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"working\"}}\n\n",
+    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"ping\"}\n\n",
+    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n",
+    "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n",
+);
+
+async fn streamable_http_skips_server_messages_before_the_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = respond_once(
+        &listener,
+        "200 OK\r\nContent-Type: text/event-stream",
+        INTERLEAVED_SERVER_MESSAGES.as_bytes(),
+    );
+    let client = hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client.call("tools/call", json!({}), Duration::from_secs(5)),
+            server
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), json!({"ok": true}));
+}
+
+async fn classic_sse_skips_a_server_request_that_reuses_the_call_id() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let server = async {
+        let (mut events, _) = listener.accept().await.unwrap();
+        read_http_head(&mut events).await;
+        events
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages\n\n")
+            .await
+            .unwrap();
+        respond_once(&listener, "202 Accepted", b"").await;
+        events
+            .write_all(INTERLEAVED_SERVER_MESSAGES.as_bytes())
+            .await
+            .unwrap();
+        events
+    };
+    let client = async {
+        let client = hya_backend::plugin::mcp::McpClient::connect_classic_sse(&url, &[])
+            .await
+            .unwrap();
+        let result = client
+            .call("tools/call", json!({}), Duration::from_secs(5))
+            .await;
+        client.shutdown().await;
+        result
+    };
+    let (_events, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), json!({"ok": true}));
+}
+
+async fn http_error_body_is_cut_inside_a_multibyte_character_without_panicking() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    // 'é' spans bytes 511..513, across the 512-byte cut.
+    let body = format!("{}é{}", "a".repeat(511), "服务器错误".repeat(100_000));
+    let server = respond_once(
+        &listener,
+        "500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8",
+        body.as_bytes(),
+    );
+    let client = hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+    let call = tokio::spawn(async move {
+        client
+            .call("tools/call", json!({}), Duration::from_secs(5))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap();
+    let result = call.await.expect("call task must not panic");
+    let Err(hya_backend::plugin::mcp::McpError::Http { status, detail }) = result else {
+        panic!("expected an HTTP error, got {result:?}");
+    };
+    assert_eq!(status, 500);
+    assert!(
+        detail.starts_with(&"a".repeat(511)) && detail.ends_with('…'),
+        "{detail}"
+    );
+}
+
+async fn streamable_http_reply_over_16_mib_is_oversized() {
+    let text = "B".repeat(17 << 20);
+    let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":text}]}});
+    // The cap counts the whole SSE response; small events keep the parser linear.
+    let progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+    for (content_type, body) in [
+        ("application/json", reply.to_string()),
+        (
+            "text/event-stream",
+            progress.repeat((17 << 20) / progress.len()),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let head = format!("200 OK\r\nContent-Type: {content_type}");
+        // The client stops reading at the cap, so the rest of the write never ends.
+        let server =
+            tokio::spawn(async move { respond_once(&listener, &head, body.as_bytes()).await });
+        let client =
+            hya_backend::plugin::mcp::McpClient::connect_streamable_http(url, &[]).unwrap();
+        let result = client
+            .call("tools/call", json!({}), Duration::from_secs(10))
+            .await;
+        server.abort();
+        assert!(
+            matches!(
+                result,
+                Err(hya_backend::plugin::mcp::McpError::OversizedLine)
+            ),
+            "{content_type}: {:?}",
+            result.map(|v| v.to_string().len())
+        );
+    }
+}
+
+/// Pauses the clock once the server has read the request it never answers,
+/// then waits for `task` with a bound far beyond the transport's own deadline.
+async fn await_with_paused_clock<T>(
+    stalled: tokio::sync::oneshot::Receiver<()>,
+    task: tokio::task::JoinHandle<T>,
+) -> T {
+    stalled.await.unwrap();
+    tokio::time::pause();
+    let out = tokio::time::timeout(Duration::from_secs(600), task)
+        .await
+        .expect("the transport must give up on a silent server")
+        .unwrap();
+    tokio::time::resume();
+    out
+}
+
+async fn classic_sse_connect_times_out_without_response_headers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let (stalled, stalled_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_head(&mut socket).await;
+        stalled.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let connect = tokio::spawn(async move {
+        hya_backend::plugin::mcp::McpClient::connect_classic_sse(&url, &[])
+            .await
+            .map(drop)
+    });
+    let result = await_with_paused_clock(stalled_rx, connect).await;
+    server.abort();
+    assert!(
+        matches!(
+            result,
+            Err(hya_backend::plugin::mcp::McpError::Timeout { .. })
+        ),
+        "{result:?}"
+    );
+}
+
+async fn streamable_http_stalled_initialized_notification_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stalled, stalled_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        respond_once(
+            &listener,
+            "200 OK\r\nContent-Type: application/json",
+            br#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#,
+        )
+        .await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_head(&mut socket).await;
+        stalled.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let prepare = tokio::spawn(async move {
+        hya_backend::plugin::mcp::prepare("stall".into(), url_config(port))
+            .await
+            .map(drop)
+    });
+    let result = await_with_paused_clock(stalled_rx, prepare).await;
+    server.abort();
+    assert!(
+        matches!(&result, Err(hya_backend::plugin::mcp::McpError::Timeout { method })
+            if method == "notifications/initialized"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_http_connect_and_notify_deadlines() {
+    classic_sse_connect_times_out_without_response_headers().await;
+    streamable_http_stalled_initialized_notification_times_out().await;
+}
+
+#[tokio::test]
+async fn mcp_http_interleaved_server_messages() {
+    streamable_http_skips_server_messages_before_the_response().await;
+    classic_sse_skips_a_server_request_that_reuses_the_call_id().await;
+}
+
+#[tokio::test]
+async fn mcp_http_bounded_bodies() {
+    http_error_body_is_cut_inside_a_multibyte_character_without_panicking().await;
+    streamable_http_reply_over_16_mib_is_oversized().await;
 }
 
 #[tokio::test]

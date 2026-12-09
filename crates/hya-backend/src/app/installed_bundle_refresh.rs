@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -370,8 +371,8 @@ async fn compose_with_options(
             });
         let key = (id.clone(), fp, project_services);
         let source = match cache.get(&key) {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.failed() => s,
+            _ => {
                 let (preload_native, preload_process) = {
                     let s = cache.lock();
                     (
@@ -496,7 +497,19 @@ impl SourceCacheState {
         sources
             .into_iter()
             .map(|(k, v)| {
-                self.entries.entry(k.clone()).or_insert((v, 0)).1 += 1;
+                match self.entries.entry(k.clone()) {
+                    Entry::Vacant(e) => {
+                        e.insert((v, 1));
+                    }
+                    Entry::Occupied(mut e) => {
+                        let (cur, n) = e.get_mut();
+                        // `compose` prepared a replacement for a generation that failed to start.
+                        if cur.failed() {
+                            *cur = v;
+                        }
+                        *n += 1;
+                    }
+                }
                 k
             })
             .collect()
@@ -627,6 +640,16 @@ impl InstalledBundleRefresh {
         runtime: &RuntimeRegistry,
     ) -> Result<bool, CoreError> {
         self.refresh(runtime, false, false).await
+    }
+    /// Re-prepares bundles after a deferred service START failed: the failed generation is
+    /// already published, and an unchanged registry would otherwise skip the refresh.
+    #[cfg(unix)]
+    pub(crate) async fn refresh_after_failed_start(
+        &self,
+        runtime: &RuntimeRegistry,
+    ) -> Result<bool, CoreError> {
+        self.initialized.store(false, Ordering::Release);
+        self.refresh_if_changed(runtime).await
     }
     pub(crate) async fn refresh_watched(
         &self,
@@ -939,13 +962,19 @@ impl InstalledBundleRefresh {
                 else {
                     return;
                 };
-                pub_out.push(Arc::clone(old));
                 let c = self.sources.lock();
-                for k in c.base.iter().filter(|k| k.0 == id) {
-                    if let Some((s, _)) = c.entries.get(k) {
-                        src_out.insert(k.clone(), s.clone());
-                    }
+                let old_sources: Vec<_> = c
+                    .base
+                    .iter()
+                    .filter(|k| k.0 == id)
+                    .filter_map(|k| Some((k.clone(), c.entries.get(k)?.0.clone())))
+                    .collect();
+                // A generation that failed to start is shut down: drop the bundle instead.
+                if old_sources.iter().any(|(_, s)| s.failed()) {
+                    return;
                 }
+                pub_out.push(Arc::clone(old));
+                src_out.extend(old_sources);
             };
         for (slot, sres) in resolved.into_iter().zip(svc_results) {
             match (slot, sres) {

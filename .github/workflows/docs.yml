@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
@@ -38,7 +38,6 @@ jobs:
         with:
           node-version: '24'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
           path: ~/.npm
           key: docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('docs/site/package-lock.json') }}
