@@ -331,6 +331,13 @@ impl ParsedRule {
 }
 
 impl Subject {
+    /// Marks a shell command as text typed into a terminal, which prefix
+    /// allow rules do not approve (`Invocation::terminal_input`).
+    pub(crate) fn mark_terminal(&mut self, terminal: bool) {
+        if let Target::Shell(sh) = &mut self.target {
+            sh.requires_explicit_allow |= terminal;
+        }
+    }
     fn new(a: Action, r: &Resource, wd: Option<&Path>) -> Self {
         Self::resolve(a, r, wd, &mut resolve_path)
     }
@@ -742,8 +749,11 @@ impl PermissionPolicy {
         a: &Action,
         r: &Resource,
         wd: Option<&Path>,
+        terminal: bool,
     ) -> Option<Mode> {
-        self.live_decision(m, &[Subject::new(a.clone(), r, wd)])
+        let mut sub = Subject::new(a.clone(), r, wd);
+        sub.mark_terminal(terminal);
+        self.live_decision(m, &[sub])
     }
     pub(crate) fn resource_fallback(&self, m: PermissionModel, a: &Action, r: &Resource) -> Mode {
         if *a == Action::ExternalDirectory
@@ -767,7 +777,7 @@ impl PermissionPolicy {
     }
     pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
         let m = self.default_mode();
-        self.resource_rule(m, a, r, wd)
+        self.resource_rule(m, a, r, wd, false)
             .unwrap_or_else(|| self.resource_fallback(m, a, r))
     }
     pub fn evaluate_invocation(&self, inv: &Invocation, wd: Option<&Path>) -> InvocationDecision {
@@ -839,9 +849,7 @@ pub(crate) fn resolved_invocation_subjects(
         .map(|s| {
             let (a, r) = s.permission();
             let mut sub = Subject::resolve(a, &r, wd, resolve);
-            if let Target::Shell(sh) = &mut sub.target {
-                sh.requires_explicit_allow |= inv.terminal;
-            }
+            sub.mark_terminal(inv.terminal);
             sub
         })
         .collect();

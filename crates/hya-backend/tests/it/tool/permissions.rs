@@ -2366,3 +2366,75 @@ fn terminal_input_needs_more_than_a_prefix_rule() {
         assert_eq!(mode(cmd), Mode::Allow, "{cmd:?}");
     }
 }
+
+/// `job input` checks the text again where it runs. That check keeps prefix
+/// allow rules off as well, and the approval of the call satisfies it without
+/// a second prompt, on a plain plane and on a session-compiled one.
+#[tokio::test]
+async fn terminal_input_check_keeps_prefix_rules_off_and_prompts_once() {
+    use hya_backend::core_kernel::kernel::tools as kt;
+    // `None` when the check waits for an answer, that is, it prompted.
+    async fn typed(plane: &PermissionPlane, text: &str) -> Option<Result<(), PermissionError>> {
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            plane.assert_terminal_input(text.into()),
+        )
+        .await
+        .ok()
+    }
+    let text = "git diff HEAD~1\n";
+    let (plane, mut asks) = PermissionPlane::new(policy(&["Bash(git diff *)"], &[]));
+    assert!(typed(&plane, text).await.is_none());
+    assert_eq!(
+        asks.try_recv().unwrap().resource,
+        Resource::Command(text.into())
+    );
+    let (plane, mut asks) = PermissionPlane::new(policy(&["Bash(git diff HEAD~1)"], &[]));
+    assert!(matches!(typed(&plane, text).await, Some(Ok(()))));
+    assert!(asks.try_recv().is_err());
+    let (plane, _asks) = PermissionPlane::new(policy(&["Bash(git diff *)"], &["Bash(hidden*)"]));
+    assert!(matches!(
+        typed(&plane, "git diff; hidden\n").await,
+        Some(Err(PermissionError::Denied { .. }))
+    ));
+    let (plane, _asks) = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));
+    assert!(matches!(typed(&plane, text).await, Some(Ok(()))));
+
+    let registry = hya_backend::tool::ToolRegistry::default();
+    kt::register_standard_tool(&registry, kt::job_tool());
+    let input = registry
+        .resolve("job")
+        .unwrap()
+        .invocation(&json!({"op": "input", "ids": ["j1"], "text": text}))
+        .unwrap();
+    for session_compiled in [false, true] {
+        let (plane, mut asks) = PermissionPlane::new(policy(&["Bash(git diff *)"], &[]));
+        let wd = std::env::temp_dir();
+        let plane = plane
+            .for_session(SessionId::new())
+            .with_permission_workdir(wd.clone());
+        let current =
+            plane.compile_for_session(&[wd], &[], |m| (0, m, None), |p| Some(p.to_path_buf()));
+        let (generation, base) = if session_compiled {
+            current()
+        } else {
+            (0, plane)
+        };
+        let (authorized, ()) = tokio::join!(base.authorize(&input), async {
+            let ask = asks.recv().await.unwrap();
+            ask.reply.send(Decision::AllowOnce).unwrap();
+        });
+        let mut authorized = authorized.unwrap();
+        if session_compiled {
+            authorized = authorized.follow_session_approval(generation, current.clone());
+        }
+        assert!(
+            matches!(typed(&authorized, text).await, Some(Ok(()))),
+            "session_compiled={session_compiled}"
+        );
+        assert!(
+            asks.try_recv().is_err(),
+            "session_compiled={session_compiled}"
+        );
+    }
+}

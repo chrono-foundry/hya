@@ -2,7 +2,7 @@
 
 use super::{args, cap, check_cancel, ensure};
 use crate::tool::jobs::{self, JobInfo, fmt_elapsed};
-use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
+use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
 use hya_native_v3_wire::domain::JobEndReason;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -181,7 +181,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-                r = ctx.permission.assert(Action::Bash, Resource::Command(text.clone())) => r?,
+                r = ctx.permission.assert_terminal_input(text.clone()) => r?,
             }
             let path = hub.output_path(session, id).unwrap_or_default();
             let start = std::fs::metadata(&path).map_or(0, |m| m.len());
