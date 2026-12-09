@@ -1182,20 +1182,42 @@ fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
     keyword.map(|_| end)
 }
 
-/// Read a `[[ ... ]]` conditional from just after `[[`. Its operators and
-/// parentheses are not command syntax, but `#` after a blank starts a comment.
-/// As in Bash, the word after `=~` keeps `|` and `(...)` groups, and an extglob
-/// `@(...)` group continues its word; a group's text up to its matching `)` is
-/// literal apart from quotes and substitutions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondWord {
+    /// The first word of a term, which a binary operator may follow.
+    Lhs,
+    /// A binary operator word such as `-eq`.
+    Operator,
+    Operand,
+    Pattern,
+    Regex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondPos {
+    /// Where `(`, `!`, a unary operator, or a first word may start.
+    Term,
+    Before(CondWord),
+    In(CondWord),
+    /// Where `&&`, `||`, `)`, `]]`, or a binary operator may follow.
+    AfterTerm,
+}
+
+/// Read a `[[ ... ]]` conditional from just after `[[` with Bash's grammar.
+/// `#` after a blank starts a comment and `]]` always closes. The word after
+/// `=~` keeps `|` and `(...)` groups, and `@(...)`-style groups continue any
+/// word; a group's text up to its matching `)` is literal apart from quotes
+/// and substitutions.
 fn find_cond_end<'a>(
     full: &'a str,
     mut i: usize,
     depth: usize,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<usize, ShellScanError> {
+    const UNARY: &[u8] = b"abcdefghknoprstuvwxzGLNOSR";
     let bytes = full.as_bytes();
     let (mut quote, mut blank, mut word_end) = (None, true, true);
-    let (mut expect_regex, mut regex, mut group) = (false, false, 0usize);
+    let (mut pos, mut group) = (CondPos::Term, 0usize);
     while let Some(&b) = bytes.get(i) {
         // Bash only counts parentheses in a group, so `<(` there is literal.
         let literal = group > 0 && quote.is_none() && matches!(b, b'<' | b'>');
@@ -1211,7 +1233,11 @@ fn find_cond_end<'a>(
         {
             if !matches!(step, ShellStep::Continuation) {
                 (blank, word_end) = (false, false);
-                regex |= std::mem::take(&mut expect_regex);
+                pos = match pos {
+                    CondPos::Term => CondPos::In(CondWord::Lhs),
+                    CondPos::Before(word) | CondPos::In(word) => CondPos::In(word),
+                    CondPos::AfterTerm => CondPos::In(CondWord::Operator),
+                };
             }
             continue;
         }
@@ -1228,31 +1254,71 @@ fn find_cond_end<'a>(
             i = next_newline(bytes, i);
             continue;
         }
-        if expect_regex && !matches!(b, b' ' | b'\t' | b'\n') {
-            (expect_regex, regex) = (false, true);
-        } else if regex && shell_word_end(b) && !matches!(b, b'(' | b'|') {
-            regex = false;
+        let extglob = b == b'(' && follows_pattern_operator(bytes, i);
+        if let CondPos::In(word) = pos
+            && shell_word_end(b)
+            && !extglob
+            && !(word == CondWord::Regex && matches!(b, b'(' | b'|'))
+        {
+            pos = if word == CondWord::Operator {
+                CondPos::Before(CondWord::Operand)
+            } else {
+                CondPos::AfterTerm
+            };
         }
-        if b == b'(' && (regex || follows_pattern_operator(bytes, i)) {
-            group = 1;
-        } else if !regex {
-            match b {
-                // `)#` or `|#` starts a comment, but such text may be a misread pattern.
-                b'#' if word_end => return Err(ShellScanError::AmbiguousExpansion),
-                _ if word_end && let Some(end) = shell_keyword(bytes, i, b"]]") => {
-                    return Ok(end);
+        if !matches!(pos, CondPos::In(_)) && !matches!(b, b' ' | b'\t' | b'\n') {
+            let keyword = |words: &[&[u8]]| words.iter().find_map(|w| shell_keyword(bytes, i, w));
+            let (next, end) = match (pos, b) {
+                // `)#` or `&&#` starts a comment, but such text may be a misread pattern.
+                (_, b'#') if word_end => return Err(ShellScanError::AmbiguousExpansion),
+                _ if word_end && let Some(end) = keyword(&[b"]]"]) => return Ok(end),
+                (CondPos::Before(CondWord::Regex), b'(' | b'|') => {
+                    (CondPos::In(CondWord::Regex), None)
                 }
-                _ if word_end && let Some(end) = shell_keyword(bytes, i, b"=~") => {
-                    expect_regex = true;
-                    i = end;
-                    (blank, word_end) = (false, false);
-                    continue;
+                // `!(` negates a group, or is one extglob word under `shopt -s extglob`.
+                (CondPos::Term, b'!')
+                    if bytes.get(after_continuations(bytes, i + 1)) == Some(&b'(') =>
+                {
+                    return Err(ShellScanError::AmbiguousExpansion);
                 }
-                _ => {}
+                (CondPos::Term, _) if let Some(end) = keyword(&[b"!"]) => {
+                    (CondPos::Term, Some(end))
+                }
+                (CondPos::Term, b'-')
+                    if let Some(end) = UNARY
+                        .iter()
+                        .find_map(|&op| shell_keyword(bytes, i, &[b'-', op])) =>
+                {
+                    (CondPos::Before(CondWord::Operand), Some(end))
+                }
+                (CondPos::AfterTerm, _) if let Some(end) = keyword(&[b"=~"]) => {
+                    (CondPos::Before(CondWord::Regex), Some(end))
+                }
+                (CondPos::AfterTerm, _) if let Some(end) = keyword(&[b"==", b"=", b"!="]) => {
+                    (CondPos::Before(CondWord::Pattern), Some(end))
+                }
+                (_, b')') => (CondPos::AfterTerm, None),
+                (_, b'&' | b'|') => (CondPos::Term, None),
+                (_, b'<' | b'>') => (CondPos::Before(CondWord::Operand), None),
+                (_, b) if shell_word_end(b) => (pos, None),
+                (CondPos::Term, _) => (CondPos::In(CondWord::Lhs), None),
+                (CondPos::Before(word) | CondPos::In(word), _) => (CondPos::In(word), None),
+                (CondPos::AfterTerm, _) => (CondPos::In(CondWord::Operator), None),
+            };
+            pos = next;
+            if let Some(end) = end {
+                i = end;
+                (blank, word_end) = (false, true);
+                continue;
             }
         }
+        if b == b'('
+            && (pos == CondPos::In(CondWord::Regex) || extglob && matches!(pos, CondPos::In(_)))
+        {
+            group = 1;
+        }
         blank = matches!(b, b' ' | b'\t' | b'\n');
-        word_end = (group == 0 && !regex) && shell_word_end(b);
+        word_end = group == 0 && !matches!(pos, CondPos::In(_)) && shell_word_end(b);
         i += 1;
     }
     Err(ShellScanError::Unclosed)
