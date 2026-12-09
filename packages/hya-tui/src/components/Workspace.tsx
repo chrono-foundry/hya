@@ -78,9 +78,10 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   const history = ui.composerHistory ??= new InputHistory(), quitGuard = createQuitGuard()
   const overlayOpen = () => Boolean(store.state.activeView || store.state.extensionOverlay), readOnly = () => Boolean(store.state.selected?.parent), shell = () => isShellInput(value())
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
-  // The effect reruns on every transcript or session change; only a new prompt id restarts the arming delay.
   let promptShown: { id: string; at: number } | undefined
-  createEffect(on(() => currentPrompt(store.state)?.interaction.id, (id) => { if (id && id !== promptShown?.id) promptShown = { id, at: Date.now() } }))
+  createEffect(on(() => overlayOpen() ? undefined : currentPrompt(store.state)?.interaction.id, (id) => {
+    if (id !== promptShown?.id) promptShown = id ? { id, at: Date.now() } : undefined
+  }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
   onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
   const measure = (knownText?: string) => { if (!editor || editor.isDestroyed) return; const text = knownText ?? editor.plainText; const w = Math.max(1, Math.floor(props.width) - 4); const next = text.length < w && !text.includes("\n") ? 1 : Math.max(1, Math.min(composerMaxRows, text.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0))); if (next !== rows()) setRows(next) }

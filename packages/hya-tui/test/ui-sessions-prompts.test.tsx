@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test"
 import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
 import { promptArmMs, statusLineShown, turnActive } from "../src/state/store"
@@ -116,6 +116,53 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await Bun.sleep(promptArmMs)
     await app.press("1")
     await app.waitForGone("Which target?")
+  })
+
+  test.each(["switching sessions", "opening a full-screen overlay"] as const)("a question re-arms after %s", async (hide) => {
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      app = await renderApp({
+        startup: { continue: false, session: "a" },
+        seed: {
+          sessions: [
+            { id: "a", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" },
+            { id: "b", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" },
+          ],
+          interactions: [{ id: "q1", session: "a", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue", "Green"] }],
+        },
+      })
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      expect(app.frame()).toContain("1  Blue")
+      now += promptArmMs + 1
+
+      if (hide === "switching sessions") expect(await app.controller.openSession("b")).toBe(true)
+      else await app.controller.submit("/diff", "command")
+      await app.render()
+      expect(app.frame()).not.toContain("1  Blue")
+      if (hide === "switching sessions") expect(await app.controller.openSession("a")).toBe(true)
+      else app.controller.closeView()
+      await app.render()
+      expect(app.frame()).toContain("1  Blue")
+      await app.press("1")
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+      expect(answers()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe("1")
+      await app.press("BACKSPACE")
+
+      now += promptArmMs + 1
+      app.store.setInteractions([
+        ...app.store.state.interactions,
+        { id: "q2", session: "b", type: "INTERACTION_TYPE_QUESTION", title: "Another session's question", options: ["Yes", "No"] },
+      ])
+      await app.render()
+      expect(app.frame()).toContain("Another session's question")
+      await app.press("1")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: "Blue" } }])
+      expect(app.frame()).not.toContain("1  Blue")
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   test("renders grouped permission prompt and handles group approval", async () => {
