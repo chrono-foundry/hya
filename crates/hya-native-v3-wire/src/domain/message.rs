@@ -177,7 +177,7 @@ pub enum Message {
         /// Part index where the last step starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_step_start: Option<usize>,
-        /// Latest provider round usage.
+        /// Latest provider round usage for the active context.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_round: Option<TokenUsage>,
         /// Terminal finish reason.

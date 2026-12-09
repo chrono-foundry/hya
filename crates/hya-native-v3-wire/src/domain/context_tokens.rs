@@ -237,10 +237,9 @@ impl TokenAccounting {
         if self.mode == TokenAccountingMode::Estimate {
             return est;
         }
-        // Compaction can move the marker ahead of retained messages with older UUIDv7 ids.
         let marker = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
             Message::System { id, content } if content.starts_with(COMPACT_CONTEXT_MARKER) => {
-                Some((i, id.as_uuid()))
+                Some((i, *id))
             }
             _ => None,
         });
@@ -248,7 +247,6 @@ impl TokenAccounting {
         let anchor = msgs[start..].iter().enumerate().rev().find_map(|(i, m)| {
             let Message::Assistant {
                 id,
-                parts,
                 last_round,
                 tokens,
                 ..
@@ -256,18 +254,19 @@ impl TokenAccounting {
             else {
                 return None;
             };
-            let u = last_round.as_ref().or(tokens.as_ref())?;
-            let fresh = marker.is_none_or(|(_, since)| {
-                id.as_uuid() > since
-                    || parts.last().is_some_and(|p| match p {
-                        Part::Text { id, .. }
-                        | Part::Reasoning { id, .. }
-                        | Part::Tool { id, .. }
-                        | Part::Media { id, .. } => id.as_uuid() > since,
-                    })
-            });
-            (fresh && !u.is_zero())
-                .then(|| (start + i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
+            // The transcript supplies round usage scoped to the active context. For
+            // legacy finish totals, only trust messages created after compaction.
+            let usage = last_round.as_ref().or_else(|| {
+                tokens
+                    .as_ref()
+                    .filter(|_| marker.is_none_or(|(_, marker)| *id > marker))
+            })?;
+            (!usage.is_zero()).then(|| {
+                (
+                    start + i,
+                    usize::try_from(usage.prompt()).unwrap_or(usize::MAX),
+                )
+            })
         });
         let Some((idx, reported)) = anchor else {
             return est;

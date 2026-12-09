@@ -215,7 +215,11 @@ impl Overlay {
                 self.park_message();
                 let order = self.order(base);
                 if let Some(marker) = order.visible.iter().position(|id| id == message) {
-                    order.visible.remove(marker);
+                    self.select_message(base, *message);
+                    if let Some(row) = self.scratch.session.messages.last_mut() {
+                        row.context_seq = env.seq.0;
+                    }
+                    self.order(base).visible.remove(marker);
                     if let Some(cut) = step_cut {
                         self.select_message(base, *to_message);
                         if let Some(row) = self.scratch.session.messages.last_mut()

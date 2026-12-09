@@ -1,7 +1,7 @@
 use super::{
     request::{
         RenderedTranscriptCache, collect_text, compacted_messages, head_marker, is_marker,
-        map_parts, sent_parts,
+        map_parts, sent_parts, usage_in_current_context,
     },
     round::system_message_events,
 };
@@ -191,20 +191,12 @@ async fn measure(
     }))
 }
 fn last_round(proj: &Projection) -> Option<u64> {
-    // Usage from before the latest compaction measured the uncompacted context: count a message
-    // only if it, or a part it streamed (ids are UUIDv7), is newer than the marker.
-    let since = head_marker(compacted_messages(proj)).map(|m| m.id.as_uuid());
-    let fresh = |m: &MessageProjection| {
-        since.is_none_or(|s| {
-            m.id.as_uuid() > s || m.parts.last().is_some_and(|p| p.id().as_uuid() > s)
-        })
-    };
-    let l = proj
-        .session
-        .messages
+    let messages = compacted_messages(proj);
+    let marker = head_marker(messages);
+    let l = messages
         .iter()
         .rev()
-        .filter(|m| m.role == Role::Assistant && fresh(m))
+        .filter(|m| m.role == Role::Assistant && usage_in_current_context(m, marker))
         .find_map(|m| m.usage.as_ref())?
         .last_round;
     Some(l.prompt().saturating_add(l.output))
@@ -1087,13 +1079,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn measure_ignores_kept_provider_usage_until_a_fresh_round() {
+    async fn cancelled_round_cannot_revive_pre_compaction_usage() {
         let session = SessionId::new();
         let log = MemLog(Mutex::new(Projection::default()));
         let (_, message) = seed_two_turns(session, &log);
         let model = ModelRef::new("p/m");
-        let record_round = |input| {
-            let part = PartId::new();
+        let stream_text = |part| {
             log.push(Event::TextStart {
                 session,
                 message,
@@ -1105,6 +1096,8 @@ mod tests {
                 part,
                 delta: "short answer".into(),
             });
+        };
+        let record_usage = |input| {
             log.push(Event::UsageRecorded {
                 session,
                 message: Some(message),
@@ -1117,7 +1110,8 @@ mod tests {
                 },
             });
         };
-        record_round(8_500);
+        stream_text(PartId::new());
+        record_usage(8_500);
         let (events, _) = rewrite_events(&log.snap(), session, message, Initiator::Harness, None)
             .unwrap()
             .unwrap();
@@ -1154,7 +1148,30 @@ mod tests {
             "pre-compaction usage survived: {pressure:?}"
         );
 
-        record_round(5_000);
+        stream_text(PartId::from_uuid(uuid::Uuid::from_u128(u128::MAX)));
+        log.push(Event::MessageFinished {
+            session,
+            message,
+            role: Role::Assistant,
+            finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
+            tokens: None,
+            cause: None,
+        });
+        let cancelled = log.snap();
+        let pressure = measure(&cx, &cancelled, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                recorded_pressure(&cancelled, Some(10_000)).map(|p| p.used),
+                pressure.over()
+            ),
+            (None, false),
+            "cancelled round revived stale usage: {pressure:?}"
+        );
+
+        record_usage(5_000);
         let after = log.snap();
         let recorded = recorded_pressure(&after, Some(10_000)).unwrap();
         let measured = measure(&cx, &after, false, None).await.unwrap().unwrap();

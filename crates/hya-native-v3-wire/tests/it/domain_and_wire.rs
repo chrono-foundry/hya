@@ -124,6 +124,11 @@ fn provider_anchor_ignores_usage_before_the_latest_compaction() {
     } = &mut msgs[2]
     {
         parts.push(text(5));
+        assert!(last_round.is_none());
+    }
+    assert_eq!(acc.tokens_in_use(&msgs, true).source, TokenSource::Estimate);
+
+    if let Message::Assistant { last_round, .. } = &mut msgs[2] {
         *last_round = Some(TokenUsage {
             input: 5_000,
             ..TokenUsage::default()

@@ -64,7 +64,7 @@ pub fn projection_to_messages(
     let is_a = |r: &&MessageProjection| r.role == Role::Assistant;
     let latest_a = proj.session.messages.iter().rfind(is_a);
     let vis_a = msgs.iter().rfind(is_a).map(|r| r.id);
-    let marker = head_marker(msgs).map(|r| r.id);
+    let marker = head_marker(msgs);
     let bare =
         agent.as_str() == super::AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
     let a_floor = latest_a.map(|a| {
@@ -95,14 +95,19 @@ pub fn projection_to_messages(
                     .last_step_start
                     .filter(|_| vis_a == Some(r.id))
                     .map(|s| s.saturating_sub(r.folded_parts));
+                let current_usage = usage_in_current_context(r, marker);
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
                     model: r.served_model().unwrap_or(model).clone(),
                     parts: map_parts(sp),
                     finish: r.finish,
-                    tokens: r.tokens,
-                    last_round: r.usage.as_ref().map(|u| u.last_round),
+                    tokens: r.tokens.filter(|_| current_usage),
+                    last_round: r
+                        .usage
+                        .as_ref()
+                        .filter(|_| current_usage)
+                        .map(|u| u.last_round),
                     last_step_start,
                 }
             }
@@ -110,8 +115,8 @@ pub fn projection_to_messages(
                 let text = collect_text(&r.parts);
                 let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
                 let transient = text.starts_with(CRITERIA_CHECKPOINT) || dl || kn;
-                let after_a =
-                    marker.is_none_or(|m| m < r.id) && a_floor.is_some_and(|u| u < r.id.as_uuid());
+                let after_a = marker.is_none_or(|m| m.id < r.id)
+                    && a_floor.is_some_and(|u| u < r.id.as_uuid());
                 if (kn && last_sup.is_some_and(|id| id > r.id)) || (transient && !after_a) {
                     continue;
                 }
@@ -172,6 +177,12 @@ pub(super) fn is_marker(m: &MessageProjection) -> bool {
 }
 pub(super) fn head_marker(msgs: &[MessageProjection]) -> Option<&MessageProjection> {
     msgs.first().filter(|r| is_marker(r))
+}
+pub(super) fn usage_in_current_context(
+    message: &MessageProjection,
+    marker: Option<&MessageProjection>,
+) -> bool {
+    marker.is_none_or(|marker| message.context_seq > marker.context_seq)
 }
 pub(super) fn collect_text(parts: &[PP]) -> String {
     let mut out = String::new();
