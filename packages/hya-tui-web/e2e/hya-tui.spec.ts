@@ -1,6 +1,6 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { basicTuiComponents, expect, hyaTui, pollIntervals, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
+import { answerPrompt, basicTuiComponents, expect, hyaTui, pollIntervals, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
 
@@ -67,7 +67,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.press("Enter")
     await term.waitForText("Permission", 20_000)
     await term.waitForText("echo golden-ok")
-    await term.press("1")
+    await answerPrompt(term, "1")
     await term.waitForText("Summary", 20_000)
     await term.waitForText("echo golden-ok")
     await term.waitForIdle()
@@ -82,7 +82,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.waitForText("Members 1–5 of 6")
     await term.press("x")
     await term.waitForText("Member 6 of 6")
-    await term.press("3")
+    await answerPrompt(term, "3")
     await term.waitForText("group approved", 20_000)
     await term.waitForIdle()
 
@@ -97,7 +97,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.type("try that batch again")
     await term.press("Enter")
     await term.waitForText("bash · 6 calls", 20_000)
-    await term.press("5")
+    await answerPrompt(term, "5")
     await term.waitForText("group denied", 20_000)
     await term.waitForIdle()
     expect(fakeModel!.requests()).toHaveLength(7)
