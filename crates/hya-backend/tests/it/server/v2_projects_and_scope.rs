@@ -35,6 +35,10 @@ use crate::server::harness::{
 };
 use crate::server::support::{self, AgentFixture};
 
+#[cfg(unix)]
+#[path = "../../support/git_protocol_probe.rs"]
+mod git_protocol_probe;
+
 const SCOPED_BUNDLE: &str = "hya/server-tests-scoped";
 const HEADER_REFUSAL: &str =
     "the x-hya-directory header is no longer supported; set the request's directory field";
@@ -866,45 +870,341 @@ async fn slow_vcs_snapshot_does_not_block_health() {
         repo.join(".git/monitor-release"),
         repo.join(".git/slow-monitor"),
     );
-    std::fs::write(&hook, "#!/bin/sh\n: > .git/monitor-entered\nwhile [ ! -f .git/monitor-release ]; do sleep 0.01; done\nprintf 'token\\0/\\0'\n").unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n: > .git/monitor-entered\nwhile [ ! -f .git/monitor-release ]; do sleep 0.01; done\ncat\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    support::git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    support::git(
+        &repo,
+        &["config", "filter.slow.clean", hook.to_str().unwrap()],
+    );
+    std::fs::write(repo.join(".git/info/attributes"), "README.md filter=slow\n").unwrap();
+    // Same length as the committed "hello\n", so `git status` must run the clean filter.
+    std::fs::write(repo.join("README.md"), "HELLO\n").unwrap();
+
+    let scope = repo.to_string_lossy().into_owned();
+    for uri in ["/v2/vcs", "/v2/vcs/diff"] {
+        let expired = Arc::new(AtomicBool::new(false));
+        let (wd_exp, wd_rel) = (expired.clone(), release.clone());
+        let watchdog = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !wd_rel.exists() {
+                if Instant::now() >= deadline {
+                    wd_exp.store(true, Ordering::SeqCst);
+                    let _ = std::fs::write(&wd_rel, "r");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let vcs_app = app.clone();
+        let scope = scope.clone();
+        let vcs = tokio::spawn(async move {
+            send_scoped(&vcs_app, Method::GET, uri, Some(&scope), Value::Null).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (status, _) = get_json(&app, "/v2/health").await;
+        std::fs::write(&release, "r").unwrap();
+        watchdog.join().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(!expired.load(Ordering::SeqCst));
+        let (s, reply) = vcs.await.unwrap();
+        assert_eq!(s, StatusCode::OK, "{uri}: {reply}");
+        if uri == "/v2/vcs" {
+            assert_eq!(
+                (&reply["dirty"], &reply["files"][0]["path"]),
+                (&json!(1), &json!("README.md"))
+            );
+        } else {
+            assert!(
+                reply["diff"].as_str().unwrap().contains("+HELLO"),
+                "{reply}"
+            );
+        }
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(&release).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+async fn host_git_does_not_run_repo_configured_programs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-repo-config");
+    let git_dir = repo.join(".git");
+    for key in ["core.fsmonitor", "diff.external", "diff.probe.textconv"] {
+        let script = git_dir.join(format!("{key}.sh"));
+        let marker = git_dir.join(format!("{key}.ran"));
+        let body = format!(
+            "#!/bin/sh\n: > '{}'\ncat \"$1\" 2>/dev/null\n",
+            marker.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::git(&repo, &["config", key, script.to_str().unwrap()]);
+    }
+    std::fs::write(git_dir.join("info/attributes"), "* diff=probe\n").unwrap();
+    std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    let scope = repo.to_string_lossy().into_owned();
+
+    let (s, status) = send_scoped(&app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await;
+    assert_eq!(
+        (s, &status["dirty"]),
+        (StatusCode::OK, &json!(2)),
+        "{status}"
+    );
+    let (s, diff) = send_scoped(&app, Method::GET, "/v2/vcs/diff", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{diff}");
+    let diff = diff["diff"].as_str().unwrap();
+    assert!(diff.contains("+changed") && diff.contains("+new"), "{diff}");
+    let ran: Vec<_> = std::fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".ran"))
+        .collect();
+    assert!(ran.is_empty(), "repo-configured programs ran: {ran:?}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn vcs_reads_do_not_refresh_the_index() {
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-stale-index");
+    let scope = repo.to_str().unwrap();
+    let index = repo.join(".git/index");
+    let readme = std::fs::OpenOptions::new()
+        .write(true)
+        .open(repo.join("README.md"))
+        .unwrap();
+
+    let mut results = Vec::new();
+    for (offset, uri) in ["/v2/vcs", "/v2/vcs/diff"].into_iter().enumerate() {
+        // Stale stat data with unchanged content prompts Git to refresh the index.
+        readme
+            .set_modified(
+                std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + offset as u64),
+            )
+            .unwrap();
+        let before = std::fs::read(&index).unwrap();
+        let (status, body) = send_scoped(&app, Method::GET, uri, Some(scope), Value::Null).await;
+        results.push((uri, status, body, std::fs::read(&index).unwrap() == before));
+    }
+    drop(readme);
+    std::fs::remove_dir_all(&repo).unwrap();
+    for (uri, status, body, unchanged) in results {
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(unchanged, "{uri} rewrote the index");
+    }
+}
+
+#[tokio::test]
+async fn vcs_diff_summarizes_dirty_submodules() {
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let source = support::init_git_repo("vcs-submodule-source");
+    let repo = support::init_git_repo("vcs-submodule");
+    support::git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    support::git(&repo, &["commit", "-m", "add submodule"]);
+    support::git(&repo, &["config", "diff.submodule", "diff"]);
+    std::fs::write(repo.join("sub/README.md"), "changed in submodule\n").unwrap();
+
+    let (status, body) = send_scoped(
+        &app,
+        Method::GET,
+        "/v2/vcs/diff",
+        repo.to_str(),
+        Value::Null,
+    )
+    .await;
+    std::fs::remove_dir_all(repo).unwrap();
+    std::fs::remove_dir_all(source).unwrap();
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diff = body["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("+++ b/sub\n") && diff.contains("-dirty\n"),
+        "{diff}"
+    );
+    assert!(!diff.contains("changed in submodule"), "{diff}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vcs_diff_sets_transport_deny_sentinel() {
+    git_protocol_probe::check(
+        concat!(module_path!(), "::vcs_diff_sets_transport_deny_sentinel"),
+        async {
+            let app = router(nonexistent_cwd_state().await);
+            let repo = support::init_git_repo("vcs-transport-policy");
+            std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+            let (status, body) = send_scoped(
+                &app,
+                Method::GET,
+                "/v2/vcs/diff",
+                repo.to_str(),
+                Value::Null,
+            )
+            .await;
+            std::fs::remove_dir_all(repo).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body["diff"].as_str().unwrap().contains("+changed"),
+                "{body}"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn vcs_diff_does_not_fetch_missing_objects() {
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let source = support::init_git_repo("vcs-promisor-source");
+    let checkout = tempfile::tempdir().unwrap();
+    let repo = checkout.path();
+    support::git(
+        repo,
+        &["clone", "--no-hardlinks", source.to_str().unwrap(), "."],
+    );
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD:README.md"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let oid = std::str::from_utf8(&output.stdout).unwrap().trim();
+    let (prefix, suffix) = oid.split_at(2);
+    std::fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix)).unwrap();
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+    ] {
+        support::git(repo, &["config", key, value]);
+    }
     std::fs::write(repo.join("README.md"), "changed\n").unwrap();
 
-    let expired = Arc::new(AtomicBool::new(false));
-    let (wd_exp, wd_rel) = (expired.clone(), release.clone());
-    let watchdog = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !wd_rel.exists() {
-            if Instant::now() >= deadline {
-                wd_exp.store(true, Ordering::SeqCst);
-                let _ = std::fs::write(&wd_rel, "r");
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-    let vcs_app = app.clone();
+    let (status, body) = send_scoped(
+        &app,
+        Method::GET,
+        "/v2/vcs/diff",
+        repo.to_str(),
+        Value::Null,
+    )
+    .await;
+    std::fs::remove_dir_all(source).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let error = body["error"]["message"].as_str().unwrap();
+    assert!(error.contains(oid), "{error}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vcs_diff_includes_untracked_dangling_symlinks() {
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-dangling-symlink");
+    std::os::unix::fs::symlink("missing-target", repo.join("dangling")).unwrap();
+
+    let (status, body) = send_scoped(
+        &app,
+        Method::GET,
+        "/v2/vcs/diff",
+        repo.to_str(),
+        Value::Null,
+    )
+    .await;
+    std::fs::remove_dir_all(repo).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diff = body["diff"].as_str().unwrap_or_default();
+    assert!(
+        diff.contains("new file mode 120000") && diff.contains("+missing-target"),
+        "{diff}"
+    );
+}
+
+#[tokio::test]
+async fn vcs_status_preserves_the_fsmonitor_index_extension() {
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-fsmonitor-index");
+    support::git(&repo, &["update-index", "--fsmonitor"]);
+    let index = repo.join(".git/index");
+    let before = std::fs::read(&index).unwrap();
+
+    let (status, body) =
+        send_scoped(&app, Method::GET, "/v2/vcs", repo.to_str(), Value::Null).await;
+    let after = std::fs::read(index).unwrap();
+    std::fs::remove_dir_all(repo).unwrap();
+
+    assert!(before.windows(4).any(|bytes| bytes == b"FSMN"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(after == before, "VCS status modified the fsmonitor index");
+}
+
+// Linux only: other unix filesystems (APFS) refuse non-UTF-8 file names.
+#[cfg(target_os = "linux")]
+async fn vcs_tolerates_non_utf8_files() {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !support::git_available() {
+        return;
+    }
+    let app = router(nonexistent_cwd_state().await);
+    let repo = support::init_git_repo("vcs-latin1");
+    std::fs::write(repo.join("README.md"), b"caf\xe9\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), b"na\xefve\n").unwrap();
+    let latin1_name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::write(repo.join(latin1_name), "x\n").unwrap();
     let scope = repo.to_string_lossy().into_owned();
-    let vcs = tokio::spawn(async move {
-        send_scoped(&vcs_app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !marker.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let (status, _) = get_json(&app, "/v2/health").await;
-    std::fs::write(&release, "r").unwrap();
-    watchdog.join().unwrap();
-    assert_eq!(status, StatusCode::OK);
-    assert!(!expired.load(Ordering::SeqCst));
-    let (s, reply) = vcs.await.unwrap();
-    assert_eq!(
-        (s, &reply["dirty"], &reply["files"][0]["path"]),
-        (StatusCode::OK, &json!(1), &json!("README.md"))
+
+    let (s, status) = send_scoped(&app, Method::GET, "/v2/vcs", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    let files: Vec<_> = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["README.md", "caf\u{FFFD}.txt", "notes.txt"]);
+    let (s, diff) = send_scoped(&app, Method::GET, "/v2/vcs/diff", Some(&scope), Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{diff}");
+    let diff = diff["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("+caf\u{FFFD}\n") && diff.contains("+na\u{FFFD}ve\n"),
+        "{diff}"
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
@@ -1529,6 +1829,17 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
         StatusCode::FORBIDDEN,
         "project_untrusted",
     );
+    for (method, uri, body) in [
+        (Method::GET, "/v2/vcs", Value::Null),
+        (Method::GET, "/v2/vcs/diff", Value::Null),
+        (Method::POST, "/v2/vcs/apply", json!({"patch": ""})),
+    ] {
+        assert_err(
+            send_scoped(&app, method, uri, Some("/repo"), body).await,
+            StatusCode::FORBIDDEN,
+            "project_untrusted",
+        );
+    }
     let error = grpc
         .ensure_project_for_path(pb::EnsureProjectForPathRequest {
             path: "/repo".into(),
@@ -1602,4 +1913,7 @@ async fn v2_projects_and_scope_suite_3() {
 #[tokio::test(flavor = "current_thread")]
 async fn v2_projects_and_scope_suite_4() {
     slow_vcs_snapshot_does_not_block_health().await;
+    host_git_does_not_run_repo_configured_programs().await;
+    #[cfg(target_os = "linux")]
+    vcs_tolerates_non_utf8_files().await;
 }

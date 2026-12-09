@@ -645,17 +645,23 @@ yet. `not_found` when the Project does not exist.
 
 ### `Project.GetVcsStatus`
 
-Repository status: branch, head, and changed files.
+Repository status: branch, head, and changed files. Leaves the index unchanged.
+`project_untrusted` when the directory's checkout trust is `none`.
 
 
 ### `Project.GetVcsDiff`
 
 Unified diff of working-tree changes.
+The repository's external diff and textconv drivers are not run.
+Reports submodule changes as gitlink diffs and leaves the index unchanged.
+Returns an error when a required Git object is unavailable locally.
+`project_untrusted` when the directory's checkout trust is `none`.
 
 
 ### `Project.ApplyPatch`
 
 Apply a unified diff patch to the working tree.
+`project_untrusted` when the directory's checkout trust is `none`.
 
 
 ## Service `Pty`
