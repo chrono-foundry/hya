@@ -16,7 +16,7 @@ import { AppContext } from "../../src/app/context"
 import { createController, createStructureController, type Controller, type ControllerOptions, type StructureControl, type TerminalAccess } from "../../src/app/controller"
 import { HyaClient } from "../../src/client"
 import type { WebInfo } from "../../src/cli"
-import { locateSdk } from "../../src/extensions/install"
+import { extensionCacheDir, locateSdk } from "../../src/extensions/install"
 import { extensionManager } from "../../src/extensions/manager"
 import type { SandboxPolicy } from "../../src/extensions/sandbox"
 import { setCustomKeybindings } from "../../src/keys"
@@ -173,11 +173,12 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   const refreshExtensions = loadExtensions
     ? async (): Promise<void> => {
       try {
-        const catalog = await client.listTuiExtensions(join(configDir, "ext-cache"))
+        const remote = options.remote === true ? client.baseUrl : false
+        const catalog = await client.listTuiExtensions(extensionCacheDir(join(configDir, "ext-cache"), remote))
         const { extensionEnabled = {}, extensionTrusted = {} } = loadPreferences(preferencesPath).preferences
         const rejected = await extensionManager.load(catalog, {
           enabled: (id) => extensionEnabled[id],
-          remote: options.remote === true ? client.baseUrl : false,
+          remote,
           trusted: (id) => extensionTrusted[id],
         })
         if (rejected.length) store.set("status", `TUI extensions rejected: ${rejected.join(" · ")}`)

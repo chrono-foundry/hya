@@ -590,11 +590,29 @@ export default defineTuiExtension({ activate(api) {
       await m.load([row("local")], local)
       expect(await until(() => m.panelView("acme/shared#p", 20, 1).node, "local panel")).toEqual({ kind: "text", text: "local" })
       const client = new HyaClient("", "")
-      expect(await client.knownExtensionDigests(root)).toEqual([digest])
+      expect(await client.knownExtensionDigests(extensionCacheDir(root, false))).toEqual([digest])
       expect(readFileSync(join(extensionCacheDir(root, remote), digest, "tui/main.ts"), "utf8")).toContain('"remote"')
       expect(await client.knownExtensionDigests(extensionCacheDir(root, remote))).toEqual([digest])
     } finally { await m.stopAll() }
   }, 20_000)
+
+  test("local extension discovery and loading ignore the legacy cache layout", async () => {
+    const root = join(temp, "legacy-cache")
+    const row = catalogRow("acme/legacy", { "tui/main.ts": "export default { activate() {} }" }, [])
+    const legacy = join(root, row.preparedDigest)
+    mkdirSync(join(legacy, "tui"), { recursive: true })
+    writeFileSync(join(legacy, ".complete"), row.preparedDigest)
+    writeFileSync(join(legacy, row.entry), row.files[0]!.content)
+
+    const client = new HyaClient("", "")
+    expect(await client.knownExtensionDigests(extensionCacheDir(root))).toEqual([])
+
+    const m = manager({ cacheRoot: root })
+    try {
+      await m.load([{ ...row, cached: true, files: [] }], local)
+      expect(m.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining("cached files") })
+    } finally { await m.stopAll() }
+  })
 
   test("enable and trust saved for a bundle id never apply to a remote backend's bundle of that id", async () => {
     const m = manager(), remote = "https://remote.example", saved: Record<string, boolean> = { "acme/tools": true }

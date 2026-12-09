@@ -205,6 +205,8 @@ Declare only the permissions your extension uses (inspect active permissions any
 
 Note: extensions advertised by a **remote** backend start `blocked` until you explicitly run `/extensions enable <bundle-id>` while connected to it; that enable applies to that backend only, and `/extensions trust` does not apply to remote extensions.
 
+The extension cache stores local sources under `tui-extensions/local/<digest>/` and remote sources under `tui-extensions/remote/<backend-hash>/<digest>/`. After upgrading from the legacy top-level cache layout, the TUI fetches sources into the scoped cache as needed.
+
 ## Live Browser Preview & Testing
 
 ### Live Preview with `bun run dev`
