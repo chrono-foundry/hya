@@ -276,8 +276,10 @@ fn literal_units(src: &str, tokens: &[Token], program: &ast::Program) -> Option<
         if !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
             return None;
         }
+        // `brush-parser` folds a comment into the newline operator after it.
         if let Token::Operator(op, _) = t
-            && !matches!(op.as_str(), "&&" | "||" | ";" | "|" | "\n")
+            && (!matches!(op.as_str(), "&&" | "||" | ";" | "|" | "\n")
+                || src.get(loc.start.byte_offset..loc.end.byte_offset) != Some(op.as_str()))
         {
             return None;
         }

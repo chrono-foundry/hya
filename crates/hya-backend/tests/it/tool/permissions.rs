@@ -1701,6 +1701,10 @@ fn prefix_allow_rules_apply_only_to_literal_commands() {
         "git diff a\\\nb",
         r#"git diff "a\"b""#,
         "git diff &",
+        // `brush-parser` folds a comment into the newline token after it.
+        "git diff # note\ngit diff --stat",
+        "# note\ngit diff --stat",
+        "git diff --stat # note\n",
         "! git diff",
         "time git diff",
         "(git diff)",
@@ -1713,6 +1717,8 @@ fn prefix_allow_rules_apply_only_to_literal_commands() {
         assert_eq!(eval(&rules, cmd), Mode::Ask, "{cmd:?}");
         assert_eq!(eval(&bypass, cmd), Mode::Allow, "{cmd:?}");
     }
+    // Bash reads `\r` as part of a word, not as a blank.
+    assert_eq!(eval(&rules, "git diff\r"), Mode::Ask);
     assert_eq!(
         eval(&policy(&["Bash(git diff $x)"], &[]), "git diff $x"),
         Mode::Allow
@@ -1995,6 +2001,8 @@ fn shell_analysis_guards_fail_closed() {
         "A=(x)#; hidden".to_owned(),
         "git diff $((1 #$(hidden)\n))".to_owned(),
         "[[ a =~ (]] <<:) ]]\nhidden\n:".to_owned(),
+        // Bash does not end a here-document at a delimiter line with a trailing blank.
+        "cat <<EOF\n$(hidden)\nEOF ".to_owned(),
     ];
     for cmd in &cases {
         let resource = Resource::Command(cmd.clone());

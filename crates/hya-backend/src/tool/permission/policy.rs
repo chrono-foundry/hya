@@ -454,8 +454,10 @@ fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_
 
 impl ShellCommand {
     fn new(cmd: &str) -> Self {
+        // Bash reads `\r` and a blank after a here-document delimiter, so
+        // the analysis sees the command untrimmed.
         let full = cmd.trim();
-        let a = shell_ast::analyze(full);
+        let a = shell_ast::analyze(cmd);
         Self {
             full: full.into(),
             units: a.units,
@@ -858,11 +860,18 @@ mod tests {
 
     #[test]
     fn literal_command_keeps_the_shell_command_contract() {
-        let sh = ShellCommand::new("git diff --stat");
-        assert_eq!(sh.units, ["git diff --stat"]);
-        assert!(sh.inner_units.is_empty());
-        assert!(!sh.requires_explicit_allow && !sh.unanalyzable);
-        assert_eq!(sh.group_prefix().as_deref(), Some("git diff *"));
+        for cmd in [
+            "git diff --stat",
+            "git diff --stat\n",
+            "  git diff --stat  ",
+        ] {
+            let sh = ShellCommand::new(cmd);
+            assert_eq!(sh.full, "git diff --stat", "{cmd:?}");
+            assert_eq!(sh.units, ["git diff --stat"], "{cmd:?}");
+            assert!(sh.inner_units.is_empty(), "{cmd:?}");
+            assert!(!sh.requires_explicit_allow && !sh.unanalyzable, "{cmd:?}");
+            assert_eq!(sh.group_prefix().as_deref(), Some("git diff *"), "{cmd:?}");
+        }
 
         let chain = ShellCommand::new("git diff a && git status");
         assert_eq!(chain.units, ["git diff a", "git status"]);
