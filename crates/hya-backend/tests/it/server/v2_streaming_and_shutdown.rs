@@ -739,6 +739,30 @@ async fn shutdown_ends_an_open_grpc_pty_stream() {
     let _ = del(&app, &format!("/v2/pty/{id}")).await;
 }
 
+#[tokio::test]
+async fn shutdown_ends_grpc_pty_waiting_for_attach() {
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt as _;
+
+    let state = base_state().await.build();
+    let streams = state.streams();
+    let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+    let req = axum::http::Request::post("/hya.v2.Pty/StreamPty")
+        .header("content-type", "application/grpc")
+        .body(body)
+        .unwrap();
+    let mut call = Box::pin(V2Grpc::new(state).oneshot(req));
+    // Poll the RPC to its first frame wait before closing the server streams.
+    assert!(futures::poll!(&mut call).is_pending());
+    streams.close(ShutdownReason::Stop);
+    let response = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("StreamPty hung waiting for attach during shutdown")
+        .unwrap();
+    let status = tonic::Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(

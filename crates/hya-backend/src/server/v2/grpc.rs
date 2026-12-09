@@ -420,7 +420,14 @@ impl Binding {
     ) -> Result<GrpcResponse<BoxStream<pb::PtyServerFrame>>, Status> {
         use {pb::pty_client_frame::Frame as F, pb::pty_server_frame::Frame as Out};
         let mut client = req.into_inner();
-        let id = match client.next().await {
+        let first = tokio::select! {
+            biased;
+            () = self.state.streams.closed() => {
+                return Err(Status::unavailable("the server is shutting down"));
+            }
+            frame = client.next() => frame,
+        };
+        let id = match first {
             Some(Ok(pb::PtyClientFrame {
                 frame: Some(F::Attach(a)),
             })) => a.id,
