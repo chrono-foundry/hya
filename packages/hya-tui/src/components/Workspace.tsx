@@ -176,7 +176,21 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     if (open && !key.ctrl && !key.meta && !key.shift && (key.name === "tab" || key.name === "return" || key.name === "kpenter")) { consume(); const p = open.items[open.index]; if (editor && p !== undefined) { const n = insertMention(editor.plainText, open.token, p); closeMenu(); replace(n.text, n.cursor) }; return }
     if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     const shown = open ? undefined : currentPrompt(store.state)
-    if (shown) { const draft = editor?.plainText ?? value(), r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft, armed: promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs }, key); if (r.type !== "none") { consume(); quitGuard.disarm(); if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index }); else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action); else { if (draft.trim()) { history.push(historyEntry(draft)); replace("") }; controller.answer(shown.interaction, r.choice) }; return } }
+    if (shown) {
+      const draft = editor?.plainText ?? value()
+      const armed = promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs
+      const r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft, armed }, key)
+      if (r.type !== "none") {
+        consume(); quitGuard.disarm()
+        if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index })
+        else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action)
+        else if (r.type === "choose") {
+          if (draft.trim()) { history.push(historyEntry(draft)); replace("") }
+          controller.answer(shown.interaction, r.choice)
+        }
+        return
+      }
+    }
     if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, editor.cursorOffset) : controller.chips.tokenStartingAt(t, editor.cursorOffset); if (sp) { consume(); editor.replaceText(t.slice(0, sp.start) + t.slice(sp.end)); editor.cursorOffset = sp.start; return } }
     const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined

@@ -165,6 +165,44 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     }
   })
 
+  test("Enter preserves the composer draft when a question first appears after /diff", async () => {
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      app = await renderApp({
+        seed: {
+          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }],
+        },
+      })
+      await app.type("show logs")
+      expect(app.controller.ui.composerInput?.text).toBe("show logs")
+      await runCmd(app, "/diff")
+      expect(app.store.state.activeView).toBeDefined()
+      app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue"] }])
+      await app.render()
+      expect(app.frame()).not.toContain("Which color?")
+      now += promptArmMs + 1
+
+      await app.press("ESCAPE")
+      expect(app.frame()).toContain("Which color?")
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
+      await app.press("RETURN")
+      expect(answers()).toEqual([])
+      expect(turns()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe("show logs")
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+
+      now += promptArmMs
+      await app.press("RETURN")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: "show logs" } }])
+      expect(turns()).toEqual([])
+      expect(app.store.state.interactions).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   test("renders grouped permission prompt and handles group approval", async () => {
     app = await renderApp({
       seed: {

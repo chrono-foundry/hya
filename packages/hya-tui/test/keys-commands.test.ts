@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { apiOperationNames, closestCommand, CommandRegistry, completeCommand, createCommandRegistry, filterCommands, helpPickerRows, helpRows, mergeCommandEntries, nativeCommandSpecs, operations, requiresArgument, SecretEntry, suggestCommandInput, unknownCommandMessage, type AppActions, type CompletionContext } from "../src/commands"
 import { activeInheritedBindingRows, bindingSettings, customKeybindings, findBindingSetting, inheritedBindingRows, isKeyDisabled, isKeyOverridden, isShiftTab, keyBindings, parseShortcut, resolveBinding, resolveCommandBinding, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type KeyLike } from "../src/keys"
 import { HyaClient, type SessionInfo } from "../src/client"
-import { createAppStore, reloadAllTargets, reloadSummary, reloadTargets } from "../src/state/store"
+import { createAppStore, promptKey, promptView, reloadAllTargets, reloadSummary, reloadTargets } from "../src/state/store"
 
 afterEach(() => setCustomKeybindings({}))
 
@@ -11,6 +11,13 @@ const key = (name: string, opts: Partial<KeyLike> = {}): KeyLike => ({
 })
 
 describe("Keybindings catalog and custom overrides", () => {
+  test("Enter holds a question draft until the prompt is armed", () => {
+    const view = promptView({ id: "q1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue"] }, { selected: undefined, sessions: [], messages: [] }, 0, 1)
+    const draft = { index: 0, draft: "show logs" }
+    expect(promptKey(view, { ...draft, armed: false }, key("return"))).toEqual({ type: "blocked" })
+    expect(promptKey(view, { ...draft, armed: true }, key("return"))).toEqual({ type: "choose", choice: { kind: "answer", answer: "show logs" } })
+  })
+
   test("parseShortcut normalizes aliases, modifiers, and rejects invalid shortcuts", () => {
     expect(parseShortcut("ctrl+x").label).toBe("Ctrl+X")
     expect(parseShortcut("control+option+pgup").label).toBe("Ctrl+Alt+PgUp")
