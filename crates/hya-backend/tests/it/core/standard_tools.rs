@@ -1021,17 +1021,33 @@ async fn read_refuses_special_files_and_bounds_newline_free_files() {
 #[cfg(unix)]
 #[tokio::test]
 async fn local_read_refuses_fifos() {
+    handle_reads_refuse_fifos("local", ".hya/local").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_reads_refuse_fifos() {
+    handle_reads_refuse_fifos("artifact", ".hya/tool-output").await;
+}
+
+#[cfg(unix)]
+async fn handle_reads_refuse_fifos(scheme: &str, directory: &str) {
     use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
-    let fifo = root.join(".hya/local/pipe");
+    let fifo = root.join(directory).join("pipe");
     std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
     let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: path is a NUL-terminated path in the test directory.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    if scheme == "artifact" {
+        std::fs::write(root.join(directory).join("body"), "text").unwrap();
+        std::fs::hard_link(&fifo, root.join(directory).join("body.meta.json")).unwrap();
+    }
 
     let _reader = std::fs::OpenOptions::new()
         .read(true)
@@ -1049,41 +1065,71 @@ async fn local_read_refuses_fifos() {
         let _writer = writer;
         let _ = release.recv_timeout(Duration::from_secs(3));
     });
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
-        let whole = builtin("read")
-            .execute(&ctx, json!({"path": "local://pipe"}))
-            .await;
-        let projected = ctx
-            .handles()
-            .resolve_uri(ctx.session, "local://pipe?head=1")
-            .await;
-        (whole, projected)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let result = tokio::time::timeout_at(deadline, async {
+        let mut errors = Vec::new();
+        errors.push(
+            builtin("read")
+                .execute(&ctx, json!({"path": format!("{scheme}://pipe")}))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let handles = ctx.handles();
+        let mut uris = vec![format!("{scheme}://pipe?head=1")];
+        if scheme == "artifact" {
+            uris.push("artifact://body".into());
+        }
+        for uri in uris {
+            errors.push(
+                handles
+                    .resolve_uri(ctx.session, &uri)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            );
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+        Some(errors)
     })
     .await;
     drop(done);
     watchdog.join().unwrap();
 
-    let (whole, projected) = result.expect("local FIFO reads should not wait for EOF");
-    assert!(
-        whole
-            .unwrap_err()
-            .to_string()
-            .contains("not a regular file")
-    );
-    assert!(
-        projected
-            .unwrap_err()
-            .to_string()
-            .contains("not a regular file")
-    );
+    for result in result
+        .ok()
+        .flatten()
+        .expect("FIFO reads should not wait for EOF")
+    {
+        let error = result.unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
 }
 
 #[tokio::test]
 async fn local_read_pages_files_above_the_uri_body_limit() {
+    handle_read_pages_files_above_the_uri_body_limit("local", ".hya/local", "large.txt").await;
+}
+
+#[tokio::test]
+async fn artifact_read_pages_files_above_the_uri_body_limit() {
+    handle_read_pages_files_above_the_uri_body_limit("artifact", ".hya/tool-output", "large").await;
+}
+
+async fn handle_read_pages_files_above_the_uri_body_limit(
+    scheme: &str,
+    directory: &str,
+    name: &str,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
-    let path = root.join(".hya/local/large.txt");
+    let path = root.join(directory).join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"first\n").unwrap();
     std::fs::OpenOptions::new()
@@ -1092,7 +1138,7 @@ async fn local_read_pages_files_above_the_uri_body_limit() {
         .unwrap()
         .set_len((16 << 20) + 1)
         .unwrap();
-    let uri = "local://large.txt";
+    let uri = format!("{scheme}://{name}");
     let page = builtin("read")
         .execute(&ctx, json!({"path": uri, "limit": 1}))
         .await
@@ -1102,16 +1148,15 @@ async fn local_read_pages_files_above_the_uri_body_limit() {
     assert_eq!(page["metadata"]["totalLines"], 2);
     assert_eq!(page["metadata"]["nextOffset"], 2);
     assert!(page["output"].as_str().unwrap().starts_with("first\n\n"));
-    for uri in [uri, "local://large.txt?head=1"] {
-        let error = ctx
-            .handles()
-            .resolve_uri(ctx.session, uri)
-            .await
-            .unwrap_err();
+    let projected = format!("{uri}?head=1");
+    for uri in [&uri, &projected] {
+        let Err(error) = ctx.handles().resolve_uri(ctx.session, uri).await else {
+            panic!("URI resolution accepted an oversized file");
+        };
         assert!(
             error
                 .to_string()
-                .contains("16777216 byte local URI body limit")
+                .contains(&format!("16777216 byte {scheme} URI body limit"))
         );
     }
 }

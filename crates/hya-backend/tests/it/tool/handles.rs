@@ -104,6 +104,65 @@ fn handle_ref_parses_schemes_projections_and_rejects_paths_and_malformed() {
     ));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_resolution_refuses_symlinks_and_oversized_metadata() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let router = HandleRouter::new(dir.path());
+    let root = router.artifacts().root();
+    fs::create_dir_all(root).unwrap();
+    fs::write(dir.path().join("outside"), "outside").unwrap();
+    symlink(dir.path().join("outside"), root.join("linked")).unwrap();
+    fs::write(root.join("body"), "text").unwrap();
+    let meta = root.join("body.meta.json");
+    symlink(dir.path().join("outside"), &meta).unwrap();
+
+    for uri in ["artifact://linked", "artifact://body"] {
+        assert!(
+            router
+                .resolve_uri(None, uri)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+    fs::remove_file(&meta).unwrap();
+    fs::File::create(&meta)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    assert!(
+        router
+            .resolve_uri(None, "artifact://body")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("16777216 byte artifact metadata limit")
+    );
+
+    let moved = dir.path().join("moved");
+    fs::rename(root, &moved).unwrap();
+    symlink(&moved, root).unwrap();
+    assert!(matches!(
+        router.resolve_uri(None, "artifact://body").await,
+        Err(HandleError::MalformedPath(_))
+    ));
+    fs::remove_file(root).unwrap();
+    fs::rename(&moved, root).unwrap();
+    let state = dir.path().join(".hya");
+    let moved_state = dir.path().join("moved-state");
+    fs::rename(&state, &moved_state).unwrap();
+    symlink(&moved_state, &state).unwrap();
+    assert!(matches!(
+        router.resolve_uri(None, "artifact://body").await,
+        Err(HandleError::MalformedPath(_))
+    ));
+}
+
 #[test]
 fn handle_router_resolves_spills_projections_local_skills_and_write_targets() {
     let dir = tempdir("handle-router");

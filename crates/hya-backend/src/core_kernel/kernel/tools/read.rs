@@ -7,7 +7,9 @@ use super::{
 use crate::core_kernel::output_cap::{
     json_char_len, serialized_string_len, serialized_string_len_within,
 };
-use crate::tool::handle::{HandleError, HandleRef, HandleRouter, Projection};
+use crate::tool::handle::{
+    ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection,
+};
 use crate::tool::path::{display_path, open_regular_file};
 use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -52,7 +54,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     );
     ensure!(limit != Some(0), "limit must be a positive integer");
     let handles = ctx.handles();
-    if path.starts_with("local://") {
+    if path.starts_with("local://") || path.starts_with("artifact://") {
         let handle: HandleRef = path.parse().map_err(map_handle_error)?;
         if handle.projection() == &Projection::Whole {
             ctx.permission
@@ -61,7 +63,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             check_cancel(ctx)?;
             let cancel = ctx.cancel.clone();
             let result = tokio::task::spawn_blocking(move || {
-                read_local(&handles, &handle, &path, offset, limit, &cancel)
+                read_file_handle(&handles, &handle, &path, offset, limit, &cancel)
             })
             .await
             .map_err(io::Error::other)?;
@@ -103,7 +105,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     res
 }
 
-fn read_local(
+fn read_file_handle(
     handles: &HandleRouter,
     handle: &HandleRef,
     uri: &str,
@@ -111,10 +113,22 @@ fn read_local(
     limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
-    let target = handles
-        .local_read_target(handle)
-        .map_err(map_handle_error)?;
-    let file = open_read_file(&target, uri, &fs::metadata(&target)?)?;
+    let file = match handle.scheme() {
+        HandleScheme::Local => {
+            let target = handles
+                .local_read_target(handle)
+                .map_err(map_handle_error)?;
+            open_read_file(&target, uri, &fs::metadata(&target)?)?
+        }
+        HandleScheme::Artifact => {
+            let id = ArtifactId::parse(handle.path()).map_err(map_handle_error)?;
+            handles
+                .artifacts()
+                .open_body(&id)
+                .map_err(map_handle_error)?
+        }
+        HandleScheme::Skill => unreachable!("skill handles do not use paged file reads"),
+    };
     read_text(file, uri, uri, offset, limit, cancel)
 }
 
@@ -224,7 +238,7 @@ fn open_read_file(
     title: &str,
     metadata: &fs::Metadata,
 ) -> Result<fs::File, ToolError> {
-    open_regular_file(path, metadata).map_err(|e| {
+    open_regular_file(path, metadata, true).map_err(|e| {
         if e.kind() == io::ErrorKind::InvalidInput {
             ToolError::Input(format!("{title} is not a regular file"))
         } else {
@@ -419,18 +433,33 @@ mod tests {
     #[test]
     fn local_read_bounds_allocations_for_newline_free_files() {
         let dir = tempfile::tempdir().unwrap();
+        assert_file_handle_read_bounds_allocations(
+            &dir,
+            ".hya/local/large.txt",
+            "local://large.txt",
+        );
+    }
+
+    #[test]
+    fn artifact_read_bounds_allocations_for_newline_free_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_file_handle_read_bounds_allocations(
+            &dir,
+            ".hya/tool-output/large",
+            "artifact://large",
+        );
+    }
+
+    fn assert_file_handle_read_bounds_allocations(dir: &tempfile::TempDir, file: &str, uri: &str) {
         let root = dir.path();
-        fs::create_dir_all(root.join(".hya/local")).unwrap();
-        fs::File::create(root.join(".hya/local/large.txt"))
-            .unwrap()
-            .set_len(32 << 20)
-            .unwrap();
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(file).unwrap().set_len(32 << 20).unwrap();
         let handles = HandleRouter::new(root);
-        let uri = "local://large.txt";
-        let r = uri.parse().unwrap();
+        let handle = uri.parse().unwrap();
         let cancel = CancellationToken::new();
         LIVE_PEAK.set(Some((0, 0)));
-        let result = read_local(&handles, &r, uri, None, Some(1), &cancel);
+        let result = read_file_handle(&handles, &handle, uri, None, Some(1), &cancel);
         let (_, peak) = LIVE_PEAK.replace(None).unwrap();
         let result = result.unwrap();
         assert!(peak < 1 << 20, "paged read allocated {peak} bytes at peak");

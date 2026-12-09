@@ -21,10 +21,11 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
 | `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
-The `read` tool pages UTF-8 regular files under `local://` using `offset` and `limit`.
-Local URI query projections such as `?head=10` require a source file of at most
-16 MiB (16,777,216 bytes). The same source-file limit applies to the native bundle
-`ReadUri` RPC.
+The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
+`offset` and `limit`. URI query projections such as `?head=10` require a source file
+of at most 16 MiB (16,777,216 bytes). The same source-file limit applies to both
+schemes in the native bundle `ReadUri` RPC. When URI resolution reads artifact
+metadata, its file must also be regular and at most 16 MiB.
 
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
