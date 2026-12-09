@@ -441,26 +441,33 @@ impl Binding {
         let mk = |f| Ok(pb::PtyServerFrame { frame: Some(f) });
         let closed = st.streams.closed();
         tokio::spawn(async move {
-            if !replay.is_empty() && tx.send(mk(Out::Output(replay.into_bytes()))).await.is_err() {
-                return;
-            }
-            tokio::pin!(closed);
-            loop {
-                tokio::select! {
-                    () = &mut closed => break,
-                    frame = client.next() => {
-                        let Some(Ok(frame)) = frame else { break };
-                        if let Some(f) = frame.frame
-                            && let Some(reply) = extra::pty_handle_frame(&st, &id, f).await
-                            && tx.send(mk(reply)).await.is_err() { break; }
-                    }
-                    ev = evs.recv() => match ev {
-                        Ok(PtyEvent::Data(c)) => if tx.send(mk(Out::Output(c.into_bytes()))).await.is_err() { break; },
-                        Ok(PtyEvent::End) => { let _ = tx.send(mk(Out::Exit(0))).await; break; }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            let pump = async {
+                if !replay.is_empty()
+                    && tx.send(mk(Out::Output(replay.into_bytes()))).await.is_err()
+                {
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        frame = client.next() => {
+                            let Some(Ok(frame)) = frame else { break };
+                            if let Some(f) = frame.frame
+                                && let Some(reply) = extra::pty_handle_frame(&st, &id, f).await
+                                && tx.send(mk(reply)).await.is_err() { break; }
+                        }
+                        ev = evs.recv() => match ev {
+                            Ok(PtyEvent::Data(c)) => if tx.send(mk(Out::Output(c.into_bytes()))).await.is_err() { break; },
+                            Ok(PtyEvent::End) => { let _ = tx.send(mk(Out::Exit(0))).await; break; }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        }
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                () = closed => {}
+                () = pump => {}
             }
         });
         Ok(GrpcResponse::new(Box::pin(
