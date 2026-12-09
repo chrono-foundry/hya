@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
+use hya_backend::core_kernel::kernel::request::projection_to_messages;
 use hya_backend::engine::bundle_apis::session_usage_report;
 use hya_backend::engine::{
     AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertTarget,
@@ -25,8 +26,8 @@ use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
-    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId,
+    Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -1540,6 +1541,53 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
         let proj = engine.read_projection(session).await.unwrap();
         assert!(proj.session.usage.is_empty(), "{model}");
     }
+}
+
+#[tokio::test]
+async fn fork_preserves_last_round_usage_without_compaction() {
+    let dir = support::TestDir::new("fork-round-usage");
+    let mut script = tool_turn("write", json!({"path": "file.txt", "content": "one"}));
+    for (round, input) in script.iter_mut().zip([4_000, 5_000]) {
+        round.insert(
+            round.len() - 1,
+            FakeStep::Usage(TokenUsage {
+                input,
+                ..TokenUsage::default()
+            }),
+        );
+    }
+    let fx = revert_fixture(dir.path(), script).await;
+    fx.prompt("write the file").await;
+    let source = fx.engine.read_projection(fx.session).await.unwrap();
+    assert_eq!(
+        source
+            .session
+            .messages
+            .last()
+            .unwrap()
+            .tokens
+            .unwrap()
+            .input,
+        9_000
+    );
+    let fork = SessionId::new();
+    fx.engine
+        .copy_messages_to_session(fork, &source, None)
+        .await
+        .unwrap();
+    let fork = fx.engine.read_projection(fork).await.unwrap();
+    let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+    let usage = |projection: &Projection| {
+        let messages = projection_to_messages(
+            &AgentName::new("hya-main"),
+            projection,
+            &ModelRef::new("fake"),
+            &HashMap::new(),
+        );
+        accounting.tokens_in_use(&messages, true)
+    };
+    assert_eq!(usage(&source).tokens, 5_000);
+    assert_eq!(usage(&fork).tokens, 5_000);
 }
 
 #[tokio::test]

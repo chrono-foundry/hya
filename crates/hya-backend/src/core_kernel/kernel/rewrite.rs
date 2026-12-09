@@ -677,7 +677,7 @@ mod tests {
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
-        AgentName, Envelope, EventSeq, ModelRef, PartId, TodoItem, TodoStatus, TokenUsage,
+        AgentName, Envelope, EventSeq, ModelRef, Part, PartId, TodoItem, TodoStatus, TokenUsage,
         ToolCallId, ToolName,
     };
     use serde_json::json;
@@ -1228,15 +1228,20 @@ mod tests {
 
     #[tokio::test]
     async fn fork_uses_latest_round_of_an_assistant_compacted_mid_turn() {
-        assert_fork_usage_after_harness_compaction(true).await;
+        assert_fork_usage_after_harness_compaction(true, false).await;
     }
 
     #[tokio::test]
     async fn fork_estimates_usage_when_compacted_mid_turn_without_round_usage() {
-        assert_fork_usage_after_harness_compaction(false).await;
+        assert_fork_usage_after_harness_compaction(false, false).await;
     }
 
-    async fn assert_fork_usage_after_harness_compaction(record_rounds: bool) {
+    #[tokio::test]
+    async fn fork_measures_resent_step_folded_parts() {
+        assert_fork_usage_after_harness_compaction(true, true).await;
+    }
+
+    async fn assert_fork_usage_after_harness_compaction(record_rounds: bool, step_fold: bool) {
         use crate::engine::engine::read_in_code_tests::engine;
         use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
 
@@ -1261,35 +1266,52 @@ mod tests {
         if record_rounds {
             record(8_500);
         }
+        let folded_text = "folded step contents ".repeat(3_000);
+        if step_fold {
+            let part = PartId::new();
+            log.push(Event::TextStart {
+                session,
+                message,
+                part,
+            });
+            log.push(Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: folded_text.clone(),
+            });
+            log.push(Event::StepStarted {
+                session,
+                message,
+                step: 1,
+                view: None,
+            });
+        }
         let transcript = MemTranscript(model.clone());
-        assert!(
-            rewrite_now(
-                RewriteCtx {
-                    log: &log,
-                    transcript: &transcript,
-                    session,
-                    message,
-                    model: &model,
-                    workdir: Path::new("/w"),
-                    projection: &log.snap(),
-                    pressure: None,
-                    window: Some(ModelWindow {
-                        max_context: 10_000,
-                        usage_reporting: true,
-                        reasoning_replay: ReasoningReplayPolicy::None,
-                        sends_tool_images: false,
-                    }),
-                    overhead_tokens: 0,
-                    token_accounting: TokenAccountingMode::Provider,
-                    hooks: None,
-                    models: Some(&FakeSummarizer(Some("handoff".into()))),
-                    todo_offered: false,
-                },
-                &[],
-            )
-            .await
-            .unwrap()
-        );
+        let summarizer = FakeSummarizer(Some("handoff".into()));
+        let before = log.snap();
+        let cx = RewriteCtx {
+            log: &log,
+            transcript: &transcript,
+            session,
+            message,
+            model: &model,
+            workdir: Path::new("/w"),
+            projection: &before,
+            pressure: None,
+            window: Some(ModelWindow {
+                max_context: 10_000,
+                usage_reporting: true,
+                reasoning_replay: ReasoningReplayPolicy::None,
+                sends_tool_images: false,
+            }),
+            overhead_tokens: 0,
+            token_accounting: TokenAccountingMode::Provider,
+            hooks: None,
+            models: Some(&summarizer),
+            todo_offered: false,
+        };
+        assert!(rewrite_now(cx, &[]).await.unwrap());
         let part = PartId::new();
         log.push(Event::TextStart {
             session,
@@ -1323,14 +1345,35 @@ mod tests {
             .unwrap();
         let forked = Projection::from_events(&engine.replay(fork).await.unwrap());
         let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
-        let source = accounting.tokens_in_use(&transcript.messages(&source).await.unwrap(), true);
-        let forked = accounting.tokens_in_use(&transcript.messages(&forked).await.unwrap(), true);
+        let source_messages = transcript.messages(&source).await.unwrap();
+        let fork_messages = transcript.messages(&forked).await.unwrap();
+        let source_use = accounting.tokens_in_use(&source_messages, true);
         if record_rounds {
-            assert_eq!(source.tokens, 500);
+            assert_eq!(source_use.tokens, 500);
         } else {
-            assert_eq!(source.source, TokenSource::Estimate);
+            assert_eq!(source_use.source, TokenSource::Estimate);
         }
-        assert_eq!(forked, source);
+        if step_fold {
+            let resent = |messages: &[Message]| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::Assistant { parts, .. } => Some(parts),
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter(|part| matches!(part, Part::Text { text, .. } if *text == folded_text))
+                    .count()
+            };
+            assert_eq!(resent(&source_messages), 0);
+            let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
+            assert!(
+                resent(&fork_messages) == 0 || pressure.over(),
+                "fork resends folded text below the compaction threshold: {pressure:?}"
+            );
+        } else {
+            assert_eq!(accounting.tokens_in_use(&fork_messages, true), source_use);
+        }
     }
 
     #[tokio::test]

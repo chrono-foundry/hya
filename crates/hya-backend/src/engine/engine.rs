@@ -979,15 +979,20 @@ impl SessionEngine {
             }
         }
         if let Some(finish) = src.finish {
-            let tokens = match (src.role, marker) {
-                (Role::Assistant, Some(marker)) if usage_in_current_context(src, Some(marker)) => {
+            let tokens = match src.role {
+                // The fork resends folded parts, invalidating the source usage anchor.
+                Role::Assistant
+                    if src.folded_parts > 0 || !usage_in_current_context(src, marker) =>
+                {
+                    None
+                }
+                Role::Assistant => {
                     // Preserve the context anchor without recording new provider usage.
                     src.usage
                         .as_ref()
                         .map(|usage| usage.last_round)
-                        .or_else(|| src.tokens.filter(|_| src.id > marker.id))
+                        .or_else(|| src.tokens.filter(|_| marker.is_none_or(|m| src.id > m.id)))
                 }
-                (Role::Assistant, Some(_)) => None,
                 _ => src.tokens,
             };
             events.push(Event::MessageFinished {
