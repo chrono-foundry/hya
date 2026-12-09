@@ -2295,6 +2295,117 @@ else:
     }
 }
 
+/// An rclone FUSE mount. Dropping it resumes, unmounts, and reaps the server.
+#[cfg(target_os = "linux")]
+struct FuseMount {
+    server: std::process::Child,
+    mnt: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl FuseMount {
+    /// Returns `None` when the host has no rclone or cannot mount FUSE.
+    fn rclone(src: &Path, mnt: &Path) -> Option<Self> {
+        let server = std::process::Command::new("rclone")
+            .args(["mount", "--config", "/dev/null", "--attr-timeout", "0s"])
+            .args([src, mnt])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut fuse = Self {
+            server,
+            mnt: mnt.to_path_buf(),
+        };
+        let entry = format!(" {} ", mnt.display());
+        for _ in 0..100 {
+            if std::fs::read_to_string("/proc/self/mountinfo")
+                .ok()?
+                .contains(&entry)
+            {
+                return Some(fuse);
+            }
+            if fuse.server.try_wait().ok()?.is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: the server is this test's unreaped child.
+        unsafe { libc::kill(self.server.id() as libc::pid_t, signal) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FuseMount {
+    fn drop(&mut self) {
+        self.signal(libc::SIGCONT);
+        let _ = std::process::Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(&self.mnt)
+            .status();
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_timeout_and_cancellation_ignore_files_on_stalled_fuse() {
+    for cancel_call in [false, true] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let (src, mnt) = (dir.path().join("src"), dir.path().join("mnt"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&mnt).unwrap();
+        std::fs::write(src.join("file"), "x").unwrap();
+        let Some(fuse) = FuseMount::rclone(&src, &mnt) else {
+            eprintln!("skipping: rclone cannot mount FUSE on this host");
+            return;
+        };
+        let cancel = CancellationToken::new();
+        let ctx = tool_ctx(dir.path(), &cancel);
+        let bash = builtin_tool("bash");
+        let call = bash.execute(
+            &ctx,
+            json!({"command": "touch started; sleep 30", "timeout": if cancel_call { 15 } else { 2 }}),
+        );
+        let trigger = async {
+            wait_for_bash_test_file(&dir.path().join("started")).await;
+            // An unrelated process, newer than the Bash leader, holds a file on the mount.
+            let holder = tokio::process::Command::new("sh")
+                .args(["-c", r#"exec 3<"$0"; touch "$1"; exec sleep 30"#])
+                .arg(mnt.join("file"))
+                .arg(dir.path().join("held"))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            wait_for_bash_test_file(&dir.path().join("held")).await;
+            fuse.signal(libc::SIGSTOP);
+            if cancel_call {
+                cancel.cancel();
+            }
+            holder
+        };
+        let (result, mut holder) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, trigger)
+        })
+        .await
+        .expect("Bash waited on a stopped FUSE server");
+        if cancel_call {
+            assert!(matches!(result, Err(ToolError::Cancelled)));
+        } else {
+            assert_eq!(result.unwrap()["metadata"]["timedOut"], true);
+        }
+        assert!(
+            holder.try_wait().unwrap().is_none(),
+            "unrelated holder was killed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn bash_does_not_spill_through_symlinked_output_dirs() {
     for link in [".hya", ".hya/tool-output"] {

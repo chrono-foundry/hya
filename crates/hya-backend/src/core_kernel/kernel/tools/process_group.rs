@@ -5,8 +5,6 @@ use crate::tool::deadline::{self, RunDeadline};
 use hya_native_v3_wire::domain::JobEndReason;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -154,10 +152,7 @@ impl BudgetGroup {
             marker
         };
         #[cfg(target_os = "linux")]
-        let pipe_id = {
-            let meta = capture.pipe.get_ref().metadata()?;
-            (meta.dev(), meta.ino())
-        };
+        let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", capture.pipe.as_raw_fd()))?;
         let child = cmd.process_group(0).spawn()?;
         drop(cmd);
         let pgid = child
@@ -165,7 +160,7 @@ impl BudgetGroup {
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
         let g = Self(child, pgid, true);
         #[cfg(target_os = "linux")]
-        let scope = WriterScope::new(pgid, marker, pipe_id)?;
+        let scope = WriterScope::new(pgid, marker, pipe_link)?;
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
@@ -365,12 +360,13 @@ struct WriterScope {
     leader: u32,
     start: u64,
     marker: String,
-    pipe: (u64, u64),
+    /// The capture pipe's `/proc/<pid>/fd` link target, `pipe:[<inode>]`.
+    pipe: std::path::PathBuf,
 }
 
 #[cfg(target_os = "linux")]
 impl WriterScope {
-    fn new(leader: u32, marker: String, pipe: (u64, u64)) -> io::Result<Self> {
+    fn new(leader: u32, marker: String, pipe: std::path::PathBuf) -> io::Result<Self> {
         let start = ProcStat::read(&proc_path(leader))
             .ok_or_else(|| io::Error::other("cannot read Bash leader's start time"))?
             .start;
@@ -410,14 +406,15 @@ impl WriterScope {
             if stat.start < self.start || !stat.live {
                 continue;
             }
-            let holds_pipe = |fd: &std::path::Path| {
-                fs::metadata(fd).is_ok_and(|m| (m.dev(), m.ino()) == self.pipe)
-            };
             // Unreadable or exited writers lose access when the reader closes.
             let Ok(fds) = fs::read_dir(path.join("fd")) else {
                 continue;
             };
-            let Some(fd) = fds.flatten().map(|fd| fd.path()).find(|p| holds_pipe(p)) else {
+            let Some(fd) = fds
+                .flatten()
+                .map(|fd| fd.path())
+                .find(|p| self.holds_pipe(p))
+            else {
                 continue;
             };
             if let Err(e) = kill_capture_holder(pid, || {
@@ -425,7 +422,7 @@ impl WriterScope {
                     return false;
                 };
                 now.start == stat.start
-                    && holds_pipe(&fd)
+                    && self.holds_pipe(&fd)
                     && ((leader_unreaped && self.has_ancestry(pid, now.parent))
                         || fs::read(path.join("environ")).is_ok_and(|env| {
                             env.split(|&b| b == 0)
@@ -436,6 +433,12 @@ impl WriterScope {
             }
         }
         Ok(())
+    }
+
+    // Unlike stat(2), readlink(2) on a /proc fd link never enters the file's
+    // filesystem, so files on a stalled FUSE or NFS mount cannot block the scan.
+    fn holds_pipe(&self, fd: &std::path::Path) -> bool {
+        std::fs::read_link(fd).is_ok_and(|target| target == self.pipe)
     }
 
     // Only walk to the numeric leader PID while its child handle pins that identity.
@@ -616,6 +619,29 @@ fn group_live(pgid: u32) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_scope_matches_only_its_pipe() {
+        use std::os::unix::fs::MetadataExt as _;
+        let fd_path = |fd: i32| std::path::PathBuf::from(format!("/proc/self/fd/{fd}"));
+        let (read, write) = io::pipe().unwrap();
+        let (other, _other_write) = io::pipe().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let scope = WriterScope {
+            leader: 0,
+            start: 0,
+            marker: String::new(),
+            pipe: std::fs::read_link(fd_path(read.as_raw_fd())).unwrap(),
+        };
+        let ino = std::fs::metadata(fd_path(read.as_raw_fd())).unwrap().ino();
+        assert_eq!(
+            scope.pipe,
+            std::path::PathBuf::from(format!("pipe:[{ino}]"))
+        );
+        assert!(scope.holds_pipe(&fd_path(write.as_raw_fd())));
+        assert!(!scope.holds_pipe(&fd_path(other.as_raw_fd())));
+        assert!(!scope.holds_pipe(&fd_path(file.as_raw_fd())));
+    }
 
     #[tokio::test]
     async fn budget_group_handles_exit_and_timeout() {
