@@ -2742,3 +2742,171 @@ mod projection_contention {
         assert!(store.list_sessions().await.unwrap().is_empty());
     }
 }
+
+async fn event_log_rows(external: &mut SqliteConnection) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
+        .fetch_one(external)
+        .await
+        .unwrap()
+}
+
+fn titled(session: SessionId, title: &str) -> Vec<(SessionId, Event)> {
+    vec![(
+        session,
+        Event::SessionTitled {
+            session,
+            title: title.into(),
+        },
+    )]
+}
+
+#[tokio::test]
+async fn durable_barrier_waits_out_transient_degradation() {
+    use crate::store::GuardedAppend;
+    let timeout = Duration::from_millis(100);
+    let (_db, store, mut external) = Db::open(timeout).await;
+    lock(&mut external).await;
+    let session = SessionId::new();
+    // An ordinary append outlasts the write timeout and is acknowledged from RAM.
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.append_events(session, title(session, "ordinary".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(first[0].seq, EventSeq(1));
+    assert!(store.write_queue_metrics().unwrap().degraded);
+    // A guarded append still fails closed while degraded.
+    assert!(matches!(
+        store
+            .append_guarded(GuardedAppend {
+                events: titled(session, "guarded"),
+                ..GuardedAppend::default()
+            })
+            .await,
+        Err(StoreError::StoreDegraded { .. })
+    ));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut barrier = Box::pin(store.append_durable_barrier(titled(session, "barrier"), &cancel));
+    assert!(
+        tokio::time::timeout(3 * timeout, &mut barrier)
+            .await
+            .is_err(),
+        "the barrier waits while the lock is held"
+    );
+    unlock(&mut external).await;
+    let envs = tokio::time::timeout(Duration::from_secs(5), barrier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(envs[0].seq, EventSeq(2));
+    // The barrier returns only after both events are on disk.
+    assert_eq!(event_log_rows(&mut external).await, 2);
+    assert!(matches!(
+        store.drain_for_exit(Duration::ZERO).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+}
+
+#[tokio::test]
+async fn durable_barrier_retries_lock_contention_on_first_write() {
+    let timeout = Duration::from_millis(100);
+    let (_db, store, mut external) = Db::open(timeout).await;
+    lock(&mut external).await;
+    let session = SessionId::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // The barrier is the first write to meet the lock: SQLite reports BUSY
+    // before COMMIT, so the barrier is resubmitted rather than failed.
+    let mut barrier = Box::pin(store.append_durable_barrier(titled(session, "barrier"), &cancel));
+    assert!(
+        tokio::time::timeout(3 * timeout, &mut barrier)
+            .await
+            .is_err()
+    );
+    unlock(&mut external).await;
+    let envs = tokio::time::timeout(Duration::from_secs(5), barrier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(envs[0].seq, EventSeq(1));
+    assert_eq!(event_log_rows(&mut external).await, 1);
+}
+
+#[tokio::test]
+async fn durable_barrier_fails_on_cancel_and_after_its_bound() {
+    let timeout = Duration::from_millis(100);
+    let (_db, store, mut external) = Db::open(timeout).await;
+    lock(&mut external).await;
+    let session = SessionId::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.append_events(session, title(session, "ordinary".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(store.write_queue_metrics().unwrap().degraded);
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = Instant::now();
+    let cancelled = {
+        let barrier = store.append_durable_barrier(titled(session, "cancelled"), &cancel);
+        let cancel_soon = async {
+            tokio::time::sleep(timeout / 2).await;
+            cancel.cancel();
+        };
+        tokio::join!(barrier, cancel_soon).0
+    };
+    assert!(matches!(cancelled, Err(StoreError::StoreDegraded { .. })));
+    assert!(started.elapsed() < 3 * timeout, "{:?}", started.elapsed());
+
+    let bound = timeout * DURABLE_BARRIER_WAIT_FACTOR;
+    let started = Instant::now();
+    let expired = store
+        .append_durable_barrier(
+            titled(session, "expired"),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    let waited = started.elapsed();
+    assert!(matches!(expired, Err(StoreError::StoreDegraded { .. })));
+    assert!(
+        waited >= bound && waited < bound + Duration::from_secs(2),
+        "{waited:?}"
+    );
+
+    unlock(&mut external).await;
+    assert!(matches!(
+        store.drain_for_exit(Duration::from_secs(5)).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+    // Only the ordinary append reached disk; neither failed barrier did.
+    assert_eq!(event_log_rows(&mut external).await, 1);
+}
+
+#[tokio::test]
+async fn durable_barrier_fails_fast_on_permanent_halt() {
+    let (db, store, _) = Db::open(WRITE_TIMEOUT).await;
+    std::fs::rename(db.0.join("test.db"), db.0.join("moved.db")).unwrap();
+    assert!(
+        store
+            .write_queue
+            .as_ref()
+            .unwrap()
+            .check_disk_readable()
+            .is_err()
+    );
+    let session = SessionId::new();
+    let result = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        store.append_durable_barrier(
+            titled(session, "halted"),
+            &tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("a halted writer fails the barrier without waiting");
+    assert!(matches!(result, Err(StoreError::StoreDegraded { .. })));
+}

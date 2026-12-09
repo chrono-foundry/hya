@@ -35,6 +35,10 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time with an active write and no SQLite commit progress before degrading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a durability barrier waits out a transient degradation, as a
+/// multiple of the write timeout (10 s with the default [`WRITE_TIMEOUT`]).
+pub const DURABLE_BARRIER_WAIT_FACTOR: u32 = 5;
+
 /// Maximum wait for bounded store reads regardless of write health.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -884,6 +888,10 @@ impl WriteQueue {
         self.0.0.write_timeout
     }
 
+    pub(crate) fn durable_barrier_wait(&self) -> Duration {
+        self.0.0.write_timeout * DURABLE_BARRIER_WAIT_FACTOR
+    }
+
     pub(crate) fn health(&self) -> StoreHealth {
         match &self.0.0.state().degraded {
             Some(reason) => StoreHealth::Degraded {
@@ -977,6 +985,46 @@ impl WriteQueue {
 
     pub(crate) fn is_degraded(&self) -> bool {
         self.0.0.state().degraded.is_some()
+    }
+
+    /// Whether the writer stopped for good: a flush halt or a file identity halt.
+    pub(crate) fn is_halted(&self) -> bool {
+        let inner = &self.0.0;
+        inner.identity_halted.load(Ordering::Acquire) || inner.state().flush_halted.is_some()
+    }
+
+    /// Wait until the queue accepts durable writes again, that is, until a
+    /// transient degradation clears. Fails at once on a permanent halt and
+    /// with the degradation reason when `deadline` passes first.
+    pub(crate) async fn wait_writable(&self, deadline: Instant) -> Result<(), StoreError> {
+        let inner = &self.0.0;
+        loop {
+            let notified = inner.queue_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let reason = {
+                let st = inner.state();
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if let Some(reason) = &st.identity_halted {
+                    return Err(StoreError::StoreDegraded {
+                        reason: reason.clone(),
+                    });
+                }
+                match &st.degraded {
+                    None => return Ok(()),
+                    Some(reason) => reason.clone(),
+                }
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(StoreError::StoreDegraded { reason });
+            }
+            // Not every transition that clears `degraded` notifies waiters, so
+            // poll at the writer's retry cadence as well.
+            let _ = tokio::time::timeout((deadline - now).min(RETRY_MAX), notified).await;
+        }
     }
 
     /// Fast O(1) atomic check for RAM-backed index queries (`list_sessions`,

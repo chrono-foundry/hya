@@ -228,6 +228,60 @@ impl SessionStore {
         Ok((envelopes, acquired))
     }
 
+    /// Append `events` durably as a barrier before external side effects.
+    ///
+    /// Unlike [`Self::append_guarded`], this outlasts a transient storage
+    /// stall. While the writer is only degraded (for example an external
+    /// SQLite write lock held past the write timeout), it waits for the queue
+    /// to recover and resubmits, up to the queue's durable barrier wait
+    /// (`DURABLE_BARRIER_WAIT_FACTOR` times the write timeout). It fails with
+    /// the store error when the writer halts permanently, the wait expires, or
+    /// `cancel` fires. It returns only once the events are committed to SQLite.
+    pub async fn append_durable_barrier(
+        &self,
+        events: Vec<(SessionId, Event)>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        let Some(queue) = &self.write_queue else {
+            return Ok(self
+                .append_guarded(GuardedAppend {
+                    events,
+                    ..GuardedAppend::default()
+                })
+                .await?
+                .0);
+        };
+        let deadline = std::time::Instant::now() + queue.durable_barrier_wait();
+        loop {
+            let error = match self
+                .append_guarded(GuardedAppend {
+                    events: events.clone(),
+                    ..GuardedAppend::default()
+                })
+                .await
+            {
+                Ok((envelopes, _)) => return Ok(envelopes),
+                Err(error) => error,
+            };
+            // A rejected barrier never committed: the queue refuses it before
+            // execution, or SQLite fails before COMMIT. Events put the barrier's
+            // group in writer-assigned sequence mode, where an ambiguous COMMIT
+            // failure halts the writer, which the halt check below catches. An
+            // empty barrier has nothing to duplicate.
+            if !error.is_transient_write_fault()
+                || queue.is_halted()
+                || std::time::Instant::now() >= deadline
+            {
+                return Err(error);
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(error),
+                ready = queue.wait_writable(deadline) => ready?,
+            }
+        }
+    }
+
     pub(super) async fn mutate_owned<P, F, T>(
         &self,
         owner: hya_native_v3_wire::domain::OwnerRunId,
