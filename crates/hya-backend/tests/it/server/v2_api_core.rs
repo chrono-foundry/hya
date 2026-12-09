@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hya_backend::server::{AppStateBuilder, build, router};
+use hya_backend::server::{AppStateBuilder, ShutdownReason, build, router};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
@@ -611,10 +611,44 @@ async fn pty_attach_rounds_a_mid_char_cursor_up() {
     let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
 }
 
-async fn pty_delete_kills_the_shell_process_group() {
+async fn pty_normal_exit_notifies_clients_and_allows_delete() {
+    use hya_api::v2::{PtyServerFrame, pty_server_frame::Frame};
+
     let (app, addr, id) = served_sh_pty().await;
     let mut ws = pty_connect(&app, addr, &id, "").await;
-    pty_input(&mut ws, "sleep 300 & echo BG=$! END\n").await;
+    pty_input(&mut ws, "exit\n").await;
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(WsMessage::Text(frame))) = ws.next().await {
+            if let Some(Frame::Exit(code)) = serde_json::from_str::<PtyServerFrame>(&frame)
+                .unwrap()
+                .frame
+            {
+                return Some(code);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit, Some(0));
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+}
+
+async fn pty_process_group_stops(shutdown: Option<ShutdownReason>) {
+    let state = hello_state().await.build();
+    let app = router(state.clone());
+    let streams = state.streams();
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let (addr, server_task) = serve_server(&build(state), async move {
+        if let Ok(reason) = stopping.await {
+            streams.close(reason);
+        }
+    })
+    .await;
+    let cwd = support::tempdir("v2-pty-process-group");
+    let id = id_str(&ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": cwd})).await["id"]);
+    let mut ws = pty_connect(&app, addr, &id, "").await;
+    pty_input(&mut ws, "sleep 60 & echo BG=$! END; wait\n").await;
     let out = pty_output_until(&mut ws, " END").await.unwrap();
     let out = String::from_utf8(out).unwrap();
     let pid: libc::pid_t = out
@@ -624,7 +658,13 @@ async fn pty_delete_kills_the_shell_process_group() {
         .0
         .parse()
         .unwrap();
-    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+    drop(ws);
+    if let Some(reason) = shutdown {
+        stop.send(reason).unwrap();
+    } else {
+        let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+        drop(stop);
+    }
     let gone = tokio::time::timeout(Duration::from_secs(5), async {
         // SAFETY: signal 0 only checks process liveness.
         while unsafe { libc::kill(pid, 0) } == 0
@@ -640,7 +680,22 @@ async fn pty_delete_kills_the_shell_process_group() {
         // SAFETY: the background `sleep` this test started.
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
-    assert!(gone, "the shell's background job {pid} survived DELETE");
+    if shutdown.is_some() {
+        let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+    }
+    assert!(
+        gone,
+        "the shell's job {pid} survived (shutdown={shutdown:?})"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn v2_api_core_pty_suite_shutdown_kills_the_shell_process_group() {
+    pty_process_group_stops(Some(ShutdownReason::Signal)).await;
 }
 
 async fn pagination_preserves_contents_and_cursors() {
@@ -1052,5 +1107,6 @@ async fn v2_api_core_suite_2() {
 async fn v2_api_core_pty_suite() {
     pty_scrollback_trim_survives_multibyte_output().await;
     pty_attach_rounds_a_mid_char_cursor_up().await;
-    pty_delete_kills_the_shell_process_group().await;
+    pty_normal_exit_notifies_clients_and_allows_delete().await;
+    pty_process_group_stops(None).await;
 }
