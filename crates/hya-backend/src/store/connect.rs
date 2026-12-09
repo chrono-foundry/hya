@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -115,6 +115,41 @@ where
         .unwrap_or_else(|_| Err(StoreError::from(sqlx::Error::WorkerCrashed)))
 }
 
+/// SQLite gives new sidecars the database's mode, but reuses existing ones as-is.
+fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(db)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // SAFETY: geteuid only reads process attributes.
+    let uid = unsafe { libc::geteuid() };
+    for suffix in ["-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        let sidecar = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let metadata = sidecar.metadata()?;
+        if metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 != 0 {
+            sidecar.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) static TEST_STALL_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -220,10 +255,7 @@ impl SessionStore {
         std::thread::available_parallelism().map_or(4, |cpus| cpus.get().clamp(4, 16)) as u32
     }
 
-    fn read_pool_options(
-        max_connections: u32,
-        read_interrupt_until: Arc<AtomicU64>,
-    ) -> SqlitePoolOptions {
+    fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
         SqlitePoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
@@ -231,8 +263,7 @@ impl SessionStore {
             .test_before_acquire(false)
             .max_lifetime(None)
             .idle_timeout(Some(Duration::from_secs(60)))
-            .after_connect(move |conn, _| {
-                let interrupt_until = Arc::clone(&read_interrupt_until);
+            .after_connect(|conn, _| {
                 Box::pin(async move {
                     let mut handle = conn.lock_handle().await?;
                     // A retiring read-only connection must not attempt WAL
@@ -250,12 +281,6 @@ impl SessionStore {
                             "disable reader checkpoint-on-close: SQLite code {rc}"
                         )));
                     }
-                    // Persistent atomic progress handler avoids two lock_handle()
-                    // cross-thread roundtrips on every bounded read.
-                    handle.set_progress_handler(1_000, move || {
-                        let until = interrupt_until.load(Ordering::Relaxed);
-                        until == 0 || write_queue::now_mono_ms() >= until
-                    });
                     Ok(())
                 })
             })
@@ -380,15 +405,13 @@ impl SessionStore {
         .execute(&writer_pool)
         .await?;
 
-        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT))
             .pragma("cache_size", "-16384")
             .pragma("temp_store", "MEMORY");
-        let read_pool_options =
-            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until));
+        let read_pool_options = Self::read_pool_options(Self::read_pool_size());
         let interactive_reads = read_pool_options
             .clone()
             .max_connections(2)
@@ -449,7 +472,6 @@ impl SessionStore {
             session_index,
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty,
-            read_interrupt_until,
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,
@@ -512,6 +534,7 @@ impl SessionStore {
                     Some(paths.database.clone());
                 let lock = acquire_runtime_owner_lock(&paths)?;
                 let fresh = !paths.database.try_exists().map_err(sqlx::Error::Io)?;
+                restrict_database_mode(&paths.database).map_err(sqlx::Error::Io)?;
                 Ok((paths, lock, fresh))
             })
             .await?;
@@ -674,17 +697,15 @@ impl SessionStore {
         else {
             return Self::connect_memory().await;
         };
-        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(READ_TIMEOUT)
             .pragma("cache_size", "-16384")
             .pragma("temp_store", "MEMORY");
-        let pool =
-            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until))
-                .connect_with(opts)
-                .await?;
+        let pool = Self::read_pool_options(Self::read_pool_size())
+            .connect_with(opts)
+            .await?;
         let db_display = paths.database.display().to_string();
         let project_changes_indexed = Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
@@ -699,7 +720,6 @@ impl SessionStore {
             session_index: Arc::new(SessionSummaryIndex::new()),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
-            read_interrupt_until,
             read_only: true,
             project_changes_indexed,
             memory_fallback: None,
@@ -733,7 +753,6 @@ impl SessionStore {
             session_index: Arc::new(SessionSummaryIndex::new()),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
-            read_interrupt_until: Arc::new(AtomicU64::new(0)),
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,
@@ -869,5 +888,34 @@ impl SessionStore {
                     && succeeded == expected_count
                     && max_version == expected_version
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::restrict_database_mode;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn restrict_database_mode_narrows_existing_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let paths = ["store.db-wal", "store.db-shm"].map(|name| dir.path().join(name));
+        restrict_database_mode(&db).unwrap();
+        for path in &paths {
+            assert!(!path.exists(), "{path:?} was created");
+            fs::write(path, b"legacy sidecar").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        restrict_database_mode(&db).unwrap();
+        for path in &paths {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(path).unwrap(), b"legacy sidecar");
+        }
     }
 }

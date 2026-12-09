@@ -24,7 +24,11 @@ mod turn_gate;
 
 use crate::core_kernel::{
     CoreError,
-    kernel::{file_snapshot::BatchBlobBudget, round::CompleteText},
+    kernel::{
+        file_snapshot::{BatchBlobBudget, verify_restore_snapshot},
+        request::{is_marker, usage_in_current_context},
+        round::CompleteText,
+    },
 };
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, HookChain,
@@ -51,6 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 pub(crate) use session_state::projection_workdir;
 use session_state::session_workdir;
@@ -857,11 +862,21 @@ impl SessionEngine {
             )
             .await?;
         }
-        for msg in &source.session.messages {
-            if before == Some(msg.id) {
-                break;
+        let messages = &source.session.messages;
+        let end = before
+            .and_then(|id| messages.iter().position(|msg| msg.id == id))
+            .unwrap_or(messages.len());
+        let messages = &messages[..end];
+        let marker = messages.iter().rfind(|msg| is_marker(msg));
+        let mut resends_folded = false;
+        for msg in messages {
+            if is_marker(msg) {
+                resends_folded = false;
+            } else if msg.folded_parts > 0 {
+                resends_folded = true;
             }
-            self.copy_message(target, source.session.id, msg).await?;
+            self.copy_message(target, source.session.id, msg, marker, resends_folded)
+                .await?;
         }
         Ok(())
     }
@@ -870,6 +885,8 @@ impl SessionEngine {
         session: SessionId,
         from: Option<SessionId>,
         src: &MessageProjection,
+        marker: Option<&MessageProjection>,
+        resends_folded: bool,
     ) -> Result<(), CoreError> {
         if let Some(from) = from {
             for att in crate::engine::attachments::recorded_attachments(&src.files) {
@@ -969,12 +986,24 @@ impl SessionEngine {
             }
         }
         if let Some(finish) = src.finish {
+            let tokens = match src.role {
+                // Resent parts invalidate all later usage anchors in this context window.
+                Role::Assistant if resends_folded || !usage_in_current_context(src, marker) => None,
+                Role::Assistant => {
+                    // Preserve the context anchor without recording new provider usage.
+                    src.usage
+                        .as_ref()
+                        .map(|usage| usage.last_round)
+                        .or_else(|| src.tokens.filter(|_| marker.is_none_or(|m| src.id > m.id)))
+                }
+                _ => src.tokens,
+            };
             events.push(Event::MessageFinished {
                 session,
                 message,
                 role: src.role,
                 finish,
-                tokens: src.tokens,
+                tokens,
                 cause: None,
             });
         }
@@ -1034,14 +1063,20 @@ impl SessionEngine {
             .filter(|r| seen.insert(r.path.clone()))
             .map(|r| (r.path.clone(), r.before.clone(), r.observed))
             .collect();
+        // Save every current file before writing any, so a failed snapshot changes nothing.
         let mut budget = BatchBlobBudget::load(&self.store, session).await?;
+        let mut snapshots = Vec::with_capacity(targets.len());
+        for (path, _, _) in &targets {
+            snapshots.push(
+                budget
+                    .snapshot_path(&self.store, session, Path::new(path))
+                    .await?,
+            );
+        }
         let mut files = Vec::with_capacity(targets.len());
-        for (path, restored, observed) in targets {
-            let saved = budget
-                .snapshot_path(&self.store, session, Path::new(&path))
-                .await?;
+        for ((path, restored, observed), saved) in targets.into_iter().zip(snapshots) {
             files.push(
-                self.restore_file(session, path, restored, saved, observed, true)
+                self.restore_file(session, path, restored, saved, observed)
                     .await,
             );
         }
@@ -1068,10 +1103,25 @@ impl SessionEngine {
             .ok_or(RevertError::NoRevertPending)?;
         let mut files = Vec::with_capacity(revert.files.len());
         for f in revert.files {
-            files.push(
-                self.restore_file(session, f.path, f.saved, f.restored, f.observed, false)
-                    .await,
-            );
+            files.push(if f.can_redo() {
+                self.restore_file(session, f.path, f.saved, f.restored, f.observed)
+                    .await
+            } else {
+                let error = if f.error.is_none() && !f.restored.restorable() && f.saved.restorable()
+                {
+                    verify_restore_snapshot(Path::new(&f.path), &f.saved)
+                        .await
+                        .err()
+                } else {
+                    f.error
+                };
+                FileRestore {
+                    restored: f.saved,
+                    saved: f.restored,
+                    error,
+                    ..f
+                }
+            });
         }
         self.emit(
             session,
@@ -1090,14 +1140,20 @@ impl SessionEngine {
         restored: FileState,
         saved: FileState,
         observed: bool,
-        skip_same: bool,
     ) -> FileRestore {
-        let error = if restored.restorable() && (!skip_same || restored != saved) {
-            self.write_state(session, Path::new(&path), &restored)
+        let error = match (&saved, restored.restorable()) {
+            // A revert would lose content that redo could not bring back.
+            (FileState::Omitted { reason, .. }, true) => Some(format!(
+                "current content could not be saved ({reason}); file left unchanged"
+            )),
+            (_, true) if restored == saved => verify_restore_snapshot(Path::new(&path), &saved)
                 .await
-                .err()
-        } else {
-            None
+                .err(),
+            (_, true) => self
+                .write_state(session, Path::new(&path), &restored, &saved)
+                .await
+                .err(),
+            _ => None,
         };
         FileRestore {
             path,
@@ -1112,16 +1168,15 @@ impl SessionEngine {
         s: SessionId,
         path: &Path,
         state: &FileState,
+        expected: &FileState,
     ) -> Result<(), String> {
         match state {
-            FileState::Absent => match tokio::fs::metadata(path).await {
-                Ok(m) if m.is_file() => tokio::fs::remove_file(path)
+            FileState::Absent => {
+                verify_restore_snapshot(path, expected).await?;
+                tokio::fs::remove_file(path)
                     .await
-                    .map_err(|e| e.to_string()),
-                Ok(_) => Err("not a regular file".into()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            },
+                    .map_err(|e| e.to_string())
+            }
             FileState::Stored { hash, .. } => {
                 let bytes = self
                     .store
@@ -1129,12 +1184,44 @@ impl SessionEngine {
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("snapshot content {hash} is missing"))?;
-                if let Some(p) = path.parent() {
-                    tokio::fs::create_dir_all(p)
+                let (destination, permissions) = match tokio::fs::metadata(path).await {
+                    Ok(meta) if meta.is_file() => (
+                        tokio::fs::canonicalize(path)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        Some(meta.permissions()),
+                    ),
+                    Ok(_) => return Err("not a regular file".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_owned(), None),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let parent = destination.parent().ok_or("file path has no parent")?;
+                if matches!(expected, FileState::Absent) {
+                    tokio::fs::create_dir_all(parent)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                tokio::fs::write(path, bytes)
+                let mut builder = tempfile::Builder::new();
+                #[cfg(unix)]
+                if permissions.is_none() {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o666));
+                }
+                let (file, staged) = builder
+                    .tempfile_in(parent)
+                    .map_err(|e| e.to_string())?
+                    .into_parts();
+                let mut file = tokio::fs::File::from_std(file);
+                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                file.flush().await.map_err(|e| e.to_string())?;
+                if let Some(permissions) = permissions {
+                    file.set_permissions(permissions)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                drop(file);
+                verify_restore_snapshot(path, expected).await?;
+                tokio::fs::rename(&staged, &destination)
                     .await
                     .map_err(|e| e.to_string())
             }

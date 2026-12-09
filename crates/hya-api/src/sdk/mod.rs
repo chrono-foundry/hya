@@ -266,7 +266,7 @@ impl Client {
         list_project_sessions(p: &str) -> pb::ListSessionsResponse : GET "/v2/sessions", q = Some(format!("projectId={}", enc(p)));
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::CreateTurnResponse : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r;
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
-        list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.map(|k| match k { pb::InteractionType::Permission => "type=PERMISSION", pb::InteractionType::Question => "type=QUESTION", _ => "" }.into()) => pb::ListInteractionsResponse, field.interactions;
+        list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
     }
 }

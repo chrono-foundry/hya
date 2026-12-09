@@ -36,13 +36,14 @@ const TERMINAL: u32 = b::ToolCompletionRecord::Terminal as u32;
 
 struct LazyTarget<T> {
     loader: Option<Arc<dyn LazyV3Loader>>,
-    cell: OnceLock<Result<T, String>>,
+    /// Set only after a successful load, so a failed load is retried on the next use.
+    cell: OnceLock<T>,
 }
 
 impl<T> LazyTarget<T> {
     fn eager(val: T) -> Self {
         let cell = OnceLock::new();
-        let _ = cell.set(Ok(val));
+        let _ = cell.set(val);
         Self { loader: None, cell }
     }
     fn lazy(loader: Arc<dyn LazyV3Loader>) -> Self {
@@ -51,12 +52,15 @@ impl<T> LazyTarget<T> {
             cell: OnceLock::new(),
         }
     }
-    fn resolve_sync(&self, build: impl FnOnce(&LoadedV3) -> T) -> Result<&T, &str> {
-        let res = self.cell.get_or_init(|| match &self.loader {
-            Some(l) => l.load_v3().map(|loaded| build(&loaded)),
-            None => unreachable!("eager target is pre-populated"),
-        });
-        res.as_ref().map_err(String::as_str)
+    fn resolve_sync(&self, build: impl FnOnce(&LoadedV3) -> T) -> Result<&T, String> {
+        if let Some(v) = self.cell.get() {
+            return Ok(v);
+        }
+        let Some(loader) = &self.loader else {
+            unreachable!("eager target is pre-populated");
+        };
+        let loaded = loader.load_v3()?;
+        Ok(self.cell.get_or_init(|| build(&loaded)))
     }
 }
 
@@ -231,10 +235,8 @@ impl NativeReducer {
             .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))
     }
     async fn calls_async(&self) -> Result<Arc<ReducerCalls>, StoreError> {
-        if let Some(res) = self.target.cell.get() {
-            return res.as_ref().map(Arc::clone).map_err(|e| {
-                StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle))
-            });
+        if let Some(c) = self.target.cell.get() {
+            return Ok(Arc::clone(c));
         }
         let Some(loader) = self.target.loader.clone() else {
             unreachable!("eager target is pre-populated");
@@ -244,13 +246,11 @@ impl NativeReducer {
             .await
             .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))?
             .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))?;
-        let res = self
-            .target
-            .cell
-            .get_or_init(|| Ok(ReducerCalls::new(&loaded, handle)));
-        res.as_ref()
-            .map(Arc::clone)
-            .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))
+        Ok(Arc::clone(
+            self.target
+                .cell
+                .get_or_init(|| ReducerCalls::new(&loaded, handle)),
+        ))
     }
     async fn run_apply_batch(
         &self,
@@ -360,7 +360,7 @@ impl StatefulReducer for NativeReducer {
         Box::pin(async move { self.calls_async().await?.snapshot_async(handle).await })
     }
     fn release_states(&self, handles: &[StateHandle]) {
-        let Some(Ok(c)) = self.target.cell.get() else {
+        let Some(c) = self.target.cell.get() else {
             return;
         };
         let Ok(rt) = executor() else {
@@ -439,8 +439,8 @@ struct NativeTool {
 
 impl NativeTool {
     async fn client(&self) -> Result<(V3Client, u32), ToolError> {
-        if let Some(res) = self.target.cell.get() {
-            return res.clone().map_err(ToolError::Other);
+        if let Some(target) = self.target.cell.get() {
+            return Ok(target.clone());
         }
         let Some(loader) = self.target.loader.clone() else {
             unreachable!("eager target is set")
@@ -449,11 +449,11 @@ impl NativeTool {
             .await
             .map_err(|e| ToolError::Other(e.to_string()))?
             .map_err(ToolError::Other)?;
-        let res = self
+        Ok(self
             .target
             .cell
-            .get_or_init(|| Ok((loaded.client(), loaded.encoding as u32)));
-        res.clone().map_err(ToolError::Other)
+            .get_or_init(|| (loaded.client(), loaded.encoding as u32))
+            .clone())
     }
 }
 

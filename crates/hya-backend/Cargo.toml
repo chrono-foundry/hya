@@ -102,7 +102,6 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tower = { workspace = true, features = ["limit"] }
-tower-http = { workspace = true }
 tracing = { workspace = true }
 url = "2"
 uuid = { workspace = true }
