@@ -1,6 +1,6 @@
 //! Standard `bash` tool for `hya-core`.
 
-use super::process_group::{BudgetGroup, GroupOutcome};
+use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
 use super::pty::Pty;
 use super::{args, cap, check_cancel, ensure, resolve, workdir_normalized};
 use crate::tool::jobs;
@@ -120,28 +120,23 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .append(true)
         .create_new(true)
         .open(&path)?;
-    let size = file.try_clone()?;
     let mut proc = Command::new(SHELL.as_path());
     proc.arg("-c")
         .arg(&command)
         .current_dir(&cwd)
         .env("PYTHONUNBUFFERED", "1")
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
+        .stdin(Stdio::null());
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
-    let outcome = BudgetGroup::run(
+    let (outcome, CaptureSummary { len, capped }) = BudgetGroup::run(
         proc,
         dl,
         &cancel,
         tokio::time::sleep(limit),
-        Some((size, MAX_CAPTURE)),
+        (file, MAX_CAPTURE),
     )
     .await?;
-    let (output, spilled) = tokio::task::spawn_blocking(move || {
-        let n = std::fs::metadata(&path)?.len();
-        let len = n.min(MAX_CAPTURE);
+    let (mut output, spilled) = tokio::task::spawn_blocking(move || {
         let sp = if len > MAX_OUT {
             Some(spill_output(&path, &wd, len).unwrap_or_else(|_| {
                 let _ = tmp.keep();
@@ -151,7 +146,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             None
         };
         Ok::<_, io::Error>((
-            read_output(sp.as_deref().unwrap_or(&path), len, n > len)?,
+            read_output(sp.as_deref().unwrap_or(&path), len, capped)?,
             sp,
         ))
     })
@@ -168,32 +163,47 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     if let Some(sp) = spilled {
         meta["outputPath"] = json!(display_path(&sp));
     }
-    cap(match outcome {
+    let capture_stopped = matches!(outcome, GroupOutcome::CaptureLimit);
+    let status = capped.then(|| {
+        let mut note = format!(
+            "The command wrote more than {MAX_CAPTURE} bytes of output. Only the first {MAX_CAPTURE} bytes were kept."
+        );
+        let prefix = if capture_stopped {
+            note.push_str(" Bash stopped the process group and closed the capture pipe. Redirect large output to a file and search it with `grep`.");
+            "stopped: "
+        } else {
+            ""
+        };
+        output.insert_str(0, &format!("[{prefix}{note}]\n"));
+        note
+    });
+    let mut result = match outcome {
         GroupOutcome::Finished(st) => {
             let code = json!(st.code().or_else(|| st.signal().map(|s| 128 + s)));
             meta["exit"] = code.clone();
             json!({"title": command, "exit_code": code, "output": fmt_out(output, &format!("exit code: {code}")), "metadata": meta})
         }
         GroupOutcome::CaptureLimit => {
-            let note = format!(
-                "The command wrote more than {MAX_CAPTURE} bytes of output, so Bash stopped the capture writers and kept the first {MAX_CAPTURE} bytes. Redirect large output to a file and search it with `grep`."
-            );
-            json!({"title": command, "exit_code": null, "output": format!("[stopped: {note}]\n{output}"), "status": note, "metadata": meta})
+            json!({"title": command, "exit_code": null, "output": output, "metadata": meta})
         }
         GroupOutcome::Stopped => {
             let note = if limit < requested {
                 format!(
-                    "The command timed out after {limit:?} because the run's time budget capped the timeout. Bash killed its process group."
+                    "The command timed out after {limit:?} because the run's time budget capped the timeout. Bash killed its process group and closed the capture pipe."
                 )
             } else {
                 format!(
-                    "The command timed out after {limit:?}. Bash killed its process group. If the command needs longer, rerun it with a larger explicit `timeout` in seconds."
+                    "The command timed out after {limit:?}. Bash killed its process group and closed the capture pipe. If the command needs longer, rerun it with a larger explicit `timeout` in seconds."
                 )
             };
             meta["timedOut"] = json!(true);
             json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("stopped: {note}")), "timed_out": note, "metadata": meta})
         }
-    })
+    };
+    if let Some(note) = status {
+        result["status"] = json!(note);
+    }
+    cap(result)
 }
 
 struct Background {

@@ -32,17 +32,25 @@ still show a shortened excerpt, with no full-output handle.
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
-command's process group and returns the stdout and stderr captured so far with a timeout
-message. In tool results, `exit_code` is `null`, `timed_out` contains the explanation,
-and `metadata.timedOut` is `true`. Results above 30,000 bytes include an excerpt
-and a path to the full output in `.hya/tool-output/`. Bash removes these output files
-after 7 days. A foreground command that writes more than 64 MiB (67,108,864 bytes) of
-output is stopped. Bash kills its process group and, on Linux, signals other
-processes that still hold the capture file. It keeps the first 64 MiB and returns
-`exit_code: null` with the explanation in `status` and at the start of `output`.
-If the shell exits while descendants are still running, the call returns the
-shell's result immediately. Bash keeps checking the capture size while the
-group is alive or, on Linux, another process still holds the capture file.
+command's process group, closes the capture pipe, and returns the stdout and stderr
+captured so far with a timeout message. In tool results, `exit_code` is `null`,
+`timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
+above 30,000 bytes include an excerpt and a path to the full output in
+`.hya/tool-output/`. Bash removes these output files after 7 days.
+
+Foreground Bash captures stdout and stderr through a pipe and saves at most 64 MiB
+(67,108,864 bytes). If output exceeds the cap, Bash stops the running command's
+process group and closes the pipe. On Linux, when output exceeds the cap, on timeout,
+or on cancellation, Bash also signals pipe holders identified as descendants of
+this call. Closing the pipe cuts off output even from processes whose descriptors
+Bash cannot inspect. The cap notice appears in `status` and at the start of `output`.
+If the shell already exited, the result keeps its exit code. Otherwise a
+capture stop returns `exit_code: null`.
+
+When the shell exits, Bash returns the result after collecting buffered output.
+It discards subsequent descendant output until the pipe closes or the combined
+output exceeds the cap. At that point Bash closes the pipe and, on Linux,
+signals scoped holders individually.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 

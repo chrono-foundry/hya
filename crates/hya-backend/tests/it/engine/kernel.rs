@@ -2142,6 +2142,171 @@ time.sleep(30)
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_closes_pipes_passed_to_a_preexisting_daemon() {
+    for stop in ["cap", "timeout"] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let mut daemon = tokio::process::Command::new("python3")
+            .kill_on_drop(true)
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                r#"
+import array, os, socket, sys, time
+with socket.socket(socket.AF_UNIX) as s:
+    s.bind("sock")
+    s.listen()
+    open("listening", "w").close()
+    with s.accept()[0] as conn:
+        _, fds, _, _ = conn.recvmsg(1, socket.CMSG_SPACE(4))
+    fd = array.array("i", fds[0][2])[0]
+    if sys.argv[1] == "timeout":
+        while not os.path.exists("probe"):
+            time.sleep(0.01)
+    try:
+        for _ in range(65 if sys.argv[1] == "cap" else 1):
+            chunk = b"x" * (1 << 20)
+            while chunk:
+                chunk = chunk[os.write(fd, chunk):]
+    except BrokenPipeError:
+        open("pipe.closed", "w").close()
+    time.sleep(30)
+"#,
+                stop,
+            ])
+            .spawn()
+            .unwrap();
+        wait_for_bash_test_file(&dir.path().join("listening")).await;
+        // Put the daemon in an older kernel clock tick than the shell.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+        let result = builtin_tool("bash")
+            .execute(
+                &ctx,
+                json!({"timeout": if stop == "cap" { 8 } else { 1 }, "command": r#"
+python3 -c '
+import array, socket
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect("sock")
+    s.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [1]))])
+'
+sleep 30
+"#}),
+            )
+            .await
+            .unwrap();
+        if stop == "cap" {
+            assert!(result["status"].is_string(), "{result}");
+        } else {
+            assert_eq!(result["metadata"]["timedOut"], true);
+        }
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "{stop}: pre-existing daemon was killed"
+        );
+        std::fs::write(dir.path().join("probe"), []).unwrap();
+        wait_for_bash_test_file(&dir.path().join("pipe.closed")).await;
+        daemon.kill().await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_stops_detached_writers_on_timeout_and_cancellation() {
+    for (launcher, cancel_call) in [("timeout 30", false), ("setsid", true)] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let pid_file = PidFile(dir.path().join("writer.pid"));
+        let cancel = CancellationToken::new();
+        let ctx = tool_ctx(dir.path(), &cancel);
+        let bash = builtin_tool("bash");
+        let command = format!(
+            r#"{launcher} python3 -c '
+import os, time
+open("writer.tmp", "w").write(str(os.getpid()))
+os.rename("writer.tmp", "writer.pid")
+time.sleep(30)
+'; echo finished"#
+        );
+        let call = bash.execute(
+            &ctx,
+            json!({"command": command, "timeout": if cancel_call { 15 } else { 2 }}),
+        );
+        let trigger = async {
+            wait_for_bash_test_file(&pid_file.0).await;
+            if cancel_call {
+                cancel.cancel();
+            }
+        };
+        let (result, ()) = tokio::join!(call, trigger);
+        if cancel_call {
+            assert!(matches!(result, Err(ToolError::Cancelled)));
+        } else {
+            assert_eq!(result.unwrap()["metadata"]["timedOut"], true);
+        }
+        let pid = std::fs::read_to_string(&pid_file.0).unwrap();
+        assert_capture_writer_stopped(&format!("/proc/{pid}/stat")).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_closes_pipes_to_nondumpable_writers() {
+    for background in [false, true] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let pid_file = PidFile(dir.path().join("writer.pid"));
+        let writer = r#"setsid python3 -c '
+import ctypes, os, time
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+open("writer.tmp", "w").write(str(os.getpid()))
+os.rename("writer.tmp", "writer.pid")
+while not os.path.exists("write"):
+    time.sleep(0.01)
+try:
+    for _ in range(65):
+        chunk = b"x" * (1 << 20)
+        while chunk:
+            chunk = chunk[os.write(1, chunk):]
+except BrokenPipeError:
+    open("pipe.closed", "w").close()
+else:
+    time.sleep(30)
+'"#;
+        let command = if background {
+            format!("{writer} & while [ ! -f writer.pid ]; do sleep 0.01; done; echo started")
+        } else {
+            format!("touch write; {writer}; echo finished")
+        };
+        let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+        let result = builtin_tool("bash")
+            .execute(&ctx, json!({"command": command, "timeout": 8}))
+            .await
+            .unwrap();
+        if background {
+            assert_eq!(result["output"], "started\n[exit code: 0]");
+            std::fs::write(dir.path().join("write"), []).unwrap();
+        } else {
+            assert!(result["status"].is_string(), "{result}");
+            let path = result["metadata"]["outputPath"].as_str().unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+        }
+        wait_for_bash_test_file(&dir.path().join("pipe.closed")).await;
+        let pid = std::fs::read_to_string(&pid_file.0).unwrap();
+        assert_capture_writer_stopped(&format!("/proc/{pid}/stat")).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_bash_test_file(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} did not appear", path.display()));
+}
+
+#[cfg(target_os = "linux")]
 async fn assert_capture_writer_stopped(proc_stat: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2412,8 +2577,8 @@ async fn bash_timeout_kills_group_and_returns_partial_output() {
         assert!(result["metadata"].get("outputPath").is_none());
         #[cfg(target_os = "linux")]
         {
-            let path = std::fs::read_to_string(dir.path().join("capture-path")).unwrap();
-            assert!(!Path::new(path.trim()).parent().unwrap().exists());
+            let target = std::fs::read_to_string(dir.path().join("capture-path")).unwrap();
+            assert!(target.starts_with("pipe:["), "stdout points to {target}");
         }
         let pgid: libc::pid_t = std::fs::read_to_string(&group.0)
             .unwrap()
@@ -2427,15 +2592,20 @@ async fn bash_timeout_kills_group_and_returns_partial_output() {
             Some(libc::ESRCH)
         );
         let pid = std::fs::read_to_string(dir.path().join("child")).unwrap();
-        let child = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
-            .output()
-            .unwrap();
-        let state = std::str::from_utf8(&child.stdout).unwrap().trim();
-        assert!(
-            state.is_empty() || state.starts_with('Z'),
-            "child still alive: {state}"
-        );
+        #[cfg(target_os = "linux")]
+        assert_capture_writer_stopped(&format!("/proc/{}/stat", pid.trim())).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let child = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = std::str::from_utf8(&child.stdout).unwrap().trim();
+            assert!(
+                state.is_empty() || state.starts_with('Z'),
+                "child still alive: {state}"
+            );
+        }
     }
 }
 
@@ -3227,7 +3397,13 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
         let deadline = deadline::install_scoped(Duration::from_secs(180));
         let cancel = CancellationToken::new();
         let run = |command, wait| {
-            BudgetGroup::run(command, deadline::current(), &cancel, sleep(wait), None)
+            BudgetGroup::run(
+                command,
+                deadline::current(),
+                &cancel,
+                sleep(wait),
+                (tempfile::tempfile().unwrap(), 1024),
+            )
         };
         let mut sleeper = Command::new("sleep");
         sleeper.arg("60");
@@ -3273,7 +3449,15 @@ async fn bash_unbudgeted_shutdown_child() {
         return;
     }
     let cancel = CancellationToken::new();
-    let run = |command, wait| BudgetGroup::run(command, None, &cancel, sleep(wait), None);
+    let run = |command, wait| {
+        BudgetGroup::run(
+            command,
+            None,
+            &cancel,
+            sleep(wait),
+            (tempfile::tempfile().unwrap(), 1024),
+        )
+    };
     let mut sleeper = Command::new("sleep");
     sleeper.arg("60");
     let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));

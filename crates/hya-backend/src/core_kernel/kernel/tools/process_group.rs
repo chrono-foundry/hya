@@ -3,20 +3,21 @@
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use hya_native_v3_wire::domain::JobEndReason;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs::File, io};
+use tokio::io::{Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const POLL: Duration = Duration::from_millis(15);
-const CAPTURE_POLL: Duration = Duration::from_millis(20);
-
-type CaptureId = (u64, u64);
 tokio::task_local! {
     static SHELL_JOB_CONTEXT: (Option<Arc<dyn Send + Sync>>, TaskTracker);
     static CAPTURE_JOBS: TaskTracker;
@@ -36,6 +37,87 @@ pub enum GroupOutcome {
     CaptureLimit,
     Stopped,
 }
+pub struct CaptureSummary {
+    pub len: u64,
+    pub capped: bool,
+}
+
+struct Capture {
+    pipe: AsyncFd<File>,
+    file: Option<File>,
+    total: u64,
+    limit: u64,
+}
+
+impl Capture {
+    fn new(file: File, limit: u64) -> io::Result<(Self, std::io::PipeWriter)> {
+        let (read, write) = io::pipe()?;
+        // The child needs blocking stdout/stderr. Only change the read end's flags.
+        let fd = read.as_raw_fd();
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let pipe = AsyncFd::with_interest(
+            File::from(std::os::fd::OwnedFd::from(read)),
+            Interest::READABLE,
+        )?;
+        Ok((
+            Self {
+                pipe,
+                file: Some(file),
+                total: 0,
+                limit,
+            },
+            write,
+        ))
+    }
+
+    fn summary(&self) -> CaptureSummary {
+        CaptureSummary {
+            len: self.total.min(self.limit),
+            capped: self.total > self.limit,
+        }
+    }
+
+    fn record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let keep = (self.limit - self.total).min(bytes.len() as u64) as usize;
+        if let Some(file) = &mut self.file {
+            file.write_all(&bytes[..keep])?;
+        }
+        self.total += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Only cancellation-safe reads yield. Recording a chunk is atomic with respect to select.
+    async fn drain(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        while self.total <= self.limit {
+            let n = self
+                .pipe
+                .async_io(Interest::READABLE, |mut pipe| pipe.read(buf))
+                .await?;
+            if n == 0 {
+                break;
+            }
+            self.record(&buf[..n])?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        while self.total <= self.limit {
+            // Read directly: Tokio may not have observed readiness before the leader exited.
+            match self.pipe.get_ref().read(buf) {
+                Ok(0) => break,
+                Ok(n) => self.record(&buf[..n])?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        self.file.take();
+        Ok(())
+    }
+}
+
 pub struct BudgetGroup(Child, u32, bool);
 impl Drop for BudgetGroup {
     fn drop(&mut self) {
@@ -49,26 +131,41 @@ impl BudgetGroup {
     fn detach(&mut self) {
         self.2 = false;
     }
+
     pub async fn run(
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
         timer: impl Future<Output = ()> + Send + 'static,
-        capture: Option<(File, u64)>,
-    ) -> Result<GroupOutcome, ToolError> {
+        (file, limit): (File, u64),
+    ) -> Result<(GroupOutcome, CaptureSummary), ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let capture_id = capture
-            .as_ref()
-            .map(|(file, _)| file.metadata().map(|meta| (meta.dev(), meta.ino())))
-            .transpose()?;
+        let (mut capture, write) = Capture::new(file, limit)?;
+        cmd.stdout(Stdio::from(write.try_clone()?))
+            .stderr(Stdio::from(write));
+        #[cfg(target_os = "linux")]
+        let marker = {
+            // Descendants can reparent when the shell exits. Keep proof of the invocation.
+            let marker = capture_marker();
+            cmd.env("HYA_CAPTURE_SCOPE", &marker);
+            marker
+        };
+        #[cfg(target_os = "linux")]
+        let pipe_id = {
+            let meta = capture.pipe.get_ref().metadata()?;
+            (meta.dev(), meta.ino())
+        };
         let child = cmd.process_group(0).spawn()?;
+        drop(cmd);
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
-        let mut g = Self(child, pgid, true);
+        let g = Self(child, pgid, true);
+        #[cfg(target_os = "linux")]
+        let scope = WriterScope::new(pgid, marker, pipe_id)?;
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
@@ -78,70 +175,71 @@ impl BudgetGroup {
         let cap = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
             let tokens = (cap, reg, host);
-            let capture_limit = async {
-                let Some((file, limit)) = &capture else {
-                    return std::future::pending().await;
-                };
-                while file.metadata()?.len() <= *limit {
-                    tokio::time::sleep(CAPTURE_POLL).await;
-                }
-                Ok::<_, io::Error>(())
-            };
-            tokio::pin!(capture_limit);
-            let fg: Result<GroupOutcome, ToolError> = tokio::select! {
+            let mut buf = vec![0; 64 * 1024];
+            let fg = tokio::select! {
                 biased;
-                () = gcancel.cancelled() => { let _ = g.stop(true, None).await; Err(ToolError::Cancelled) }
+                () = gcancel.cancelled() => Err(ToolError::Cancelled),
                 () = shutdown.cancelled() => match peek_exit(pgid) {
                     Ok(Some(s)) => Ok(GroupOutcome::Finished(s)),
-                    Ok(None) => { let _ = g.stop(true, None).await; Err(ToolError::Cancelled) }
+                    Ok(None) => Err(ToolError::Cancelled),
                     Err(e) => Err(e.into()),
                 },
-                r = &mut capture_limit => r.map(|()| GroupOutcome::CaptureLimit).map_err(Into::into),
                 s = wait_leader(pgid) => s.map(GroupOutcome::Finished).map_err(Into::into),
                 () = timer => peek_exit(pgid)
                     .map(|s| s.map_or(GroupOutcome::Stopped, GroupOutcome::Finished))
                     .map_err(Into::into),
+                r = async {
+                    capture.drain(&mut buf).await?;
+                    if capture.total <= capture.limit {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, io::Error>(())
+                } => r.map(|()| GroupOutcome::CaptureLimit).map_err(Into::into),
             };
-            match fg {
-                Ok(outcome @ GroupOutcome::Finished(_)) => {
-                    if reply.send(Ok(outcome)).is_ok() && !gcancel.is_cancelled() {
-                        let _ = g.0.wait().await;
-                        g.detach();
-                        // The tool is done, but descendants can still append to its capture.
-                        drop(tokens);
-                        let monitor = tokio::select! {
-                            biased;
-                            r = &mut capture_limit => match r {
-                                Ok(()) => {
-                                    #[cfg(target_os = "linux")]
-                                    { stop_writers(pgid, capture_id).await }
-                                    #[cfg(not(target_os = "linux"))]
-                                    { signal_group(pgid, libc::SIGKILL).map(|_| ()) }
-                                }
-                                Err(e) => Err(e),
-                            },
-                            r = wait_detached_group(pgid, capture_id) => r,
-                        };
-                        if let Err(e) = monitor {
-                            tracing::warn!(pgid, error = %e, "failed to supervise detached Bash capture");
-                        }
-                    } else {
-                        let _ = g.stop(true, None).await;
+            if let Ok(GroupOutcome::Finished(status)) = fg
+                && !gcancel.is_cancelled()
+            {
+                let fg = capture
+                    .finish(&mut buf)
+                    .map(|()| (GroupOutcome::Finished(status), capture.summary()))
+                    .map_err(Into::into);
+                // Reaping consumes the group guard. Detached cleanup can only signal pipe holders.
+                g.reap().await;
+                let finished = fg.is_ok();
+                let _ = reply.send(fg);
+                drop(tokens);
+                if !finished {
+                    return;
+                }
+                match capture.drain(&mut buf).await {
+                    #[cfg(target_os = "linux")]
+                    Ok(()) if capture.summary().capped => scope.stop(false).await,
+                    Ok(()) => {}
+                    Err(e) => {
+                        tracing::warn!(pgid, error = %e, "failed to drain detached Bash output")
                     }
                 }
-                Ok(outcome) => {
-                    let capture =
-                        capture_id.filter(|_| matches!(outcome, GroupOutcome::CaptureLimit));
-                    let r = g
-                        .stop(false, capture)
-                        .await
-                        .map(|()| outcome)
-                        .map_err(Into::into);
-                    let _ = reply.send(r);
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
+            } else {
+                let stop = signal_group(pgid, libc::SIGKILL);
+                let fg = fg.and_then(|outcome| {
+                    if matches!(outcome, GroupOutcome::Stopped) {
+                        capture.finish(&mut buf)?;
+                    }
+                    Ok(outcome)
+                });
+                #[cfg(target_os = "linux")]
+                scope.stop(true).await;
+                let summary = capture.summary();
+                drop(capture);
+                let stop = match stop {
+                    Ok(_) => wait_for_group_stop(pgid).await,
+                    Err(e) => Err(e),
+                };
+                g.reap().await;
+                let _ = reply.send(fg.and_then(|outcome| {
+                    stop?;
+                    Ok((outcome, summary))
+                }));
             }
         });
         let outcome = result.await.map_err(io::Error::other)?;
@@ -205,7 +303,7 @@ impl BudgetGroup {
                     (None, JobEndReason::Lost)
                 }
                 Err(reason) => {
-                    let _ = g.stop(true, None).await;
+                    let _ = g.stop().await;
                     (Some(128 + libc::SIGKILL), reason)
                 }
             };
@@ -214,34 +312,27 @@ impl BudgetGroup {
         Ok((pgid, rx))
     }
 
-    async fn stop(&mut self, graceful: bool, capture: Option<CaptureId>) -> io::Result<()> {
+    async fn reap(mut self) {
+        self.detach();
+        let _ = self.0.wait().await;
+    }
+
+    async fn stop(self) -> io::Result<()> {
         let pgid = self.1;
-        if graceful && signal_group(pgid, libc::SIGTERM)? {
+        if signal_group(pgid, libc::SIGTERM)? {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        stop_writers(pgid, capture).await?;
-        self.0.wait().await?;
-        self.detach();
-        Ok(())
+        signal_group(pgid, libc::SIGKILL)?;
+        let stopped = wait_for_group_stop(pgid).await;
+        self.reap().await;
+        stopped
     }
 }
 
-async fn stop_writers(pgid: u32, _capture: Option<CaptureId>) -> io::Result<()> {
-    signal_group(pgid, libc::SIGKILL)?;
+async fn wait_for_group_stop(pgid: u32) -> io::Result<()> {
     tokio::task::spawn_blocking(move || {
         let until = Instant::now() + Duration::from_secs(2);
-        loop {
-            let in_group = group_live(pgid);
-            #[cfg(target_os = "linux")]
-            let outside_group = match _capture {
-                Some(id) => scan_capture_holders(id, true)?,
-                None => false,
-            };
-            #[cfg(not(target_os = "linux"))]
-            let outside_group = false;
-            if !in_group && !outside_group {
-                return Ok(());
-            }
+        while group_live(pgid) {
             if Instant::now() >= until {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -249,77 +340,132 @@ async fn stop_writers(pgid: u32, _capture: Option<CaptureId>) -> io::Result<()> 
                 ));
             }
             // Catch children forked concurrently with the first signal.
-            if in_group {
-                signal_group(pgid, libc::SIGKILL)?;
-            }
+            signal_group(pgid, libc::SIGKILL)?;
             std::thread::sleep(POLL);
         }
+        Ok(())
     })
     .await
     .map_err(io::Error::other)?
 }
 
-async fn wait_detached_group(pgid: u32, _capture: Option<CaptureId>) -> io::Result<()> {
-    loop {
-        let in_group = signal_group(pgid, 0)?;
-        #[cfg(target_os = "linux")]
-        let live = tokio::task::spawn_blocking(move || {
-            if in_group && group_live(pgid) {
-                return Ok(true);
-            }
-            match _capture {
-                Some(id) => scan_capture_holders(id, false),
-                None => Ok(false),
-            }
+#[cfg(target_os = "linux")]
+fn capture_marker() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct WriterScope {
+    leader: u32,
+    start: u64,
+    marker: String,
+    pipe: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+impl WriterScope {
+    fn new(leader: u32, marker: String, pipe: (u64, u64)) -> io::Result<Self> {
+        let start = ProcStat::read(&proc_path(leader))
+            .ok_or_else(|| io::Error::other("cannot read Bash leader's start time"))?
+            .start;
+        Ok(Self {
+            leader,
+            start,
+            marker: format!("HYA_CAPTURE_SCOPE={marker}"),
+            pipe,
         })
-        .await
-        .map_err(io::Error::other)??;
-        #[cfg(not(target_os = "linux"))]
-        let live = in_group;
-        if !live {
-            return Ok(());
+    }
+
+    async fn stop(self, leader_unreaped: bool) {
+        let pgid = self.leader;
+        let result = tokio::task::spawn_blocking(move || self.scan(leader_unreaped)).await;
+        if let Err(e) = result.map_err(io::Error::other).and_then(|r| r) {
+            tracing::warn!(pgid, error = %e, "failed to scan Bash pipe holders");
         }
-        // Capture size is polled separately so /proc scans can run less often.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    fn scan(&self, leader_unreaped: bool) -> io::Result<()> {
+        use std::fs;
+        for entry in fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(stat) = ProcStat::read(&path) else {
+                continue;
+            };
+            if stat.start < self.start || !stat.live {
+                continue;
+            }
+            let holds_pipe = |fd: &std::path::Path| {
+                fs::metadata(fd).is_ok_and(|m| (m.dev(), m.ino()) == self.pipe)
+            };
+            // Unreadable or exited writers lose access when the reader closes.
+            let Ok(fds) = fs::read_dir(path.join("fd")) else {
+                continue;
+            };
+            let Some(fd) = fds.flatten().map(|fd| fd.path()).find(|p| holds_pipe(p)) else {
+                continue;
+            };
+            if let Err(e) = kill_capture_holder(pid, || {
+                let Some(now) = ProcStat::read(&path) else {
+                    return false;
+                };
+                now.start == stat.start
+                    && holds_pipe(&fd)
+                    && ((leader_unreaped && self.has_ancestry(pid, now.parent))
+                        || fs::read(path.join("environ")).is_ok_and(|env| {
+                            env.split(|&b| b == 0)
+                                .any(|var| var == self.marker.as_bytes())
+                        }))
+            }) {
+                tracing::warn!(pid, error = %e, "failed to signal Bash pipe holder");
+            }
+        }
+        Ok(())
+    }
+
+    // Only walk to the numeric leader PID while its child handle pins that identity.
+    fn has_ancestry(&self, pid: u32, mut parent: u32) -> bool {
+        if pid == self.leader {
+            return true;
+        }
+        while parent > 1 {
+            let Some(stat) = ProcStat::read(&proc_path(parent)) else {
+                break;
+            };
+            if stat.start < self.start {
+                break;
+            }
+            if parent == self.leader {
+                return true;
+            }
+            parent = stat.parent;
+        }
+        false
     }
 }
 
 #[cfg(target_os = "linux")]
-fn scan_capture_holders(capture: CaptureId, kill: bool) -> io::Result<bool> {
-    use std::fs;
-
-    let own_pid = std::process::id();
-    let mut found = false;
-    for entry in fs::read_dir("/proc")?.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-        // Other users' fd tables may be inaccessible, and /proc entries can vanish.
-        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        let holds_capture = |path: &std::path::Path| {
-            fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == capture)
-        };
-        if let Some(fd) = fds.flatten().map(|fd| fd.path()).find(|p| holds_capture(p)) {
-            if !kill {
-                return Ok(true);
-            }
-            kill_capture_holder(pid, || holds_capture(&fd))?;
-            found = true;
-        }
-    }
-    Ok(found)
+fn proc_path(pid: u32) -> std::path::PathBuf {
+    format!("/proc/{pid}").into()
 }
 
 #[cfg(target_os = "linux")]
 fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-
     let pidfd = match open_pidfd(pid) {
         Ok(fd) => fd,
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
@@ -416,15 +562,27 @@ fn peek_exit(pgid: u32) -> io::Result<Option<ExitStatus>> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_live(p: &std::path::Path) -> Option<(bool, u32)> {
-    let b = std::fs::read(p.join("stat")).ok()?;
-    let mut f = std::str::from_utf8(&b[b.iter().rposition(|&c| c == b')')? + 1..])
-        .ok()?
-        .split_ascii_whitespace();
-    Some((
-        !matches!(f.next(), Some("Z" | "X" | "x")),
-        f.nth(1)?.parse().ok()?,
-    ))
+struct ProcStat {
+    live: bool,
+    parent: u32,
+    group: u32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcStat {
+    fn read(p: &std::path::Path) -> Option<Self> {
+        let b = std::fs::read(p.join("stat")).ok()?;
+        let mut f = std::str::from_utf8(&b[b.iter().rposition(|&c| c == b')')? + 1..])
+            .ok()?
+            .split_ascii_whitespace();
+        Some(Self {
+            live: !matches!(f.next()?, "Z" | "X" | "x"),
+            parent: f.next()?.parse().ok()?,
+            group: f.next()?.parse().ok()?,
+            start: f.nth(16)?.parse().ok()?,
+        })
+    }
 }
 
 fn group_live(pgid: u32) -> bool {
@@ -440,15 +598,15 @@ fn group_live(pgid: u32) -> bool {
         .flatten()
         .any(|e| {
             let p = e.path();
-            proc_live(&p).is_some_and(|(live, g)| {
-                g == pgid
-                    && (live
+            ProcStat::read(&p).is_some_and(|stat| {
+                stat.group == pgid
+                    && (stat.live
                         || std::fs::read_dir(p.join("task"))
                             .ok()
                             .into_iter()
                             .flatten()
                             .flatten()
-                            .any(|t| proc_live(&t.path()).is_some_and(|(l, _)| l)))
+                            .any(|t| ProcStat::read(&t.path()).is_some_and(|stat| stat.live)))
             })
         })
 }
@@ -476,12 +634,12 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 tokio::time::sleep(Duration::from_secs(5)),
-                None,
+                (tempfile::tempfile().unwrap(), 1024),
             ),
         )
         .await
         .unwrap();
-        assert!(matches!(out, GroupOutcome::Finished(s) if s.success()));
+        assert!(matches!(out.0, GroupOutcome::Finished(s) if s.success()));
         jobs.close();
         jobs.wait().await;
         assert!(weak.upgrade().is_none());
@@ -491,7 +649,13 @@ mod tests {
             .args(["-c", "sleep 60 & echo $$ > pgid; wait"]);
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(30);
-        let group = BudgetGroup::run(cmd, None, &cancel, tokio::time::sleep(timeout), None);
+        let group = BudgetGroup::run(
+            cmd,
+            None,
+            &cancel,
+            tokio::time::sleep(timeout),
+            (tempfile::tempfile().unwrap(), 1024),
+        );
         let started = async {
             let pid_file = root.join("pgid");
             let pgid = tokio::time::timeout(Duration::from_secs(5), async {
@@ -512,7 +676,7 @@ mod tests {
             pgid
         };
         let (outcome, pgid) = tokio::join!(group, started);
-        assert!(matches!(outcome.unwrap(), GroupOutcome::Stopped));
+        assert!(matches!(outcome.unwrap().0, GroupOutcome::Stopped));
         assert!(!group_live(pgid));
         assert!(peek_exit(pgid).is_err(), "leader was not reaped");
     }

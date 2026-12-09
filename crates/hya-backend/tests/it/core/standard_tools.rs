@@ -1455,6 +1455,41 @@ async fn bash_reports_capture_stop_with_nul_output() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_capture_cap_even_when_the_shell_exits() {
+    for command in [
+        "head -c 73400320 /dev/zero",
+        "head -c 69206016 /dev/zero",
+        "yes | head -c 73400320",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
+        let result = builtin("bash")
+            .execute(&ctx, json!({"command": command}))
+            .await
+            .unwrap();
+        let notice = "more than 67108864 bytes of output";
+        assert!(
+            result["status"]
+                .as_str()
+                .is_some_and(|s| s.contains(notice)),
+            "{command}"
+        );
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .contains(notice)
+        );
+        let path = result["metadata"]["outputPath"].as_str().unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Generic HandleRouter: artifact://, skill://, local://, & custom DynamicUriHandler
 // ---------------------------------------------------------------------------
