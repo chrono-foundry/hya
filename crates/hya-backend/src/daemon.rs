@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -417,20 +417,45 @@ pub(crate) async fn start_with_relay(
     }
 }
 
+fn log_mode_needs_restricting(metadata: &std::fs::Metadata) -> bool {
+    // SAFETY: geteuid only reads process attributes.
+    metadata.is_file()
+        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o077 != 0
+}
+
+fn restrict_log_mode(file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if log_mode_needs_restricting(metadata) {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).mode(0o600);
     let file = options.open(log)?;
     let metadata = file.metadata()?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    restrict_log_mode(&file, &metadata)?;
+    let mut rotated = log.as_os_str().to_owned();
+    rotated.push(".1");
+    if metadata.len() > 4 * 1024 * 1024 && std::fs::rename(log, &rotated).is_ok() {
+        return options.open(log);
     }
-    if metadata.len() > 4 * 1024 * 1024 {
-        let mut rotated = log.as_os_str().to_owned();
-        rotated.push(".1");
-        if std::fs::rename(log, rotated).is_ok() {
-            return options.open(log);
-        }
+    match std::fs::metadata(&rotated) {
+        Ok(metadata) if log_mode_needs_restricting(&metadata) => {}
+        Ok(_) => return Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(file),
+        Err(e) => return Err(e),
+    }
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(rotated)
+    {
+        Ok(old) => restrict_log_mode(&old, &old.metadata()?)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     Ok(file)
 }
@@ -1132,6 +1157,46 @@ pub(crate) async fn cmd_server_action(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_log_preserves_nonregular_sink_permissions() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let fifo = std::ffi::CString::new(sink.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a valid, NUL-terminated path in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&sink)
+            .unwrap();
+        let path = dir.path().join("hya.log");
+        std::os::unix::fs::symlink(&sink, &path).unwrap();
+
+        let mut log = open_log(&path).unwrap();
+        log.write_all(b"entry\n").unwrap();
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o666);
+    }
+
+    #[test]
+    fn open_log_restricts_previously_rotated_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hya.log");
+        let rotated = dir.path().join("hya.log.1");
+        std::fs::write(&path, b"current").unwrap();
+        std::fs::write(&rotated, b"legacy").unwrap();
+        std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        open_log(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"legacy");
+    }
 
     #[test]
     fn open_log_restricts_existing_logs_including_on_rotation() {

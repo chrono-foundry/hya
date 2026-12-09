@@ -115,10 +115,10 @@ where
         .unwrap_or_else(|_| Err(StoreError::from(sqlx::Error::WorkerCrashed)))
 }
 
-/// SQLite gives `-wal` and `-shm` the database file's mode, so an owner-only
-/// database keeps all three private whatever the umask.
+/// SQLite gives new sidecars the database's mode, but reuses existing ones as-is.
 fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -127,6 +127,25 @@ fn restrict_database_mode(db: &Path) -> std::io::Result<()> {
         .open(db)?;
     if file.metadata()?.permissions().mode() & 0o077 != 0 {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // SAFETY: geteuid only reads process attributes.
+    let uid = unsafe { libc::geteuid() };
+    for suffix in ["-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        let sidecar = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let metadata = sidecar.metadata()?;
+        if metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 != 0 {
+            sidecar.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(())
 }
@@ -886,5 +905,34 @@ impl SessionStore {
                     && succeeded == expected_count
                     && max_version == expected_version
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::restrict_database_mode;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn restrict_database_mode_narrows_existing_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let paths = ["store.db-wal", "store.db-shm"].map(|name| dir.path().join(name));
+        restrict_database_mode(&db).unwrap();
+        for path in &paths {
+            assert!(!path.exists(), "{path:?} was created");
+            fs::write(path, b"legacy sidecar").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        restrict_database_mode(&db).unwrap();
+        for path in &paths {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(path).unwrap(), b"legacy sidecar");
+        }
     }
 }
