@@ -54,6 +54,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 pub(crate) use session_state::projection_workdir;
 use session_state::session_workdir;
@@ -1160,17 +1161,46 @@ impl SessionEngine {
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("snapshot content {hash} is missing"))?;
-                if !matches!(expected, Some(FileState::Stored { .. }))
-                    && let Some(p) = path.parent()
-                {
-                    tokio::fs::create_dir_all(p)
+                let (destination, permissions) = match tokio::fs::metadata(path).await {
+                    Ok(meta) if meta.is_file() => (
+                        tokio::fs::canonicalize(path)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        Some(meta.permissions()),
+                    ),
+                    Ok(_) => return Err("not a regular file".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_owned(), None),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let parent = destination.parent().ok_or("file path has no parent")?;
+                if !matches!(expected, Some(FileState::Stored { .. })) {
+                    tokio::fs::create_dir_all(parent)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
+                let mut builder = tempfile::Builder::new();
+                #[cfg(unix)]
+                if permissions.is_none() {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o666));
+                }
+                let (file, staged) = builder
+                    .tempfile_in(parent)
+                    .map_err(|e| e.to_string())?
+                    .into_parts();
+                let mut file = tokio::fs::File::from_std(file);
+                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                file.flush().await.map_err(|e| e.to_string())?;
+                if let Some(permissions) = permissions {
+                    file.set_permissions(permissions)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                drop(file);
                 if let Some(expected) = expected {
                     verify_undo_snapshot(path, expected).await?;
                 }
-                tokio::fs::write(path, bytes)
+                tokio::fs::rename(&staged, &destination)
                     .await
                     .map_err(|e| e.to_string())
             }

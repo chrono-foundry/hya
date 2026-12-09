@@ -273,6 +273,50 @@ async fn write_revert_redo_and_prompt_commit() {
     ));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::TestDir::new("revert-atomic");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, "original").unwrap();
+    let fx = revert_fixture(
+        &root,
+        tool_turn("write", json!({"path": "file.txt", "content": "tool"})),
+    )
+    .await;
+    let turn = fx.prompt("write").await;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before_undo = root.join("before-undo.txt");
+    std::fs::hard_link(&file, &before_undo).unwrap();
+
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(turn))
+        .await
+        .unwrap();
+    assert!(undo.files[0].error.is_none(), "{:?}", undo.files[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("original"));
+    assert_eq!(read_opt(&before_undo).as_deref(), Some("tool"));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let before_redo = root.join("before-redo.txt");
+    std::fs::hard_link(&file, &before_redo).unwrap();
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert!(redo[0].error.is_none(), "{:?}", redo[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("tool"));
+    assert_eq!(read_opt(&before_redo).as_deref(), Some("original"));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 #[tokio::test]
 async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let dir = support::TestDir::new("revert-skipped-redo");
