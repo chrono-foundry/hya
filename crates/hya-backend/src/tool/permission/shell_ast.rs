@@ -27,6 +27,11 @@ const MAX_SHELL_NODES: usize = 4096;
 const MAX_PARSES: usize = 64;
 /// Bytes parsed across all parses: the largest command and one full reparse.
 const MAX_PARSED_BYTES: usize = 2 * MAX_SHELL_BYTES;
+/// Bytes read by word parsers across one command: each nested `${`, `$((`,
+/// or subscript reparses the text around it.
+const MAX_WORD_BYTES: usize = 2 * MAX_SHELL_BYTES;
+/// Arithmetic texts open around a node, such as nested subscripts.
+const MAX_ARITHMETIC_DEPTH: usize = 4;
 /// Tokens in one parse.
 const MAX_TOKENS: usize = 2048;
 // `brush-parser` and the walker recurse once per nesting level. A debug build
@@ -79,6 +84,7 @@ struct Walker {
     levels: usize,
     parses: usize,
     parsed_bytes: usize,
+    word_bytes: usize,
 }
 
 pub(super) fn analyze(src: &str) -> Analysis {
@@ -185,11 +191,7 @@ fn subscript_assignment(text: &str) -> bool {
 
 /// The part of a word that Bash may brace-expand: from its first unquoted `{`
 /// to its last `}`, when that holds a `,` or `..`.
-fn brace_expansion(value: &str) -> Option<&str> {
-    if !value.contains('{') {
-        return None;
-    }
-    let pieces = word::parse(value, &options()).ok()?;
+fn brace_expansion<'a>(value: &'a str, pieces: &[WordPieceWithSource]) -> Option<&'a str> {
     let open = pieces.iter().find_map(|p| match &p.piece {
         WordPiece::Text(t) => t.find('{').map(|i| p.start_index + i),
         _ => None,
@@ -609,6 +611,15 @@ impl Walker {
         Ok((tokens, program))
     }
 
+    /// Charges `text` against the word parse budget before a word parser reads it.
+    fn charge_word(&mut self, text: &str) -> Scan {
+        self.word_bytes += text.len();
+        if self.word_bytes > MAX_WORD_BYTES {
+            return Err(Unanalyzable);
+        }
+        Ok(())
+    }
+
     /// Walks the top-level script and returns the literal units.
     fn top(&mut self, src: &str) -> Scan<Option<Vec<String>>> {
         // Control bytes other than blanks and line ends edit the line when
@@ -733,7 +744,7 @@ impl Walker {
                 w.test(b, depth)
             }
             T::Not(e) | T::Parenthesized(e) => w.test(e, depth),
-            T::UnaryTest(_, x) => w.word(&x.value, depth),
+            T::UnaryTest(_, x) => w.word(&x.value, depth).map(drop),
             T::BinaryTest(op, a, b) => {
                 // Bash counts parentheses of a regex across expansions and
                 // `]]`, so an unbalanced regex ends elsewhere.
@@ -743,7 +754,7 @@ impl Walker {
                     return Err(Unanalyzable);
                 }
                 w.word(&a.value, depth)?;
-                w.word(&b.value, depth)
+                w.word(&b.value, depth).map(drop)
             }
         })
     }
@@ -769,15 +780,15 @@ impl Walker {
                     {
                         return Err(Unanalyzable);
                     }
-                    self.word(v, depth)
+                    self.word(v, depth).map(drop)
                 }
-                T::Filename(w) => self.word(&w.value, depth),
+                T::Filename(w) => self.word(&w.value, depth).map(drop),
                 T::Fd(_) => Ok(()),
                 T::ProcessSubstitution(_, s) => self.process(s, depth),
             },
             ast::IoRedirect::HereDocument(_, doc) => self.heredoc(doc, depth),
             ast::IoRedirect::HereString(_, w) | ast::IoRedirect::OutputAndError(w, _) => {
-                self.word(&w.value, depth)
+                self.word(&w.value, depth).map(drop)
             }
         }
     }
@@ -797,7 +808,11 @@ impl Walker {
         }
         // Inside a substitution Bash also ends the body at a line that starts
         // with the delimiter and has a `)` after it.
-        let tag = unquoted(&doc.here_end.value).unwrap_or_else(|| doc.here_end.value.clone());
+        self.charge_word(&doc.here_end.value)?;
+        let tag = word::parse(&doc.here_end.value, &options())
+            .ok()
+            .and_then(|pieces| unquoted(&pieces))
+            .unwrap_or_else(|| doc.here_end.value.clone());
         let nested = depth > 0 || self.processes > 0;
         for line in doc.doc.value.lines().filter(|_| nested) {
             let line = if doc.remove_tabs {
@@ -816,6 +831,7 @@ impl Walker {
             return Ok(());
         }
         check_word(&doc.doc.value)?;
+        self.charge_word(&doc.doc.value)?;
         let pieces = word::parse_heredoc(&doc.doc.value, &options()).map_err(|_| Unanalyzable)?;
         self.pieces(&doc.doc.value, &pieces, Quoting::HereDoc, depth)
     }
@@ -841,15 +857,13 @@ impl Walker {
             self.tick()?;
             match item {
                 I::IoRedirect(r) => self.redirect(r, depth)?,
-                I::Word(w) => {
-                    self.word(&w.value, depth)?;
-                    argv.push(w);
-                }
+                I::Word(w) => argv.push((w.value.as_str(), Some(self.word(&w.value, depth)?))),
                 I::AssignmentWord(a, w) => {
                     self.assignment(a, depth)?;
                     // An assignment after the command name is an argument, as in `declare a=1`.
                     if !argv.is_empty() {
-                        argv.push(w);
+                        self.charge_word(&w.value)?;
+                        argv.push((w.value.as_str(), word::parse(&w.value, &options()).ok()));
                     }
                 }
                 I::ProcessSubstitution(_, s) => self.process(s, depth)?,
@@ -858,11 +872,16 @@ impl Walker {
         if argv.is_empty() {
             return Ok(());
         }
-        let raw: Vec<&str> = argv.iter().map(|w| w.value.as_str()).collect();
+        let raw: Vec<&str> = argv.iter().map(|(w, _)| *w).collect();
         self.record(top, raw.join(" "));
-        let plain: Vec<String> = raw
+        let plain: Vec<String> = argv
             .iter()
-            .map(|w| unquoted(w).unwrap_or_else(|| (*w).to_owned()))
+            .map(|(w, pieces)| {
+                pieces
+                    .as_deref()
+                    .and_then(unquoted)
+                    .unwrap_or_else(|| (*w).to_owned())
+            })
             .collect();
         self.record(false, plain.join(" "));
         // `shopt` is outside the subset. Bash accepts `time` where
@@ -872,7 +891,10 @@ impl Walker {
         if plain[0] == "shopt"
             || plain[0] == "time"
             || (timed && plain[0].starts_with('-'))
-            || brace_expansion(raw[0]).is_some()
+            || argv[0]
+                .1
+                .as_deref()
+                .is_some_and(|pieces| brace_expansion(argv[0].0, pieces).is_some())
         {
             return Err(Unanalyzable);
         }
@@ -891,7 +913,7 @@ impl Walker {
             ast::AssignmentName::ArrayElementName(_, index) => self.arithmetic(index, depth)?,
         }
         match &a.value {
-            ast::AssignmentValue::Scalar(w) => self.word(&w.value, depth),
+            ast::AssignmentValue::Scalar(w) => self.word(&w.value, depth).map(drop),
             ast::AssignmentValue::Array(items) => {
                 for (key, value) in items {
                     if let Some(key) = key {
@@ -904,17 +926,20 @@ impl Walker {
         }
     }
 
-    fn word(&mut self, text: &str, depth: usize) -> Scan {
+    /// Walks a word and returns its pieces.
+    fn word(&mut self, text: &str, depth: usize) -> Scan<Vec<WordPieceWithSource>> {
         check_word(text)?;
+        self.charge_word(text)?;
         let pieces = word::parse(text, &options()).map_err(|_| Unanalyzable)?;
         // Bash brace-expands before any other expansion, so the parts of a
         // brace expression can assemble `$[`, `$(`, `<(`, or quotes.
-        if brace_expansion(text).is_some_and(|braces| {
+        if brace_expansion(text, &pieces).is_some_and(|braces| {
             braces.contains(['$', '`', '<', '>', '(', ')', '[', ']', '\'', '"', '\\'])
         }) {
             return Err(Unanalyzable);
         }
-        self.pieces(text, &pieces, Quoting::Unquoted, depth)
+        self.pieces(text, &pieces, Quoting::Unquoted, depth)?;
+        Ok(pieces)
     }
 
     /// Arithmetic text, an array subscript, or a substring offset: Bash expands
@@ -935,10 +960,16 @@ impl Walker {
             ')' => open.checked_sub(1).map(|o| open = o).is_some(),
             _ => true,
         }) && open == 0;
-        if depth >= MAX_SHELL_DEPTH || comment || text.contains('\n') || !balanced {
+        if depth >= MAX_SHELL_DEPTH
+            || self.arithmetic >= MAX_ARITHMETIC_DEPTH
+            || comment
+            || text.contains('\n')
+            || !balanced
+        {
             return Err(Unanalyzable);
         }
         check_word(text)?;
+        self.charge_word(text)?;
         let pieces = word::parse_heredoc(text, &options()).map_err(|_| Unanalyzable)?;
         self.arithmetic += 1;
         self.pieces(text, &pieces, Quoting::HereDoc, depth + 1)?;
@@ -1119,6 +1150,7 @@ impl Walker {
             return Err(Unanalyzable);
         }
         check_word(text)?;
+        self.charge_word(text)?;
         let opts = options();
         let (pieces, quoting) = match quoting {
             Quoting::Unquoted => (word::parse(text, &opts), quoting),
@@ -1214,10 +1246,9 @@ fn backquoted(raw: &str, double: bool) -> String {
 }
 
 /// The value of a word that is only literal text and quotes.
-fn unquoted(value: &str) -> Option<String> {
-    let pieces = word::parse(value, &options()).ok()?;
+fn unquoted(pieces: &[WordPieceWithSource]) -> Option<String> {
     let mut out = String::new();
-    for p in &pieces {
+    for p in pieces {
         match &p.piece {
             WordPiece::Text(t) | WordPiece::SingleQuotedText(t) => out.push_str(t),
             WordPiece::EscapeSequence(e) => out.push_str(e.get(1..)?),

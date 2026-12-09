@@ -2167,7 +2167,40 @@ fn review_r2_7_findings_keep_deny() {
 /// stack nor hold the worker.
 #[test]
 fn shell_analysis_is_bounded_on_a_worker_stack() {
-    let cases: Vec<(&str, u64, String)> = vec![
+    // Valid 60 KB commands that Bash runs in ~25 ms, where each nested
+    // expansion reparses the text inside it. A bypass-mode tool call
+    // (`authorize`, then `assert` as `bash.rs` does) must fail closed on them,
+    // which a deny rule turns into `Deny`.
+    let reparse = [
+        (
+            "R8 F1 nested subscripts",
+            format!(
+                "git diff {}{}1{}",
+                "${a[0".repeat(16),
+                "1+".repeat(29900),
+                "]}".repeat(16)
+            ),
+        ),
+        (
+            "R8 F1 nested parameter words",
+            format!(
+                "git diff {}{}{}",
+                "${a:-".repeat(16),
+                "x".repeat(60000),
+                "}".repeat(16)
+            ),
+        ),
+        (
+            "R8 F1 nested arithmetic",
+            format!(
+                "git diff {}{}1{}",
+                "$((".repeat(16),
+                "1+".repeat(29900),
+                "))".repeat(16)
+            ),
+        ),
+    ];
+    let mut cases: Vec<(&str, u64, String)> = vec![
         (
             "F1 [[ ! ]]",
             50,
@@ -2268,6 +2301,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
             format!("if :; then :; {}fi", "elif :; then :; ".repeat(500)),
         ),
     ];
+    cases.extend(reparse.iter().map(|(name, cmd)| (*name, 500, cmd.clone())));
     let slow = std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
@@ -2279,6 +2313,33 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
                 let took = started.elapsed();
                 if took > Duration::from_millis(limit) || mode == Mode::Allow {
                     slow.push(format!("{name}: {mode:?} in {took:?}, limit {limit} ms"));
+                }
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (plane, _asks) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
+                default_mode: PermissionModel::Bypass,
+                deny: vec!["Bash(hidden*)".into()],
+                ..Default::default()
+            }));
+            for (name, cmd) in reparse {
+                let started = std::time::Instant::now();
+                let call = rt.block_on(async {
+                    let authorized = plane
+                        .authorize(&Invocation::command("bash", cmd.clone()))
+                        .await?;
+                    authorized
+                        .assert(Action::Bash, Resource::Command(cmd))
+                        .await
+                });
+                let took = started.elapsed();
+                if took > Duration::from_millis(500) || call.is_ok() {
+                    slow.push(format!(
+                        "{name} bypass call: ok={} in {took:?}, limit 500 ms",
+                        call.is_ok()
+                    ));
                 }
             }
             slow
