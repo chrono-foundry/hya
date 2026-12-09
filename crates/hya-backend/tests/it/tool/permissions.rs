@@ -953,3 +953,189 @@ fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
         }
     }
 }
+
+#[test]
+fn bash_scanner_rejects_hidden_commands() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "F1",
+            &[
+                r#"git diff "${x:-'$(hidden)'}""#,
+                "git diff \"${x:-'`hidden`'}\"",
+                r#"git diff ${x:-"${y:-'$(hidden)'}"}"#,
+                r#"git diff "${0:'$(hidden)'}""#,
+                "git diff ${a['$(hidden)']}",
+                "git diff ${0:'$(hidden)'}",
+            ],
+        ),
+        (
+            "F2",
+            &[
+                r#"git diff "${x:-"$"$$(hidden)}""#,
+                "git diff ${x:-$\\\n$$(hidden)}",
+                "git diff \"$\\\n$$(hidden)\"",
+                "git diff `echo \"\\\\$$(hidden)\"`",
+            ],
+        ),
+        (
+            "F3",
+            &[
+                "git diff ${x:-$\\\n(hidden)}",
+                "git diff \"${x:-$\\\n(hidden)}\"",
+                "git diff ${x:-<\\\n(hidden)}",
+                "git diff $\\\n{x:- #}; hidden",
+                "git diff ${\\\n (hidden)}",
+                "git diff ${\\\n hidden; }",
+            ],
+        ),
+        (
+            "F4",
+            &[
+                "git diff ${a[$'$(hidden)']}",
+                r#"git diff "${x-$'\44(hidden)'}""#,
+                r#"git diff "${x:-"$"(hidden)}""#,
+            ],
+        ),
+        (
+            "F6",
+            &[
+                "git diff ${x-(#$(hidden))}",
+                "git diff ${x-(#$(hidden)\n)}",
+                "git diff \"${x-(#$(hidden)\n)}\"",
+                "A=${x-(#`hidden`\n)} git diff",
+            ],
+        ),
+        (
+            "F7",
+            &[
+                "git diff `: ${x-\\$(hidden)}`",
+                "git diff \"`: ${x-\\$(hidden)}`\"",
+                "git diff `: \\\\$${x:- #}; hidden`",
+                "git diff `if (: \\$${x ) then (hidden }) fi`",
+            ],
+        ),
+        (
+            "F8",
+            &[
+                "git diff ${x:-$(case a in a) (hidden) esac)}",
+                "X=${x:-$(case a in a) (hidden) esac)}",
+            ],
+        ),
+        (
+            "F9",
+            &[
+                "{#; hidden\n}",
+                "((#)); hidden\n))",
+                "(:)#'\nhidden",
+                "git diff $((1 #$(hidden)\n))",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        let rules = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode,
+            allow: if default_mode == PermissionModel::Default {
+                vec!["Bash(git diff *)".into()]
+            } else {
+                vec![]
+            },
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for (finding, commands) in cases {
+            for (index, &cmd) in commands.iter().enumerate() {
+                let actual =
+                    rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None);
+                if actual != Mode::Deny {
+                    failures.push(format!(
+                        "{finding} case {} {default_mode:?}: {actual:?}",
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
+    let cases = [
+        "git commit -m \"$(cat <<'EOF'\nfix: crash\nEOF\n)\"",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\"",
+        "git commit -m \"$(cat <<'EOF'\nfix: crash (#12)\nEOF\n)\"",
+        "cat > a.json <<'EOF'\n{\"a\": 1}\nEOF",
+        "cat > a.js <<'EOF'\nconst s = `${ a }`;\nEOF",
+        "{ if true; then echo a; fi }",
+        "echo a | { while read -r l; do echo \"$l\"; done }",
+    ];
+    let mut failures = Vec::new();
+    for (default_mode, deny, expected) in [
+        (
+            PermissionModel::Default,
+            vec!["Bash(rm -rf *)".into()],
+            Mode::Ask,
+        ),
+        (PermissionModel::Bypass, vec![], Mode::Allow),
+        (
+            PermissionModel::Bypass,
+            vec!["Bash(rm -rf *)".into()],
+            Mode::Allow,
+        ),
+    ] {
+        let rules = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode,
+            allow: vec!["Bash(git diff *)".into()],
+            deny,
+            ..Default::default()
+        })
+        .unwrap();
+        for (index, cmd) in cases.iter().enumerate() {
+            let actual =
+                rules.evaluate_resource(&Action::Bash, &Resource::Command((*cmd).into()), None);
+            if actual != expected {
+                failures.push(format!(
+                    "F5 case {} {default_mode:?}: {actual:?}",
+                    index + 1
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bash_scanner_heredoc_expansion_follows_delimiter_quoting() {
+    let rules = PermissionPolicy::compile(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(hidden*)".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    for (cmd, expected) in [
+        ("cat <<'EOF'\n$(hidden)\nEOF", Mode::Allow),
+        ("cat <<\"EOF\"\n$(hidden)\nEOF", Mode::Allow),
+        ("cat <<\\EOF\n$(hidden)\nEOF", Mode::Allow),
+        ("cat <<EOF\n' # ) { <(hidden) \\$(hidden)\nEOF", Mode::Allow),
+        ("cat <<EOF\n' # ) { \"$(hidden)\"\nEOF", Mode::Deny),
+        (
+            "cat <<'FIRST' <<-SECOND\n$(hidden)\nFIRST\n\t$(hidden)\n\tSECOND",
+            Mode::Deny,
+        ),
+        ("(cat <<EOF\n' # ) {\nEOF\n)", Mode::Allow),
+        ("{ cat <<'EOF'\n}\nEOF\n}", Mode::Allow),
+        ("cat <<EOF\nEO\\\nF\nprintf done", Mode::Allow),
+        ("cat <<-EOF\nEO\\\n\tF\n' # ) {\nEOF", Mode::Allow),
+        ("cat <<< '$(hidden)'", Mode::Allow),
+        ("echo $$", Mode::Allow),
+        ("git diff \\\n --stat", Mode::Allow),
+    ] {
+        assert_eq!(
+            rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+            expected,
+            "{cmd:?}"
+        );
+    }
+}

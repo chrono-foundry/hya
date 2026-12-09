@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -455,21 +455,13 @@ fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_
 impl ShellCommand {
     fn new(cmd: &str) -> Self {
         let full = cmd.trim();
-        let (mut units, mut inner_units, mut req) = (Vec::new(), Vec::new(), false);
-        let unanalyzable = parse_shell(
-            full,
-            0,
-            &mut units,
-            &mut inner_units,
-            &mut req,
-            ShellScope::Top,
-        )
-        .is_err();
+        let mut scan = ShellScan::default();
+        let unanalyzable = parse_shell(cmd, 0, &mut scan, ShellScope::Top).is_err();
         Self {
             full: full.into(),
-            units,
-            inner_units,
-            requires_explicit_allow: req || unanalyzable,
+            units: scan.units,
+            inner_units: scan.inner,
+            requires_explicit_allow: scan.requires_explicit_allow || unanalyzable,
             unanalyzable,
         }
     }
@@ -521,344 +513,718 @@ enum ShellScanError {
     DepthExceeded,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ShellScope {
     Top,
     Subcommand,
     Parameter,
+    Arithmetic,
+    Heredoc,
 }
 
 enum ShellStep {
     Word,
-    Quoted,
+    Continuation,
+    Explicit,
     Parameter(Option<usize>),
 }
 
-struct ParameterEnd {
-    end: usize,
-    boundary: Option<usize>,
-    has_separator: bool,
+type Fragment<'a> = (Cow<'a, str>, ShellScope);
+
+#[derive(Default)]
+struct ShellScan {
+    units: Vec<String>,
+    inner: Vec<String>,
+    requires_explicit_allow: bool,
+    fragments: HashSet<(String, ShellScope, usize)>,
 }
 
-fn check_parameter_form(bytes: &[u8], open_after: usize) -> Result<(), ShellScanError> {
+fn check_depth(depth: usize) -> Result<(), ShellScanError> {
+    if depth > MAX_SHELL_DEPTH {
+        return Err(ShellScanError::DepthExceeded);
+    }
+    Ok(())
+}
+
+fn after_continuations(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i..i + 2) == Some(b"\\\n") {
+        i += 2;
+    }
+    i
+}
+
+fn check_parameter_form(bytes: &[u8], body: usize) -> Result<(), ShellScanError> {
     // Bash 5.3 reads these as commands. Older versions read them as parameter words.
-    if matches!(bytes.get(open_after), Some(b' ' | b'\t' | b'\n' | b'|')) {
+    if matches!(
+        bytes.get(after_continuations(bytes, body)),
+        Some(b' ' | b'\t' | b'\n' | b'|')
+    ) {
         return Err(ShellScanError::AmbiguousExpansion);
     }
     Ok(())
 }
 
+fn step_pid_or_legacy(bytes: &[u8], next: usize, i: &mut usize) -> Result<bool, ShellScanError> {
+    match bytes.get(next) {
+        Some(b'[') => Err(ShellScanError::AmbiguousExpansion),
+        Some(b'$') => {
+            if matches!(
+                bytes.get(after_continuations(bytes, next + 1)),
+                Some(b'(' | b'{' | b'[')
+            ) {
+                return Err(ShellScanError::AmbiguousExpansion);
+            }
+            *i = next + 1;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn step_substitution<'a>(
+    full: &'a str,
+    i: &mut usize,
+    next: usize,
+    depth: usize,
+    in_double_quotes: bool,
+    process: bool,
+) -> Result<Option<Fragment<'a>>, ShellScanError> {
+    let bytes = full.as_bytes();
+    let (fragment, end) = match (bytes[*i], bytes.get(next)) {
+        (b'\x60', _) => {
+            let (body, end) = find_backtick(full, *i + 1, in_double_quotes)?;
+            ((body, ShellScope::Subcommand), end)
+        }
+        (b'$', Some(b'(')) | (b'<' | b'>', Some(b'(')) if bytes[*i] == b'$' || process => {
+            let (body, end, scope) = find_parens(full, next + 1, depth + 1)?;
+            ((Cow::Borrowed(body), scope), end)
+        }
+        _ => return Ok(None),
+    };
+    *i = end;
+    Ok(Some(fragment))
+}
+
+fn step_parameter<'a>(
+    full: &'a str,
+    body: usize,
+    i: &mut usize,
+    depth: usize,
+    in_double_quotes: bool,
+    on_fragment: &mut dyn FnMut(Fragment<'a>),
+) -> Result<ShellStep, ShellScanError> {
+    let (end, boundary, has_separator) =
+        find_param_end(full, body, depth, in_double_quotes, on_fragment)?;
+    if has_separator {
+        on_fragment((Cow::Borrowed(&full[body..end - 1]), ShellScope::Parameter));
+    }
+    *i = end;
+    Ok(ShellStep::Parameter(if in_double_quotes {
+        None
+    } else {
+        boundary
+    }))
+}
+
 fn step_shell_common<'a>(
-    s: &'a str,
+    full: &'a str,
     i: &mut usize,
     quote: &mut Option<u8>,
     depth: usize,
-    on_fragment: &mut dyn FnMut(&'a str, ShellScope),
-    req: Option<&mut bool>,
+    on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<Option<ShellStep>, ShellScanError> {
-    let bytes = s.as_bytes();
-    let (b, next) = (bytes[*i], bytes.get(*i + 1).copied());
-    if b == b'\\'
-        && *quote != Some(b'\'')
-        && (*quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-    {
-        if let Some(r) = req {
-            *r |= next.is_none() || next == Some(b'\n');
-        }
-        *i += usize::from(next.is_some()) + 1;
-        return Ok(Some(ShellStep::Word));
-    }
-    if matches!(*quote, None | Some(b'"')) && b == b'$' {
-        if next == Some(b'$') {
-            *i += 2;
-            return Ok(Some(ShellStep::Word));
-        }
-        // An unclosed parameter in legacy arithmetic can end at its enclosing ']'.
-        if next == Some(b'[') {
-            return Err(ShellScanError::AmbiguousExpansion);
-        }
-        if next == Some(b'{') {
-            let body = *i + 2;
-            check_parameter_form(bytes, body)?;
-            let mut substitutions = Vec::new();
-            let param = find_param_end(s, body, depth, &mut |sub, scope| {
-                substitutions.push((sub, scope));
-            })?;
-            if param.has_separator {
-                // Scanning the entire word also visits its substitutions.
-                on_fragment(&s[body..param.end - 1], ShellScope::Parameter);
-            } else {
-                for (sub, scope) in substitutions {
-                    on_fragment(sub, scope);
-                }
-            }
-            *i = param.end;
-            return Ok(Some(if quote.is_some() {
-                ShellStep::Quoted
-            } else {
-                ShellStep::Parameter(param.boundary)
+    let bytes = full.as_bytes();
+    let b = bytes[*i];
+    let raw_next = bytes.get(*i + 1).copied();
+    let in_double_quotes = *quote == Some(b'"');
+    if b == b'\\' {
+        let escapes = match *quote {
+            Some(b'\'') => false,
+            Some(b'$') => raw_next != Some(b'\n'),
+            Some(b'"') => matches!(raw_next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')),
+            _ => true,
+        };
+        if escapes {
+            *i += usize::from(raw_next.is_some()) + 1;
+            return Ok(Some(match raw_next {
+                Some(b'\n') => ShellStep::Continuation,
+                None => ShellStep::Explicit,
+                _ => ShellStep::Word,
             }));
+        }
+    }
+    if matches!(*quote, None | Some(b'"')) {
+        let next = after_continuations(bytes, *i + 1);
+        if b == b'$' {
+            if step_pid_or_legacy(bytes, next, i)? {
+                return Ok(Some(ShellStep::Word));
+            }
+            if bytes.get(next) == Some(&b'{') {
+                return step_parameter(full, next + 1, i, depth, in_double_quotes, on_fragment)
+                    .map(Some);
+            }
+            if quote.is_none() && bytes.get(next) == Some(&b'\'') {
+                *quote = Some(b'$');
+                *i = next + 1;
+                return Ok(Some(ShellStep::Explicit));
+            }
+        }
+        if let Some(fragment) =
+            step_substitution(full, i, next, depth, in_double_quotes, quote.is_none())?
+        {
+            on_fragment(fragment);
+            return Ok(Some(ShellStep::Word));
         }
     }
     if let Some(q) = *quote {
         if b == if q == b'$' { b'\'' } else { q } {
             *quote = None;
-            *i += 1;
-        } else if q == b'"' && b == b'$' && next == Some(b'(') {
-            let (sub, end) = find_delim(s, *i + 2, b'(', b')', depth + 1)?;
-            on_fragment(sub, ShellScope::Subcommand);
-            *i = end;
-        } else if q == b'"' && b == b'\x60' {
-            let (sub, end) = find_backtick(s, *i + 1)?;
-            on_fragment(sub, ShellScope::Subcommand);
-            *i = end;
-        } else {
-            *i += 1;
         }
-        return Ok(Some(ShellStep::Quoted));
+    } else if matches!(b, b'\'' | b'"') {
+        *quote = Some(b);
+    } else {
+        return Ok(None);
     }
-    Ok(match (b, next) {
-        (b'$', Some(b'\'')) => {
-            *quote = Some(b'$');
-            if let Some(r) = req {
-                *r = true;
+    *i += 1;
+    Ok(Some(ShellStep::Word))
+}
+
+fn shell_word_end(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+    )
+}
+
+fn brace_word_ends(bytes: &[u8], i: usize) -> bool {
+    bytes
+        .get(after_continuations(bytes, i + 1))
+        .is_none_or(|&b| shell_word_end(b))
+}
+
+fn next_newline(bytes: &[u8], i: usize) -> usize {
+    bytes[i..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map_or(bytes.len(), |n| i + n)
+}
+
+struct Heredoc {
+    delimiter: Vec<u8>,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+impl Heredoc {
+    // Delimiter words undergo quote removal, but no shell expansions.
+    fn read(bytes: &[u8], mut i: usize) -> Result<(Self, usize), ShellScanError> {
+        let strip_tabs = bytes.get(i) == Some(&b'-');
+        i += usize::from(strip_tabs);
+        i = after_continuations(bytes, i);
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i = after_continuations(bytes, i + 1);
+        }
+        if matches!(bytes.get(i), None | Some(b'#')) {
+            return Err(ShellScanError::Unclosed);
+        }
+        let start = i;
+        let (mut delimiter, mut quote, mut quoted) = (Vec::new(), None, false);
+        while let Some(&b) = bytes.get(i) {
+            if quote.is_none() && shell_word_end(b) {
+                break;
             }
-            *i += 2;
-            Some(ShellStep::Word)
+            if b == b'\\' && quote != Some(b'\'') {
+                let next = bytes.get(i + 1).copied().ok_or(ShellScanError::Unclosed)?;
+                if next == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                if quote.is_none() || matches!(next, b'$' | b'\x60' | b'"' | b'\\') {
+                    quoted = true;
+                    delimiter.push(next);
+                    i += 2;
+                    continue;
+                }
+            }
+            if quote == Some(b) {
+                quote = None;
+            } else if quote.is_none() && matches!(b, b'\'' | b'"') {
+                quote = Some(b);
+                quoted = true;
+            } else if quote != Some(b'\'')
+                && (b == b'`'
+                    || b == b'$'
+                        && matches!(
+                            bytes.get(after_continuations(bytes, i + 1)),
+                            Some(b'\'' | b'"' | b'{' | b'(' | b'[')
+                        ))
+            {
+                return Err(ShellScanError::AmbiguousExpansion);
+            } else {
+                delimiter.push(b);
+            }
+            i += 1;
         }
-        (b'\'' | b'"', _) => {
-            *quote = Some(b);
-            *i += 1;
-            Some(ShellStep::Word)
+        if i == start || quote.is_some() {
+            return Err(ShellScanError::Unclosed);
         }
-        _ => None,
-    })
+        Ok((
+            Self {
+                delimiter,
+                quoted,
+                strip_tabs,
+            },
+            i,
+        ))
+    }
+
+    fn consume<'a>(&self, full: &'a str, start: usize) -> Result<(&'a str, usize), ShellScanError> {
+        let bytes = full.as_bytes();
+        let mut i = start;
+        while i < bytes.len() {
+            let line_start = i;
+            let mut joined = Vec::new();
+            let line = loop {
+                let end = next_newline(bytes, i);
+                let line = &bytes[i..end];
+                i = end + 1;
+                // Only an unescaped backslash joins lines in an expanding heredoc.
+                if !self.quoted
+                    && end < bytes.len()
+                    && line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+                {
+                    joined.extend_from_slice(&line[..line.len() - 1]);
+                    continue;
+                }
+                if joined.is_empty() {
+                    break line;
+                }
+                joined.extend_from_slice(line);
+                break &joined;
+            };
+            let line = if self.strip_tabs {
+                &line[line.iter().take_while(|&&b| b == b'\t').count()..]
+            } else {
+                line
+            };
+            if line == self.delimiter {
+                return Ok((&full[start..line_start], i.min(bytes.len())));
+            }
+        }
+        Err(ShellScanError::Unclosed)
+    }
+}
+
+fn redirect(bytes: &[u8], i: usize, heredocs: &mut Vec<Heredoc>) -> Result<usize, ShellScanError> {
+    let next = after_continuations(bytes, i + 1);
+    if bytes[i] == b'<' && bytes.get(next) == Some(&b'<') {
+        let argument = after_continuations(bytes, next + 1);
+        if bytes.get(argument) == Some(&b'<') {
+            return Ok(argument + 1);
+        }
+        let (doc, end) = Heredoc::read(bytes, argument)?;
+        heredocs.push(doc);
+        return Ok(end);
+    }
+    Ok(i + 1)
 }
 
 fn parse_shell(
-    input: &str,
+    full: &str,
     depth: usize,
-    units: &mut Vec<String>,
-    inner: &mut Vec<String>,
-    req: &mut bool,
+    scan: &mut ShellScan,
     scope: ShellScope,
 ) -> Result<(), ShellScanError> {
-    let full = input.trim();
-    if full.is_empty() {
+    check_depth(depth)?;
+    let top = scope == ShellScope::Top;
+    // A parameter word and its separator scan can report the same substitution.
+    if !top && !scan.fragments.insert((full.into(), scope, depth)) {
         return Ok(());
     }
-    if depth > MAX_SHELL_DEPTH {
-        return Err(ShellScanError::DepthExceeded);
-    }
-    let top = matches!(scope, ShellScope::Top);
     let (bytes, mut start, mut i, mut quote, mut ws) = (full.as_bytes(), 0, 0, None, true);
-    let mut fragments = Vec::new();
+    let mut command_start = true;
+    let (mut fragments, mut heredocs, mut continuations) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(&b) = bytes.get(i) {
-        if let Some(step) = step_shell_common(
-            full,
-            &mut i,
-            &mut quote,
-            depth,
-            &mut |fragment, scope| fragments.push((fragment, scope)),
-            Some(req),
-        )? {
+        let at = i;
+        let step = if scope == ShellScope::Heredoc {
+            step_heredoc(full, &mut i, depth, &mut |f| fragments.push(f))?;
+            Some(ShellStep::Word)
+        } else {
+            step_shell_common(full, &mut i, &mut quote, depth, &mut |f| fragments.push(f))?
+        };
+        if let Some(step) = step {
             for (fragment, scope) in fragments.drain(..) {
-                *req = true;
-                parse_shell(fragment, depth + 1, units, inner, req, scope)?;
+                scan.requires_explicit_allow = true;
+                parse_shell(&fragment, depth + 1, scan, scope)?;
             }
-            if !matches!(step, ShellStep::Quoted) {
-                ws = false;
+            match step {
+                ShellStep::Continuation => {
+                    scan.requires_explicit_allow = true;
+                    continuations.push(at);
+                }
+                _ => {
+                    scan.requires_explicit_allow |= matches!(step, ShellStep::Explicit);
+                    ws = false;
+                    command_start = false;
+                }
             }
             continue;
         }
-        match (b, bytes.get(i + 1).copied()) {
-            (b'#', _) if ws && !matches!(scope, ShellScope::Parameter) => {
-                *req = true;
-                record_unit(&full[start..i], units, inner, top)?;
-                i += bytes[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(bytes.len() - i);
+        if scope == ShellScope::Arithmetic {
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'#' if ws && scope != ShellScope::Parameter => {
+                scan.requires_explicit_allow = true;
+                record_unit(full, start..i, &mut continuations, scan, top)?;
+                i = next_newline(bytes, i);
+                start = i;
+            }
+            b'(' => {
+                scan.requires_explicit_allow = true;
+                let (sub, end, sub_scope) = find_parens(full, i + 1, depth + 1)?;
+                parse_shell(sub, depth + 1, scan, sub_scope)?;
+                i = end;
+                ws = true;
+                command_start = false;
+            }
+            b'{' if command_start && brace_word_ends(bytes, i) => {
+                scan.requires_explicit_allow = true;
+                let (sub, end) = find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)?;
+                parse_shell(sub, depth + 1, scan, ShellScope::Subcommand)?;
+                i = end;
+                ws = false;
+                command_start = false;
+            }
+            b'&' if bytes.get(after_continuations(bytes, i + 1)) == Some(&b'>') => {
+                scan.requires_explicit_allow = true;
+                i = after_continuations(bytes, i + 1) + 1;
+                ws = true;
+                command_start = false;
+            }
+            b'>' | b'<' | b')' => {
+                scan.requires_explicit_allow = true;
+                i = redirect(bytes, i, &mut heredocs)?;
+                ws = true;
+                command_start = false;
+            }
+            b'&' | b'|' | b';' | b'\n' => {
+                record_unit(full, start..i, &mut continuations, scan, top)?;
+                i += 1;
+                if b == b'\n' {
+                    for doc in heredocs.drain(..) {
+                        let (body, end) = doc.consume(full, i)?;
+                        if !doc.quoted {
+                            parse_shell(body, depth + 1, scan, ShellScope::Heredoc)?;
+                        }
+                        i = end;
+                    }
+                }
                 start = i;
                 ws = true;
-            }
-            (b'$' | b'<' | b'>', Some(b'(')) | (b'(', _) => {
-                *req = true;
-                let (sub, end) = find_delim(
-                    full,
-                    i + if b == b'(' { 1 } else { 2 },
-                    b'(',
-                    b')',
-                    depth + 1,
-                )?;
-                parse_shell(sub, depth + 1, units, inner, req, ShellScope::Subcommand)?;
-                i = end;
-                ws = false;
-            }
-            (b'\x60', _) => {
-                *req = true;
-                let (sub, end) = find_backtick(full, i + 1)?;
-                parse_shell(sub, depth + 1, units, inner, req, ShellScope::Subcommand)?;
-                i = end;
-                ws = false;
-            }
-            (b'{', _) if full[start..i].trim().is_empty() => {
-                *req = true;
-                let (sub, end) = find_delim(full, i + 1, b'{', b'}', depth + 1)?;
-                parse_shell(sub, depth + 1, units, inner, req, ShellScope::Subcommand)?;
-                i = end;
-                ws = false;
-            }
-            (b'&', Some(b'>')) => {
-                *req = true;
-                i += 2;
-                ws = false;
-            }
-            (b'>' | b'<' | b')', _) => {
-                *req = true;
-                i += 1;
-                ws = false;
-            }
-            (b'&' | b'|' | b';' | b'\n', _) => {
-                record_unit(&full[start..i], units, inner, top)?;
-                start = i + 1;
-                ws = true;
-                i += 1;
+                command_start = true;
             }
             _ => {
                 ws = matches!(b, b' ' | b'\t');
+                command_start &= ws;
                 i += 1;
             }
         }
     }
-    record_unit(&full[start..], units, inner, top)?;
-    if quote.is_some() {
-        *req = true;
+    if !heredocs.is_empty() {
+        return Err(ShellScanError::Unclosed);
     }
+    if !matches!(scope, ShellScope::Arithmetic | ShellScope::Heredoc) {
+        record_unit(full, start..i, &mut continuations, scan, top)?;
+    }
+    scan.requires_explicit_allow |= quote.is_some();
     Ok(())
+}
+
+fn find_parens(
+    full: &str,
+    start: usize,
+    depth: usize,
+) -> Result<(&str, usize, ShellScope), ShellScanError> {
+    let bytes = full.as_bytes();
+    let after = after_continuations(bytes, start);
+    if bytes.get(after) == Some(&b'(') {
+        let (sub, end) = find_delim(full, after + 1, b')', depth, ShellScope::Arithmetic)?;
+        let end = after_continuations(bytes, end);
+        if bytes.get(end) != Some(&b')') {
+            return Err(ShellScanError::AmbiguousExpansion);
+        }
+        Ok((sub, end + 1, ShellScope::Arithmetic))
+    } else {
+        let (sub, end) = find_delim(full, start, b')', depth, ShellScope::Subcommand)?;
+        Ok((sub, end, ShellScope::Subcommand))
+    }
+}
+
+fn compound_terminator(bytes: &[u8], i: usize) -> bool {
+    [b"fi".as_slice(), b"done", b"esac"].iter().any(|word| {
+        let mut at = i;
+        for &b in *word {
+            if bytes.get(at) != Some(&b) {
+                return false;
+            }
+            at = after_continuations(bytes, at + 1);
+        }
+        bytes.get(at).is_none_or(|&b| shell_word_end(b))
+    })
 }
 
 fn find_delim(
     full: &str,
-    open_after: usize,
-    open: u8,
+    start: usize,
     close: u8,
     depth: usize,
+    scope: ShellScope,
 ) -> Result<(&str, usize), ShellScanError> {
-    if depth > MAX_SHELL_DEPTH {
-        return Err(ShellScanError::DepthExceeded);
-    }
-    let (bytes, mut i, mut nest, mut quote, mut ws, mut command_start) =
-        (full.as_bytes(), open_after, 1usize, None, true, true);
+    check_depth(depth)?;
+    let (bytes, mut i, mut quote, mut ws, mut command_start) =
+        (full.as_bytes(), start, None, true, true);
+    let (mut nest, mut after_compound, mut heredocs) = (0, false, Vec::new());
     while let Some(&b) = bytes.get(i) {
-        if let Some(step) =
-            step_shell_common(full, &mut i, &mut quote, depth, &mut |_, _| {}, None)?
-        {
-            if !matches!(step, ShellStep::Quoted) {
+        if let Some(step) = step_shell_common(full, &mut i, &mut quote, depth, &mut |_| {})? {
+            if !matches!(step, ShellStep::Continuation) {
                 ws = false;
+                command_start = false;
+                after_compound = false;
             }
-            command_start = false;
             continue;
         }
-        match b {
-            b'\x60' => {
-                i = find_backtick(full, i + 1)?.1;
-                ws = false;
-                command_start = false;
-            }
-            b'#' if ws => {
-                i += bytes[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(bytes.len() - i);
-                ws = true;
-            }
-            b'(' if open == b'{' => {
-                i = find_delim(full, i + 1, b'(', b')', depth + 1)?.1;
-                ws = false;
-            }
-            c if c == open
-                && (open != b'{'
-                    || (command_start
-                        && matches!(bytes.get(i + 1), Some(b' ' | b'\t' | b'\n')))) =>
-            {
-                nest += 1;
-                i += 1;
-                ws = true;
-            }
-            c if c == close && (close != b'}' || command_start) => {
-                nest -= 1;
-                if nest == 0 {
-                    return Ok((&full[open_after..i], i + 1));
+        if b == close
+            && (close == b')' || ((command_start || after_compound) && brace_word_ends(bytes, i)))
+        {
+            if nest == 0 {
+                if !heredocs.is_empty() {
+                    return Err(ShellScanError::Unclosed);
                 }
-                i += 1;
-                ws = false;
-                command_start = false;
+                return Ok((&full[start..i], i + 1));
             }
-            _ => {
-                ws = matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
-                if !matches!(b, b' ' | b'\t') {
-                    command_start = ws;
+            nest -= 1;
+        } else if scope == ShellScope::Arithmetic {
+            nest += usize::from(b == b'(');
+        } else {
+            match b {
+                b'#' if ws => {
+                    i = next_newline(bytes, i);
+                    continue;
                 }
-                i += 1;
+                b'(' => {
+                    i = find_parens(full, i + 1, depth + 1)?.1;
+                    ws = true;
+                    command_start = false;
+                    after_compound = true;
+                    continue;
+                }
+                b'{' if command_start && brace_word_ends(bytes, i) => {
+                    i = find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)?.1;
+                    ws = false;
+                    command_start = false;
+                    after_compound = true;
+                    continue;
+                }
+                b'<' | b'>' => {
+                    i = redirect(bytes, i, &mut heredocs)?;
+                    ws = true;
+                    command_start = false;
+                    after_compound = false;
+                    continue;
+                }
+                b'\n' => {
+                    i += 1;
+                    for doc in heredocs.drain(..) {
+                        i = doc.consume(full, i)?.1;
+                    }
+                    ws = true;
+                    command_start = true;
+                    after_compound = false;
+                    continue;
+                }
+                b' ' | b'\t' => ws = true,
+                _ => {
+                    // A brace group can close immediately after a compound command.
+                    if ws {
+                        after_compound = command_start && compound_terminator(bytes, i);
+                    }
+                    ws = shell_word_end(b);
+                    command_start = matches!(b, b';' | b'&' | b'|');
+                }
             }
         }
+        i += 1;
     }
     Err(ShellScanError::Unclosed)
 }
 
-/// Read a parameter word, reporting substitutions and unquoted boundaries.
+fn step_heredoc<'a>(
+    full: &'a str,
+    i: &mut usize,
+    depth: usize,
+    on_fragment: &mut dyn FnMut(Fragment<'a>),
+) -> Result<(), ShellScanError> {
+    let bytes = full.as_bytes();
+    let b = bytes[*i];
+    if b == b'\\' && matches!(bytes.get(*i + 1), Some(b'$' | b'\x60' | b'\\' | b'\n')) {
+        *i += 2;
+        return Ok(());
+    }
+    let next = after_continuations(bytes, *i + 1);
+    if b == b'$' {
+        if step_pid_or_legacy(bytes, next, i)? {
+            return Ok(());
+        }
+        if bytes.get(next) == Some(&b'{') {
+            step_parameter(full, next + 1, i, depth, false, on_fragment)?;
+            return Ok(());
+        }
+    }
+    if let Some(fragment) = step_substitution(full, i, next, depth, false, false)? {
+        on_fragment(fragment);
+    } else {
+        *i += 1;
+    }
+    Ok(())
+}
+
+/// Read a parameter word. Quotes affect its boundaries, but Bash can expand
+/// substitutions even inside apostrophes in double quotes or arithmetic.
 fn find_param_end<'a>(
     full: &'a str,
-    open_after: usize,
+    body: usize,
     depth: usize,
-    on_fragment: &mut dyn FnMut(&'a str, ShellScope),
-) -> Result<ParameterEnd, ShellScanError> {
-    let (bytes, mut i, mut quote) = (full.as_bytes(), open_after, None);
-    // Parameter words nest independently of the enclosing double quotes.
-    let mut enclosing_quotes = Vec::new();
+    mut in_double_quotes: bool,
+    on_fragment: &mut dyn FnMut(Fragment<'a>),
+) -> Result<(usize, Option<usize>, bool), ShellScanError> {
+    let bytes = full.as_bytes();
+    let (mut i, mut quote, mut enclosing) = (body, None, Vec::new());
     let (mut boundary, mut has_separator) = (None, false);
+    check_parameter_form(bytes, body)?;
     while let Some(&b) = bytes.get(i) {
-        if matches!(quote, None | Some(b'"')) && bytes.get(i..i + 2) == Some(b"${") {
-            check_parameter_form(bytes, i + 2)?;
-            enclosing_quotes.push(quote.take());
-            i += 2;
-            continue;
+        let next = after_continuations(bytes, i + 1);
+        let double = in_double_quotes || quote == Some(b'"');
+        if b == b'\\' {
+            let raw_next = bytes.get(i + 1).copied();
+            if raw_next == Some(b'\n')
+                || quote != Some(b'\'')
+                    && (!double || matches!(raw_next, Some(b'$' | b'\x60' | b'"' | b'\\')))
+            {
+                i += 1 + usize::from(raw_next.is_some());
+                continue;
+            }
         }
-        if step_shell_common(full, &mut i, &mut quote, depth, on_fragment, None)?.is_some() {
-            continue;
-        }
-        match (b, bytes.get(i + 1).copied()) {
-            (b'}', _) => {
-                i += 1;
-                match enclosing_quotes.pop() {
-                    Some(enclosing) => quote = enclosing,
-                    None => {
-                        return Ok(ParameterEnd {
-                            end: i,
-                            boundary,
-                            has_separator,
-                        });
+        if b == b'$' {
+            if step_pid_or_legacy(bytes, next, &mut i)? {
+                continue;
+            }
+            if bytes.get(next) == Some(&b'{') {
+                check_parameter_form(bytes, next + 1)?;
+                enclosing.push((quote.take(), in_double_quotes));
+                in_double_quotes = double;
+                i = next + 1;
+                continue;
+            }
+            if bytes.get(next) == Some(&b'\'') && quote != Some(b'\'') {
+                let mut end = next + 1;
+                while let Some(&c) = bytes.get(end) {
+                    match c {
+                        b'\\' | b'$' | b'\x60' => return Err(ShellScanError::AmbiguousExpansion),
+                        b'\'' => break,
+                        _ => end += 1,
                     }
                 }
+                if end == bytes.len() {
+                    return Err(ShellScanError::Unclosed);
+                }
+                i = end + 1;
+                continue;
             }
-            (b'$' | b'<' | b'>', Some(b'(')) => {
-                let (sub, end) = find_delim(full, i + 2, b'(', b')', depth + 1)?;
-                on_fragment(sub, ShellScope::Subcommand);
-                i = end;
+        }
+        if let Some(fragment) = step_substitution(full, &mut i, next, depth, double, true)? {
+            on_fragment(fragment);
+            continue;
+        }
+
+        match b {
+            b'"' if quote != Some(b'\'') => {
+                let mut before = i;
+                while before >= 2 && bytes.get(before - 2..before) == Some(b"\\\n") {
+                    before -= 2;
+                }
+                if in_double_quotes
+                    && (before
+                        .checked_sub(1)
+                        .is_some_and(|p| matches!(bytes[p], b'$' | b'<' | b'>'))
+                        || matches!(bytes.get(next), Some(b'$' | b'<' | b'>')))
+                {
+                    return Err(ShellScanError::AmbiguousExpansion);
+                }
+                quote = if quote == Some(b'"') {
+                    None
+                } else {
+                    Some(b'"')
+                };
             }
-            (b'\x60', _) => {
-                let (sub, end) = find_backtick(full, i + 1)?;
-                on_fragment(sub, ShellScope::Subcommand);
-                i = end;
+            b'\'' if !double => {
+                quote = if quote == Some(b'\'') {
+                    None
+                } else {
+                    Some(b'\'')
+                };
             }
-            (b'&' | b'|' | b';' | b'\n', _) => {
+            b'}' if quote.is_none() => match enclosing.pop() {
+                Some((outer_quote, outer_double)) => {
+                    quote = outer_quote;
+                    in_double_quotes = outer_double;
+                }
+                None => return Ok((i + 1, boundary, has_separator)),
+            },
+            b'&' | b'|' | b';' | b'\n' | b'(' | b')' if quote.is_none() => {
                 boundary.get_or_insert(i + 1);
                 has_separator = true;
-                i += 1;
             }
-            (b' ' | b'\t', _) => {
+            b' ' | b'\t' if quote.is_none() => {
                 boundary.get_or_insert(i + 1);
-                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(ShellScanError::Unclosed)
+}
+
+fn find_backtick(
+    full: &str,
+    start: usize,
+    in_double_quotes: bool,
+) -> Result<(Cow<'_, str>, usize), ShellScanError> {
+    let (bytes, mut i, mut last, mut unescaped) = (full.as_bytes(), start, start, String::new());
+    while let Some(&b) = bytes.get(i) {
+        match (b, bytes.get(i + 1).copied()) {
+            (b'\x60', _) => {
+                let body = if last == start {
+                    Cow::Borrowed(&full[start..i])
+                } else {
+                    unescaped.push_str(&full[last..i]);
+                    Cow::Owned(unescaped)
+                };
+                return Ok((body, i + 1));
+            }
+            (b'\\', Some(next)) => {
+                if matches!(next, b'$' | b'\x60' | b'\\' | b'\n')
+                    || in_double_quotes && next == b'"'
+                {
+                    unescaped.push_str(&full[last..i]);
+                    if next != b'\n' {
+                        unescaped.push(char::from(next));
+                    }
+                    last = i + 2;
+                }
+                i += 2;
             }
             _ => i += 1,
         }
@@ -866,30 +1232,37 @@ fn find_param_end<'a>(
     Err(ShellScanError::Unclosed)
 }
 
-fn find_backtick(full: &str, open_after: usize) -> Result<(&str, usize), ShellScanError> {
-    let (bytes, mut i) = (full.as_bytes(), open_after);
-    while let Some(&b) = bytes.get(i) {
-        if b == b'\\' {
-            i += usize::from(bytes.get(i + 1).is_some()) + 1;
-        } else if b == b'\x60' {
-            return Ok((&full[open_after..i], i + 1));
-        } else {
-            i += 1;
-        }
-    }
-    Err(ShellScanError::Unclosed)
-}
-
 fn record_unit(
-    u: &str,
-    units: &mut Vec<String>,
-    inner: &mut Vec<String>,
+    full: &str,
+    range: std::ops::Range<usize>,
+    continuations: &mut Vec<usize>,
+    scan: &mut ShellScan,
     top: bool,
 ) -> Result<(), ShellScanError> {
-    let u = u.trim();
-    if !u.is_empty() {
-        (if top { &mut *units } else { &mut *inner }).push(u.into());
-        strip_leading_env(u, inner)?;
+    let raw = &full[range.clone()];
+    let mut normalized = String::new();
+    let unit = if continuations.is_empty() {
+        raw.trim()
+    } else {
+        let mut start = range.start;
+        for at in continuations.drain(..) {
+            normalized.push_str(&full[start..at]);
+            start = at + 2;
+        }
+        normalized.push_str(&full[start..range.end]);
+        normalized.trim()
+    };
+    if !unit.is_empty() {
+        if unit != raw.trim() {
+            scan.inner.push(raw.trim().into());
+        }
+        (if top {
+            &mut scan.units
+        } else {
+            &mut scan.inner
+        })
+        .push(unit.into());
+        strip_leading_env(unit, &mut scan.inner)?;
     }
     Ok(())
 }
@@ -918,21 +1291,17 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
         };
         let mut quote = None;
         while let Some(&b) = bytes.get(i) {
-            if let Some(step) =
-                step_shell_common(unit, &mut i, &mut quote, 0, &mut |_, _| {}, None)?
-            {
+            if let Some(step) = step_shell_common(unit, &mut i, &mut quote, 0, &mut |_| {})? {
                 if let ShellStep::Parameter(Some(boundary)) = step {
                     // Keep both the actual suffix and the possible command inside the word.
                     inner.push(unit[boundary..].trim_start().into());
                 }
                 continue;
             }
-            match (b, bytes.get(i + 1).copied()) {
-                (b' ' | b'\t', _) => break,
-                (b'$', Some(b'(')) => i = find_delim(unit, i + 2, b'(', b')', 1)?.1,
-                (b'\x60', _) => i = find_backtick(unit, i + 1)?.1,
-                _ => i += 1,
+            if matches!(b, b' ' | b'\t') {
+                break;
             }
+            i += 1;
         }
         stripped = true;
         idx = i;
