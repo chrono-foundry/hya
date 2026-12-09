@@ -184,6 +184,13 @@ async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
             .build(),
     );
     let (addr, _t) = serve_server(&server, std::future::pending()).await;
+    // Node's built-in fetch sends Sec-Fetch-Mode without Origin or Sec-Fetch-Site.
+    let (status, body) = raw_http(
+        addr,
+        "GET /v2/health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Mode: cors\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200, "Node fetch headers: {body}");
     let dir = support::tempdir("loopback-browser");
     let cwd = dir.to_string_lossy().into_owned();
     let (mut api, conn) = hyper::client::conn::http1::handshake(TokioIo::new(
@@ -193,7 +200,7 @@ async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
     .unwrap();
     tokio::spawn(conn);
 
-    // A web page's CORS preflight, its POST, and any Sec-Fetch-* request are refused.
+    // Browser Origin and Sec-Fetch-Site are each sufficient to refuse a request.
     let mut preflight = req("OPTIONS", "/v2/pty", None);
     preflight
         .headers_mut()
@@ -212,7 +219,6 @@ async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
             "sec-fetch-site",
             "cross-site",
         ),
-        (req("GET", "/v2/health", None), "sec-fetch-mode", "cors"),
     ] {
         r.headers_mut().insert(name, val.parse().unwrap());
         api.ready().await.unwrap();

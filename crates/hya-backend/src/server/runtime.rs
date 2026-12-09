@@ -364,15 +364,11 @@ fn authority_host(auth: &str) -> Option<String> {
     normalize_host(&host).ok()
 }
 
-pub(crate) fn is_browser(h: &HeaderMap) -> bool {
-    [
-        "origin",
-        "sec-fetch-site",
-        "sec-fetch-mode",
-        "sec-fetch-dest",
-    ]
-    .iter()
-    .any(|k| h.contains_key(*k))
+fn is_browser(h: &HeaderMap, relay: bool) -> bool {
+    // Browsers send Sec-Fetch-Site with Sec-Fetch-Mode. Node fetch sends mode alone.
+    h.contains_key(header::ORIGIN)
+        || h.contains_key("sec-fetch-site")
+        || (relay && (h.contains_key("sec-fetch-mode") || h.contains_key("sec-fetch-dest")))
 }
 
 fn check_host(
@@ -385,10 +381,8 @@ fn check_host(
     let relay = Origin::of(ext) == Origin::Relay;
     // No browser may drive the daemon (no CORS, no token): any web page can reach loopback.
     // gRPC handlers reach this check through `admit`.
-    if !grpc && is_browser(h) {
-        return Err(
-            "request refused: browser requests (Origin / Sec-Fetch-*) are not accepted".into(),
-        );
+    if !grpc && is_browser(h, relay) {
+        return Err("request refused: browser requests are not accepted".into());
     }
     let mut names = h
         .get_all(header::HOST)
@@ -408,7 +402,7 @@ fn check_host(
             Ok(None)
         };
     }
-    if grpc && relay && is_browser(h) {
+    if grpc && relay && is_browser(h, relay) {
         return Err("browser requests are not accepted over the relay".into());
     }
     if let Some(bad) = names.iter().find(|n| !policy.allows(n)) {
