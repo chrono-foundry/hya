@@ -672,8 +672,8 @@ fn git_cmd(w: &Path) -> Command {
     .arg(w)
     .env("GIT_OPTIONAL_LOCKS", "0")
     .env("GIT_NO_LAZY_FETCH", "1")
-    // Also block transports on Git versions without GIT_NO_LAZY_FETCH.
-    .env("GIT_ALLOW_PROTOCOL", "");
+    // Older Git needs a nonempty entry that cannot name a remote alias.
+    .env("GIT_ALLOW_PROTOCOL", "!");
     c
 }
 fn git_run(w: &Path, args: &[&str]) -> Result<String, V2Error> {

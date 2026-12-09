@@ -390,7 +390,8 @@ async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         // A promisor remote would lazily fetch via repo-configured programs.
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
+        // Older Git needs a nonempty entry that cannot name a remote alias.
+        .env("GIT_ALLOW_PROTOCOL", "!")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
@@ -613,11 +614,31 @@ impl BatchBlobBudget {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/git_protocol_probe.rs"]
+mod git_protocol_probe;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_git_sets_transport_deny_sentinel() {
+        git_protocol_probe::check(
+            concat!(
+                module_path!(),
+                "::snapshot_git_sets_transport_deny_sentinel"
+            ),
+            async {
+                let cwd = tempfile::tempdir().unwrap();
+                assert!(git(cwd.path(), &["--version"]).await.is_some());
+            },
+        )
+        .await;
+    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {

@@ -35,6 +35,10 @@ use crate::server::harness::{
 };
 use crate::server::support::{self, AgentFixture};
 
+#[cfg(unix)]
+#[path = "../../support/git_protocol_probe.rs"]
+mod git_protocol_probe;
+
 const SCOPED_BUNDLE: &str = "hya/server-tests-scoped";
 const HEADER_REFUSAL: &str =
     "the x-hya-directory header is no longer supported; set the request's directory field";
@@ -1047,6 +1051,34 @@ async fn vcs_diff_summarizes_dirty_submodules() {
         "{diff}"
     );
     assert!(!diff.contains("changed in submodule"), "{diff}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vcs_diff_sets_transport_deny_sentinel() {
+    git_protocol_probe::check(
+        concat!(module_path!(), "::vcs_diff_sets_transport_deny_sentinel"),
+        async {
+            let app = router(nonexistent_cwd_state().await);
+            let repo = support::init_git_repo("vcs-transport-policy");
+            std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+            let (status, body) = send_scoped(
+                &app,
+                Method::GET,
+                "/v2/vcs/diff",
+                repo.to_str(),
+                Value::Null,
+            )
+            .await;
+            std::fs::remove_dir_all(repo).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body["diff"].as_str().unwrap().contains("+changed"),
+                "{body}"
+            );
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
