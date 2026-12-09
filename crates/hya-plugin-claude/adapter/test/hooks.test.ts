@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test"
-import { claudeHookPayload, claudeToolName, firstJsonObject, hookRegistrationsFrom, matcherMatches, parseClaudeHooks, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "../src/hooks"
+import { claudeHookPayload, claudeToolName, firstJsonObject, compileHookMatcher, hookRegistrationsFrom, parseClaudeHooks, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "../src/hooks"
 import { cleanupTempDirs } from "./helpers"
 
 afterEach(cleanupTempDirs)
+
+const matcherMatches = (matcher: string, tool: string) => compileHookMatcher("PreToolUse", matcher)(tool)
 
 test("parseClaudeHooks maps CC events, hooks wrapper, wildcards, drops non-commands, and tolerates malformed docs", () => {
   const hooks = parseClaudeHooks({

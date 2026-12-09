@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::{PoisonError, RwLock};
 
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
@@ -146,6 +147,41 @@ impl PreferenceCache {
     }
 }
 
+impl SessionStore {
+    /// Run a preference write and then `invalidate` in a detached task, so a
+    /// caller dropped after the write is queued cannot leave the cache stale.
+    async fn mutate_preference<P, F>(
+        &self,
+        owner: OwnerRunId,
+        bytes: usize,
+        input: P,
+        execute: F,
+        invalidate: fn(&PreferenceCache),
+    ) -> Result<(), StoreError>
+    where
+        P: Send + Sync + 'static,
+        F: for<'a> Fn(&'a P, &'a mut SqliteConnection) -> BoxFuture<'a, Result<(), StoreError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let result = store
+                .mutate_owned(owner, MutationKind::Other, bytes, input, execute)
+                .await;
+            invalidate(&store.preferences);
+            result
+        })
+        .await
+        .map_err(|err| {
+            StoreError::from(sqlx::Error::Protocol(format!(
+                "preference write task failed: {err}"
+            )))
+        })?
+    }
+}
+
 const MAX_AGENT_ID_LENGTH: usize = 1_024;
 const MAX_PROVIDER_ID_LENGTH: usize = 1_024;
 const MAX_MODEL_ID_LENGTH: usize = 4_096;
@@ -250,31 +286,28 @@ impl SessionStore {
         updated_at: i64,
     ) -> Result<(), StoreError> {
         validate_agent_effort_preference(agent_id, effort)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                agent_id.len() + effort.len(),
-                (agent_id.to_owned(), effort.to_owned()),
-                move |(agent_id, effort), conn| {
-                    Box::pin(async move {
-                        sqlx::query(
-                            "INSERT INTO agent_effort_preference (agent_id, effort, updated_at) VALUES (?, ?, ?)
-                             ON CONFLICT(agent_id) DO UPDATE SET
-                                effort = excluded.effort, updated_at = excluded.updated_at",
-                        )
-                        .bind(agent_id)
-                        .bind(effort)
-                        .bind(updated_at)
-                        .execute(conn)
-                        .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_agent_effort();
-        res
+        self.mutate_preference(
+            owner,
+            agent_id.len() + effort.len(),
+            (agent_id.to_owned(), effort.to_owned()),
+            move |(agent_id, effort), conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO agent_effort_preference (agent_id, effort, updated_at) VALUES (?, ?, ?)
+                         ON CONFLICT(agent_id) DO UPDATE SET
+                            effort = excluded.effort, updated_at = excluded.updated_at",
+                    )
+                    .bind(agent_id)
+                    .bind(effort)
+                    .bind(updated_at)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_agent_effort,
+        )
+        .await
     }
 
     /// Clear a preference; absent rows are intentionally idempotent.
@@ -284,25 +317,22 @@ impl SessionStore {
         agent_id: &str,
     ) -> Result<(), StoreError> {
         validate_non_empty_trimmed(agent_id, "agent_id", MAX_AGENT_ID_LENGTH)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                agent_id.len(),
-                agent_id.to_owned(),
-                move |agent_id, conn| {
-                    Box::pin(async move {
-                        sqlx::query("DELETE FROM agent_effort_preference WHERE agent_id = ?")
-                            .bind(agent_id)
-                            .execute(conn)
-                            .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_agent_effort();
-        res
+        self.mutate_preference(
+            owner,
+            agent_id.len(),
+            agent_id.to_owned(),
+            move |agent_id, conn| {
+                Box::pin(async move {
+                    sqlx::query("DELETE FROM agent_effort_preference WHERE agent_id = ?")
+                        .bind(agent_id)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_agent_effort,
+        )
+        .await
     }
 }
 
@@ -380,33 +410,30 @@ impl SessionStore {
         entry: &AgentModelPreference,
     ) -> Result<(), StoreError> {
         validate_agent_model_preference(entry)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                entry.agent.as_str().len() + entry.provider_id.len() + entry.model_id.len(),
-                entry.clone(),
-                move |entry, conn| {
-                    Box::pin(async move {
-                        sqlx::query(
-                            "INSERT INTO agent_model_preference (agent_id, provider_id, model_id) \
+        self.mutate_preference(
+            owner,
+            entry.agent.as_str().len() + entry.provider_id.len() + entry.model_id.len(),
+            entry.clone(),
+            move |entry, conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO agent_model_preference (agent_id, provider_id, model_id) \
                  VALUES (?, ?, ?) \
                  ON CONFLICT(agent_id) DO UPDATE SET \
                      provider_id = excluded.provider_id, \
                      model_id = excluded.model_id",
-                        )
-                        .bind(entry.agent.as_str())
-                        .bind(&entry.provider_id)
-                        .bind(&entry.model_id)
-                        .execute(conn)
-                        .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_agent_model();
-        res
+                    )
+                    .bind(entry.agent.as_str())
+                    .bind(&entry.provider_id)
+                    .bind(&entry.model_id)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_agent_model,
+        )
+        .await
     }
 
     /// Remove one Agent's durable model preference under the runtime-owner fence.
@@ -425,25 +452,22 @@ impl SessionStore {
         agent: &AgentName,
     ) -> Result<(), StoreError> {
         validate_non_empty_trimmed(agent.as_str(), "agent_id", MAX_AGENT_ID_LENGTH)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                agent.as_str().len(),
-                agent.clone(),
-                move |agent, conn| {
-                    Box::pin(async move {
-                        sqlx::query("DELETE FROM agent_model_preference WHERE agent_id = ?")
-                            .bind(agent.as_str())
-                            .execute(conn)
-                            .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_agent_model();
-        res
+        self.mutate_preference(
+            owner,
+            agent.as_str().len(),
+            agent.clone(),
+            move |agent, conn| {
+                Box::pin(async move {
+                    sqlx::query("DELETE FROM agent_model_preference WHERE agent_id = ?")
+                        .bind(agent.as_str())
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_agent_model,
+        )
+        .await
     }
 }
 
@@ -559,37 +583,34 @@ impl SessionStore {
         updated_at: i64,
     ) -> Result<(), StoreError> {
         validate_model_effort_preference(provider_id, model_id, effort)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                provider_id.len() + model_id.len() + effort.len(),
-                (
-                    provider_id.to_owned(),
-                    model_id.to_owned(),
-                    effort.to_owned(),
-                ),
-                move |(provider_id, model_id, effort), conn| {
-                    Box::pin(async move {
-                        sqlx::query(
-                            "INSERT INTO model_effort_preference
+        self.mutate_preference(
+            owner,
+            provider_id.len() + model_id.len() + effort.len(),
+            (
+                provider_id.to_owned(),
+                model_id.to_owned(),
+                effort.to_owned(),
+            ),
+            move |(provider_id, model_id, effort), conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO model_effort_preference
                     (provider_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?)
                  ON CONFLICT(provider_id, model_id) DO UPDATE SET
                     effort = excluded.effort, updated_at = excluded.updated_at",
-                        )
-                        .bind(provider_id)
-                        .bind(model_id)
-                        .bind(effort)
-                        .bind(updated_at)
-                        .execute(conn)
-                        .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_model_effort();
-        res
+                    )
+                    .bind(provider_id)
+                    .bind(model_id)
+                    .bind(effort)
+                    .bind(updated_at)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_model_effort,
+        )
+        .await
     }
 
     /// Clear a preference; absent rows are intentionally idempotent.
@@ -600,28 +621,25 @@ impl SessionStore {
         model_id: &str,
     ) -> Result<(), StoreError> {
         validate_model_key(provider_id, model_id)?;
-        let res = self
-            .mutate_owned(
-                owner,
-                MutationKind::Other,
-                provider_id.len() + model_id.len(),
-                (provider_id.to_owned(), model_id.to_owned()),
-                move |(provider_id, model_id), conn| {
-                    Box::pin(async move {
-                        sqlx::query(
-                            "DELETE FROM model_effort_preference WHERE provider_id = ? AND model_id = ?",
-                        )
-                        .bind(provider_id)
-                        .bind(model_id)
-                        .execute(conn)
-                        .await?;
-                        Ok(())
-                    })
-                },
-            )
-            .await;
-        self.preferences.invalidate_model_effort();
-        res
+        self.mutate_preference(
+            owner,
+            provider_id.len() + model_id.len(),
+            (provider_id.to_owned(), model_id.to_owned()),
+            move |(provider_id, model_id), conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "DELETE FROM model_effort_preference WHERE provider_id = ? AND model_id = ?",
+                    )
+                    .bind(provider_id)
+                    .bind(model_id)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
+            PreferenceCache::invalidate_model_effort,
+        )
+        .await
     }
 }
 
@@ -834,6 +852,59 @@ mod tests {
             store.list_model_effort_preferences().await.unwrap()[0].effort,
             "max"
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_preference_write_still_invalidates_the_cache() {
+        let _lock = crate::store::file_store_test_lock().await;
+        let dir = std::env::temp_dir().join(format!("hya-pref-drop-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = SessionStore::connect(dir.join("prefs.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let owner = OwnerRunId::new();
+        store.claim_runtime_owner(owner).unwrap();
+        let effort = async || {
+            store
+                .get_model_effort_preference("openai", "gpt")
+                .await
+                .unwrap()
+                .unwrap()
+                .effort
+        };
+        store
+            .upsert_model_effort_preference(owner, "openai", "gpt", "low", 1)
+            .await
+            .unwrap();
+        assert_eq!(effort().await, "low");
+
+        let mut write =
+            Box::pin(store.upsert_model_effort_preference(owner, "openai", "gpt", "max", 2));
+        assert!(futures::poll!(&mut write).is_pending());
+        drop(write);
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, async {
+            while sqlx::query_scalar::<_, String>("SELECT effort FROM model_effort_preference")
+                .fetch_one(&store.read_pool)
+                .await
+                .unwrap()
+                != "max"
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queued write commits without its caller");
+        tokio::time::timeout(wait, async {
+            while effort().await != "max" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the committed preference is visible through the cache");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

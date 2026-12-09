@@ -270,22 +270,20 @@ async fn bridge_mcp(
         .current_dir(cwd);
     cmd.stdin(ProcStdio::piped())
         .stdout(ProcStdio::piped())
-        .stderr(ProcStdio::inherit())
-        .process_group(0)
-        .kill_on_drop(true);
-    let mut ch = cmd
-        .spawn()
+        .stderr(ProcStdio::inherit());
+    let mut ch = crate::plugin::child_io::GroupChild::spawn(&mut cmd)
         .with_context(|| format!("start {}", s.command.display()))?;
     let (mut rd, mut wr) = st.into_split();
-    let mut ci = ch.stdin.take().context("missing MCP input")?;
-    let mut co = ch.stdout.take().context("missing MCP output")?;
+    let (stdout, stdin) = ch.take_stdio();
+    let mut ci = stdin.context("missing MCP input")?;
+    let mut co = stdout.context("missing MCP output")?;
     let copied = tokio::select! {
         r = tokio::io::copy(&mut rd, &mut ci) => r,
         r = tokio::io::copy(&mut co, &mut wr) => r,
         r = ch.wait() => { anyhow::ensure!(r?.success(), "MCP server exited non-zero"); return Ok(()); }
         () = stop.cancelled() => Ok(0),
     };
-    crate::plugin::child_io::kill_group(&mut ch)?;
+    ch.kill_group()?;
     ch.wait().await?;
     copied?;
     Ok(())

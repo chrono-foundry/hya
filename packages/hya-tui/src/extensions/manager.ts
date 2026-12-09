@@ -69,6 +69,7 @@ export class ExtensionManager {
       for (const raw of entries) { const p = parseCatalogEntry(raw); if (typeof p === "string") rejected.push(p); else wanted.set(p.bundleId, p) }
       if (seq !== this.loadSeq) return rejected
       for (const [id, e] of this.running) { const next = wanted.get(id); if (next && next.preparedDigest === e.catalog.preparedDigest && this.allowed(id, opts) === (e.state !== "disabled" && e.state !== "blocked") && (!opts.remote && (opts.trusted(next.bundleId) ?? next.firstParty)) === e.jit && opts.remote === this.remote) { wanted.delete(id); continue } this.running.delete(id); await this.shutdown(e) }
+      if (this.remote !== opts.remote) await this.stopHost()
       this.remote = opts.remote
       if (seq !== this.loadSeq) return rejected
       const starts: Promise<void>[] = []
@@ -222,8 +223,9 @@ export class ExtensionManager {
   private ensureHost(sdk: InstalledSdk): Promise<HostChannel> {
     if (this.host && !this.host.failure) return Promise.resolve(this.host)
     return (this.hostStart ??= (async () => {
-      await mkdir(this.options.cacheRoot, { recursive: true })
-      const plan = await planSandbox(defined({ argv: [this.options.bun ?? globalThis.process.execPath, "--config=/dev/null", join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, this.options.cacheRoot], cacheRoot: this.options.cacheRoot, confineBin: this.options.confineBin }))
+      const cacheDir = extensionCacheDir(this.options.cacheRoot, this.remote)
+      await mkdir(cacheDir, { recursive: true })
+      const plan = await planSandbox(defined({ argv: [this.options.bun ?? globalThis.process.execPath, "--config=/dev/null", join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, cacheDir], cacheRoot: this.options.cacheRoot, confineBin: this.options.confineBin }))
       this.hostIsolated = plan.isolated; this.hostWarning = plan.warning
       const link: HostChannel = new HostChannel({ argv: plan.argv, timeoutMs: this.options.timeoutMs ?? 5_000, ...(this.options.spawn ? { spawn: this.options.spawn } : {}), serve: (m, p) => this.serveHost(m, p), log: (ext, line) => { const target = ext === undefined ? undefined : this.running.get(ext); for (const t of target ? [target] : this.running.values()) { t.log.push(line.slice(0, 1_000)); if (t.log.length > 20) t.log.splice(0, t.log.length - 20) } this.bumpList() }, onExit: (reason) => { if (this.host !== link) return; this.host = undefined; for (const e of this.running.values()) if (e.state === "running") { const log = e.log.at(-1); this.fail(e, `extension host ${reason}${log ? ` · ${log}` : ""}`); this.restartLater(e) } } })
       return (this.host = link)
@@ -240,7 +242,7 @@ export class ExtensionManager {
     const superseded = () => this.running.get(ext) !== e || e.state !== "starting" || e.starts.length !== attempt; let host: HostChannel | undefined
     try {
       const [dir, started] = await Promise.all([materialize(catalog, extensionCacheDir(this.options.cacheRoot, this.remote)), this.ensureHost(sdk)]); host = started; e.isolated = this.hostIsolated; if (this.hostWarning) e.warnings.push(this.hostWarning)
-      const cachedBundle = bundledScriptPath(dir, sdk), hasBundle = await access(cachedBundle).then(() => true, () => false), loaded = await host.request<{ bundled?: string } | null>("host/load", defined({ ext, entry: join(dir, catalog.entry), permissions: catalog.permissions, jit: e.jit, bundledPath: hasBundle ? cachedBundle : undefined, returnBundled: hasBundle ? undefined : true, deadlineMs: this.options.vmDeadlineMs }))
+      const cachedBundle = bundledScriptPath(dir, sdk), hasBundle = await access(cachedBundle).then(() => true, () => false), loaded = await host.request<{ bundled?: string } | null>("host/load", defined({ ext, entry: join(dir, catalog.entry), extensionDir: dir, permissions: catalog.permissions, jit: e.jit, bundledPath: hasBundle ? cachedBundle : undefined, returnBundled: hasBundle ? undefined : true, deadlineMs: this.options.vmDeadlineMs }))
       if (!hasBundle && typeof loaded?.bundled === "string" && loaded.bundled) void writeBundledScript(cachedBundle, loaded.bundled)
       const auth = this.authFor(ext); await this.extReq(host, ext, "tui/initialize", defined({ api_version: extensionApiVersion, sdk_version: sdk.version, extension_id: ext, permissions: catalog.permissions, authorized_bundles: auth.length ? auth : undefined }))
       if (this.contextBuilder) this.context = this.contextBuilder(this.activePermissions())

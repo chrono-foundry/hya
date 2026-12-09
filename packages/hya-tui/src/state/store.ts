@@ -108,7 +108,8 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  const merged: SessionInfo = { ...current, ...row }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
+  // Full ProtoJSON session snapshots omit busy when it is false.
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
@@ -235,16 +236,18 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
 }
 /** How long a prompt is on screen before a digit or Enter answers it, so a key meant for the composer does not. */
 export const promptArmMs = 400
-export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
+export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "blocked" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
   if (key.ctrl || key.meta || key.shift) return { type: "none" }
-  const text = draft.trim(); if (text) return view.kind === "question" && isEnter(key) && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
+  const text = draft.trim(), enter = isEnter(key)
+  if (enter && !armed) return text ? { type: "blocked" } : { type: "none" }
+  if (text) return view.kind === "question" && enter && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
   if (view.group) { if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }; if (key.sequence === "x") return { type: "subjects", action: "next" } }
   const count = view.options.length, digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
-  if (!armed && (digit !== undefined || isEnter(key))) return { type: "none" }
+  if (!armed && digit !== undefined) return { type: "none" }
   if (digit !== undefined) { const opt = view.group ? view.options.find((r) => r.digit === digit) : view.options[digit - 1]; return view.group && !opt && digit <= 6 ? { type: "move", index } : opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   const up = key.name === "up" || (view.group && key.sequence === "k"), down = key.name === "down" || (view.group && key.sequence === "j")
   if (up || down) return { type: "move", index: (((index + (up ? -1 : 1)) % count) + count) % count }
-  if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
+  if (enter) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
 }
 export const respondBody = (c: PromptChoice, prior: readonly string[] = []): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? (prior.length ? { questionBatch: { answers: [...prior, c.answer].map((a) => ({ labels: [a] })) } } : { question: { answer: c.answer } }) : c.kind === "reject" ? { question: { rejected: true } } : undefined
@@ -900,8 +903,15 @@ export function createAppStore() {
     applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
     applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
-    setSessionBusy: (id: string, busy: boolean) => batch(() => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })); const sel = state.selected; if (sel?.id === id && sel.busy !== busy) set("selected", { ...sel, busy }) }),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
+    clearRevert: (s: SessionInfo) => {
+      const sel = state.selected
+      if (sel?.id !== s.id || sel.lastSeq !== s.lastSeq) return
+      batch(() => {
+        set("selected", { ...sel, revert: undefined })
+        mapRow(s.id, (r) => r.lastSeq === s.lastSeq ? { ...r, revert: undefined } : r)
+      })
+    },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
     syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs) } mapRow(row.id, (r) => sessionRow(r, row)) }),

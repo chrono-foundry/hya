@@ -739,6 +739,127 @@ async fn shutdown_ends_an_open_grpc_pty_stream() {
     let _ = del(&app, &format!("/v2/pty/{id}")).await;
 }
 
+#[tokio::test]
+async fn shutdown_ends_grpc_pty_waiting_for_attach() {
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt as _;
+
+    let state = base_state().await.build();
+    let streams = state.streams();
+    let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+    let req = axum::http::Request::post("/hya.v2.Pty/StreamPty")
+        .header("content-type", "application/grpc")
+        .body(body)
+        .unwrap();
+    let mut call = Box::pin(V2Grpc::new(state).oneshot(req));
+    // Poll the RPC to its first frame wait before closing the server streams.
+    assert!(futures::poll!(&mut call).is_pending());
+    streams.close(ShutdownReason::Stop);
+    let response = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("StreamPty hung waiting for attach during shutdown")
+        .unwrap();
+    let status = tonic::Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_cancels_grpc_pty_input_blocked_on_stdin() {
+    use pb::{pty_client_frame::Frame as In, pty_server_frame::Frame as Out};
+    use std::os::fd::AsRawFd as _;
+
+    let state = base_state().await.build();
+    let streams = state.streams();
+    let app = router(state.clone());
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let (addr, mut server_task) = serve_server(&build(state), async move {
+        let _ = stopping.await;
+        streams.close(ShutdownReason::Stop);
+    })
+    .await;
+    let cwd = support::tempdir("v2-pty-blocked-stdin");
+    let id = id_str(&ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": cwd})).await["id"]);
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (frames, rx) = tokio::sync::mpsc::channel(2);
+    let frame = |f| pb::PtyClientFrame { frame: Some(f) };
+    frames
+        .send(frame(In::Attach(pb::PtyAttach {
+            id: id.clone(),
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+    let mut out = pb::pty_client::PtyClient::new(channel)
+        .stream_pty(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    frames
+        .send(frame(In::Input(b"echo $$; exec sleep 60\n".to_vec())))
+        .await
+        .unwrap();
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            if let Some(Out::Output(data)) = out.message().await.unwrap().unwrap().frame {
+                line.extend(data);
+            }
+        }
+        String::from_utf8(line)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // Keep the pipe full even if shutdown kills the shell group before the RPC wakes.
+    let stdin = std::fs::File::open(format!("/proc/{pid}/fd/0")).unwrap();
+    let fd = stdin.as_raw_fd();
+    // SAFETY: fd refers to the open read end of the shell's stdin pipe.
+    let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0);
+    frames
+        .send(frame(In::Input(vec![
+            b'x';
+            2 * usize::try_from(capacity).unwrap()
+        ])))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut queued: libc::c_int = 0;
+            // SAFETY: FIONREAD writes the queued byte count into queued.
+            assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) }, 0);
+            if queued == capacity {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the gRPC input must fill the shell's stdin pipe before shutdown");
+
+    let reader = tokio::spawn(async move { while let Some(Ok(_)) = out.next().await {} });
+    stop.send(()).unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), &mut server_task).await;
+    drop(stdin);
+    let _ = del(&app, &format!("/v2/pty/{id}")).await;
+    drop(frames);
+    reader.abort();
+    if stopped.is_err() {
+        server_task.abort();
+    }
+    stopped
+        .expect("serve() hung on a StreamPty blocked writing stdin")
+        .unwrap();
+}
+
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(

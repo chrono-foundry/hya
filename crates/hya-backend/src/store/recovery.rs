@@ -108,7 +108,8 @@ impl SessionStore {
     ///
     /// # Errors
     /// Returns [`StoreError::RuntimeOwnerClaimRequired`] without the claim, or
-    /// SQLite / decode failures.
+    /// storage faults. Other per-session failures, such as an undecodable
+    /// event, are logged and that session is skipped.
     pub async fn recover_interrupted_turns(
         &self,
         owner: OwnerRunId,
@@ -122,10 +123,21 @@ impl SessionStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut report = InterruptedTurnRecovery::default();
         for key in keys {
-            let session = crate::store::decode_session_key(&key)?;
-            let envelopes = self
-                .close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON)
-                .await?;
+            let closed = async {
+                let session = crate::store::decode_session_key(&key)?;
+                self.close_open_turns(session, FinishCause::Interrupted, INTERRUPTED_REASON)
+                    .await
+            };
+            // One unreadable session must not keep the others, or the daemon,
+            // from starting; its open turns stay for a later repair.
+            let envelopes = match closed.await {
+                Ok(envelopes) => envelopes,
+                Err(error) if error.is_storage_fault() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "skipped interrupted-turn recovery");
+                    continue;
+                }
+            };
             let messages = envelopes
                 .iter()
                 .filter(|envelope| matches!(envelope.event, Event::MessageFinished { .. }))
@@ -239,5 +251,54 @@ mod tests {
             !plan.contains("SCAN grant_row") && !plan.contains("SCAN terminal"),
             "{plan}"
         );
+    }
+
+    #[tokio::test]
+    async fn undecodable_session_does_not_block_recovery_of_others() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let owner = OwnerRunId::new();
+        store.claim_runtime_owner(owner).unwrap();
+        let [healthy, broken] = [SessionId::new(), SessionId::new()];
+        for session in [healthy, broken] {
+            store
+                .append_events(
+                    session,
+                    vec![
+                        Event::SessionCreated {
+                            session,
+                            parent: None,
+                            project: None,
+                            kind: hya_native_v3_wire::domain::SessionKind::Project,
+                            agent: "build".into(),
+                            model: "fake".into(),
+                            workdir: "/tmp".into(),
+                        },
+                        Event::MessageStarted {
+                            session,
+                            message: hya_native_v3_wire::domain::MessageId::new(),
+                            role: Role::Assistant,
+                            agent: None,
+                            model: None,
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
+            .bind(broken.storage_key())
+            .bind(format!(r#"{{"type":"future_event","session":"{broken}"}}"#))
+            .execute(&store.writer_pool)
+            .await
+            .unwrap();
+
+        let report = store.recover_interrupted_turns(owner).await.unwrap();
+        assert_eq!((report.sessions, report.messages), (1, 1));
+        let open: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT session_id FROM open_assistant_message")
+                .fetch_all(&store.writer_pool)
+                .await
+                .unwrap();
+        assert_eq!(open, [broken.storage_key().to_vec()]);
     }
 }

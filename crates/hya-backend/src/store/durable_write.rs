@@ -214,21 +214,16 @@ impl SessionStore {
                 .await?;
             return Ok((std::mem::take(&mut result.envelopes), result.into_value()));
         }
-        let mut tx = self.writer_pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_transaction().await?;
         let now = now_millis();
-        let acquired = guards.check_and_acquire(&mut tx, now).await?;
-        insert_blobs(&mut tx, &blobs).await?;
+        let acquired = guards.check_and_acquire(tx.inner_mut(), now).await?;
+        insert_blobs(tx.inner_mut(), &blobs).await?;
         let mut envelopes = Vec::with_capacity(events.len());
         for (session, event) in events {
-            let (seq, ts_millis) =
-                crate::store::insert_event_in_tx(&mut tx, session, &event, None).await?;
-            envelopes.push(Envelope {
-                seq,
-                ts_millis,
-                event,
-            });
+            envelopes
+                .push(crate::store::append_event_in_transaction(&mut tx, session, event).await?);
         }
-        guards.release(&mut tx, now).await?;
+        guards.release(tx.inner_mut(), now).await?;
         tx.commit().await?;
         Ok((envelopes, acquired))
     }

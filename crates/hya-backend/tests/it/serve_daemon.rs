@@ -188,6 +188,32 @@ fn state_dir_database_discovery_and_log_are_owner_only() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn server_status_accepts_a_foreign_owned_state_dir() -> TestResult {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let foreign = Path::new("/proc/1");
+    let meta = std::fs::metadata(foreign)?;
+    // SAFETY: geteuid only reads process attributes.
+    if meta.uid() == unsafe { libc::geteuid() } {
+        eprintln!("foreign-owned directory fixture unavailable");
+        return Ok(());
+    }
+    assert_ne!(meta.mode() & 0o077, 0);
+    let scratch = Scratch::new("hya-foreign-state")?;
+    std::fs::create_dir(scratch.0.join("state"))?;
+    symlink(foreign, scratch.0.join("state/hya"))?;
+    let out = run_bounded(
+        scratch.hya().args(["server", "status"]),
+        Duration::from_secs(30),
+    )?;
+    let text = crate::common::combined_text(&out);
+    assert!(text.contains("no hya server is running"), "{text}");
+    assert_eq!(std::fs::metadata(foreign)?.mode(), meta.mode());
+    Ok(())
+}
+
 #[test]
 fn restart_replaces_the_daemon() -> TestResult {
     let scratch = Scratch::new("hya-daemon-restart")?;

@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-use std::future::Future;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -547,30 +547,30 @@ pub(crate) trait RpcError: From<codec::FrameError> + Clone + Send + Sync + 'stat
 
 pub(crate) struct ChildReaper {
     io_tasks: Option<TaskTracker>,
-    child: StdMutex<Option<Child>>,
+    child: StdMutex<Option<GroupChild>>,
 }
 
 impl ChildReaper {
-    pub(crate) fn new(child: Child) -> Self {
+    fn new(child: GroupChild) -> Self {
         Self {
             io_tasks: io_tasks::current(),
             child: StdMutex::new(Some(child)),
         }
     }
     pub(crate) fn pid(&self) -> Option<u32> {
-        lock(&self.child).as_ref().and_then(Child::id)
+        lock(&self.child).as_ref().and_then(GroupChild::id)
     }
-    pub(crate) fn take(&self) -> Option<Child> {
+    pub(crate) fn take(&self) -> Option<GroupChild> {
         lock(&self.child).take()
     }
     pub(crate) fn kill_now(&self) {
         if let Some(c) = lock(&self.child).as_mut() {
-            let _ = kill_group(c);
+            let _ = c.kill_group();
         }
     }
     pub(crate) fn drop_reap<F: Future<Output = ()> + Send + 'static>(
         &self,
-        f: impl FnOnce(Child) -> F,
+        f: impl FnOnce(GroupChild) -> F,
     ) {
         self.kill_now();
         if let Some(c) = self.take()
@@ -581,14 +581,84 @@ impl ChildReaper {
     }
 }
 
-/// SIGKILLs the process group that `child` leads (`spawn_child` makes it a
-/// group leader), so descendants of wrappers such as `sh -c` or `npx` die too.
-pub(crate) fn kill_group(child: &mut Child) -> std::io::Result<()> {
-    let Some(pid) = child.id() else {
-        return Ok(());
-    };
+static CHILD_GROUPS: StdMutex<BTreeSet<libc::pid_t>> = StdMutex::new(BTreeSet::new());
+
+pub(crate) struct GroupChild(Child);
+
+impl GroupChild {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let mut groups = lock(&CHILD_GROUPS);
+        // SAFETY: the hook uses only async-signal-safe operations before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                // Start a new process group and detach from the controlling terminal.
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.kill_on_drop(true).spawn()?;
+        let Some(pid) = child.id() else {
+            unreachable!("a newly spawned child has a PID");
+        };
+        groups.insert(pid as libc::pid_t);
+        Ok(Self(child))
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.0.id()
+    }
+
+    pub(crate) fn take_stdio(&mut self) -> (Option<ChildStdout>, Option<ChildStdin>) {
+        (self.0.stdout.take(), self.0.stdin.take())
+    }
+
+    pub(crate) fn kill_group(&self) -> std::io::Result<()> {
+        self.id()
+            .map_or(Ok(()), |pid| kill_group(pid as libc::pid_t))
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let Some(pid) = self.id() else {
+            return self.0.wait().await;
+        };
+        let mut wait = std::pin::pin!(self.0.wait());
+        poll_fn(|cx| {
+            // Serialize reaping and removal so a forced exit cannot signal a reused PGID.
+            let mut groups = lock(&CHILD_GROUPS);
+            let result = wait.as_mut().poll(cx);
+            if let std::task::Poll::Ready(Ok(_)) = result {
+                groups.remove(&(pid as libc::pid_t));
+            }
+            result
+        })
+        .await
+    }
+}
+
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.id() {
+            let mut groups = lock(&CHILD_GROUPS);
+            let _ = self.kill_group();
+            groups.remove(&(pid as libc::pid_t));
+        }
+    }
+}
+
+pub(crate) fn exit_with_child_cleanup(code: i32) -> ! {
+    // Hold the lock through exit to prevent another child from spawning after cleanup.
+    let groups = lock(&CHILD_GROUPS);
+    for &pgid in groups.iter() {
+        let _ = kill_group(pgid);
+    }
+    std::process::exit(code);
+}
+
+fn kill_group(pgid: libc::pid_t) -> std::io::Result<()> {
     // SAFETY: killpg only sends a signal; it has no memory-safety preconditions.
-    if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+    if unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -614,24 +684,21 @@ pub(crate) fn spawn_child<E: RpcError>(
             Stdio::inherit()
         } else {
             Stdio::null()
-        })
-        .process_group(0)
-        .kill_on_drop(true);
+        });
     if let Some(env) = env {
         cmd.envs(env);
     }
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| codec::FrameError::Io(e.to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| E::missing_pipe("stdout"))?;
-    let stdin = child.stdin.take().ok_or_else(|| E::missing_pipe("stdin"))?;
-    Ok((ChildReaper::new(child), stdout, stdin))
+    let mut child =
+        GroupChild::spawn(&mut cmd).map_err(|e| codec::FrameError::Io(e.to_string()))?;
+    let (stdout, stdin) = child.take_stdio();
+    Ok((
+        ChildReaper::new(child),
+        stdout.ok_or_else(|| E::missing_pipe("stdout"))?,
+        stdin.ok_or_else(|| E::missing_pipe("stdin"))?,
+    ))
 }
 
 pub(crate) fn response_result<E: RpcError>(r: JsonRpcResponse, null_ok: bool) -> Result<Value, E> {
@@ -937,6 +1004,106 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
     use tokio_util::sync::CancellationToken;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_child_detaches_from_controlling_terminal() {
+        use std::fs::File;
+        use std::io;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        use tokio::process::Command;
+        use tokio::time::timeout;
+
+        const MODE: &str = "HYA_TEST_GROUP_CHILD_PTY";
+        const TEST: &str =
+            "plugin::child_io::tests::group_child_detaches_from_controlling_terminal";
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", TEST, "--nocapture"])
+            .kill_on_drop(true);
+
+        match std::env::var(MODE).as_deref() {
+            Ok("probe") => {
+                assert_eq!(
+                    File::open("/dev/tty").unwrap_err().raw_os_error(),
+                    Some(libc::ENXIO)
+                );
+                println!("tty detached");
+                std::future::pending::<()>().await;
+            }
+            Ok("session") => {
+                assert!(File::open("/dev/tty").is_ok(), "PTY must be controlling");
+                cmd.env(MODE, "probe").stdout(Stdio::piped());
+                let mut child = super::GroupChild::spawn(&mut cmd).unwrap();
+                let pid = child.id().unwrap() as libc::pid_t;
+                // SAFETY: pid is the live child we just spawned.
+                assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+                let mut lines = BufReader::new(child.take_stdio().0.unwrap()).lines();
+                timeout(TIMEOUT, async {
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if line == "tty detached" {
+                            return;
+                        }
+                    }
+                    panic!("child did not confirm it had no controlling terminal");
+                })
+                .await
+                .unwrap();
+                child.kill_group().unwrap();
+                let status = timeout(TIMEOUT, child.wait()).await.unwrap().unwrap();
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+            }
+            _ => {
+                let (mut master, mut slave) = (-1, -1);
+                // SAFETY: both out pointers are valid and the optional arguments are null.
+                assert_eq!(
+                    unsafe {
+                        libc::openpty(
+                            &raw mut master,
+                            &raw mut slave,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        )
+                    },
+                    0
+                );
+                // SAFETY: openpty returned two fresh file descriptors.
+                let (master, slave) =
+                    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+                for fd in [&master, &slave] {
+                    // SAFETY: both file descriptors are open.
+                    assert_eq!(
+                        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+                        0
+                    );
+                }
+                cmd.env(MODE, "session").stdin(Stdio::from(slave));
+                // SAFETY: the hook uses only async-signal-safe operations before exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let mut session = cmd.spawn().unwrap();
+                assert!(
+                    timeout(3 * TIMEOUT, session.wait())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .success()
+                );
+                drop(master);
+            }
+        }
+    }
 
     struct FlushCount(Arc<AtomicUsize>);
     impl AsyncWrite for FlushCount {

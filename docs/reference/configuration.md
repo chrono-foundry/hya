@@ -126,7 +126,9 @@ reasoning = "low"
 
 ### `mcp.<server>`
 
-Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`. A reply from a server may be up to 16 MiB; a larger one fails that request.
+Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../guide/skills-commands-and-mcp.md)). Server names may use ASCII letters, digits, `-`, and `_`.
+
+Stdio replies and Streamable HTTP POST response bodies (JSON or SSE) are capped at 16 MiB. Exceeding the limit fails the request. For Streamable HTTP with SSE, the limit counts all bytes read from the POST response body, including events before the matching reply. Classic SSE uses a separate event stream outside this limit.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |

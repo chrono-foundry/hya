@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest import mock
 
@@ -552,6 +554,75 @@ class CheckWebHelpersTests(unittest.TestCase):
             iter_html_refs(html),
             ["#live", "assets/a.webp", "assets/a-1x.webp", "assets/a-2x.webp"],
         )
+
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def repo_text(rel: str) -> str:
+    return (REPO / rel).read_text(encoding="utf-8")
+
+
+def job_block(workflow: str, job: str) -> str:
+    match = re.search(rf"(?m)^  {re.escape(job)}:\n((?:(?:    .*)?\n)*)", workflow)
+    assert match is not None, f"job {job} not found"
+    return match.group(1)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_release_calls_install_smoke_after_publishing(self) -> None:
+        # A release published with GITHUB_TOKEN fires no `release` event, so
+        # release.yml calls the smoke itself.
+        smoke = repo_text(".github/workflows/install-smoke.yml")
+        self.assertRegex(smoke, r"(?m)^  workflow_call:$")
+        self.assertNotRegex(smoke, r"(?m)^  release:")
+        # Release archives ship no bundles; the profile lands in the registry.
+        self.assertIn('test ! -d "$prefix/bundles"', smoke)
+        job = job_block(repo_text(".github/workflows/release.yml"), "install-smoke")
+        self.assertIn("needs: release\n", job)
+        self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
+
+    def test_release_build_requires_tag_on_main_with_green_ci_gate(self) -> None:
+        build = job_block(repo_text(".github/workflows/release.yml"), "build")
+        self.assertIn("      checks: read\n", build)
+        validate = build.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('compare/$GITHUB_SHA...main', validate)
+        self.assertIn("check_name=ci-gate", validate)
+
+    def test_ci_bun_is_checksum_pinned_like_the_release_installer(self) -> None:
+        for path in [*REPO.glob(".github/workflows/*.yml"), *REPO.glob(".github/actions/*/action.yml")]:
+            self.assertNotIn("bun.sh/install", path.read_text(encoding="utf-8"), path)
+        sha256 = re.compile(r"\b[0-9a-f]{64}\b")
+        pinned = set(sha256.findall(repo_text(".github/actions/setup-bun/action.yml")))
+        self.assertEqual(len(pinned), 4)
+        self.assertLessEqual(pinned, set(sha256.findall(repo_text("scripts/hya-install.sh"))))
+
+    def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
+        guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
+        frontend = job_block(repo_text(".github/workflows/ci.yml"), "frontend")
+        self.assertIn(guards, frontend)
+        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
+        check_changed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check_changed)
+        cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
+        self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
+
+    def test_generated_code_drift_check_covers_relay(self) -> None:
+        build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")
+        drift = re.search(r'(?s)"\$\{RUNNER_TEMP\}/ci-bins/xtask" gen-api\n(.*?)git diff HEAD --exit-code', build)
+        self.assertIsNotNone(drift)
+        self.assertIn('"${RUNNER_TEMP}/ci-bins/xtask" gen-relay\n', drift.group(1))
+
+    def test_workflow_cargo_packages_exist_in_the_workspace(self) -> None:
+        workspace = tomllib.loads(repo_text("Cargo.toml"))["workspace"]
+        manifests = [m for pattern in workspace["members"] for m in REPO.glob(f"{pattern}/Cargo.toml")]
+        packages = {tomllib.loads(m.read_text(encoding="utf-8"))["package"]["name"] for m in manifests}
+        for path in REPO.glob(".github/workflows/*.yml"):
+            text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+            for line in text.splitlines():
+                if "cargo " in line:
+                    for package in re.findall(r"\s-p\s+([\w-]+)", line):
+                        self.assertIn(package, packages, f"{path.name}: {line.strip()}")
 
 
 if __name__ == "__main__":

@@ -2237,16 +2237,13 @@ pub mod wire {
             }
         }
 
-        pub fn input(&self) -> Result<Value, ProviderError> {
+        /// Empty arguments mean a parameterless call, unless the output was cut off.
+        #[must_use]
+        pub fn input(&self, truncated: bool) -> Value {
             match serde_json::from_slice(self.args.as_bytes()) {
-                Ok(v) => Ok(v),
-                Err(e) if self.args.is_empty() => Err(ProviderError::Decode(format!(
-                    "tool {} arguments: {e}",
-                    self.name
-                ))),
-                Err(e) => {
-                    Ok(json!({ INVALID_ARGUMENTS: {"text": self.args, "error": e.to_string()} }))
-                }
+                Ok(v) => v,
+                Err(_) if self.args.is_empty() && !truncated => json!({}),
+                Err(e) => json!({ INVALID_ARGUMENTS: {"text": self.args, "error": e.to_string()} }),
             }
         }
 
@@ -2535,8 +2532,12 @@ pub mod openai {
         message: MessageId,
         reasoning_part: Option<PartId>,
         text_part: Option<PartId>,
-        tools: BTreeMap<usize, ToolAsm>,
-        finish: FinishReason,
+        /// Calls in arrival order, paired with their original wire index.
+        tools: Vec<(usize, ToolAsm)>,
+        /// Wire `index` to the position of the call it currently names.
+        tool_slots: BTreeMap<usize, usize>,
+        tool_ids: BTreeMap<String, usize>,
+        finish: Option<FinishReason>,
         usage: TokenUsage,
         finished: bool,
     }
@@ -2549,8 +2550,10 @@ pub mod openai {
                 message,
                 reasoning_part: None,
                 text_part: None,
-                tools: BTreeMap::new(),
-                finish: FinishReason::Stop,
+                tools: Vec::new(),
+                tool_slots: BTreeMap::new(),
+                tool_ids: BTreeMap::new(),
+                finish: None,
                 usage: TokenUsage::default(),
                 finished: false,
             }
@@ -2577,16 +2580,56 @@ pub mod openai {
             }
         }
 
-        fn close(&mut self) -> Result<Vec<Event>, ProviderError> {
+        /// Explicit IDs survive index collisions. An index-only fragment follows
+        /// the most recently seen call at that index.
+        fn slot(&mut self, index: usize, id: Option<&str>) -> &mut ToolAsm {
+            let known = id.and_then(|id| self.tool_ids.get(id).copied());
+            let key = known
+                .or_else(|| {
+                    self.tool_slots.get(&index).copied().filter(|key| {
+                        // A new ID can still name a call that began without one.
+                        id.is_none()
+                            || self.tools[*key]
+                                .1
+                                .provider_data
+                                .as_ref()
+                                .and_then(|data| data.get("call_id"))
+                                .is_none()
+                    })
+                })
+                .unwrap_or_else(|| {
+                    let key = self.tools.len();
+                    self.tools.push((index, ToolAsm::new()));
+                    key
+                });
+            self.tool_slots.insert(index, key);
+            let entry = &mut self.tools[key].1;
+            if let Some(id) = id
+                && known.is_none()
+            {
+                self.tool_ids.insert(id.into(), key);
+                entry.set_provider_field("call_id", Value::String(id.into()));
+            }
+            entry
+        }
+
+        fn close(&mut self) -> Vec<Event> {
             if self.finished {
-                return Ok(Vec::new());
+                return Vec::new();
             }
             self.finished = true;
             let (session, message, mut out) = (self.session, self.message, Vec::new());
             self.end_r(&mut out);
             self.end_t(&mut out);
-            for (_, e) in std::mem::take(&mut self.tools) {
-                let input = e.input()?;
+            self.tool_slots.clear();
+            self.tool_ids.clear();
+            let finish = self.finish.unwrap_or(FinishReason::Stop);
+            let truncated = matches!(finish, FinishReason::Length | FinishReason::Error);
+            let mut tools = std::mem::take(&mut self.tools);
+            // Preserve arrival order for calls that share a wire index.
+            tools.sort_by_key(|(index, _)| *index);
+            for (_, e) in tools {
+                let input = e.input(truncated);
                 out.push(Event::ToolCallRequested {
                     session,
                     message,
@@ -2601,11 +2644,11 @@ pub mod openai {
                 session,
                 message,
                 role: Role::Assistant,
-                finish: self.finish,
+                finish,
                 tokens: (!self.usage.is_zero()).then_some(self.usage),
                 cause: None,
             });
-            Ok(out)
+            out
         }
     }
 
@@ -2809,7 +2852,7 @@ pub mod openai {
     impl OpenAiChatDecoder {
         fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
             let v: Value = serde_json::from_slice(data.as_bytes())?;
-            if let Some(u) = v.get("usage") {
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 let u64_at =
                     |o: Option<&Value>, k: &str| o.and_then(|o| o.get(k)).and_then(Value::as_u64);
                 let pd = u.get("prompt_tokens_details");
@@ -2890,14 +2933,11 @@ pub mod openai {
                             .and_then(Value::as_u64)
                             .and_then(|i| usize::try_from(i).ok())
                             .unwrap_or(0);
-                        let entry = self.tools.entry(idx).or_insert_with(ToolAsm::new);
-                        if let Some(id) = t
+                        let id = t
                             .get("id")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            entry.set_provider_field("call_id", Value::String(id.into()));
-                        }
+                            .filter(|s| !s.is_empty());
+                        let entry = self.slot(idx, id);
                         if let Some(sig) = t
                             .pointer("/extra_content/google/thought_signature")
                             .and_then(Value::as_str)
@@ -2941,12 +2981,12 @@ pub mod openai {
                 }
             }
             if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
-                self.finish = match f {
+                self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::Error,
+                    "content_filter" | "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
-                };
+                });
             }
             Ok(out)
         }
@@ -2954,7 +2994,12 @@ pub mod openai {
 
     impl Decoder for OpenAiChatDecoder {
         fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
-            self.close()
+            if !self.finished && self.finish.is_none() {
+                return Err(ProviderError::StreamInterrupted(
+                    "stream ended without finish_reason or [DONE]".into(),
+                ));
+            }
+            Ok(self.close())
         }
 
         fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
@@ -2963,7 +3008,7 @@ pub mod openai {
                 return Ok(Vec::new());
             }
             if data == "[DONE]" {
-                return self.close();
+                return Ok(self.close());
             }
             let Ok(MapOnly(frame)) = serde_json::from_str::<MapOnly<ChatStreamFrame<'_>>>(data)
             else {
@@ -3046,10 +3091,8 @@ pub mod openai {
                 if let Some(calls) = delta.tool_calls {
                     for MapOnly(t) in calls {
                         let idx = t.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
-                        let entry = self.tools.entry(idx).or_insert_with(ToolAsm::new);
-                        if let Some(id) = t.id.filter(|s| !s.is_empty()) {
-                            entry.set_provider_field("call_id", Value::String(id.into_owned()));
-                        }
+                        let id = t.id.filter(|s| !s.is_empty());
+                        let entry = self.slot(idx, id.as_deref());
                         if let Some(sig) = t
                             .extra_content
                             .and_then(|e| e.0.google)
@@ -3092,12 +3135,12 @@ pub mod openai {
                 }
             }
             if let Some(f) = choice.finish_reason.as_deref() {
-                self.finish = match f {
+                self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::Error,
+                    "content_filter" | "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
-                };
+                });
             }
             Ok(out)
         }

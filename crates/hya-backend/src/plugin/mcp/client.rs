@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, PendingReplies, RequestAdmission};
 use crate::plugin::child_io::{
-    ChildReaper, StdioTransport, io_tasks, kill_group, lock, response_result, spawn_child,
+    ChildReaper, StdioTransport, io_tasks, lock, response_result, spawn_child,
 };
 use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
 
@@ -73,7 +73,7 @@ impl ChildGuard {
     pub async fn shutdown(&self) {
         self.client.shutdown().await;
         if let Some(mut c) = self.reaper.take() {
-            let _ = kill_group(&mut c);
+            let _ = c.kill_group();
             let _ = c.wait().await;
         }
     }
@@ -84,7 +84,7 @@ impl Drop for ChildGuard {
         let client = self.client.clone();
         self.reaper.drop_reap(|mut c| async move {
             client.shutdown().await;
-            let _ = kill_group(&mut c);
+            let _ = c.kill_group();
             let _ = c.wait().await;
         });
     }

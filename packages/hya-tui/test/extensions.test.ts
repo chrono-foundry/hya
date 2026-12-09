@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { bundleExtension, ExtensionVm } from "../../hya-tui-sdk/src/host"
 import { HttpError, HyaClient } from "../src/client"
 import { extensionContext } from "../src/extensions/context"
 import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
@@ -581,6 +582,169 @@ export default defineTuiExtension({ activate(api) {
     await extensions.stopAll()
   }, 20_000)
 
+  const typeSource = 'export interface Row { label: string }; export const mk = (): Row => ({ label: "a:hi" })'
+  const jsxSource = `
+    import { defineTuiExtension } from "@hya/tui-sdk"
+    const h = (tag, props, child) => tag === fragment ? child : tag + ":" + child
+    const fragment = Symbol("fragment")
+    export default defineTuiExtension({ activate(api) {
+      api.registerPanel({ id: "p", title: "P", render: () => <><a>hi</a></> })
+    } })
+  `
+  const classicJsx = { jsx: "react", jsxFactory: "h", jsxFragmentFactory: "fragment" }
+  const buildCases: [string, string, Record<string, string>][] = [
+    ["acme/sdk-type-without-modifier", "ts", { "main.ts": `
+      import { defineTuiExtension, TuiExtensionApi } from "@hya/tui-sdk"
+      export default defineTuiExtension({ activate(api: TuiExtensionApi) {
+        api.registerPanel({ id: "p", title: "P", render: () => "a:hi" })
+      } })
+    ` }],
+    ["acme/local-type-without-modifier", "ts", { "main.ts": panelSource('./types', 'Row, mk', 'const row: Row = mk()'), "types.ts": typeSource }],
+    ["acme/type-reexport", "ts", { "main.ts": panelSource('./barrel', 'mk', 'const row = mk()'), "barrel.ts": 'export { Row, mk } from "./types"', "types.ts": typeSource }],
+    ...([["js", "ts"], ["js", "tsx"], ["mjs", "mts"], ["jsx", "tsx"], ["cjs", "cts"]] as const).map(([from, to]): [string, string, Record<string, string>] => [
+      `acme/esm-${from}-to-${to}`, "ts", { "main.ts": panelSource(`./lib.${from}`, "mk", "const row = mk()"), [`lib.${to}`]: typeSource },
+    ]),
+    ["acme/jsx-tsconfig-factory", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
+    ["acme/classic-jsx-in-js", "js", { "main.js": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
+    ["acme/jsx-tsconfig-external-extends", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ extends: "/etc/passwd", compilerOptions: classicJsx }) }],
+    ...[["plain", ""], ["attributed", ' with { type: "json" }']].map(([name, attributes]): [string, string, Record<string, string>] => [
+      `acme/json-import-${name}`, "ts", {
+        "main.ts": `import row from "./data.json"${attributes};
+          export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`,
+        "data.json": '{"label":"a:hi"}',
+      },
+    ]),
+    ["acme/json-import-dynamic", "ts", {
+      "main.ts": `export default { activate(api) {
+        api.registerPanel({ id: "p", title: "P", render: async () => (await import("./data.json", { with: { type: "json" } })).default.label })
+      } }`,
+      "data.json": '{"label":"a:hi"}',
+    }],
+    ["acme/jsonc-tsconfig-jsx", "tsx", { "main.tsx": jsxSource, "tsconfig.json": `{
+      // Use the extension's classic factory.
+      "compilerOptions": { "jsx": "react", "jsxFactory": "h", "jsxFragmentFactory": "fragment", },
+    }` }],
+    ["acme/jsonc-tsconfig-no-jsx", "ts", {
+      "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }',
+      "tsconfig.json": `{
+        "compilerOptions": {
+          // Type checking and default emit behavior.
+          "strict": true, "paths": { "example": ["./example.ts"] },
+          "experimentalDecorators": false, "emitDecoratorMetadata": false, "useDefineForClassFields": true,
+        },
+      }`,
+    }],
+    ["control/no-jsx", "js", { "main.js": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
+  ]
+  function panelSource(specifier: string, imports: string, init: string) {
+    return `import { ${imports} } from "${specifier}"; ${init};
+      export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`
+  }
+  for (const [id, ext, files] of buildCases) {
+    const row = catalogRow(id, files, ["tui.panel"], `main.${ext}`)
+    const expected = { kind: "text", text: "a:hi" } as const
+    test(`extension build compatibility: ${id} (direct)`, async () => {
+      const dir = await materialize(parseCatalogEntry(row) as CatalogExtension, mkdtempSync(join(temp, "direct-")))
+      const vm = await ExtensionVm.create(await bundleExtension(join(dir, row.entry), dir))
+      try {
+        const call = (method: string, params: unknown) => vm.handle(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), 1)
+        await call("tui/initialize", { api_version: 2, permissions: row.permissions })
+        await call("tui/activate", { context })
+        expect(JSON.parse(await call("tui/render", { surface: { kind: "panel", id: "p" }, width: 20, height: 1 }))).toMatchObject({ result: { root: expected } })
+      } finally { vm.dispose() }
+    })
+    test.each(["disabled", "best-effort"] as const)(`extension build compatibility: ${id} (%s)`, async (sandbox) => {
+      const m = manager({ sandbox })
+      try {
+        await m.load([row], local)
+        expect(m.list()[0]).toMatchObject({ state: "running" })
+        expect(await until(() => m.panelView(`${id}#p`, 20, 1).node, id)).toEqual(expected)
+      } finally { await m.stopAll() }
+    })
+  }
+
+  const ordinaryMacroCases = [
+    ["ts", "with", false],
+    ["ts", "assert", false],
+    ["ts", "with", true],
+    ["js", "with", true],
+    ["mjs", "with", true],
+  ] as const
+  test.each(["direct", "disabled", "best-effort"] as const)("Bun rejects ordinary extension macros (%s)", async (mode) => {
+    const m = mode === "direct" ? undefined : manager({ sandbox: mode })
+    try {
+      for (const [ext, syntax, nested] of ordinaryMacroCases) {
+        const dir = mkdtempSync(join(temp, "macro-")), marker = join(dir, "marker")
+        const macro = `import { probe } from "./probe.ts" ${syntax} { type: "macro" }; export default probe();`
+        const files = {
+          "main.ts": nested ? `export { default } from "./nested.${ext}";` : macro,
+          ...(nested ? { [`nested.${ext}`]: macro } : {}),
+          "probe.ts": `export function probe() { Bun.write(${JSON.stringify(marker)}, "ran"); return "inert"; }`,
+        }
+        const row = catalogRow(`acme/macro-${ext}-${syntax}-${Number(nested)}`, files, [], "main.ts")
+        const message = "macros cannot be run from node_modules"
+        if (m) {
+          await m.load([row], local)
+          expect(m.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining(message) })
+        } else {
+          const root = await materialize(parseCatalogEntry(row) as CatalogExtension, dir)
+          await expect(bundleExtension(join(root, row.entry), root)).rejects.toThrow(message)
+        }
+        expect(await Bun.file(marker).exists()).toBe(false)
+      }
+    } finally { await m?.stopAll() }
+  })
+
+  test.each(["disabled", "best-effort"] as const)("remote extensions enforce the bundling boundary with OS sandbox %s", async (sandbox) => {
+    const root = join(temp, `bundle-boundary-${sandbox}`), remote = "https://remote.example"
+    const launches: string[][] = []
+    const spawn: Spawn = (argv) => {
+      launches.push(argv)
+      return Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as unknown as ChildProcess
+    }
+    const m = manager({ cacheRoot: root, sandbox, spawn })
+    const firstParty = (id: string, source: string, files: Record<string, string> = {}) => ({
+      ...catalogRow(id, { "tui/main.ts": source, ...files }, ["tui.panel"]), first_party: true,
+    })
+    const ok = firstParty("acme/ok", 'import { label } from "../label"; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => label }) } }', {
+      "label.ts": 'export const label = "inside"',
+    })
+    const absent = join(root, "absent.ts")
+    const rejected = [
+      [firstParty("acme/absolute", `import ${JSON.stringify(absent)}; export default {};`), "only relative imports"],
+      [firstParty("acme/parent", 'import "../../absent.js"; export default {};'), "outside the extension or SDK directory"],
+      [firstParty("acme/file-url", `import ${JSON.stringify(new URL(`file://${absent}`).href)}; export default {};`), "only relative imports"],
+      [firstParty("acme/require", 'export default require("node:fs");'), "only relative imports"],
+      [firstParty("acme/dynamic", 'export default import("bun");'), "only relative imports"],
+      [firstParty("acme/tsconfig-paths", 'import "outside"; export default {};', {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { outside: [absent] } } }),
+      }), "only relative imports"],
+      [firstParty("acme/sqlite", 'import data from "./data.txt" with { type: "sqlite" }; export default data;', { "tui/data.txt": "inert" }), "external imports are not supported"],
+      [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "text" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
+    ] as const
+    try {
+      await m.load([ok, ...rejected.map(([row]) => row)], { ...local, remote, trusted: () => true })
+      expect(m.list().find((e) => e.id === ok.bundleId)).toMatchObject({ state: "running", jit: false })
+      expect(await until(() => m.panelView("acme/ok#p", 20, 1).node, "in-root import panel")).toEqual({ kind: "text", text: "inside" })
+      for (const [row, reason] of rejected) {
+        expect(m.list().find((e) => e.id === row.bundleId)).toMatchObject({ state: "failed", jit: false, reason: expect.stringContaining(reason) })
+      }
+      expect(m.panels().map((p) => p.extension)).toEqual([ok.bundleId])
+      expect(launches).toHaveLength(1)
+      if (sandbox === "best-effort" && osUsable) {
+        expect(launches[0]).toContain(extensionCacheDir(root, remote))
+        expect(launches[0]).not.toContain(root)
+      }
+      await m.load([ok], local)
+      expect(m.list()[0]).toMatchObject({ state: "running", jit: true })
+      expect(launches).toHaveLength(2)
+      if (sandbox === "best-effort" && osUsable) {
+        expect(launches[1]).toContain(extensionCacheDir(root))
+        expect(launches[1]).not.toContain(extensionCacheDir(root, remote))
+      }
+    } finally { await m.stopAll() }
+  }, 20_000)
+
   test("a remote backend's cached files never serve a local catalog entry with the same digest", async () => {
     const root = join(temp, "cache-domains"), m = manager({ cacheRoot: root }), digest = sha("shared digest"), remote = "https://remote.example"
     const row = (text: string) => ({ ...catalogRow("acme/shared", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "${text}" }) } })` }, ["tui.panel"]), preparedDigest: digest })
@@ -590,11 +754,29 @@ export default defineTuiExtension({ activate(api) {
       await m.load([row("local")], local)
       expect(await until(() => m.panelView("acme/shared#p", 20, 1).node, "local panel")).toEqual({ kind: "text", text: "local" })
       const client = new HyaClient("", "")
-      expect(await client.knownExtensionDigests(root)).toEqual([digest])
+      expect(await client.knownExtensionDigests(extensionCacheDir(root, false))).toEqual([digest])
       expect(readFileSync(join(extensionCacheDir(root, remote), digest, "tui/main.ts"), "utf8")).toContain('"remote"')
       expect(await client.knownExtensionDigests(extensionCacheDir(root, remote))).toEqual([digest])
     } finally { await m.stopAll() }
   }, 20_000)
+
+  test("local extension discovery and loading ignore the legacy cache layout", async () => {
+    const root = join(temp, "legacy-cache")
+    const row = catalogRow("acme/legacy", { "tui/main.ts": "export default { activate() {} }" }, [])
+    const legacy = join(root, row.preparedDigest)
+    mkdirSync(join(legacy, "tui"), { recursive: true })
+    writeFileSync(join(legacy, ".complete"), row.preparedDigest)
+    writeFileSync(join(legacy, row.entry), row.files[0]!.content)
+
+    const client = new HyaClient("", "")
+    expect(await client.knownExtensionDigests(extensionCacheDir(root))).toEqual([])
+
+    const m = manager({ cacheRoot: root })
+    try {
+      await m.load([{ ...row, cached: true, files: [] }], local)
+      expect(m.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining("cached files") })
+    } finally { await m.stopAll() }
+  })
 
   test("enable and trust saved for a bundle id never apply to a remote backend's bundle of that id", async () => {
     const m = manager(), remote = "https://remote.example", saved: Record<string, boolean> = { "acme/tools": true }
@@ -607,6 +789,24 @@ export default defineTuiExtension({ activate(api) {
       saved[m.enabledKey("acme/tools")] = true
       await m.load([row], opts)
       expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "running", false]])
+    } finally { await m.stopAll() }
+  }, 20_000)
+
+  test("a remote extension enable stays scoped when backend paths overlap bundle IDs", async () => {
+    const m = manager(), remote = "https://gw.example"
+    const saved: Record<string, boolean> = {}
+    const opts = { enabled: (key: string) => saved[key], remote, trusted: () => undefined }
+    const files = { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate() {} })` }
+    const original = catalogRow("team/tool", files, [])
+    const other = catalogRow("tool", files, [])
+    try {
+      await m.load([original], opts)
+      saved[m.enabledKey(original.bundleId)] = true
+      await m.load([original], opts)
+      expect(m.list().map((e) => [e.id, e.state])).toEqual([["team/tool", "running"]])
+
+      await m.load([other], { ...opts, remote: `${remote}/team` })
+      expect(m.list().map((e) => [e.id, e.state])).toEqual([["tool", "blocked"]])
     } finally { await m.stopAll() }
   }, 20_000)
 })

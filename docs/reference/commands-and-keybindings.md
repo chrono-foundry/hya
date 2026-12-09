@@ -19,7 +19,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `Enter` | Command bar | Run the typed command. A highlighted suggestion is taken instead only when its name starts with what you typed or you picked it with `Up` / `Down` / `Shift+Tab`; a suggestion that needs an argument is completed, not run |
 | `Ctrl+V` | Composer | Paste text or an image from the system clipboard |
 | `?` | Empty composer | Open the searchable shortcut and command help overlay |
-| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards). For the first 0.4 s a prompt is on screen, digits and `Enter` go to the composer instead, so a key meant for the composer does not answer a prompt that has just appeared |
+| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards). For the first 0.4 s after a prompt is revealed or a multi-question card advances, digits go to the composer and `Enter` leaves any composer draft intact |
 | `Esc` | Anywhere | Close open modal/menu → exit Vim insert mode → deny open prompt → leave subagent viewer → **cancel running turn / stop active subagents** → clear composer |
 | `PgUp` / `PgDn` | Transcript / Pane | Scroll one page up or down |
 | `Home` / `End` | Empty composer | Jump to top of transcript / jump to bottom and follow live output |
