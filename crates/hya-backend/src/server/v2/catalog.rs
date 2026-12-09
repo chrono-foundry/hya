@@ -9,7 +9,7 @@ use axum::response::IntoResponse as _;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef, SessionId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
@@ -1027,7 +1027,7 @@ async fn with_agent_effort(
 }
 async fn parse_am_body(
     st: &ServerState,
-    body: Option<&Value>,
+    body: Option<&Map<String, Value>>,
     field: &str,
 ) -> Result<(TurnBinding, Option<AgentModelIdentity>), V2Error> {
     let text = |k: &str| match body.and_then(|v| v.get(k)) {
@@ -1059,7 +1059,7 @@ async fn parse_am_body(
 pub(super) async fn set_agent_model(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<Value>>,
+    body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentModelState> {
     let (b, pref) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "preference").await?;
     let r = am_ctrl(&st)?
@@ -1071,7 +1071,7 @@ pub(super) async fn set_agent_model(
 pub(super) async fn save_agent_model_configuration(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<Value>>,
+    body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentModelState> {
     let (b, m) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "model").await?;
     let r = am_ctrl(&st)?
@@ -1095,7 +1095,7 @@ ep!(get list_model_effort_preferences(st) -> pb::ListModelEffortPreferencesRespo
 pub(super) async fn set_model_effort_preference(
     State(st): State<ServerState>,
     AxumPath((pid, mid)): AxumPath<(String, String)>,
-    body: Option<Json<Value>>,
+    body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::ModelEffortPreference> {
     let ctrl = am_ctrl(&st)?;
     let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {
@@ -1126,7 +1126,7 @@ pub(super) async fn set_model_effort_preference(
 pub(super) async fn set_agent_effort(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<Value>>,
+    body: Option<Json<Map<String, Value>>>,
 ) -> V2Res<pb::AgentEffort> {
     let ctrl = am_ctrl(&st)?;
     let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {

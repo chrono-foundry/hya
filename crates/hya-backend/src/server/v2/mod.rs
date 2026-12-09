@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use axum::Router;
-use axum::body::HttpBody as _;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, OptionalFromRequest, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -224,18 +225,22 @@ pub(crate) fn router() -> Router<ServerState> {
 }
 
 pub(crate) struct Json<T>(pub(crate) T);
+
+fn json_body_rejection(rejection: JsonRejection) -> Response {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return rejection.into_response();
+    }
+    V2Error::invalid_argument(format!("invalid request body: {}", rejection.body_text()))
+        .into_response()
+}
+
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
     type Rejection = Response;
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match <axum::Json<T> as FromRequest<S>>::from_request(req, state).await {
-            Ok(axum::Json(v)) => Ok(Self(v)),
-            Err(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(r.into_response()),
-            Err(r) => Err(V2Error::invalid_argument(format!(
-                "invalid request body: {}",
-                r.body_text()
-            ))
-            .into_response()),
-        }
+        <axum::Json<T> as FromRequest<S>>::from_request(req, state)
+            .await
+            .map(|axum::Json(value)| Self(value))
+            .map_err(json_body_rejection)
     }
 }
 /// Only an empty body is absent; any other body must be valid JSON, so a
@@ -243,10 +248,17 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
 impl<T: DeserializeOwned, S: Send + Sync> OptionalFromRequest<S> for Json<T> {
     type Rejection = Response;
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        if req.body().size_hint().exact() == Some(0) {
+        let (parts, body) = req.into_parts();
+        let mut body_req = Request::new(body);
+        // The Bytes extractor reads the route's body limit from extensions.
+        *body_req.extensions_mut() = parts.extensions.clone();
+        let bytes = Bytes::from_request(body_req, state)
+            .await
+            .map_err(|rejection| json_body_rejection(rejection.into()))?;
+        if bytes.is_empty() {
             return Ok(None);
         }
-        <Self as FromRequest<S>>::from_request(req, state)
+        <Self as FromRequest<S>>::from_request(Request::from_parts(parts, Body::from(bytes)), state)
             .await
             .map(Some)
     }
