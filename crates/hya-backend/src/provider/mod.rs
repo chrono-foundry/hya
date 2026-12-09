@@ -2532,8 +2532,9 @@ pub mod openai {
         message: MessageId,
         reasoning_part: Option<PartId>,
         text_part: Option<PartId>,
-        tools: BTreeMap<usize, ToolAsm>,
-        /// Wire `index` to the `tools` key of the call it currently names.
+        /// Calls in arrival order, paired with their original wire index.
+        tools: Vec<(usize, ToolAsm)>,
+        /// Wire `index` to the position of the call it currently names.
         tool_slots: BTreeMap<usize, usize>,
         tool_ids: BTreeMap<String, usize>,
         finish: Option<FinishReason>,
@@ -2549,7 +2550,7 @@ pub mod openai {
                 message,
                 reasoning_part: None,
                 text_part: None,
-                tools: BTreeMap::new(),
+                tools: Vec::new(),
                 tool_slots: BTreeMap::new(),
                 tool_ids: BTreeMap::new(),
                 finish: None,
@@ -2588,16 +2589,21 @@ pub mod openai {
                     self.tool_slots.get(&index).copied().filter(|key| {
                         // A new ID can still name a call that began without one.
                         id.is_none()
-                            || self.tools[key]
+                            || self.tools[*key]
+                                .1
                                 .provider_data
                                 .as_ref()
                                 .and_then(|data| data.get("call_id"))
                                 .is_none()
                     })
                 })
-                .unwrap_or_else(|| self.tools.last_key_value().map_or(0, |(k, _)| k + 1));
+                .unwrap_or_else(|| {
+                    let key = self.tools.len();
+                    self.tools.push((index, ToolAsm::new()));
+                    key
+                });
             self.tool_slots.insert(index, key);
-            let entry = self.tools.entry(key).or_insert_with(ToolAsm::new);
+            let entry = &mut self.tools[key].1;
             if let Some(id) = id
                 && known.is_none()
             {
@@ -2617,8 +2623,13 @@ pub mod openai {
             self.end_t(&mut out);
             self.tool_slots.clear();
             self.tool_ids.clear();
-            for (_, e) in std::mem::take(&mut self.tools) {
-                let input = e.input(self.finish == Some(FinishReason::Length));
+            let finish = self.finish.unwrap_or(FinishReason::Stop);
+            let truncated = matches!(finish, FinishReason::Length | FinishReason::Error);
+            let mut tools = std::mem::take(&mut self.tools);
+            // Preserve arrival order for calls that share a wire index.
+            tools.sort_by_key(|(index, _)| *index);
+            for (_, e) in tools {
+                let input = e.input(truncated);
                 out.push(Event::ToolCallRequested {
                     session,
                     message,
@@ -2633,7 +2644,7 @@ pub mod openai {
                 session,
                 message,
                 role: Role::Assistant,
-                finish: self.finish.unwrap_or(FinishReason::Stop),
+                finish,
                 tokens: (!self.usage.is_zero()).then_some(self.usage),
                 cause: None,
             });
@@ -2973,7 +2984,7 @@ pub mod openai {
                 self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::Error,
+                    "content_filter" | "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
                 });
             }
@@ -3127,7 +3138,7 @@ pub mod openai {
                 self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::Error,
+                    "content_filter" | "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
                 });
             }

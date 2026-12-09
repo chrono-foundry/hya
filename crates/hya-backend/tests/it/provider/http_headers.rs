@@ -22,7 +22,8 @@ use hya_backend::provider::{
 };
 use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
-    Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -347,6 +348,39 @@ async fn in_stream_error_frames_surface_once_without_replay() {
     assert_eq!(text, "partial");
     assert_eq!(events.iter().filter(|e| e.is_err()).count(), 1);
     assert!(matches!(events.last(), Some(Err(error)) if error.to_string().contains(CONCURRENCY)));
+}
+
+#[tokio::test]
+async fn http_200_sse_with_json_content_type_still_streams() {
+    let body = concat!(
+        "\u{feff}\r\n: keepalive\r\n\r\n",
+        "event: message\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()]).unwrap();
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::TextStart { .. },
+                Event::TextDelta { delta, .. },
+                Event::TextEnd { .. },
+                Event::MessageFinished { finish: FinishReason::Stop, .. },
+            ] if delta == "hello"
+        ),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

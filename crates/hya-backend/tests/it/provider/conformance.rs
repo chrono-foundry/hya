@@ -1126,6 +1126,64 @@ fn chat_null_usage_on_permissive_frames_is_not_a_usage_sample() {
 }
 
 #[test]
+fn chat_aborted_tool_calls_require_valid_arguments() {
+    let calls = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"missing","function":{"name":"missing"}},{"index":1,"id":"empty","function":{"name":"empty","arguments":""}},{"index":2,"id":"complete","function":{"name":"complete","arguments":"{}"}}]}}]}"#;
+    for (reason, expected) in [
+        ("content_filter", FinishReason::Error),
+        ("error", FinishReason::Error),
+        ("length", FinishReason::Length),
+    ] {
+        for extra in ["", r#","extra":1"#] {
+            let terminal = format!(r#"{{"choices":[{{"finish_reason":"{reason}"}}]{extra}}}"#);
+            let events = decode_with(&OpenAiChatProtocol, &[calls, &terminal, "[DONE]"]);
+            let inputs: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ToolCallRequested { input, .. } => Some(input),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs.len(), 3);
+            for input in &inputs[..2] {
+                assert!(
+                    hya_backend::provider::invalid_tool_arguments(input).is_some(),
+                    "{reason}: {input}"
+                );
+            }
+            assert_eq!(*inputs[2], json!({}));
+            assert!(
+                matches!(events.last(), Some(Event::MessageFinished { finish, .. }) if *finish == expected),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_tool_calls_follow_wire_index_then_arrival_order() {
+    let calls = [
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"first","function":{"name":"first","arguments":"{"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"zero","function":{"name":"zero","arguments":"{}"}},{"index":1,"id":"second","function":{"name":"second","arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"id":"first","function":{"arguments":"}"}}]}}]}"#,
+        r#"{"choices":[{"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ];
+    let events = decode_with(&OpenAiChatProtocol, &calls);
+    let requested: Vec<_> = summarize(&events)
+        .into_iter()
+        .filter(|event| event.starts_with("tool_call:"))
+        .collect();
+    assert_eq!(
+        requested,
+        [
+            "tool_call:zero:{}",
+            "tool_call:first:{}",
+            "tool_call:second:{}"
+        ]
+    );
+}
+
+#[test]
 fn chat_tool_calls_route_by_id_under_a_reused_index() {
     fn call(index: &str, id: &str, function: &str) -> String {
         format!(
