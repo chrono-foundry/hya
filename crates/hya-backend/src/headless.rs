@@ -15,10 +15,12 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{BuiltSessionEngine, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
+use crate::plugin::child_io::exit_with_child_cleanup;
 use crate::store::{SessionStore, StoreError};
 use crate::{bundle_cli, daemon, jobj};
 
 const POLL: Duration = Duration::from_millis(250);
+const SIGQUIT_EXIT_CODE: i32 = 128 + libc::SIGQUIT;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RunFlags {
@@ -46,7 +48,7 @@ impl StopSignal {
 }
 pub(crate) fn exit_stopped(s: StopSignal) -> ! {
     let _ = std::io::stdout().flush();
-    crate::plugin::child_io::exit_with_child_cleanup(s.code());
+    exit_with_child_cleanup(s.code());
 }
 pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
     if let Some(s) = s {
@@ -57,6 +59,7 @@ pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
 pub(crate) struct Signals {
     int: Signal,
     term: Signal,
+    quit: Signal,
     hup: Option<Signal>,
 }
 pub(crate) type StopSignals = Signals;
@@ -67,17 +70,20 @@ impl Signals {
         Ok(Self {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
+            quit: signal(SignalKind::quit())?,
             hup: signal(SignalKind::hangup()).ok(),
         })
     }
     pub(crate) async fn recv(&mut self) -> StopSignal {
         tokio::select! {
+            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
             _ = self.int.recv() => StopSignal::Interrupt,
             _ = self.term.recv() => StopSignal::Terminate,
         }
     }
     pub(crate) async fn recv_sig(&mut self) -> i32 {
         tokio::select! {
+            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
             _ = self.int.recv() => libc::SIGINT,
             _ = self.term.recv() => libc::SIGTERM,
             _ = async { if let Some(h) = &mut self.hup { h.recv().await; } else { std::future::pending::<()>().await; } } => libc::SIGHUP,
@@ -264,6 +270,7 @@ impl HeadlessRt {
         let st = self.built.engine().store().clone();
         let out = tokio::select! {
             (out, _, ()) = async { tokio::join!(&mut work, self.built.drain_turns(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
+            _ = sigs.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
             _ = sigs.int.recv() => {
                 eprintln!("hya: interrupted again; exiting without finishing the drain");
                 let _ = std::io::stdout().flush();
@@ -1166,13 +1173,36 @@ mod tests {
 
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {
+        assert_signal_kills_stdio_group(
+            "second_interrupt_kills_stdio_process_group",
+            libc::SIGINT,
+            true,
+            130,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sigquit_kills_stdio_process_group() {
+        for draining in [false, true] {
+            assert_signal_kills_stdio_group(
+                "sigquit_kills_stdio_process_group",
+                libc::SIGQUIT,
+                draining,
+                131,
+            )
+            .await;
+        }
+    }
+
+    async fn assert_signal_kills_stdio_group(test: &str, sig: i32, draining: bool, code: i32) {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         use tokio::process::Command;
 
-        const CHILD: &str = "HYA_TEST_SECOND_INTERRUPT";
+        const CHILD: &str = "HYA_TEST_STDIO_DRAINING";
         const TIMEOUT: Duration = Duration::from_secs(5);
-        if std::env::var_os(CHILD).is_some() {
+        if let Ok(mode) = std::env::var(CHILD) {
             let store = SessionStore::connect_memory().await.unwrap();
             let mut sigs = Signals::install().unwrap();
             // The descendant holds the capture pipe open until the group dies.
@@ -1182,6 +1212,9 @@ mod tests {
                     &command, None, None, false, true,
                 )
                 .unwrap();
+            if mode == "active" {
+                panic!("unexpected stop signal: {:?}", sigs.recv().await);
+            }
             assert_eq!(sigs.recv().await, StopSignal::Interrupt);
             eprintln!("draining");
             sigs.guard_drain(&store, true, std::future::pending::<()>())
@@ -1192,10 +1225,10 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "headless::tests::second_interrupt_kills_stdio_process_group",
+                &format!("headless::tests::{test}"),
                 "--nocapture",
             ])
-            .env(CHILD, "1")
+            .env(CHILD, if draining { "draining" } else { "active" })
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -1216,13 +1249,15 @@ mod tests {
         .unwrap();
 
         let stopped = tokio::time::timeout(TIMEOUT, async {
-            // SAFETY: pid belongs to the test subprocess we just started.
-            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
             let mut log = String::new();
-            stderr.read_line(&mut log).await.unwrap();
-            assert_eq!(log.trim_end(), "draining");
-            // SAFETY: the same subprocess is now waiting for the second interrupt.
-            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+            if draining {
+                // SAFETY: pid belongs to the test subprocess we just started.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+                stderr.read_line(&mut log).await.unwrap();
+                assert_eq!(log.trim_end(), "draining");
+            }
+            // SAFETY: pid belongs to the subprocess that reported readiness.
+            assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
             let status = child.wait().await.unwrap();
             stderr.read_to_string(&mut log).await.unwrap();
             (status, log)
@@ -1233,11 +1268,13 @@ mod tests {
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
             panic!("stdio process group survived hard exit");
         };
-        assert_eq!(status.code(), Some(130), "{log}");
-        assert!(
-            log.contains("interrupted again; exiting without finishing the drain"),
-            "{log}"
-        );
+        assert_eq!(status.code(), Some(code), "{log}");
+        if sig == libc::SIGINT {
+            assert!(
+                log.contains("interrupted again; exiting without finishing the drain"),
+                "{log}"
+            );
+        }
     }
 
     #[test]
