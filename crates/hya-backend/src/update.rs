@@ -2,6 +2,8 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
@@ -37,19 +39,17 @@ fn exists_kind(p: &Path, dir: bool) -> Result<bool> {
 }
 
 fn resolve_install_prefix(exe: &Path) -> Result<PathBuf> {
-    let real = exe.canonicalize()?;
-    match real
-        .parent()
+    exe.parent()
         .filter(|d| d.file_name() == Some("bin".as_ref()))
         .and_then(Path::parent)
-    {
-        Some(p) if p.join("lib/hya").is_dir() => Ok(p.to_path_buf()),
-        _ => bail!(
-            "{} is not an installed hya (<prefix>/bin/hya beside <prefix>/lib/hya); \
-             pass --prefix to install a release, or rebuild a source checkout",
-            real.display()
-        ),
-    }
+        .map(Path::to_path_buf)
+        .with_context(|| {
+            format!(
+                "{} is not in an installed hya's bin directory; \
+                 pass --prefix to install a release, or rebuild a source checkout",
+                exe.display()
+            )
+        })
 }
 
 struct ReleaseSwap {
@@ -87,12 +87,16 @@ impl ReleaseSwap {
         if let Some(p) = bak.parent() {
             fs::create_dir_all(p)?;
         }
-        self.swaps.push((rel, false, false));
-        let i = self.swaps.len() - 1;
         if has {
-            fs::rename(&live, &bak)?;
-            self.swaps[i].1 = true;
+            if rel.starts_with("bin") {
+                // Keep the installed executable runnable until its replacement is ready.
+                fs::hard_link(&live, &bak)?;
+            } else {
+                fs::rename(&live, &bak)?;
+            }
         }
+        let i = self.swaps.len();
+        self.swaps.push((rel, has, false));
         fs::rename(&inc, &live)?;
         self.swaps[i].2 = true;
         Ok(())
@@ -174,9 +178,18 @@ impl ReleaseSwap {
         let mut errs = Vec::new();
         for (rel, bak, act) in self.swaps.drain(..).rev() {
             let live = self.prefix.join(&rel);
-            if act && let Err(e) = fs::rename(&live, self.dir.join(&rel)) {
-                errs.push(e.to_string());
-                continue;
+            let inc = self.dir.join(&rel);
+            // Mark the binary as staged again before atomically restoring the backup.
+            if act {
+                let restage = if bak && rel.starts_with("bin") {
+                    fs::hard_link(&live, &inc)
+                } else {
+                    fs::rename(&live, &inc)
+                };
+                if let Err(e) = restage {
+                    errs.push(e.to_string());
+                    continue;
+                }
             }
             if bak && let Err(e) = fs::rename(self.dir.join("previous").join(&rel), &live) {
                 errs.push(e.to_string());
@@ -248,9 +261,14 @@ fn opentui_lib_rel(target: &str) -> Option<&'static str> {
 }
 
 fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
-    let prefix = match &args.prefix {
-        Some(p) => p.clone(),
-        None => resolve_install_prefix(&std::env::current_exe()?)?,
+    let (prefix, inferred) = match &args.prefix {
+        Some(p) => (p.clone(), None),
+        None => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let prefix = resolve_install_prefix(&exe)?;
+            let before = fs::metadata(&exe)?;
+            (prefix, Some((exe, before)))
+        }
     };
     fs::create_dir_all(&prefix)?;
     let prefix = prefix.canonicalize()?;
@@ -269,6 +287,25 @@ fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
         {
             recover(&prefix, dir.clone(), &lock)
                 .with_context(|| format!("recover interrupted update in {}", dir.display()))?;
+        }
+    }
+    if let Some((exe, before)) = inferred {
+        let runtime = prefix.join("lib/hya");
+        ensure!(
+            runtime.is_dir(),
+            "{} is missing the installed runtime at {}; \
+             pass --prefix to install a release, or rebuild a source checkout",
+            exe.display(),
+            runtime.display()
+        );
+        let after = fs::metadata(&exe)?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            // The restored executable must run the retry with its own installer and ABI.
+            drop(lock);
+            return Err(StdCommand::new(&exe)
+                .args(std::env::args_os().skip(1))
+                .exec())
+            .with_context(|| format!("retry update with restored hya at {}", exe.display()));
         }
     }
     let dir = prefix.join(format!("{STAGE_PREFIX}{}", std::process::id()));
@@ -658,6 +695,31 @@ async fn prepare_native(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn failed_binary_activation_leaves_hya_runnable() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path().to_path_buf();
+        let dir = prefix.join(".hya-update-stage.t");
+        let bin = prefix.join("bin/hya");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut act = ReleaseSwap {
+            _lock: File::create(prefix.join(".hya-update.lock")).unwrap(),
+            prefix,
+            dir,
+            swaps: Vec::new(),
+            clean_up: true,
+        };
+        // The staged executable is absent. Stop after the backup, at the failed activation.
+        assert!(act.swap_one("bin/hya".into(), true).is_err());
+        let out = StdCommand::new(&bin).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"old\n");
+        act.rollback().unwrap();
+    }
 
     #[test]
     fn prefix_resolution_and_swap_rollback() {

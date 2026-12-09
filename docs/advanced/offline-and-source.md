@@ -73,7 +73,7 @@ hya update --force
 hya update --registry https://packages.internal.example/hya
 ```
 
-If a daemon restart or native ABI bundle swap fails partway through `hya update`, Hya automatically rolls back both the binary prefix and any staged bundle replacements so your working installation stays intact. If `hya update` itself is killed (Ctrl-C, a closed terminal, a crash or power loss), run it again: it first undoes a half-done release swap or keeps a finished one, and when the release is already installed it still replaces native bundles built for an older ABI.
+If a daemon restart or native ABI bundle swap fails partway through `hya update`, Hya automatically rolls back both the binary prefix and any staged bundle replacements so your working installation stays intact. If `hya update` is interrupted, run `hya update` again using the installed `bin/hya`. The retry undoes a partial release swap or keeps a finished one, even if the previous run stopped while replacing `lib/hya`. When the requested release is already installed, the retry still replaces native bundles built for an older ABI.
 
 ### Release installer flags & environment variables
 
