@@ -25,8 +25,30 @@ pub struct CachedModel {
     pub reasoning_variants: Vec<String>,
     pub tools: Option<bool>,
     pub image_input: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_cached_cost")]
     pub cost: Option<ModelCost>,
     pub fetched_at_ms: i64,
+}
+
+fn deserialize_cached_cost<'de, D>(deserializer: D) -> Result<Option<ModelCost>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Legacy JSON caches serialized non-finite prices as null.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CachedCost {
+        input: Option<f64>,
+        output: Option<f64>,
+        cache_read: Option<f64>,
+        cache_write: Option<f64>,
+    }
+
+    Ok(
+        Option::<CachedCost>::deserialize(deserializer)?.and_then(|cost| {
+            ModelCost::checked(cost.input?, cost.output?, cost.cache_read, cost.cache_write)
+        }),
+    )
 }
 
 fn trim_opt(s: &Option<String>) -> Option<String> {
@@ -190,4 +212,54 @@ pub(crate) async fn synced_registry(enabled: bool, ttl: u64, force: bool) -> Opt
 
 pub(crate) async fn read_cached_full_registry() -> Option<ModelRegistry> {
     read_reg(&reg_path(true, 0)?.0, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_342_cached_prices_drop_invalid_values() -> anyhow::Result<()> {
+        let row = |id,
+                   input: serde_json::Value,
+                   output: serde_json::Value,
+                   cache_read,
+                   cache_write| {
+            serde_json::json!({
+                "id": id,
+                "context_limit": 1024,
+                "output_limit": 256,
+                "reasoning_variants": [],
+                "cost": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
+                "fetched_at_ms": 1,
+            })
+        };
+        let legacy = serde_json::json!([
+            row("negative-input", (-1.0).into(), 2.0.into(), 1.0, 1.0),
+            row("negative-output", 1.0.into(), (-2.0).into(), 1.0, 1.0),
+            row("negative-cache", 0.0.into(), 2.0.into(), -1.0, 0.5),
+        ]);
+        let rows: Vec<CachedModel> = serde_json::from_slice(&serde_json::to_vec(&legacy)?)?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].cost, None);
+        assert_eq!(rows[1].cost, None);
+        assert_eq!(
+            rows[2].cost,
+            Some(ModelCost {
+                input: 0.0,
+                output: 2.0,
+                cache_read: None,
+                cache_write: Some(0.5)
+            }),
+        );
+        let non_finite: CachedModel = serde_json::from_value(row(
+            "non-finite-required",
+            serde_json::json!(f64::INFINITY),
+            2.0.into(),
+            1.0,
+            1.0,
+        ))?;
+        assert_eq!(non_finite.cost, None);
+        Ok(())
+    }
 }
