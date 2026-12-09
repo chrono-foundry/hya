@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::domain::context::{
-    ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
+    COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
     tool_attachment_limit_notice, tool_result_text,
 };
 pub use crate::domain::tokens::{TokenAccountingMode, TokenSource};
@@ -237,14 +237,37 @@ impl TokenAccounting {
         if self.mode == TokenAccountingMode::Estimate {
             return est;
         }
-        let anchor = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
-            Message::Assistant {
-                last_round, tokens, ..
-            } => {
-                let u = last_round.as_ref().or(tokens.as_ref())?;
-                (!u.is_zero()).then(|| (i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
+        // Compaction can move the marker ahead of retained messages with older UUIDv7 ids.
+        let marker = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
+            Message::System { id, content } if content.starts_with(COMPACT_CONTEXT_MARKER) => {
+                Some((i, id.as_uuid()))
             }
             _ => None,
+        });
+        let start = marker.map_or(0, |(i, _)| i + 1);
+        let anchor = msgs[start..].iter().enumerate().rev().find_map(|(i, m)| {
+            let Message::Assistant {
+                id,
+                parts,
+                last_round,
+                tokens,
+                ..
+            } = m
+            else {
+                return None;
+            };
+            let u = last_round.as_ref().or(tokens.as_ref())?;
+            let fresh = marker.is_none_or(|(_, since)| {
+                id.as_uuid() > since
+                    || parts.last().is_some_and(|p| match p {
+                        Part::Text { id, .. }
+                        | Part::Reasoning { id, .. }
+                        | Part::Tool { id, .. }
+                        | Part::Media { id, .. } => id.as_uuid() > since,
+                    })
+            });
+            (fresh && !u.is_zero())
+                .then(|| (start + i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
         });
         let Some((idx, reported)) = anchor else {
             return est;
