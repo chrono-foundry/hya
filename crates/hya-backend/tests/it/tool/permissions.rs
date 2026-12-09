@@ -1152,6 +1152,80 @@ fn bash_scanner_rejects_hidden_commands() {
                 "coproc hidden; wait",
             ],
         ),
+        (
+            "process substitution in quoted ANSI-C strings",
+            &[
+                "git diff \"${x:?$'<(hidden)'}\"",
+                "git diff \"${x:?$'>(hidden)'}\"",
+                "git diff \"${HOME#${y:-$'<(hidden)'}}\"",
+                "cat <<E\n${HOME#${y:-$'<(hidden)'}}\nE",
+            ],
+        ),
+        (
+            "substitutions in conditional groups",
+            &[
+                "[[ a =~ (<(hidden)) ]]",
+                "[[ a == @(<(hidden)) ]]",
+                "[[ a =~ (x|>(hidden)) ]]",
+                "git diff; [[ a == !(>(hidden)) ]]",
+                "[[ a =~ (<\\\n(hidden)) ]]",
+                "[[ a =~ (${x:-)} ]]; hidden #) ]]",
+                "[[ a == @(${x:-)} ]]; hidden #) ]]",
+                "[[ a =~ ($(: #)\n) ]]; hidden #) ]]",
+                "[[ a != *($(a[) ]]\nhidden\n) ]]",
+                "[[ a =~ (${x:-(}) ]] <<E\n) ]]; hidden\nE",
+            ],
+        ),
+        (
+            "backticks in quoted parameter words",
+            &[
+                "cat <<E\n${x:-`\\\"|hidden`}\nE",
+                "git diff <<E\n${x:-`\\\"; hidden`}\nE",
+                "echo \"${x:-`\\\"|hidden`}\"",
+                "echo \"${x:-\"`: \\;hidden`\"}\"",
+                "echo \"${x:-\"`echo a\\|hidden`\"}\"",
+                "cat <<E\n${x:-\"`: \\;hidden`\"}\nE",
+            ],
+        ),
+        (
+            "here-document bodies read inside conditionals",
+            &[
+                "cat <<E; [[ a == a\nE\n]]\nhidden\nE",
+                "git diff <<E; [[ -n a\nE\n]]\nhidden\nE",
+                "echo $(cat <<E; [[ a == a\nE\n]]\nhidden\nE\n)",
+            ],
+        ),
+        (
+            "comments after function headers",
+            &[
+                "f()#<<:\n(:)\nhidden\n:",
+                "f()#'\n(:)\nhidden #'",
+                "function f()#<<:\n(:)\nhidden\n:",
+                "echo $(f()#<<:\n(:)\nhidden\n:\n)",
+            ],
+        ),
+        (
+            "quoted or expanded coproc names",
+            &[
+                "coproc \"N\" { hidden; }",
+                "coproc 'n' if hidden; then :; fi; wait",
+                "coproc n${x} { hidden; }; wait",
+                "coproc \\n { hidden; }; wait",
+                "coproc n$(hidden) { :; }; wait",
+            ],
+        ),
+        (
+            "array subscripts in assignment positions",
+            &[
+                "a[ #]; hidden",
+                "git diff \"$(a[)]; hidden)\"",
+                "a[b[ #]]; hidden",
+                "FOO=1 a[ #]; hidden",
+                "a[0]=1 b[ #]; hidden",
+                "A=(x) b[ #]; hidden",
+                "time a[ #]; hidden",
+            ],
+        ),
     ];
     let mut failures = Vec::new();
     for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
@@ -1205,8 +1279,19 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "[[ ! -z a && (a == a || b =~ ^(x|y)$) ]] && echo ok",
         "[[ -f x || x == @(a|b) ]] || echo ok",
         "cat <<EOF\n${x:-'hello'}\nEOF",
+        "cat <<EOF\n${VAR:-\"$HOME\"}\nEOF",
+        "cat <<EOF\nOutput dir: ${OUT_DIR:-\"$HOME/out\"}\nEOF",
+        "cat <<EOF\n${x:-`echo \\\"hi\\\"`}\nEOF",
+        "[[ a =~ (<foo>) ]] || echo ok",
+        "[[ a =~ ($x) ]] || echo ok",
         "f() { echo ok; }; f",
+        "f() # c\n{ echo ok; }; f",
         "coproc echo ok; wait",
+        "coproc \"echo\" ok; wait",
+        "coproc N { echo ok; }; wait",
+        "arr[0]=1; echo ok",
+        "a[i+1]=2 b[$k]=3",
+        "arr[${#arr[@]}]=x; echo ok",
         "time -- echo ok",
     ];
     let mut failures = Vec::new();
