@@ -19,7 +19,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 | `Enter` | Command bar | Run the typed command. A highlighted suggestion is taken instead only when its name starts with what you typed or you picked it with `Up` / `Down` / `Shift+Tab`; a suggestion that needs an argument is completed, not run |
 | `Ctrl+V` | Composer | Paste text or an image from the system clipboard |
 | `?` | Empty composer | Open the searchable shortcut and command help overlay |
-| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards) |
+| `1` / `2` / `3` | Single permission prompt | **1** Allow once · **2** Always allow · **3** Deny (digits also select options on `ask_user` cards). During the first 0.4 s a prompt is on screen, digits go to the composer and `Enter` leaves any composer draft intact |
 | `Esc` | Anywhere | Close open modal/menu → exit Vim insert mode → deny open prompt → leave subagent viewer → **cancel running turn / stop active subagents** → clear composer |
 | `PgUp` / `PgDn` | Transcript / Pane | Scroll one page up or down |
 | `Home` / `End` | Empty composer | Jump to top of transcript / jump to bottom and follow live output |
@@ -33,7 +33,7 @@ Press **`?`** on an empty composer (or run **`/help`**) inside Hya to open a liv
 
 ## Grouped approval keys
 
-Active when a grouped permission prompt is visible and the composer is empty (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)):
+Active when a grouped permission prompt is visible and the composer is empty; digits and `Enter` wait until the prompt has been on screen for 0.4 s (see [Projects, Permissions & Safety](../guide/projects-and-permissions.md)):
 
 | Key | Action |
 | --- | --- |

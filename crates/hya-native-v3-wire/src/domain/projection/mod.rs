@@ -17,7 +17,7 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 17;
+pub const PROJECTION_REDUCER_VERSION: u32 = 22;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -162,6 +162,8 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] cause: Option<FinishCause>,
         #[serde(default, skip_serializing_if = "Option::is_none")] tokens: Option<TokenUsage>,
         #[serde(default, skip_serializing_if = "Option::is_none")] usage: Option<MessageUsage>,
+        /// Compaction event sequence for a marker, usage event sequence for an assistant.
+        #[serde(default, skip_serializing_if = "is_zero")] context_seq: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] agents: Vec<Value>,
         parts: Vec<PartProjection>,
@@ -631,6 +633,7 @@ impl Projection {
                         cause: None,
                         tokens: None,
                         usage: None,
+                        context_seq: 0,
                         files: Vec::new(),
                         agents: Vec::new(),
                         parts: Vec::new(),
@@ -677,7 +680,10 @@ impl Projection {
                     });
                 }
                 self.with_msg(*message, |m| {
-                    (m.finish, m.cause, m.tokens) = (Some(*finish), *cause, *tokens)
+                    (m.finish, m.cause, m.tokens) = (Some(*finish), *cause, *tokens);
+                    if m.role == Role::Assistant && m.usage.is_none() && tokens.is_some() {
+                        m.context_seq = seq.0;
+                    }
                 });
             }
             E::FilesChanged {
@@ -703,12 +709,7 @@ impl Projection {
                     let mut merged: Vec<FileRestore> = files.clone();
                     if let Some(prev) = self.session.revert.take() {
                         hidden.extend(prev.hidden);
-                        for old in prev.files {
-                            match merged.iter_mut().find(|f| f.path == old.path) {
-                                Some(f) => f.saved = old.saved,
-                                None => merged.push(old),
-                            }
-                        }
+                        FileRestore::merge_undos(&mut merged, prev.files);
                     }
                     self.session.revert = Some(RevertProjection {
                         message: *message,
@@ -899,7 +900,8 @@ impl Projection {
                 ..
             } => {
                 if let Some(idx) = self.msg_pos(*marker) {
-                    let row = self.session.messages.remove(idx);
+                    let mut row = self.session.messages.remove(idx);
+                    row.context_seq = seq.0;
                     let boundary = match step_cut {
                         Some(cut) => {
                             self.with_msg(*to_message, |m| {
@@ -926,9 +928,12 @@ impl Projection {
             } => {
                 self.session.usage.record(model, *purpose, tokens);
                 if let Some(id) = *message {
-                    self.with_msg(id, |m| match &mut m.usage {
-                        Some(u) => u.add(model, tokens),
-                        None => m.usage = Some(MessageUsage::first(model, tokens)),
+                    self.with_msg(id, |m| {
+                        m.context_seq = seq.0;
+                        match &mut m.usage {
+                            Some(u) => u.add(model, tokens),
+                            None => m.usage = Some(MessageUsage::first(model, tokens)),
+                        }
                     });
                 }
             }

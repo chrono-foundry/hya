@@ -30,6 +30,7 @@ use crate::relay_net::transport::{
 };
 
 const ERR_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const STREAM_IDLE_MESSAGE: &str = "stream idle";
 
 macro_rules! proxy_limits {
     ($($f:ident : $t:ty = $c:ident => $v:expr),* $(,)?) => {
@@ -729,7 +730,7 @@ async fn pump(
     loop {
         let next = timeout(l.idle_timeout, src.next())
             .await
-            .map_err(|_| both(err(E::DeadlineExceeded, "stream idle")))?;
+            .map_err(|_| both(err(E::DeadlineExceeded, STREAM_IDLE_MESSAGE)))?;
         let frame = match next {
             None => None,
             Some(Err(TransportError::Status { code, message })) => {

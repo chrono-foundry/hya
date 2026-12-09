@@ -1,7 +1,7 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
-import { readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
+import { notConnectedStatus, readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
 import { historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
 import { chipRows, createQuitGuard, escapeAction, foldsPaste, imageMentionPaths, initialVimState, InputHistory, insertMention, isShellInput, maxAttachmentRows, mentionAt, pastedPaths, quitWindowMs, sanitizePaste, spacedImageMentions, vimKey, type AttachmentPreview, type ChipRow, type MentionToken, type VimResult } from "../composer/input"
@@ -11,7 +11,7 @@ import { RenderTree } from "../extensions/renderTree"
 import type { JsonValue, RenderNode } from "../extensions/wire"
 import { composerKeyBindings, isKeyDisabled, resolveBinding, resolveCommandBinding } from "../keys"
 import { createLayoutEditor, focusedPane, isSelectablePane, keyboardOwner, layoutBreakpoints, layoutEditorBack, layoutEditorChoose, layoutEditorHeading, layoutEditorHint, layoutEditorKey, layoutEditorPaste, layoutEditorPreview, layoutEditorRows, layoutRects, paneDefinitions, paneKinds, paneLeaves, paneNodes, projectsSidebarVisible, reconcileLayoutEditor, setContainerBoundary, setPaneSize, sidebarMinColumns, sidebarTooNarrowNotice, visiblePaneRoot, wrapPane, type BundledPaneKind, type LayoutDirection, type LayoutEditorOutcome, type PaneDefinition, type PaneKind, type PaneLeaf, type PaneNode, type Rect } from "../state/panes"
-import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptKey, secretMask, separator, shownServer, statusLine, statusLineShown, todoDockRows, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
+import { bandRule, borderInfoText, bypassConfirmText, canonicalMode, childDockRows, currentPrompt, defaultPickerHint, dockRowCount, effectiveMode, hasBusyDescendant, isShiftTab, mainContent, mainTitle, modeDisplay, modelReference, pageStep, pendingLines, pickerMaxRows, pickerRows, pickerWindow, promptArmMs, promptKey, secretMask, separator, shownServer, statusLine, statusLineShown, todoDockRows, turnActive, workingLineText, type ActivePicker, type AppState, type DockRow, type PromptView, type SegmentTone } from "../state/store"
 import { attachColors, colors } from "../theme"
 import { tuiVersion } from "../version"
 import { toneColor, Transcript, useClick, useSpinner } from "./Transcript"
@@ -27,7 +27,13 @@ export function StatusLine(props: { width: number }) {
   return <box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none"><For each={line().left}>{(p, i) => <><Show when={i() > 0}><span style={{ fg: colors.border }}>{separator}</span></Show><span style={{ fg: segColor(p.tone) }}>{p.text}</span></>}</For><Show when={line().right}>{(r) => <span style={{ fg: segColor(r().tone) }}>{" ".repeat(gap()) + r().text}</span>}</Show></text></box>
 }
 
-const promptHint = (v: PromptView, draft: boolean, mode: string) => v.group && !draft ? "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details" : (() => { const n = v.group ? 6 : v.options.length; return draft ? (v.kind === "question" ? `Enter sends the input as the answer · ${v.id}` : `Clear the input to answer with 1-${n} · or /approve ${v.id}`) : (v.kind === "question" ? `1-${n} or ↑↓ Enter · type an answer + Enter · Esc rejects · ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`) })()
+function promptHint(v: PromptView, draft: boolean, mode: string, visible: boolean) {
+  if (!visible) return `Resize taller to view and answer · ${v.id}`
+  if (v.group && !draft) return "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details"
+  const n = v.group ? 6 : v.options.length
+  if (v.kind === "question") return draft ? `Enter sends the input as the answer · ${v.id}` : `1-${n} or ↑↓ Enter · type an answer + Enter · Esc rejects · ${v.id}`
+  return draft ? `Clear the input to answer with 1-${n} · or /approve ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`
+}
 function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["group"]> }) {
   const { ui } = useApp(); let scroll: ScrollBoxRenderable | undefined
   const page = (d: -1 | 1) => { if (!scroll || scroll.scrollHeight <= scroll.viewport.height) return false; scroll.scrollBy(d * pageStep(scroll.viewport.height)); return true }
@@ -36,7 +42,7 @@ function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["
   return <scrollbox ref={(el: ScrollBoxRenderable) => { scroll = el }} width="100%" height={2 + props.view.body.length} flexShrink={0} scrollX={false}><text width="100%" wrapMode="char" fg={colors.fg}>{props.group.pattern || " "}</text><text height={1} wrapMode="none" fg={colors.muted}>{props.group.subjectsLabel}</text><Show when={props.view.body.length > 0}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><For each={props.view.body}>{(l) => <text width="100%" wrapMode="char" fg={toneColor(l.tone)}>{l.text}</text>}</For></box></Show></scrollbox>
 }
 const dockTone = (t: DockRow["tone"]) => t === "activity" ? colors.activity : t === "warning" ? colors.warning : t === "success" ? colors.success : colors.muted
-export function Dock(props: { width: number }) {
+export function Dock(props: { width: number; promptVisible: () => boolean }) {
   const { store, controller } = useApp(), size = useTerminalDimensions()
   const pLines = createMemo(() => pendingLines(store.state, Math.max(10, (props.width ?? size().width) - 2)))
   const children = createMemo(() => childDockRows(store.state))
@@ -56,7 +62,7 @@ export function Dock(props: { width: number }) {
             <text height={1} wrapMode="none" fg={colors.muted}>{`asked by ${view().asker}`}</text>
             <Show when={view().group} fallback={<Show when={view().body.length > 0}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><For each={view().body}>{(l) => <text width="100%" height={1} wrapMode="none" fg={toneColor(l.tone)}>{l.text || " "}</text>}</For></box></Show>}>{(g) => <GroupDetails view={view()} group={g()} />}</Show>
             <For each={view().options}>{(opt, r) => <text height={1} wrapMode="none" onMouseDown={() => controller.answer(shown().interaction, opt.choice)}><span style={{ fg: r() === idx() ? colors.focus : colors.fg }}>{`${r() === idx() ? "▸" : " "} ${opt.digit ?? r() + 1}  ${opt.label}`}</span><span style={{ fg: colors.muted }}>{opt.detail ? `  ${opt.detail}` : ""}</span></text>}</For>
-            <text height={1} wrapMode="none" fg={colors.muted}>{promptHint(view(), store.state.draft, modeDisplay(effectiveMode(store.state), store.state.permissionModes).text)}</text>
+            <text height={1} wrapMode="none" fg={colors.muted}>{promptHint(view(), store.state.draft, modeDisplay(effectiveMode(store.state), store.state.permissionModes).text, props.promptVisible())}</text>
           </box>
         )
       }}</Show>
@@ -65,10 +71,12 @@ export function Dock(props: { width: number }) {
   )
 }
 
-function BaseComposer(props: { width: number; decorationRows?: () => number }) {
+type ComposerProps = Pick<PaneRenderProps, "width" | "height" | "focused">
+type ComposerLayoutProps = ComposerProps & { promptVisible: () => boolean; registerHeight: (measure: () => number) => void }
+
+function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => number }) {
   const { store, controller, ui } = useApp(), band = () => store.state.structure.composer.style === "band"
   const borderInfo = () => { const s = store.state.structure.composer.border_info; return s.length ? borderInfoText(store.state, s, Math.max(0, Math.floor(props.width) - 4)) || undefined : undefined }
-  const composerFocused = () => keyboardOwner(store.state, ui.command?.active() ?? false) === paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer")?.id
   let editor: TextareaRenderable | undefined, pendingPaste: Promise<void> | undefined, replaced: string | undefined, dismissed: string | undefined, vim = initialVimState(), chord: "ctrl+x" | undefined, beforeChord = "", beforeHint = "", lookupTimer: ReturnType<typeof setTimeout> | undefined, lookupTicket = 0, attachTimer: ReturnType<typeof setTimeout> | undefined, attachTicket = 0, hintTimer: ReturnType<typeof setTimeout> | undefined, editorPaneId: string | undefined
   const [value, setValue] = createSignal(""), [rows, setRows] = createSignal(1), [menu, setMenu] = createSignal<{ token: MentionToken; items: string[]; index: number } | undefined>()
   const [attachments, setAttachments] = createSignal<AttachmentPreview[]>([]), [pasteNotice, setPasteNotice] = createSignal<string | undefined>()
@@ -78,6 +86,12 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   const history = ui.composerHistory ??= new InputHistory(), quitGuard = createQuitGuard()
   const overlayOpen = () => Boolean(store.state.activeView || store.state.extensionOverlay), readOnly = () => Boolean(store.state.selected?.parent), shell = () => isShellInput(value())
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
+  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
+  const activePrompt = () => props.focused && !store.state.modeConfirm && !menu() ? currentPrompt(store.state) : undefined
+  let promptShown: { id: string; at: number } | undefined
+  createEffect(on(() => store.state.focused && props.promptVisible() ? activePrompt()?.interaction.id : undefined, (id) => {
+    if (id !== promptShown?.id) promptShown = id ? { id, at: Date.now() } : undefined
+  }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
   onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
   const measure = (knownText?: string) => { if (!editor || editor.isDestroyed) return; const text = knownText ?? editor.plainText; const w = Math.max(1, Math.floor(props.width) - 4); const next = text.length < w && !text.includes("\n") ? 1 : Math.max(1, Math.min(composerMaxRows, text.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0))); if (next !== rows()) setRows(next) }
@@ -113,7 +127,8 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   }
   function submit() {
     if (!editor || overlayOpen()) return; if (pendingPaste) { void pendingPaste.then(submit); return }
-    const text = editor.plainText; if (!text.trim() || controller.promptSubmissionBlocked) return
+    const text = editor.plainText, blocked = controller.promptSubmissionBlocked; if (!text.trim() || blocked === "switching") return
+    if (blocked) { store.set("status", notConnectedStatus); return }
     if (readOnly()) { store.set("status", readOnlyStatus); return }
     history.push(historyEntry(text)); closeMenu(); replace("")
     if (store.state.vim && vim.mode !== "insert") { vim = initialVimState(); store.setVimMode("insert") }
@@ -170,8 +185,22 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     if (isShiftTab(key) && open) { consume(); setMenu({ ...open, index: (open.index - 1 + open.items.length) % open.items.length }); return }
     if (open && !key.ctrl && !key.meta && !key.shift && (key.name === "tab" || key.name === "return" || key.name === "kpenter")) { consume(); const p = open.items[open.index]; if (editor && p !== undefined) { const n = insertMention(editor.plainText, open.token, p); closeMenu(); replace(n.text, n.cursor) }; return }
     if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
-    const shown = open ? undefined : currentPrompt(store.state)
-    if (shown) { const draft = editor?.plainText ?? value(), r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft }, key); if (r.type !== "none") { consume(); quitGuard.disarm(); if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index }); else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action); else { if (draft.trim()) { history.push(historyEntry(draft)); replace("") }; controller.answer(shown.interaction, r.choice) }; return } }
+    const shown = activePrompt()
+    if (shown) {
+      const draft = editor?.plainText ?? value()
+      const armed = promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs
+      const r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft, armed }, key)
+      if (r.type !== "none") {
+        consume(); quitGuard.disarm()
+        if (r.type === "move") store.set("promptSelection", { id: shown.view.id, index: r.index })
+        else if (r.type === "subjects") controller.pagePromptMembers(shown.view.id, r.action)
+        else if (r.type === "choose") {
+          if (draft.trim()) { history.push(historyEntry(draft)); replace("") }
+          controller.answer(shown.interaction, r.choice)
+        }
+        return
+      }
+    }
     if (store.state.vim && vim.mode === "normal" && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
     if (editor && !key.ctrl && !key.meta && !key.shift && (key.name === "backspace" || key.name === "delete")) { const t = editor.plainText, sp = key.name === "backspace" ? controller.chips.tokenEndingAt(t, editor.cursorOffset) : controller.chips.tokenStartingAt(t, editor.cursorOffset); if (sp) { consume(); editor.replaceText(t.slice(0, sp.start) + t.slice(sp.end)); editor.cursorOffset = sp.start; return } }
     const vertical = key.meta || key.shift ? undefined : !key.ctrl ? (key.name === "up" || key.name === "down" ? key.name : undefined) : key.name === "p" ? "up" : key.name === "n" ? "down" : undefined
@@ -184,7 +213,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
     const transcript = store.state.view === "chat" ? (focusedPane(store.state)?.kind === "composer" ? ui.transcript : ui.panes?.get(store.state.paneLayout.active)) : undefined
     if (action !== "refresh") consume()
     const handlers: Record<string, () => void> = {
-      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: store.state.running, subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") clearInput() },
+      interrupt: () => { const esc = escapeAction({ menuOpen: open !== undefined, running: turnActive(store.state), subagentsWorking: hasBusyDescendant(store.state), inputEmpty: !value(), childView: readOnly(), prompt: shown !== undefined }); if (esc === "closeMenu") { dismissed = open ? `${open.token.start}:${open.token.query}` : undefined; closeMenu() } else if (esc === "declinePrompt" && shown) controller.answer(shown.interaction, shown.view.kind === "question" ? { kind: "reject" } : { kind: "deny" }); else if (esc === "returnToParent") controller.returnToParent(); else if (esc === "cancelTurn") controller.cancelTurn(); else if (esc === "clearInput") clearInput() },
       quit: () => { const o = quitGuard.press(!value()); if (o === "quit") controller.quit("archive"); else { if (o === "clear") { closeMenu(); clearInput() }; showQuitHint() } },
       eof: controller.toBackground, cycleMode: controller.modes.cycle, reviewPending: controller.reviewPending, refresh: controller.refreshAll, toggleProjectsCapture: toggleProjectsFocus,
       toggleSidebar: () => { if (!store.state.structure.sidebar.enabled) void controller.submit("/sidebar on", "command"); else if (store.state.columns < layoutBreakpoints.sidebar) store.set("status", sidebarTooNarrowNotice); else store.toggleSidebar() },
@@ -203,33 +232,40 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
 
   ui.pasteClipboard = pasteClipboard; ui.expandChip = (i) => { const exp = controller.chips.present(editor?.plainText ?? "").filter((c) => c.kind !== "image"), c = i === undefined ? exp[0] : exp[i - 1]; return c ? expandChip(c.id) : false }
   const workspaceInput = { onKey: onWorkspaceKey, onPaste: onWorkspacePaste }, editorInput = { onKey: onEditorKey, onPaste: onEditorPaste }; ui.workspaceInput = workspaceInput
-  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
+  props.registerHeight(composerHeight)
   ui.composerHeight = composerHeight; queueMicrotask(() => ui.invalidateLayout?.())
   createEffect(() => { if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId); editorPaneId = paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer")?.id; ui.paneInputs ??= new Map(); if (editorPaneId) ui.paneInputs.set(editorPaneId, editorInput) })
   onCleanup(() => { if (ui.pasteClipboard === pasteClipboard) ui.pasteClipboard = undefined; ui.expandChip = undefined; if (ui.workspaceInput === workspaceInput) ui.workspaceInput = undefined; if (ui.composerHeight === composerHeight) ui.composerHeight = undefined; if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId) })
 
-  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); el.cursorOffset = Math.min(saved.cursor, saved.text.length); setValue(saved.text); measure(saved.text) } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={composerFocused()} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (!editor) return; const text = editor.plainText, cursor = editor.cursorOffset; ui.composerInput = { text, cursor }; updateMention(text, cursor) }} />
+  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); el.cursorOffset = Math.min(saved.cursor, saved.text.length); setValue(saved.text); measure(saved.text) } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={props.focused} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (!editor) return; const text = editor.plainText, cursor = editor.cursorOffset; ui.composerInput = { text, cursor }; updateMention(text, cursor) }} />
   return (
     <box width="100%" flexShrink={0} flexDirection="column">
       <Show when={menu()}>{(open) => <box width="100%" flexShrink={0} border borderColor={colors.border} titleColor={colors.heading} title="Files" backgroundColor={colors.panel} flexDirection="column" paddingX={1}><For each={open().items}>{(p, r) => <text height={1} wrapMode="none" fg={r() === open().index ? colors.focus : colors.fg}>{`${r() === open().index ? "▸" : " "} ${p}`}</text>}</For><text height={1} wrapMode="none" fg={colors.muted}>Up/Down select · Tab/Enter insert · Esc closes</text></box>}</Show>
       <Show when={rowsAbove().length > 0 || pasteNotice()}><box width="100%" flexShrink={0} flexDirection="column"><For each={rowsAbove()}>{(r) => <text height={1} wrapMode="none" {...useClick(() => { if (r.chip !== undefined) expandChip(r.chip) })}><span style={{ fg: r.error ? colors.warning : r.kind ? attachColors[r.kind] : colors.muted, bold: true }}>{r.tag}</span><span style={{ fg: r.error ? colors.warning : colors.muted }}>{r.detail ? ` ${r.detail}` : ""}</span></text>}</For><Show when={pasteNotice()}>{(n) => <text height={1} wrapMode="none" fg={colors.warning}>{n()}</text>}</Show></box></Show>
       <Show when={store.state.secretEntry}>{(e) => <box width="100%" height={4} flexShrink={0} border borderColor={colors.focus} titleColor={colors.heading} title={e().title} backgroundColor={colors.panel} paddingX={1} flexDirection="column"><text height={1} wrapMode="none" fg={colors.fg}>{secretMask(e().length)}</text><text height={1} wrapMode="none" fg={colors.muted}>{e().hint}</text></box>}</Show>
       <Show when={band() && !store.state.secretEntry}><Show when={statusLineShown(store.state, store.state.columns, "band")} fallback={<text height={1} wrapMode="none" fg={colors.border}>{bandRule(store.state, Math.max(1, Math.floor(props.width)))}</text>}><StatusLine width={props.width} /></Show></Show>
-      <Show when={band()} fallback={<box width="100%" height={rows() + 2} flexShrink={0} border borderColor={composerFocused() ? colors.focus : colors.border} titleColor={shell() ? colors.heading : colors.muted} title={shell() ? "! shell" : borderInfo()} titleAlignment={shell() ? "left" : "right"} backgroundColor={colors.panel} paddingX={1} visible={!store.state.secretEntry}>{input()}</box>}><box width="100%" height={rows()} flexShrink={0} flexDirection="row" backgroundColor={colors.panel} visible={!store.state.secretEntry}><text width={3} height={1} flexShrink={0} wrapMode="none" fg={composerFocused() ? colors.focus : colors.border}>{shell() ? "╰! " : "╰─ "}</text>{input()}</box></Show>
+      <Show when={band()} fallback={<box width="100%" height={rows() + 2} flexShrink={0} border borderColor={props.focused ? colors.focus : colors.border} titleColor={shell() ? colors.heading : colors.muted} title={shell() ? "! shell" : borderInfo()} titleAlignment={shell() ? "left" : "right"} backgroundColor={colors.panel} paddingX={1} visible={!store.state.secretEntry}>{input()}</box>}><box width="100%" height={rows()} flexShrink={0} flexDirection="row" backgroundColor={colors.panel} visible={!store.state.secretEntry}><text width={3} height={1} flexShrink={0} wrapMode="none" fg={props.focused ? colors.focus : colors.border}>{shell() ? "╰! " : "╰─ "}</text>{input()}</box></Show>
     </box>
   )
 }
 
-export function Composer(props: { width: number }) {
+export function Composer(props: ComposerLayoutProps) {
   const [aboveRows, setAboveRows] = createSignal(0), [belowRows, setBelowRows] = createSignal(0); let above: BoxRenderable | undefined, below: BoxRenderable | undefined
   const parts = () => { const a: HookTree[] = [], b: HookTree[] = []; for (const d of extensionManager.composer(props.width).decorators) { if (d.node.kind !== "column") continue; const at = d.node.children.findIndex((c) => c.kind === "slot"), piece = (ch: readonly RenderNode[]): HookTree => ({ ...d, node: { kind: "column", children: ch } }); if (at > 0) a.unshift(piece(d.node.children.slice(0, at))); if (at + 1 < d.node.children.length) b.push(piece(d.node.children.slice(at + 1))) }; return { above: a, below: b } }
   createEffect(() => { const p = parts(); if (!p.above.length) setAboveRows(0); if (!p.below.length) setBelowRows(0) })
   const part = (t: HookTree) => <RenderTree node={t.node} host={{ onAction: (a) => void extensionManager.action(t.extension, { kind: "renderer", id: t.renderer }, a) }} />
   return <box width="100%" flexDirection="column" flexShrink={0}><Show when={parts().above.length > 0}><box ref={(el: BoxRenderable) => above = el} width="100%" flexDirection="column" flexShrink={0} onSizeChange={() => setAboveRows(above?.height ?? 0)}><For each={parts().above}>{part}</For></box></Show><BaseComposer {...props} decorationRows={() => aboveRows() + belowRows()} /><Show when={parts().below.length > 0}><box ref={(el: BoxRenderable) => below = el} width="100%" flexDirection="column" flexShrink={0} onSizeChange={() => setBelowRows(below?.height ?? 0)}><For each={parts().below}>{part}</For></box></Show></box>
 }
-export function MessagePane(props: { width: number }) {
+export function MessagePane(props: ComposerProps) {
   const { store } = useApp()
-  return <box width="100%" height="100%" flexDirection="column" justifyContent="flex-end"><Dock width={props.width} /><Composer width={props.width} /><Show when={store.state.selected?.bundlesOutdated}><box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none" fg={colors.warning}>newer bundles installed · /reload to use them</text></box></Show><Show when={statusLineShown(store.state, store.state.columns)}><StatusLine width={props.width} /></Show></box>
+  const [composerHeight, setComposerHeight] = createSignal<() => number>()
+  const promptVisible = () => {
+    // The dock is bottom-aligned above the composer and footer. Its last row is the hint.
+    const measure = composerHeight()
+    const footerRows = Number(Boolean(store.state.selected?.bundlesOutdated)) + Number(statusLineShown(store.state, store.state.columns))
+    return measure !== undefined && props.height - measure() - footerRows > 1
+  }
+  return <box width="100%" height="100%" flexDirection="column" justifyContent="flex-end"><Dock width={props.width} promptVisible={promptVisible} /><Composer {...props} promptVisible={promptVisible} registerHeight={(measure) => setComposerHeight(() => measure)} /><Show when={store.state.selected?.bundlesOutdated}><box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none" fg={colors.warning}>newer bundles installed · /reload to use them</text></box></Show><Show when={statusLineShown(store.state, store.state.columns)}><StatusLine width={props.width} /></Show></box>
 }
 
 export const PaneFrame = (p: { kind: PaneKind; title: string; focused?: boolean; background?: ColorInput; children: JSX.Element }) => { const sel = () => paneDefinitions[p.kind].selectable; return <box width="100%" height="100%" flexGrow={1} flexShrink={1} flexBasis={0} border={sel() ? true : []} borderColor={p.focused && sel() ? colors.focus : colors.border} titleColor={colors.heading} title={sel() ? p.title : undefined} backgroundColor={p.background ?? (sel() ? colors.panel : colors.bg)} flexDirection="column" paddingX={1}><Show when={!sel()}><text height={1} flexShrink={0} wrapMode="none" fg={colors.heading}>{p.title}</text></Show>{p.children}</box> }
@@ -338,7 +374,7 @@ function BundledPane(props: PaneRenderProps) {
 const scrollInput = ({ scroll }: { scroll: DiffScroller }): PaneInputHandle => ({ onKey: (k) => { const a = resolveBinding(k); if (k.name === "up" && !k.ctrl && !k.meta) scroll.line(-1); else if (k.name === "down" && !k.ctrl && !k.meta) scroll.line(1); else if (a === "pageUp" || a === "pageDown") scroll.page(a === "pageUp" ? -1 : 1); else if (a === "scrollTop") scroll.top(); else if (a === "scrollBottom") scroll.bottom() } })
 const bundledInput = (ctx: { node: PaneLeaf; scroll: DiffScroller }): PaneInputHandle => { const fb = scrollInput(ctx); return { onKey: (k) => { if (ctx.node.kind === "extension" && ctx.node.panel) { const pane = extensionManager.panes().find((e) => e.key === ctx.node.panel); if (pane?.keys) { void extensionManager.paneKey(pane.key, k, ctx.node.instance); return }; const panel = extensionManager.panels().find((e) => e.key === ctx.node.panel); if (panel?.keys) { void extensionManager.key(panel.key, k); return }; fb.onKey(k); return }; const panel = extensionManager.replacement(ctx.node.kind as BundledPaneKind); if (panel?.keys) void extensionManager.key(panel.key, k); else if (ctx.node.kind !== "projects") fb.onKey(k) } } }
 const ConversationPane = () => { const { store } = useApp(); return <box width="100%" height="100%" flexGrow={1} flexBasis={0} backgroundColor={colors.bg}><Switch><Match when={store.state.view === "chat"}><Transcript /></Match><Match when={store.state.view !== "chat"}><PaneFrame kind="conversation" title={mainTitle(store.state.view)} background={colors.bg}><scrollbox width="100%" flexGrow={1}><text width="100%" wrapMode="word" fg={colors.fg}>{mainContent(store.state)}</text></scrollbox></PaneFrame></Match></Switch></box> }
-const renderers: Record<PaneKind, Component<PaneRenderProps>> = { conversation: ConversationPane, composer: (p) => <MessagePane width={p.width} />, activity: () => <WorkingIndicator />, status: StatusPane, layout: LayoutPane, projects: BundledPane, sessions: BundledPane, todos: BundledPane, context: BundledPane, jobs: BundledPane, extension: BundledPane }
+const renderers: Record<PaneKind, Component<PaneRenderProps>> = { conversation: ConversationPane, composer: MessagePane, activity: () => <WorkingIndicator />, status: StatusPane, layout: LayoutPane, projects: BundledPane, sessions: BundledPane, todos: BundledPane, context: BundledPane, jobs: BundledPane, extension: BundledPane }
 export const paneRegistry: Record<PaneKind, RegisteredPane> = Object.fromEntries(paneKinds.map((k) => [k, { ...paneDefinitions[k], render: renderers[k], input: !paneDefinitions[k].selectable || k === "composer" || k === "layout" ? undefined : bundledInput }])) as Record<PaneKind, RegisteredPane>
 
 function PaneLeafView(props: { node: PaneLeaf; rect?: Rect }) {
@@ -347,7 +383,8 @@ function PaneLeafView(props: { node: PaneLeaf; rect?: Rect }) {
   const input = createMemo(() => paneRegistry[props.node.kind].input?.({ node: props.node, scroll: scroller })), bounds = (): Rect => props.rect && box ? { left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height } : { left: 0, top: 0, right: 0, bottom: 0 }
   const unreg = () => { if (!regId) return; if (ui.panes?.get(regId) === scroller) ui.panes.delete(regId); if (ui.paneBounds?.get(regId) === bounds) ui.paneBounds.delete(regId); if (regIn && ui.paneInputs?.get(regId) === regIn) ui.paneInputs.delete(regId) }
   createEffect(() => { unreg(); regId = props.node.id; ui.panes ??= new Map(); ui.paneInputs ??= new Map(); ui.paneBounds ??= new Map(); ui.paneBounds.set(regId, bounds); regIn = input(); if (regIn) { ui.panes.set(regId, scroller); ui.paneInputs.set(regId, regIn) } }); onCleanup(unreg)
-  return <box ref={(el: BoxRenderable) => box = el} position="absolute" left={props.rect?.left ?? 0} top={props.rect?.top ?? 0} width={props.rect ? Math.max(0, props.rect.right - props.rect.left) : 1} height={props.rect ? Math.max(0, props.rect.bottom - props.rect.top) : 1} visible={!!props.rect && props.rect.right > props.rect.left && props.rect.bottom > props.rect.top} overflow="hidden" onMouseDown={() => { if (isSelectablePane(props.node) && store.state.paneLayout.active !== props.node.id) store.setPaneLayout({ ...store.state.paneLayout, active: props.node.id }) }}><Show when={paneRegistry[props.node.kind].render} keyed>{(render) => render({ get node() { return props.node }, get width() { return props.rect ? props.rect.right - props.rect.left : 1 }, get height() { return props.rect ? props.rect.bottom - props.rect.top : 1 }, get focused() { return keyboardOwner(store.state, ui.command?.active() ?? false) === props.node.id }, scrollRef: (el) => scroll = el })}</Show></box>
+  const visible = () => !!props.rect && props.rect.right > props.rect.left && props.rect.bottom > props.rect.top
+  return <box ref={(el: BoxRenderable) => box = el} position="absolute" left={props.rect?.left ?? 0} top={props.rect?.top ?? 0} width={props.rect ? Math.max(0, props.rect.right - props.rect.left) : 1} height={props.rect ? Math.max(0, props.rect.bottom - props.rect.top) : 1} visible={visible()} overflow="hidden" onMouseDown={() => { if (isSelectablePane(props.node) && store.state.paneLayout.active !== props.node.id) store.setPaneLayout({ ...store.state.paneLayout, active: props.node.id }) }}><Show when={paneRegistry[props.node.kind].render} keyed>{(render) => render({ get node() { return props.node }, get width() { return props.rect ? props.rect.right - props.rect.left : 1 }, get height() { return props.rect ? props.rect.bottom - props.rect.top : 1 }, get focused() { return visible() && keyboardOwner(store.state, ui.command?.active() ?? false) === props.node.id }, scrollRef: (el) => scroll = el })}</Show></box>
 }
 
 interface Boundary { id: string; index: number; secondIndex: number; direction: LayoutDirection; first: Rect; second: Rect; container: Rect }
@@ -372,7 +409,7 @@ export function PaneWorkspace() {
   const minimum = (node: PaneNode, dir: LayoutDirection): number => {
     if (node.type === "split") { const vals = node.children.map((c) => minimum(c.node, dir)), n = node.direction === dir ? vals.reduce((a, b) => a + b, 0) : Math.max(...vals); return dir === "row" && paneLeaves(node).every((p) => ["sessions", "todos", "context"].includes(p.kind)) ? Math.max(sidebarMinColumns, n) : n }
     if (dir === "row") return ["sessions", "todos", "context"].includes(node.kind) ? sidebarMinColumns : paneDefinitions[node.kind].minColumns
-    if (node.kind === "activity") return store.state.running && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
+    if (node.kind === "activity") return turnActive(store.state) && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
     void store.state.secretEntry
     return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerStatusRows() + composerDockRows()

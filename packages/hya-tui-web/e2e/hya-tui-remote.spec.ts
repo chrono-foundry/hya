@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Tui } from "./harness"
 import { basicTuiComponents, installBundleFixture, workspaceFilesFixture } from "./backend"
-import { api, expect, expectStatus, hyaBin, launchTest, pollIntervals, selfLaunch, statusSessionId, type Workspace } from "./hya"
+import { api, expect, expectStatus, hyaBin, launchTest, pollIntervals, selfLaunch, statusSessionId } from "./hya"
 
 type Remote = { url: string; link: string; relay: string; root: string; stopServe: () => Promise<void> }
 
@@ -69,15 +69,8 @@ const test = launchTest.extend<{ remote: Remote }>({
 async function prompt(term: Tui, text: string): Promise<void> { await term.type(text); await term.waitForText(text); await term.press("Enter") }
 const secretOf = (link: string): string => link.slice(link.indexOf("#") + 1)
 
-async function enableRemoteProjectView(workspace: Workspace): Promise<void> {
-  const state = join(workspace.env.XDG_STATE_HOME!, "hya")
-  await mkdir(state, { recursive: true })
-  await writeFile(join(state, "tui-state.json"), JSON.stringify({ extensionEnabled: { "hya/basic-tui-components": true } }))
-}
-
 test("/connect-remote connects through proxy + bridge without leaking secrets, resolves remote @path images, reports offline 503, and disconnects cleanly", async ({ tui, workspace, remote }) => {
   test.setTimeout(60_000)
-  await enableRemoteProjectView(workspace)
   const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   await mkdir(join(remote.root, "shots"), { recursive: true })
   await writeFile(join(remote.root, "shots", "remote-ui.png"), Buffer.concat([signature, Buffer.alloc(3 * 1024, 1)]))
@@ -93,6 +86,10 @@ test("/connect-remote connects through proxy + bridge without leaking secrets, r
   await term.waitForText(`${"•".repeat(32)}…  ${remote.link.length} characters`)
   expect(await term.find(secretOf(remote.link))).toBeNull()
   await term.press("Enter")
+  // An enable saved for the local backend does not carry over: a remote backend's extension stays blocked until enabled while connected to it.
+  await term.waitForText("blocked: from a remote backend", 30_000)
+  await prompt(term, "/extensions enable hya/basic-tui-components")
+  await prompt(term, "/project")
   await term.waitForText("No projects yet · n creates one", 30_000)
   expect(await term.find(secretOf(remote.link))).toBeNull()
 

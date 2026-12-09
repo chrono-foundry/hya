@@ -108,7 +108,8 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  const merged: SessionInfo = { ...current, ...row }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
+  // Full ProtoJSON session snapshots omit busy when it is false.
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
@@ -223,15 +224,20 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   const covers = (Array.isArray(payload.always) ? payload.always : []).filter((x): x is string => typeof x === "string" && x !== "").join(", ")
   return { ...base, kind: "permission", title, headline: tool && card?.summary ? `${tool}  ${card.summary}` : title, ...(card?.summary ? { summary: card.summary } : {}), ...(tool ? { tool } : {}), body: clipBody(body), options: [{ label: "Allow once", choice: { kind: "allowOnce" } }, ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []), { label: "Deny", choice: { kind: "deny" } }] }
 }
-export function promptKey(view: PromptView, { index, draft }: { index: number; draft: string }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
+/** How long a prompt is on screen before a digit or Enter answers it, so a key meant for the composer does not. */
+export const promptArmMs = 400
+export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "blocked" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
   if (key.ctrl || key.meta || key.shift) return { type: "none" }
-  const text = draft.trim(); if (text) return view.kind === "question" && isEnter(key) && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
+  const text = draft.trim(), enter = isEnter(key)
+  if (enter && !armed) return text ? { type: "blocked" } : { type: "none" }
+  if (text) return view.kind === "question" && enter && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
   if (view.group) { if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }; if (key.sequence === "x") return { type: "subjects", action: "next" } }
   const count = view.options.length, digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
+  if (!armed && digit !== undefined) return { type: "none" }
   if (digit !== undefined) { const opt = view.group ? view.options.find((r) => r.digit === digit) : view.options[digit - 1]; return view.group && !opt && digit <= 6 ? { type: "move", index } : opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   const up = key.name === "up" || (view.group && key.sequence === "k"), down = key.name === "down" || (view.group && key.sequence === "j")
   if (up || down) return { type: "move", index: (((index + (up ? -1 : 1)) % count) + count) % count }
-  if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
+  if (enter) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
 }
 export const respondBody = (c: PromptChoice): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
@@ -642,7 +648,7 @@ export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role 
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
-  const merged = state.mergedTranscript, messages = merged.length > transcriptLimit ? merged.slice(-transcriptLimit) : merged
+  const messages = state.mergedTranscript
   const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
@@ -711,7 +717,9 @@ export function activityText(state: AppState): string | undefined {
   }
   return lastPart?.reasoning ? "Thinking…" : lastPart?.text ? "Writing…" : "Thinking…"
 }
-export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+/** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
+export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
+export const workingLineText = (s: AppState, now: number) => { if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -823,7 +831,6 @@ export function createAppStore() {
   const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
   const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
   const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
-  const patchSessionRow = (sid: string, patch: SessionMetaPatch) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
   const patchSessionRows = (patches: ReadonlyMap<string, SessionMetaPatch>) => {
     if (!patches.size) return { unknown: false }
     const rows = state.sessions
@@ -838,6 +845,8 @@ export function createAppStore() {
       out.push({ ...r, ...ch }); changed = true
     }
     if (changed && out) set("sessions", out)
+    const sel = state.selected, own = sel && patches.get(sel.id), ch = own ? metaChanges(own) : {}
+    if (sel && Object.keys(ch).length) set("selected", { ...sel, ...ch })
     return { unknown: matched < patches.size }
   }
   const dropSessionRow = (sid: string) => { if (state.sessions.some((r) => r.id === sid)) set("sessions", state.sessions.filter((r) => r.id !== sid)) }
@@ -857,24 +866,33 @@ export function createAppStore() {
     })
   }
   return {
-    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, patchSessionRows, dropSessionRow, waitingCallIds,
+    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
     applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
-    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
+    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
-    setSessionBusy: (id: string, busy: boolean) => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })) },
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
+    clearRevert: (s: SessionInfo) => {
+      const sel = state.selected
+      if (sel?.id !== s.id || sel.lastSeq !== s.lastSeq) return
+      batch(() => {
+        set("selected", { ...sel, revert: undefined })
+        mapRow(s.id, (r) => r.lastSeq === s.lastSeq ? { ...r, revert: undefined } : r)
+      })
+    },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
     setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
     syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs) } mapRow(row.id, (r) => sessionRow(r, row)) }),
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
     setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
       if (state.selected?.id !== sid) return false
-      const { rows: reconciled, changed } = reconcileMessages(state.messages, rows)
+      // A tail that starts inside the loaded history keeps the older pages before it, and their cursor.
+      const k = rows.length ? state.messages.findIndex((m) => m.id === rows[0]!.id) : -1
+      const { rows: reconciled, changed } = reconcileMessages(state.messages, k > 0 ? [...state.messages.slice(0, k), ...rows] : rows)
       fold.prune(reconciled)
       batch(() => {
         if (changed) set("messages", reconciled)
-        if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
+        if (p !== undefined && k <= 0) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }
         flushOverlay()
       })
       return true

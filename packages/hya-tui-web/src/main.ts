@@ -1,10 +1,10 @@
 // Generic PTY WebUI host + CLI entrypoint (no domain knowledge of the spawned program).
 import type { HTMLBundle, Server, ServerWebSocket, Subprocess } from "bun"
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { extname, join, resolve } from "node:path"
-import { decodeClientFrame, encodeServerFrame, type ServerFrame, type Upload } from "./protocol"
+import { decodeClientFrame, encodeServerFrame, maxUploadBytes, type ServerFrame, type Upload } from "./protocol"
 
 type StaticAsset = { body: Uint8Array<ArrayBuffer>; type: string; immutable: boolean }
 const pkgRoot = resolve(import.meta.dir, "..")
@@ -41,30 +41,43 @@ const usePrebuiltWeb = existsSync(join(defaultDistWeb, "index.html")) && (!exist
 const prebuiltWeb = usePrebuiltWeb ? loadStaticWeb(defaultDistWeb) : undefined
 const devPage: HTMLBundle | undefined = usePrebuiltWeb ? undefined : (createRequire(import.meta.url)("../web/index.html") as HTMLBundle)
 
-export const maxUploadBytes = 20 * 1024 * 1024, maxUploadsPerConnection = 32
+export const maxUploadsPerConnection = 32
 export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
-export const uploadRoot = (): string => join(tmpdir(), `hya-tui-web-${process.pid}`)
 export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
 export const sanitizeUploadName = (name: string): string => {
   const s = (name.split(/[\\/]/).at(-1) ?? "").normalize("NFC").replace(/[^\p{L}\p{N} ._+@-]/gu, "_").replace(/^[.\s]+/, "").trim()
   return (s.length > 120 ? s.slice(-120) : s) || "upload"
 }
 
+function isPrivateUploadRoot(root: string): boolean {
+  const st = lstatSync(root, { throwIfNoEntry: false })
+  return st !== undefined && st.isDirectory() && st.uid === process.getuid!() && (st.mode & 0o077) === 0
+}
+
 export class UploadStore {
   private readonly dir: string
   private count = 0
-  constructor(root: string, connection: number) { this.dir = join(root, String(connection)) }
+  private madeDir = false
+  constructor(private readonly root: string, connection: number) { this.dir = join(root, String(connection)) }
   store(u: Upload): ServerFrame {
     const err = this.count >= maxUploadsPerConnection ? `at most ${maxUploadsPerConnection} files per tab` : u.data.byteLength > maxUploadBytes ? "larger than 20 MiB" : !u.data.byteLength ? "empty file" : null
     if (err) return { uploadFailed: { id: u.id, reason: err } }
     try {
-      mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+      if (!isPrivateUploadRoot(this.root)) throw new Error("the upload directory is no longer private")
+      if (!this.madeDir) {
+        mkdirSync(this.dir, { mode: 0o700 })
+        this.madeDir = true
+      }
       const base = sanitizeUploadName(u.name); let path = join(this.dir, base)
       for (let n = 2; existsSync(path); n++) path = join(this.dir, `${n}-${base}`)
-      writeFileSync(path, u.data, { mode: 0o600 }); this.count++; return { uploaded: { id: u.id, path } }
+      writeFileSync(path, u.data, { mode: 0o600, flag: "wx" }); this.count++; return { uploaded: { id: u.id, path } }
     } catch (e) { return { uploadFailed: { id: u.id, reason: `could not store it: ${e instanceof Error ? e.message : String(e)}` } } }
   }
-  clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
+  clear(): void {
+    if (!this.madeDir || !isPrivateUploadRoot(this.root)) return
+    rmSync(this.dir, { recursive: true, force: true })
+    this.madeDir = false
+  }
 }
 
 export type HostOptions = {
@@ -96,6 +109,29 @@ export const maxFlushSliceBytes = 64 * 1024
 export const wsBackpressureBytes = 4 * 1024 * 1024
 export const maxPendingOutputBytes = 4 * 1024 * 1024
 
+function wireFrameBytes(payloadBytes: number): number {
+  return payloadBytes + (payloadBytes > 65535 ? 10 : payloadBytes > 125 ? 4 : 2)
+}
+
+const outputEnvelopeBytes = encodeServerFrame({ output: new Uint8Array() }).length
+const outputFrameBytes = (rawBytes: number): number => wireFrameBytes(outputEnvelopeBytes + 4 * Math.ceil(rawBytes / 3))
+// Reserve space for the longest signed 32-bit exit status.
+const exitFrameBytes = wireFrameBytes(encodeServerFrame({ exit: -2147483648 }).length)
+
+function outputLimits(pending = maxPendingOutputBytes, slice = maxFlushSliceBytes, backpressure = wsBackpressureBytes) {
+  const maxPendingBytes = Math.max(1, pending)
+  const maxSliceBytes = Math.max(1, Math.min(maxPendingBytes, slice))
+  const backpressureBytes = Math.max(0, backpressure)
+  const fullSliceBytes = outputFrameBytes(maxSliceBytes)
+  const tail = maxPendingBytes % maxSliceBytes
+  // Normal flushing can overshoot the threshold by one frame. takeSlice
+  // coalesces PTY chunks, so only the last pending slice can be short.
+  const forcedFlushBytes = backpressureBytes
+    + (1 + Math.floor(maxPendingBytes / maxSliceBytes)) * fullSliceBytes
+    + (tail ? outputFrameBytes(tail) : 0)
+  return { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes }
+}
+
 export class PtyOutputQueue {
   private chunks: Uint8Array[] = []
   private head = 0
@@ -106,6 +142,7 @@ export class PtyOutputQueue {
   private readonly maxPendingBytes: number
   private readonly maxSliceBytes: number
   private readonly backpressureBytes: number
+  private readonly forcedFlushBytes: number
   private readonly batchMs: number
   private readonly onOverflow: () => void
 
@@ -113,9 +150,12 @@ export class PtyOutputQueue {
     private readonly ws: OutputSocket,
     opts: { maxPendingBytes?: number; maxSliceBytes?: number; backpressureBytes?: number; batchMs?: number; onOverflow?: () => void } = {},
   ) {
-    this.maxPendingBytes = Math.max(1, opts.maxPendingBytes ?? maxPendingOutputBytes)
-    this.maxSliceBytes = Math.max(1, Math.min(this.maxPendingBytes, opts.maxSliceBytes ?? maxFlushSliceBytes))
-    this.backpressureBytes = Math.max(0, opts.backpressureBytes ?? wsBackpressureBytes)
+    const { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes } =
+      outputLimits(opts.maxPendingBytes, opts.maxSliceBytes, opts.backpressureBytes)
+    this.maxPendingBytes = maxPendingBytes
+    this.maxSliceBytes = maxSliceBytes
+    this.backpressureBytes = backpressureBytes
+    this.forcedFlushBytes = forcedFlushBytes
     this.batchMs = Math.max(0, opts.batchMs ?? ptyBatchMs)
     this.onOverflow = opts.onOverflow ?? (() => {})
   }
@@ -158,14 +198,14 @@ export class PtyOutputQueue {
         this.timer = setTimeout(() => this.flush(false), 16)
         return
       }
-      if (force && buffered > this.backpressureBytes + this.maxPendingBytes) {
+      if (force && buffered + outputFrameBytes(Math.min(this.pending, this.maxSliceBytes)) > this.forcedFlushBytes) {
         this.failSlowClient()
         return
       }
       const slice = this.takeSlice(this.maxSliceBytes)
       if (!slice) return
       const sent = this.ws.send(encodeServerFrame({ output: slice }))
-      if (sent === 0) { this.clear(); return }
+      if (sent === 0) { this.closed = true; this.clear(); this.ws.close(1011, "output dropped"); return }
       if (!force && (sent === -1 || this.ws.getBufferedAmount() > this.backpressureBytes)) {
         if (this.pending > 0) this.timer = setTimeout(() => this.flush(false), 16)
         return
@@ -229,14 +269,21 @@ export class PtyOutputQueue {
 }
 
 export function startHost(options: HostOptions): Host {
-  const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
+  const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
   const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
-  const maxPendingBytes = options.maxPendingOutputBytes ?? maxPendingOutputBytes
-  const backpressureBytes = options.wsBackpressureBytes ?? wsBackpressureBytes
-  const maxSliceBytes = options.maxFlushSliceBytes ?? maxFlushSliceBytes
+  const { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes } =
+    outputLimits(options.maxPendingOutputBytes, options.maxFlushSliceBytes, options.wsBackpressureBytes)
+  const stopGraceMs = options.stopGraceMs ?? 3000
   let ids = 0
-  const stopProc = (proc?: Subprocess) => { proc?.terminal?.close(); if (proc && alive(proc)) proc.kill("SIGHUP") }
+  const killGroup = (p: Subprocess) => { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
+  const stopProc = (proc?: Subprocess) => {
+    proc?.terminal?.close()
+    if (!proc || !alive(proc)) return
+    proc.kill("SIGHUP")
+    const timer = setTimeout(() => { if (alive(proc)) killGroup(proc) }, stopGraceMs)
+    void proc.exited.then(() => clearTimeout(timer))
+  }
   const close = (ws: ServerWebSocket<Conn>) => { ws.data.queue?.close(); conns.delete(ws); ws.data.uploads?.clear(); stopProc(ws.data.proc) }
 
   const server: Server<Conn> = Bun.serve<Conn>({
@@ -266,20 +313,30 @@ export function startHost(options: HostOptions): Host {
     },
     websocket: {
       maxPayloadLength: maxFrameBytes,
-      backpressureLimit: backpressureBytes,
+      backpressureLimit: forcedFlushBytes + exitFrameBytes,
       close,
       drain(ws) { ws.data.queue?.drain() },
       open(ws) {
         conns.add(ws); ws.data.uploads = new UploadStore(uploads, ++ids)
         const queue = new PtyOutputQueue(ws, { maxPendingBytes, maxSliceBytes, backpressureBytes, onOverflow: () => stopProc(ws.data.proc) })
         ws.data.queue = queue
-        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => { queue.enqueue(b) } } })
+        let proc: Subprocess
+        try {
+          proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => { queue.enqueue(b) } } })
+        } catch (e) {
+          ws.send(encodeServerFrame({ output: new TextEncoder().encode(`hya-tui-web: could not start ${options.command[0]}: ${e instanceof Error ? e.message : String(e)}\r\n`) }))
+          ws.close(1011, "spawn failed")
+          return
+        }
         ws.data.proc = proc; procs.add(proc)
         void proc.exited.then(async (code) => {
           procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()
           if (queue.isClosed || ws.readyState !== WebSocket.OPEN) return
           queue.flush(true)
-          if (!queue.isClosed && ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
+          if (!queue.isClosed && ws.readyState === WebSocket.OPEN) {
+            if (ws.send(encodeServerFrame({ exit: code })) === 0) ws.close(1011, "exit frame dropped")
+            else ws.close(1000, "process exited")
+          }
         })
       },
       message(ws, text) {
@@ -291,6 +348,8 @@ export function startHost(options: HostOptions): Host {
       },
     },
   })
+  // Random and 0700: a predictable path in shared /tmp could be pre-created by another user.
+  const uploads = mkdtempSync(join(tmpdir(), "hya-tui-web-"))
   const allowedHosts = new Set(["127.0.0.1", "localhost", "[::1]", server.url.hostname].map((name) => new URL(`http://${name}:${server.port}`).host))
 
   return {
@@ -299,12 +358,13 @@ export function startHost(options: HostOptions): Host {
       for (const ws of conns) close(ws)
       const running = [...procs], exited = Promise.all(running.map((p) => p.exited))
       for (const p of running) if (alive(p)) p.kill("SIGHUP")
-      if (!(await Promise.race([exited.then(() => true), Bun.sleep(options.stopGraceMs ?? 3000).then(() => false)]))) {
-        for (const p of running) if (alive(p)) { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
+      if (!(await Promise.race([exited.then(() => true), Bun.sleep(stopGraceMs).then(() => false)]))) {
+        for (const p of running) if (alive(p)) killGroup(p)
         await exited
       }
       if (running.length) await Bun.sleep(100)
-      await server.stop(true); rmSync(uploads, { recursive: true, force: true })
+      await server.stop(true)
+      if (isPrivateUploadRoot(uploads)) rmSync(uploads, { recursive: true, force: true })
     },
   }
 }

@@ -2,7 +2,7 @@ import { contextUsage, modelEffortLabel, modelReference, sessionTokens, todoStat
 import { effectiveMode, modeDisplay } from "../state/modes"
 import { sessionsInScope } from "../state/projects"
 import { forkSourceText } from "../state/revert"
-import type { AppState } from "../state/store"
+import { turnActive, type AppState } from "../state/store"
 import { tuiVersion } from "../version"
 import { defined, isJson, type ExtensionContext, type ExtensionPermission, type JsonValue } from "./wire"
 
@@ -84,7 +84,7 @@ export function extensionContext(state: AppState, terminal: { width: number; hei
   }
   return defined({
     terminal: { columns: terminal.width, rows: terminal.height },
-    session: want("tui.session.read") && s ? defined({ id: s.id, busy: state.running, agent: s.agent, title: s.title || undefined, model: modelReference(s), mode: s.permissionMode || undefined, workdir: s.workdir || undefined }) : undefined,
+    session: want("tui.session.read") && s ? defined({ id: s.id, busy: turnActive(state), agent: s.agent, title: s.title || undefined, model: modelReference(s), mode: s.permissionMode || undefined, workdir: s.workdir || undefined }) : undefined,
     transcript: want("tui.transcript.read") && s ? state.mergedTranscript.slice(-50).map((m) => ({ role: m.role.replace(/^ROLE_/, "").toLowerCase(), text: (m.parts ?? []).map((p) => p.text?.text ?? "").join("").slice(0, 4_000) })) : undefined,
     workspace: want("tui.workspace.read") && dir ? defined({ directory: dir, project: proj ? { id: proj.id, name: proj.name } : undefined }) : undefined,
     git: want("workspace.git.read") && state.vcs ? defined({ branch: state.vcs.branch || undefined, head: state.vcs.head || undefined, dirty: state.vcs.dirty ?? 0, ahead: state.vcs.ahead ?? 0, behind: state.vcs.behind ?? 0 }) : undefined,

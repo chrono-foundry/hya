@@ -282,82 +282,138 @@ impl States {
         Ok(Arc::new(states))
     }
 
+    /// Fold `events` into each reducer of the route. A reducer that fails
+    /// loses its generation and joins `failed`; members of `failed` are skipped.
     pub(crate) fn apply(
         states: &mut Arc<Self>,
         session: SessionId,
         reducers: &[Arc<dyn StatefulReducer>],
         events: &[&Envelope],
-    ) -> Result<(Vec<(PartId, String)>, bool), StoreError> {
+        failed: &mut BTreeSet<String>,
+    ) -> (Vec<(PartId, String)>, bool) {
         let states = Arc::make_mut(states);
         let mut overrides = Vec::new();
         let mut any_dirty = false;
         for reducer in reducers {
             let owner = reducer.bundle_id();
-            let mut generation = match states.generations.remove(owner) {
-                Some(base) => base,
-                None => Generation::new(reducer, reducer.create_initial(session)?),
-            };
-            let batch = reducer.apply_batch(generation.lease.handle, events)?;
-            if batch.state.handle != generation.lease.handle {
-                let mut next = Generation::new(reducer, batch.state);
-                if !batch.dirty {
-                    next.snapshot = Arc::clone(&generation.snapshot);
-                    next.parsed = Arc::clone(&generation.parsed);
-                } else {
-                    any_dirty = true;
-                }
-                generation = next;
-            } else if batch.dirty {
-                return Err(StoreError::Reducer(format!(
-                    "{owner} mutated its base generation"
-                )));
-            } else {
-                generation.retained_bytes = batch.state.retained_bytes;
+            if failed.contains(owner) {
+                continue;
             }
-            states.generations.insert(owner.to_owned(), generation);
-            overrides.extend(batch.tool_output_overrides);
+            match states.apply_one(session, reducer, events, &mut overrides) {
+                Ok(dirty) => any_dirty |= dirty,
+                Err(error) => {
+                    tracing::warn!(
+                        %session,
+                        owner,
+                        %error,
+                        "bundle reducer failed; its state is absent from this fold"
+                    );
+                    failed.insert(owner.to_owned());
+                }
+            }
         }
-        Ok((overrides, any_dirty))
+        (overrides, any_dirty)
     }
 
+    fn apply_one(
+        &mut self,
+        session: SessionId,
+        reducer: &Arc<dyn StatefulReducer>,
+        events: &[&Envelope],
+        overrides: &mut Vec<(PartId, String)>,
+    ) -> Result<bool, StoreError> {
+        let owner = reducer.bundle_id();
+        let generation = match self.generations.remove(owner) {
+            Some(base) => base,
+            None => Generation::new(reducer, reducer.create_initial(session)?),
+        };
+        let batch = reducer.apply_batch(generation.lease.handle, events)?;
+        self.install(reducer, generation, batch, overrides)
+    }
+
+    /// Async counterpart to [`Self::apply`].
     pub(crate) async fn apply_async<'a>(
         states: &mut Arc<Self>,
         session: SessionId,
         reducers: &'a [Arc<dyn StatefulReducer>],
         events: &'a [&'a Envelope],
-    ) -> Result<(Vec<(PartId, String)>, bool), StoreError> {
+        failed: &mut BTreeSet<String>,
+    ) -> (Vec<(PartId, String)>, bool) {
         let states = Arc::make_mut(states);
         let mut overrides = Vec::new();
         let mut any_dirty = false;
         for reducer in reducers {
             let owner = reducer.bundle_id();
-            let mut generation = match states.generations.remove(owner) {
-                Some(base) => base,
-                None => Generation::new(reducer, reducer.create_initial_async(session).await?),
-            };
-            let batch = reducer
-                .apply_batch_async(generation.lease.handle, events)
-                .await?;
-            if batch.state.handle != generation.lease.handle {
-                let mut next = Generation::new(reducer, batch.state);
-                if !batch.dirty {
-                    next.snapshot = Arc::clone(&generation.snapshot);
-                    next.parsed = Arc::clone(&generation.parsed);
-                } else {
-                    any_dirty = true;
-                }
-                generation = next;
-            } else if batch.dirty {
-                return Err(StoreError::Reducer(format!(
-                    "{owner} mutated its base generation"
-                )));
-            } else {
-                generation.retained_bytes = batch.state.retained_bytes;
+            if failed.contains(owner) {
+                continue;
             }
-            states.generations.insert(owner.to_owned(), generation);
-            overrides.extend(batch.tool_output_overrides);
+            match states
+                .apply_one_async(session, reducer, events, &mut overrides)
+                .await
+            {
+                Ok(dirty) => any_dirty |= dirty,
+                Err(error) => {
+                    tracing::warn!(
+                        %session,
+                        owner,
+                        %error,
+                        "bundle reducer failed; its state is absent from this fold"
+                    );
+                    failed.insert(owner.to_owned());
+                }
+            }
         }
-        Ok((overrides, any_dirty))
+        (overrides, any_dirty)
+    }
+
+    async fn apply_one_async<'a>(
+        &mut self,
+        session: SessionId,
+        reducer: &'a Arc<dyn StatefulReducer>,
+        events: &'a [&'a Envelope],
+        overrides: &mut Vec<(PartId, String)>,
+    ) -> Result<bool, StoreError> {
+        let owner = reducer.bundle_id();
+        let generation = match self.generations.remove(owner) {
+            Some(base) => base,
+            None => Generation::new(reducer, reducer.create_initial_async(session).await?),
+        };
+        let batch = reducer
+            .apply_batch_async(generation.lease.handle, events)
+            .await?;
+        self.install(reducer, generation, batch, overrides)
+    }
+
+    /// Install the generation `batch` produced from `generation`; returns
+    /// whether its view changed.
+    fn install(
+        &mut self,
+        reducer: &Arc<dyn StatefulReducer>,
+        mut generation: Generation,
+        batch: ReducerBatch,
+        overrides: &mut Vec<(PartId, String)>,
+    ) -> Result<bool, StoreError> {
+        let owner = reducer.bundle_id();
+        let mut dirty = false;
+        if batch.state.handle != generation.lease.handle {
+            let mut next = Generation::new(reducer, batch.state);
+            if !batch.dirty {
+                next.snapshot = Arc::clone(&generation.snapshot);
+                next.parsed = Arc::clone(&generation.parsed);
+            } else {
+                dirty = true;
+            }
+            generation = next;
+        } else if batch.dirty {
+            return Err(StoreError::Reducer(format!(
+                "{owner} mutated its base generation"
+            )));
+        } else {
+            generation.retained_bytes = batch.state.retained_bytes;
+        }
+        self.generations.insert(owner.to_owned(), generation);
+        overrides.extend(batch.tool_output_overrides);
+        Ok(dirty)
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
@@ -45,7 +45,7 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
     return f.error ? { error: f.error } : (f.result as { response: { result?: unknown; error?: { code: number; message: string } } }).response;
   };
   const load = async (ext: string, entry: string, permissions: string[] = [], jit = false, deadlineMs?: number) => {
-    const loaded = await request("host/load", { ext, entry: fixture(entry), permissions, jit, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
+    const loaded = await request("host/load", { ext, entry: fixture(entry), extensionDir: fixture("."), permissions, jit, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
     if (loaded.error) return loaded.error.message;
     await call(ext, "tui/initialize", { api_version: 2, sdk_version: "2.0.0", extension_id: ext, permissions });
     await call(ext, "tui/activate", { context: { terminal: { columns: 80, rows: 24 } } });
@@ -56,6 +56,89 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
 }
 
 describe("extension VM isolation", () => {
+  test("rejects import attributes other than type json on a JSON module", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-attributes-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(join(dir, "data.json"), "{}");
+      writeFileSync(join(dir, "a.ts"), 'export default "inside";');
+      const cases = [
+        ...["text", "json", "file", "toml", "wasm", "sqlite"].map((type) =>
+          `import value from "./a.ts" with { type: "${type}" }; export default value;`),
+        'import data from "./data.json" with { type: "json", extra: "value" }; export default data;',
+        'export default () => import("./a.ts", { with: { type: "json" } });',
+      ];
+      for (const source of cases) {
+        writeFileSync(entry, source);
+        await expect(bundleExtension(entry)).rejects.toThrow(ExtensionBuildError);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reports malformed tsconfig.json as an extension build error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-tsconfig-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), '{ "compilerOptions": /* missing value */ }');
+      await expect(bundleExtension(entry)).rejects.toMatchObject({
+        name: "ExtensionBuildError", message: expect.stringContaining("invalid tsconfig.json"),
+      });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test.each([
+    ["experimentalDecorators", true],
+    ["emitDecoratorMetadata", true],
+    ["useDefineForClassFields", false],
+  ] as const)("rejects unsupported tsconfig option %s", async (option, value) => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-tsconfig-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { [option]: value } }));
+      const build = bundleExtension(entry);
+      await expect(build).rejects.toBeInstanceOf(ExtensionBuildError);
+      await expect(build).rejects.toThrow(`${option}: ${value}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("rejects asset loader attributes and leaves external files out of the bundle", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "hya-sdk-asset-attrs-"));
+    try {
+      const root = join(parent, "extension"), entry = join(root, "main.ts");
+      mkdirSync(root);
+      writeFileSync(join(parent, "outside.txt"), "outside");
+      writeFileSync(join(root, "asset.txt"), "inside");
+      symlinkSync(join(parent, "outside.txt"), join(root, "linked.txt"));
+      for (const type of ["text", "file", "toml", "wasm", "sqlite"]) {
+        writeFileSync(entry, `import data from "./asset.txt" with { type: "${type}" }; export default data;`);
+        const sqlite = type === "sqlite";
+        await expect(bundleExtension(entry)).rejects.toThrow(sqlite ? "external imports are not supported" : "unsupported extension module type");
+        writeFileSync(entry, `import data from "./linked.txt" with { type: "${type}" }; export default data;`);
+        await expect(bundleExtension(entry)).rejects.toThrow(sqlite ? "external imports are not supported" : "outside the extension or SDK directory");
+      }
+    } finally { rmSync(parent, { recursive: true, force: true }); }
+  });
+
+  test("confines remapped specifiers and tsconfig.json to the extension directory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-symlink-"));
+    try {
+      const root = join(dir, "extension"), entry = join(root, "main.ts"), outside = join(dir, "outside.ts");
+      mkdirSync(root);
+      writeFileSync(outside, "export default 'outside';");
+      symlinkSync(outside, join(root, "helper.ts"));
+      for (const specifier of ["./helper", "./helper.js", "../outside.js"]) {
+        writeFileSync(entry, `import value from "${specifier}"; export default value;`);
+        await expect(bundleExtension(entry)).rejects.toThrow("outside the extension or SDK directory");
+      }
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), "{}");
+      symlinkSync(join(dir, "tsconfig.json"), join(root, "tsconfig.json"));
+      await expect(bundleExtension(entry)).rejects.toThrow("outside the extension or SDK directory");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("bundles relative imports, denies runtime imports, caps WASM memory, and rejects unsettled promises", async () => {
     const [failed, vm] = await Promise.all([
       bundleExtension(fixture("node-import.ts")).then(() => undefined, (e: unknown) => e),
@@ -162,7 +245,7 @@ describe("shared host (VM & JIT)", () => {
         const dir = mkdtempSync(join(tmpdir(), "hya-sdk-bundle-cache-"));
         const h = spawnHost();
         try {
-          const first = await h.request("host/load", { ext: "cached-jit", entry: fixture("hello.ts"), permissions: [], jit: true, returnBundled: true });
+          const first = await h.request("host/load", { ext: "cached-jit", entry: fixture("hello.ts"), extensionDir: fixture("."), permissions: [], jit: true, returnBundled: true });
           const bundled = (first.result as { bundled?: string } | undefined)?.bundled;
           expect(typeof bundled).toBe("string");
           const cachedFile = join(dir, "cached.js"); writeFileSync(cachedFile, bundled!);

@@ -1237,7 +1237,7 @@ impl WriteQueue {
         prepared: PreparedFold,
         persisted_seq: u64,
         unpersisted: u64,
-    ) -> Result<FoldOutcome, StoreError> {
+    ) -> FoldOutcome {
         let inner = &self.0.0;
         let committed_seq = prepared.final_seq();
         let tail = snapshot
@@ -1257,8 +1257,8 @@ impl WriteQueue {
                 Some(committed_seq),
                 || !snapshot.publishing_session && inner.session_epoch(session) == snapshot.epoch,
             )
-            .await?;
-        Ok(if published {
+            .await;
+        if published {
             FoldOutcome::Cached {
                 folded,
                 persisted_seq,
@@ -1271,7 +1271,7 @@ impl WriteQueue {
                 persisted_seq,
                 unpersisted,
             }
-        })
+        }
     }
 
     /// Submit one bulk blob+event append batch.

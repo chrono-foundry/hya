@@ -213,6 +213,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 - **`Init` → `Apply` → `Read` → `Release`:** `Init` seeds state (at watermark `0` or from a JSON checkpoint snapshot). `Apply` folds ordered batches of up to 32 `Event::Extension` envelopes into a new immutable generation lease (`StateHandle` reporting `retained_bytes` for the host's projection cache budget) and can emit `tool_output_overrides` folded before the next model turn.
 - **Deterministic & pure:** `Apply` must be side-effect-free and depend only on its input state and event batch (never make reverse projection calls inside a reducer).
 - **Automatic `/v2` exposure:** `Read` serializes the folded JSON view, which appears automatically under `SessionInfo.extensions["<bundle-id>"]` for [TUI extensions](tui-extensions.md) and [SDK clients](protocol-and-sdk.md).
+- **Failure isolation:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start.
 
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 

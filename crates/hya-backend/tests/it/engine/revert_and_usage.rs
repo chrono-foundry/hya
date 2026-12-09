@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
+use hya_backend::core_kernel::kernel::request::projection_to_messages;
 use hya_backend::engine::bundle_apis::session_usage_report;
 use hya_backend::engine::{
     AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertTarget,
@@ -25,8 +26,8 @@ use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
 use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
-    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
-    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId,
+    Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -271,6 +272,277 @@ async fn write_revert_redo_and_prompt_commit() {
         fx.engine.unrevert_session(fx.session).await,
         Err(RevertError::NoRevertPending)
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::TestDir::new("revert-atomic");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, "original").unwrap();
+    let fx = revert_fixture(
+        &root,
+        tool_turn("write", json!({"path": "file.txt", "content": "tool"})),
+    )
+    .await;
+    let turn = fx.prompt("write").await;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before_undo = root.join("before-undo.txt");
+    std::fs::hard_link(&file, &before_undo).unwrap();
+
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(turn))
+        .await
+        .unwrap();
+    assert!(undo.files[0].error.is_none(), "{:?}", undo.files[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("original"));
+    assert_eq!(read_opt(&before_undo).as_deref(), Some("tool"));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let before_redo = root.join("before-redo.txt");
+    std::fs::hard_link(&file, &before_redo).unwrap();
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert!(redo[0].error.is_none(), "{:?}", redo[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("tool"));
+    assert_eq!(read_opt(&before_redo).as_deref(), Some("original"));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[tokio::test]
+async fn redo_detects_an_edit_after_undo_skips_an_oversized_preimage() {
+    let dir = support::TestDir::new("revert-omitted-edit");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, vec![b'x'; 3 * 1024 * 1024]).unwrap();
+    let script = tool_turn("write", json!({"path": "file.txt", "content": "one"}));
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("write the file").await;
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
+    assert!(undo.files[0].saved.restorable());
+    assert!(undo.files[0].error.is_none());
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    std::fs::write(&file, "edited").unwrap();
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("edited"));
+    assert!(
+        redo[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("file changed")),
+        "{redo:?}"
+    );
+}
+
+#[tokio::test]
+async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
+    let dir = support::TestDir::new("revert-omitted-preimage");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, vec![b'x'; 3 * 1024 * 1024]).unwrap();
+    let script = ["one", "two"]
+        .map(|content| tool_turn("write", json!({"path": "file.txt", "content": content})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    fx.engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
+    assert!(undo.files[0].error.is_none());
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let cached = fx.engine.read_projection(fx.session).await.unwrap();
+    let replayed = hya_native_v3_wire::domain::Projection::from_events(
+        &fx.engine.replay(fx.session).await.unwrap(),
+    );
+    assert_eq!(cached.session.revert, replayed.session.revert);
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("two"));
+}
+
+#[cfg(unix)]
+async fn redo_after_failed_second_undo(external_edit: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::TestDir::new("revert-staging-failure");
+    let root = dir.path().canonicalize().unwrap();
+    let subdir = root.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let file = subdir.join("file.txt");
+    std::fs::write(&file, "zero").unwrap();
+    let script = ["one", "two"]
+        .map(|content| {
+            tool_turn(
+                "write",
+                json!({"path": "subdir/file.txt", "content": content}),
+            )
+        })
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    assert_eq!(read_opt(&file).as_deref(), Some("two"));
+    let first_undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert!(
+        first_undo.files[0].error.is_none(),
+        "{:?}",
+        first_undo.files[0]
+    );
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let permissions = std::fs::metadata(&subdir).unwrap().permissions();
+    std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await;
+    std::fs::set_permissions(&subdir, permissions).unwrap();
+    let undo = undo.unwrap();
+    assert!(undo.files[0].error.is_some(), "{:?}", undo.files[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    if external_edit {
+        std::fs::write(&file, "edited").unwrap();
+    }
+    let replayed = hya_native_v3_wire::domain::Projection::from_events(
+        &fx.engine.replay(fx.session).await.unwrap(),
+    );
+    assert_eq!(replayed.session.revert.unwrap().files, first_undo.files);
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    if external_edit {
+        assert!(
+            redo[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("file changed")),
+            "{:?}",
+            redo[0]
+        );
+        assert_eq!(read_opt(&file).as_deref(), Some("edited"));
+    } else {
+        assert!(redo[0].error.is_none(), "{:?}", redo[0]);
+        assert_eq!(read_opt(&file).as_deref(), Some("two"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redo_survives_a_second_undo_failing_to_stage_a_file() {
+    redo_after_failed_second_undo(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redo_checks_for_edits_after_a_second_undo_fails_to_stage_a_file() {
+    redo_after_failed_second_undo(true).await;
+}
+
+#[tokio::test]
+async fn redo_preserves_a_restorable_edit_between_two_undos() {
+    for edit in [None, Some("user edit")] {
+        let dir = support::TestDir::new("revert-edit-between-undos");
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, "zero").unwrap();
+        let script = [
+            tool_turn("write", json!({"path": "other.txt", "content": "one"})),
+            tool_turn("write", json!({"path": "file.txt", "content": "two"})),
+        ]
+        .concat();
+        let fx = revert_fixture(&root, script).await;
+        let first = fx.prompt("write the other file").await;
+        let second = fx.prompt("write the file").await;
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(second))
+            .await
+            .unwrap();
+        assert!(undo.files[0].can_redo());
+        assert_eq!(read_opt(&file).as_deref(), Some("zero"));
+        if let Some(content) = edit {
+            std::fs::write(&file, content).unwrap();
+        }
+
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(first))
+            .await
+            .unwrap();
+        assert!(undo.files.iter().all(|file| file.can_redo()));
+        assert!(!root.join("other.txt").exists());
+        assert_eq!(read_opt(&file).as_deref(), Some("zero"));
+        let cached = fx.engine.read_projection(fx.session).await.unwrap();
+        let replayed = hya_native_v3_wire::domain::Projection::from_events(
+            &fx.engine.replay(fx.session).await.unwrap(),
+        );
+        assert_eq!(cached.session.revert, replayed.session.revert);
+
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert!(redo.iter().all(|file| file.error.is_none()), "{redo:?}");
+        assert_eq!(read_opt(&root.join("other.txt")).as_deref(), Some("one"));
+        assert_eq!(read_opt(&file).as_deref(), Some(edit.unwrap_or("two")));
+    }
+}
+
+#[tokio::test]
+async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
+    let dir = support::TestDir::new("revert-skipped-redo");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    let script = ["one", "two"]
+        .map(|content| tool_turn("write", json!({"path": "file.txt", "content": content})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    fx.engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let edit = "x".repeat(3 * 1024 * 1024);
+    std::fs::write(&file, &edit).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(undo.files[0].error.is_some());
+    assert!(std::fs::read_to_string(&file).unwrap() == edit);
+
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), edit.len() as u64);
+    assert!(std::fs::read_to_string(&file).unwrap() == edit);
 }
 
 async fn bash_git_and_concurrent_edit_revert_and_redo() {
@@ -867,6 +1139,71 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     assert_eq!(read_opt(&file).as_deref(), Some("before"));
 }
 
+#[tokio::test]
+async fn revert_snapshots_every_file_before_writing_and_keeps_unsaved_files() {
+    // A failed snapshot of the third file leaves every file untouched and records no revert.
+    let dir = support::TestDir::new("revert-two-phase");
+    let canon = dir.path().canonicalize().unwrap();
+    let script = ["a", "b", "c"]
+        .map(|n| tool_turn("write", json!({"path": format!("{n}.txt"), "content": n})))
+        .concat();
+    let fx = revert_fixture(&canon, script).await;
+    let u1 = fx.prompt("a").await;
+    fx.prompt("b").await;
+    fx.prompt("c").await;
+    for n in ["a", "b", "c"] {
+        std::fs::write(canon.join(format!("{n}.txt")), format!("{n}-user")).unwrap();
+    }
+    let mut tx = fx.engine.store().begin_transaction().await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_c BEFORE INSERT ON file_blob \
+         WHEN NEW.content = CAST('c-user' AS BLOB) BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        fx.engine
+            .revert_session(fx.session, RevertTarget::Message(u1))
+            .await
+            .is_err()
+    );
+    for n in ["a", "b", "c"] {
+        let content = read_opt(&canon.join(format!("{n}.txt")));
+        assert_eq!(content, Some(format!("{n}-user")));
+    }
+    let proj = fx.engine.store().read_projection(fx.session).await.unwrap();
+    assert!(proj.session.revert.is_none());
+
+    // A current file too large to save is left unchanged, and redo keeps it.
+    let dir_big = support::TestDir::new("revert-unsaved");
+    let canon_big = dir_big.path().canonicalize().unwrap();
+    let big = canon_big.join("big.txt");
+    let fx_big = revert_fixture(
+        &canon_big,
+        tool_turn("write", json!({"path": "big.txt", "content": "small"})),
+    )
+    .await;
+    fx_big.prompt("create").await;
+    let grown = "x".repeat(3 * 1024 * 1024);
+    std::fs::write(&big, &grown).unwrap();
+    let outcome = fx_big
+        .engine
+        .revert_session(fx_big.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
+    assert!(!outcome.files[0].saved.restorable());
+    assert!(outcome.files[0].error.is_some());
+    fx_big
+        .engine
+        .unrevert_session(fx_big.session)
+        .await
+        .unwrap();
+    assert!(read_opt(&big).as_deref() == Some(grown.as_str()));
+}
+
 // ---------------------------------------------------------------------------
 // Per-round usage attribution & bundle usage reads
 // ---------------------------------------------------------------------------
@@ -1282,6 +1619,89 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
         let proj = engine.read_projection(session).await.unwrap();
         assert!(proj.session.usage.is_empty(), "{model}");
     }
+}
+
+#[tokio::test]
+async fn fork_preserves_last_round_usage_without_compaction() {
+    let dir = support::TestDir::new("fork-round-usage");
+    let mut script = tool_turn("write", json!({"path": "file.txt", "content": "one"}));
+    for (round, input) in script.iter_mut().zip([4_000, 5_000]) {
+        round.insert(
+            round.len() - 1,
+            FakeStep::Usage(TokenUsage {
+                input,
+                ..TokenUsage::default()
+            }),
+        );
+    }
+    let fx = revert_fixture(dir.path(), script).await;
+    fx.prompt("write the file").await;
+    let source = fx.engine.read_projection(fx.session).await.unwrap();
+    assert_eq!(
+        source
+            .session
+            .messages
+            .last()
+            .unwrap()
+            .tokens
+            .unwrap()
+            .input,
+        9_000
+    );
+    let fork = SessionId::new();
+    fx.engine
+        .copy_messages_to_session(fork, &source, None)
+        .await
+        .unwrap();
+    let fork = fx.engine.read_projection(fork).await.unwrap();
+    let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+    let usage = |projection: &Projection| {
+        let messages = projection_to_messages(
+            &AgentName::new("hya-main"),
+            projection,
+            &ModelRef::new("fake"),
+            &HashMap::new(),
+        );
+        accounting.tokens_in_use(&messages, true)
+    };
+    assert_eq!(usage(&source).tokens, 5_000);
+    assert_eq!(usage(&fork).tokens, 5_000);
+}
+
+#[tokio::test]
+async fn compaction_summarizer_usage_is_recorded() {
+    let (turn, summary) = (sample_usage(100, 20, None), sample_usage(70, 15, Some(5)));
+    let (_dir, engine, session, agent) = usage_fixture(
+        |_| {
+            vec![UsageProvider::new(
+                "model-a",
+                vec![UsageOutcome::Text(turn), UsageOutcome::Text(summary)],
+            )]
+        },
+        None,
+    )
+    .await;
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    engine.summarize_session(session).await.unwrap();
+    let records = usage_records(&engine, session).await;
+    assert!(
+        records.contains(&(
+            None,
+            None,
+            ModelRef::new("model-a"),
+            UsagePurpose::Compaction,
+            summary
+        )),
+        "{records:?}"
+    );
+    let proj = engine.read_projection(session).await.unwrap();
+    assert_eq!(
+        proj.session.usage.by_purpose[&UsagePurpose::Compaction].output,
+        15
+    );
 }
 
 async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
