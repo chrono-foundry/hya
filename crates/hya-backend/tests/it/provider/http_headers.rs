@@ -369,6 +369,47 @@ async fn http_200_json_error_body_surfaces_the_classified_error() {
 }
 
 #[tokio::test]
+async fn http_200_json_error_body_with_blank_line_preserves_error() {
+    let body = r#"{"error":
+
+{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_200_json_error_body_limit_counts_across_blank_lines() {
+    let padding = " ".repeat(512 * 1024);
+    let body = format!("{{\"error\":{padding}\n\n{padding}{{\"message\":\"quota exceeded\"}}}}");
+    let (url, _, _) = start_scripted_server(vec![json_ok(&body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
     let unauth = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 12\r\nconnection: close\r\n\r\nstale token.\n";
     let ok = sse_ok(&["data: [DONE]"]);

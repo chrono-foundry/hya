@@ -1700,13 +1700,25 @@ fn start_decoder(
     decoder: ReadDecoder,
     idle: Duration,
 ) -> BatchEventStream {
+    let is_json = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            let media_type = media_type.trim();
+            media_type.eq_ignore_ascii_case("application/json")
+                || media_type.rsplit_once('+').is_some_and(|(base, suffix)| {
+                    base.contains('/') && suffix.eq_ignore_ascii_case("json")
+                })
+        });
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let budget = Arc::new(Semaphore::new(MAX_STREAM_BYTES as usize));
         tokio::select! {
             biased;
             () = tx.closed() => {}
-            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle, &budget, MAX_STREAM_BYTES) => {}
+            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle, &budget, MAX_STREAM_BYTES, is_json) => {}
         }
         drop(slot);
     });
@@ -1816,7 +1828,7 @@ impl Framing {
             (self.skip_lf, self.skip_lf_count) = (is_cr, false);
             let piece = &read[start..index];
             if self.pending.is_empty() {
-                Self::check_len(piece.len())?;
+                check_stream_len(piece.len(), "SSE frame")?;
                 decode_frame(piece, &mut accept)?;
             } else {
                 self.retain(piece)?;
@@ -1832,24 +1844,34 @@ impl Framing {
     }
 
     fn retain(&mut self, bytes: &[u8]) -> Result<(), ProviderError> {
-        let (max, len) = (MAX_STREAM_BYTES as usize, self.pending.len() + bytes.len());
-        Self::check_len(len)?;
-        if len > self.pending.capacity() {
-            let target = len.max(self.pending.capacity().saturating_mul(2)).min(max);
-            self.pending.reserve_exact(target - self.pending.len());
-        }
-        self.pending.extend_from_slice(bytes);
-        Ok(())
+        retain_stream_bytes(&mut self.pending, bytes, "SSE frame")
     }
+}
 
-    fn check_len(len: usize) -> Result<(), ProviderError> {
-        if len > MAX_STREAM_BYTES as usize {
-            return Err(ProviderError::Http(format!(
-                "SSE frame exceeds {MAX_STREAM_BYTES} bytes"
-            )));
-        }
-        Ok(())
+fn retain_stream_bytes(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    kind: &str,
+) -> Result<(), ProviderError> {
+    let len = pending.len() + bytes.len();
+    check_stream_len(len, kind)?;
+    if len > pending.capacity() {
+        let target = len
+            .max(pending.capacity().saturating_mul(2))
+            .min(MAX_STREAM_BYTES as usize);
+        pending.reserve_exact(target - pending.len());
     }
+    pending.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn check_stream_len(len: usize, kind: &str) -> Result<(), ProviderError> {
+    if len > MAX_STREAM_BYTES as usize {
+        return Err(ProviderError::Http(format!(
+            "{kind} exceeds {MAX_STREAM_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(
@@ -1893,9 +1915,11 @@ async fn pump_decoder(
     idle_timeout: Duration,
     budget: &Arc<Semaphore>,
     max_stream_bytes: u32,
+    is_json: bool,
 ) {
     const MAX_HOST_COALESCE_BYTES: usize = 64 * 1024;
     let (mut framing, mut idle) = (Framing::default(), pin!(sleep(Duration::ZERO)));
+    let mut json_body = Vec::new();
     let min_permits = size_of::<Queued>().min(max_stream_bytes as usize) as u32;
     let res: Result<(), ProviderError> = async {
         loop {
@@ -1931,6 +1955,10 @@ async fn pump_decoder(
             };
             let read = read
                 .map_err(|e| ProviderError::StreamInterrupted(format!("Transport error: {e}")))?;
+            if is_json {
+                retain_stream_bytes(&mut json_body, read.as_ref(), "JSON response body")?;
+                continue;
+            }
             let mut batch = Vec::new();
             let mut pending_err = None;
             let mut stream_eof = false;
@@ -2026,8 +2054,15 @@ async fn pump_decoder(
                 break;
             }
         }
-        // A non-SSE body (e.g. a 200 JSON error) never completes a frame.
-        if let Some(err) = error_frame(&framing.pending) {
+        // Keep recognizing unframed errors from providers without a JSON content type.
+        let error_body = if is_json {
+            json_body
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&json_body)
+        } else {
+            &framing.pending
+        };
+        if let Some(err) = error_frame(error_body) {
             return Err(err);
         }
         let mut events = Vec::new();
@@ -2142,6 +2177,7 @@ mod stream_tests {
                 Duration::from_millis(80),
                 &budget,
                 512,
+                false,
             )
             .await;
         });
