@@ -36,7 +36,9 @@ command's process group, closes the capture pipe, and returns the stdout and std
 captured so far with a timeout message. In tool results, `exit_code` is `null`,
 `timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
 above 30,000 bytes include an excerpt and a path to the full output in
-`.hya/tool-output/`. Bash removes these output files after 7 days.
+`.hya/tool-output/`. Bash removes these output files after 7 days. If `.hya` or
+`.hya/tool-output` is a symlink, Bash writes nothing through it: the full output
+stays in a private temporary file, and `metadata.outputPath` points there.
 
 Foreground Bash captures stdout and stderr through a pipe and saves at most 64 MiB
 (67,108,864 bytes). If output exceeds the cap, Bash stops the running command's

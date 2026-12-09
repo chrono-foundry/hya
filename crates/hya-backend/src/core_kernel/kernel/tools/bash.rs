@@ -7,9 +7,11 @@ use crate::tool::jobs;
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::{fs::OpenOptionsExt as _, process::ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -342,8 +344,12 @@ fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
 }
 
 fn spill_output(src: &Path, wd: &Path, len: u64) -> io::Result<PathBuf> {
-    let root = wd.join(".hya/tool-output");
-    std::fs::create_dir_all(&root)?;
+    // Step through `.hya/tool-output` by descriptor so a symlink at either level
+    // cannot redirect the write or the pruning.
+    let mut dir = File::open(wd)?;
+    for name in [c".hya", c"tool-output"] {
+        dir = open_dir_at(&dir, name)?;
+    }
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -353,31 +359,95 @@ fn spill_output(src: &Path, wd: &Path, len: u64) -> io::Result<PathBuf> {
         std::process::id(),
         NEXT_SPILL.fetch_add(1, Ordering::Relaxed)
     );
-    let (pub_p, tmp_p) = (root.join(&name), root.join(format!(".{name}.tmp")));
-    let mut dst = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp_p)?;
+    let (pub_c, tmp_c) = (
+        CString::new(name.as_str())?,
+        CString::new(format!(".{name}.tmp"))?,
+    );
+    let fd = cvt(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    })?;
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    let mut dst = unsafe { File::from_raw_fd(fd) };
     if let Err(e) = io::copy(&mut File::open(src)?.take(len), &mut dst).and_then(|_| {
         drop(dst);
-        std::fs::rename(&tmp_p, &pub_p)
+        cvt(unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir.as_raw_fd(),
+                pub_c.as_ptr(),
+            )
+        })
     }) {
-        let _ = std::fs::remove_file(&tmp_p);
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0) };
         return Err(e);
     }
-    if let Err(e) = prune_spills(&root, ms) {
+    let root = wd.join(".hya/tool-output");
+    if let Err(e) = prune_spills(&dir, ms) {
         tracing::warn!("removing old bash output in {}: {e}", root.display());
     }
-    Ok(pub_p)
+    Ok(root.join(name))
 }
 
-/// Removes `tool_<ms>_*.txt` spill files older than `SPILL_RETENTION`.
-fn prune_spills(root: &Path, now_ms: u128) -> io::Result<()> {
+/// Opens directory `name` in `parent`, creating it if missing. Refuses a symlink.
+fn open_dir_at(parent: &File, name: &CStr) -> io::Result<File> {
+    let open = || {
+        cvt(unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+    };
+    let fd = match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Err(e) = cvt(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) })
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            open()?
+        }
+        r => r?,
+    };
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r)
+    }
+}
+
+/// Removes `tool_<ms>_*.txt` spill files in `dir` older than `SPILL_RETENTION`.
+fn prune_spills(dir: &File, now_ms: u128) -> io::Result<()> {
     let cutoff = now_ms.saturating_sub(SPILL_RETENTION.as_millis());
-    for e in std::fs::read_dir(root)? {
-        let e = e?;
-        let ms = e.file_name().to_str().and_then(|n| {
+    let fd = cvt(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+    // SAFETY: `fdopendir` takes ownership of `fd`; `closedir` below releases both.
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut old = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is NUL-terminated and valid until the next `readdir`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let ms = name.to_str().ok().and_then(|n| {
             n.strip_prefix("tool_")?
                 .strip_suffix(".txt")?
                 .split('_')
@@ -386,8 +456,12 @@ fn prune_spills(root: &Path, now_ms: u128) -> io::Result<()> {
                 .ok()
         });
         if ms.is_some_and(|ms| ms < cutoff) {
-            std::fs::remove_file(e.path())?;
+            old.push(name.to_owned());
         }
+    }
+    unsafe { libc::closedir(stream) };
+    for name in old {
+        cvt(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })?;
     }
     Ok(())
 }

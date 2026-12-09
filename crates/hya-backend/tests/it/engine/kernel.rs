@@ -2295,6 +2295,46 @@ else:
     }
 }
 
+#[tokio::test]
+async fn bash_does_not_spill_through_symlinked_output_dirs() {
+    for link in [".hya", ".hya/tool-output"] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        let target = super::support::TestDir::new("kernel-tool-target");
+        let redirected = if link == ".hya" {
+            target.path().join("tool-output")
+        } else {
+            std::fs::create_dir(dir.path().join(".hya")).unwrap();
+            target.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&redirected).unwrap();
+        std::fs::write(redirected.join("tool_1_1_0.txt"), "old").unwrap();
+        std::os::unix::fs::symlink(target.path(), dir.path().join(link)).unwrap();
+
+        let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+        let result = builtin_tool("bash")
+            .execute(&ctx, json!({"command": "head -c 40000 /dev/zero"}))
+            .await
+            .unwrap();
+        assert_eq!(result["metadata"]["truncated"], true, "{link}");
+        let names = |p: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&redirected), ["tool_1_1_0.txt"], "{link}");
+        if link == ".hya" {
+            assert_eq!(names(target.path()), ["tool-output"]);
+        }
+        let path = PathBuf::from(result["metadata"]["outputPath"].as_str().unwrap());
+        assert!(!path.starts_with(dir.path()) && !path.starts_with(target.path()));
+        assert_eq!(std::fs::read(&path).unwrap(), [0; 40_000]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn wait_for_bash_test_file(path: &Path) {
     tokio::time::timeout(Duration::from_secs(4), async {
