@@ -138,13 +138,23 @@ pub(super) async fn respond_interaction(
             Some(R::Question(q)) => {
                 let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
-                    st.question_requests.reject(s, &id).await
+                    if !q.answer.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "cannot combine `rejected` with `answer`",
+                        ));
+                    }
+                    st.question_requests.reject(s, &id).await?
                 } else {
                     st.question_requests
                         .reply(s, &id, vec![vec![q.answer]])
-                        .await
+                        .await?
                 };
                 (ok, false)
+            }
+            Some(R::QuestionBatch(batch)) => {
+                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let answers = batch.answers.into_iter().map(|a| a.labels).collect();
+                (st.question_requests.reply(s, &id, answers).await?, false)
             }
             None => return Err(V2Error::invalid_argument("missing interaction response")),
         };

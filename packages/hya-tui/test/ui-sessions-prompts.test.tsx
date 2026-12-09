@@ -3,6 +3,7 @@ import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
 import { promptArmMs, statusLineShown, turnActive } from "../src/state/store"
 import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
+import { errorResponse, jsonResponse } from "./support/mockBackend"
 
 let app: RenderedApp | undefined
 afterEach(async () => { await app?.dispose(); app = undefined })
@@ -16,6 +17,15 @@ async function runCmd(rendered: RenderedApp, text: string) {
 }
 
 describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () => {
+  const promptSession = { id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }
+  const multiQuestionAsk = {
+    id: "q-2", session: "s1", type: "INTERACTION_TYPE_QUESTION" as const, title: "Which target?", detail: "Target", options: ["Staging", "Production"],
+    payload: { questions: [
+      { question: "Which target?", header: "Target", options: [{ label: "Staging", description: "" }, { label: "Production", description: "" }] },
+      { question: "Release note?", header: "Note", options: [], custom: true },
+    ] },
+  }
+
   test("creates new & temporary sessions, renames, and switches via /open", async () => {
     app = await renderApp({
       seed: {
@@ -116,6 +126,241 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await Bun.sleep(promptArmMs)
     await app.press("1")
     await app.waitForGone("Which target?")
+  })
+
+  test("re-arms each question and sends the answers together", async () => {
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      app = await renderApp({ seed: { sessions: [promptSession], interactions: [multiQuestionAsk] } })
+      await app.waitForText("Question 1/2")
+      now += promptArmMs
+      await app.press("2")
+      await app.waitForText("Note: Release note?")
+      expect(app.frame()).toContain("Question 2/2")
+
+      await app.press("2")
+      expect(app.controller.ui.composerInput?.text).toBe("2")
+      await app.press("BACKSPACE")
+      await app.type("ship it")
+      await app.press("RETURN")
+      expect(app.controller.ui.composerInput?.text).toBe("ship it")
+      expect(app.store.state.questionAnswers).toEqual({ "q-2": ["Production"] })
+      expect(app.backend.calls.some((c) => c.path.includes("/respond") || c.path.endsWith("/turns"))).toBe(false)
+
+      now += promptArmMs
+      await app.press("RETURN")
+      await app.waitForGone("Release note?")
+      expect(app.backend.calls.find((c) => c.path.includes("/respond"))?.body).toEqual({ questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test.each(["a permission approval after resync", "/answer"] as const)("keeps earlier answers to a multi-question ask after %s", async (route) => {
+    const other = { id: "q-9", session: "s1", type: "INTERACTION_TYPE_QUESTION" as const, title: "Proceed?", options: ["yes", "no"] }
+    const permission = { id: "perm-1", session: "s1", type: "INTERACTION_TYPE_PERMISSION" as const, title: "Run bash command?", detail: "git status" }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: route === "/answer" ? [multiQuestionAsk, other] : [multiQuestionAsk] } })
+    await app.waitForText("Question 1/2")
+    await Bun.sleep(promptArmMs)
+    await app.press("2")
+    await app.waitForText("Question 2/2")
+
+    if (route === "/answer") {
+      await runCmd(app, "/answer q-9 yes")
+      await app.waitFor(() => app!.backend.calls.some((c) => c.path === "/v2/interactions/q-9/respond"), "other question answered")
+    } else {
+      // The live event appends the permission, but the server lists it first on resync.
+      app.backend.interactions = [permission, ...app.backend.interactions]
+      app.backend.emitSession("s1", { permissionRequested: { interaction: permission } })
+      await app.waitForText("Question 2/2 · 1 of 2")
+      app.backend.emitSessionFrame("s1", { resync: { lastSeq: "0" } })
+      await app.waitForText("Permission · 1 of 2")
+      await Bun.sleep(promptArmMs)
+      await app.press("1")
+      await app.waitFor(() => app!.backend.calls.some((c) => c.path === "/v2/interactions/perm-1/respond"), "permission answered")
+    }
+
+    await app.waitForText("Question 2/2")
+    await Bun.sleep(promptArmMs)
+    await app.submit("ship it")
+    await app.waitForGone("Release note?")
+    expect(app.backend.calls.find((c) => c.path === "/v2/interactions/q-2/respond")?.body).toEqual({ questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+  })
+
+  test.each(["/answer", "switching sessions"] as const)("keeps both multi-question drafts after %s", async (route) => {
+    const otherSession = route === "/answer" ? "s1" : "s2"
+    const other = { ...multiQuestionAsk, id: "q-other", session: otherSession }
+    app = await renderApp({
+      seed: { sessions: [promptSession, { ...promptSession, id: "s2" }], interactions: [multiQuestionAsk, other] },
+      startup: { continue: false, session: "s1" },
+    })
+    await app.waitForText("Question 1/2")
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+
+    if (route === "/answer") await app.controller.submit("/answer q-other Staging")
+    else {
+      await app.controller.submit("/open s2")
+      await app.waitForText("Question 1/2")
+      await Bun.sleep(promptArmMs)
+      await app.submit("Staging")
+      await app.waitForText("Question 2/2")
+      await app.controller.submit("/open s1")
+    }
+
+    await app.render()
+    expect(app.frame()).toContain("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    await app.controller.submit("/answer q-other hold")
+    expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).map((c) => [c.path, c.body])).toEqual([
+      ["/v2/interactions/q-2/respond", { questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }],
+      ["/v2/interactions/q-other/respond", { questionBatch: { answers: [{ labels: ["Staging"] }, { labels: ["hold"] }] } }],
+    ])
+    expect(app.store.state.questionAnswers).toEqual({})
+  })
+
+  test.each(["rejection", "a resolution event", "an interaction refresh"] as const)("clears only the resolved ask's draft after %s", async (route) => {
+    const other = { ...multiQuestionAsk, id: "q-other" }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: [multiQuestionAsk, other] } })
+    await app.controller.submit("/answer q-2 Production")
+    await app.controller.submit("/answer q-other Staging")
+    await app.waitForText("Question 2/2")
+
+    if (route === "rejection") await app.press("ESCAPE")
+    else {
+      app.backend.interactions = [other]
+      if (route === "a resolution event") app.backend.emitSession("s1", { interactionResolved: { request: "q-2" } })
+      else app.backend.emitSessionFrame("s1", { resync: { lastSeq: "0" } })
+    }
+
+    await app.waitFor(() => app!.store.state.interactions.every((i) => i.id !== "q-2"), "resolved question removed")
+    await app.waitFor(() => app!.store.state.questionAnswers["q-2"] === undefined, "resolved draft removed")
+    expect(app.store.state.questionAnswers).toEqual({ "q-other": ["Staging"] })
+    await app.waitForText("Question 2/2")
+  })
+
+  test.each([["explicit false", false], ["omitted", undefined]] as const)("rejects custom text before advancing an option-only question with custom %s", async (_setting, custom) => {
+    const optionOnly = { ...multiQuestionAsk, payload: { questions: [
+      { ...multiQuestionAsk.payload.questions[0]!, custom },
+      multiQuestionAsk.payload.questions[1]!,
+    ] } }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: [optionOnly] } })
+    await app.waitForText("Question 1/2")
+    const offeredOther = app.frame().includes("Other…")
+    await Bun.sleep(promptArmMs)
+    await app.submit("canary")
+    expect(app.store.state.status).toBe("Choose one of the listed options")
+    await app.waitForText("Choose one of the listed options")
+    expect(app.frame()).toContain("Question 1/2")
+    expect(offeredOther).toBe(false)
+    await app.controller.submit("/answer q-2 canary")
+    expect(app.store.state.status).toBe("Choose one of the listed options")
+    expect(app.backend.calls.some((c) => c.path.endsWith("/respond"))).toBe(false)
+    await app.submit("Staging")
+    await app.waitForText("Question 2/2")
+  })
+
+  test("retries the last question with earlier answers after a transport error", async () => {
+    let attempts = 0
+    app = await renderApp({ seed: {
+      sessions: [promptSession], interactions: [multiQuestionAsk],
+      onRequest: (method, path) => {
+        if (attempts === 1 && method === "GET" && path.split("?")[0] === "/v2/interactions") throw new TypeError("fetch failed")
+        if (method !== "POST" || path !== "/v2/interactions/q-2/respond" || ++attempts !== 1) return undefined
+        throw new TypeError("fetch failed")
+      },
+    } })
+    await app.waitForText("Question 1/2")
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    expect(app.store.state.status).toStartWith("Answer failed:")
+    await app.render()
+    expect(app.frame()).toContain("Question 2/2")
+
+    await app.controller.submit("/answer q-2 ship it")
+    await app.waitForGone("Release note?")
+    const body = { questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }
+    expect(app.backend.calls.filter((c) => c.path === "/v2/interactions/q-2/respond").map((c) => c.body)).toEqual([body, body])
+  })
+
+  test("restarts a batch after the server rejects an earlier answer", async () => {
+    app = await renderApp({ seed: {
+      sessions: [promptSession], interactions: [multiQuestionAsk],
+      onRequest: (method, path, body) => {
+        if (method === "POST" && path === "/v2/interactions/q-2/respond" && JSON.stringify(body).includes("Production")) {
+          return errorResponse(400, "invalid_argument", "the first answer was rejected")
+        }
+      },
+    } })
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    expect(app.store.state.status).toContain("the first answer was rejected")
+    await app.render()
+    expect(app.frame()).toContain("Question 1/2")
+
+    await app.controller.submit("/answer q-2 Staging")
+    await app.controller.submit("/answer q-2 ship it")
+    await app.waitForGone("Release note?")
+    expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).at(-1)?.body).toEqual({
+      questionBatch: { answers: [{ labels: ["Staging"] }, { labels: ["ship it"] }] },
+    })
+  })
+
+  test("keeps a live question draft across a stale catalog response and a fresh refresh", async () => {
+    const asked = { ...multiQuestionAsk, payload: { questions: [
+      { ...multiQuestionAsk.payload.questions[0]!, options: [{ label: "blue", description: "" }] },
+      multiQuestionAsk.payload.questions[1]!,
+    ] } }
+    let captured = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let holdNextList = false
+    app = await renderApp({ seed: {
+      sessions: [promptSession],
+      onRequest: async (method, path, _body, backend) => {
+        if (holdNextList && method === "GET" && path.split("?")[0] === "/v2/interactions") {
+          holdNextList = false
+          const stale = jsonResponse({ interactions: backend.interactions })
+          captured.resolve()
+          await release.promise
+          return stale
+        }
+      },
+    } })
+    holdNextList = true
+    const refresh = app.controller.refresh()
+    try {
+      await captured.promise
+      app.backend.interactions = [asked]
+      app.backend.emitSession("s1", { questionRequested: { interaction: asked } })
+      await app.waitForText("Question 1/2")
+      await app.controller.submit("/answer q-2 blue")
+      await app.waitForText("Question 2/2")
+    } finally {
+      release.resolve()
+      await refresh
+    }
+    expect(app.store.state.questionAnswers["q-2"]).toEqual(["blue"])
+    await app.controller.refresh()
+    expect(app.store.state.questionAnswers["q-2"]).toEqual(["blue"])
+    await app.waitForText("Question 2/2")
+
+    captured = Promise.withResolvers<void>()
+    release = Promise.withResolvers<void>()
+    holdNextList = true
+    const stalePending = app.controller.refresh()
+    try {
+      await captured.promise
+      app.backend.interactions = []
+      app.backend.emitSession("s1", { interactionResolved: { request: asked.id } })
+      await app.waitForGone("Question 2/2")
+    } finally {
+      release.resolve()
+      await stalePending
+    }
+    expect(app.store.state.interactions).toEqual([])
+    expect(app.store.state.questionAnswers).toEqual({})
   })
 
   test.each(["switching sessions", "opening a full-screen overlay"] as const)("a question re-arms after %s", async (hide) => {

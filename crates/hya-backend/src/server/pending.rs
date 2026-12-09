@@ -1,6 +1,6 @@
 //! Pending interactive permission approvals, grouped step approvals, saved SQLite rules, and user questions.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1298,71 +1298,101 @@ impl QuestionRequests {
         prune_questions(&mut map, &self.events);
         map.get(id)?.session
     }
+    /// Answers every question of a pending ask at once, one label list per
+    /// question. An answer the ask cannot take fails and leaves it pending.
     pub(crate) async fn reply(
         &self,
         session: SessionId,
         id: &str,
         answers: Vec<Vec<String>>,
-    ) -> bool {
+    ) -> Result<bool, V2Error> {
         self.finish(session, id, |qs| {
-            qs.into_iter()
-                .enumerate()
-                .map(|(i, q)| {
-                    let ans = answers.get(i).cloned().unwrap_or_default();
-                    match q.kind {
-                        QuestionKind::FreeText { default } => QuestionAnswer::FreeText(
-                            ans.into_iter().next().or(default).unwrap_or_default(),
-                        ),
-                        QuestionKind::Select {
-                            options,
-                            allow_custom,
-                        } => {
-                            let mut sel = Vec::new();
-                            for label in ans {
-                                if let Some(idx) = options.iter().position(|o| o == &label) {
-                                    sel.push(idx);
-                                } else if allow_custom {
-                                    return QuestionAnswer::FreeText(label);
-                                }
-                            }
-                            if sel.len() == 1 {
-                                QuestionAnswer::Selected(sel[0])
-                            } else {
-                                QuestionAnswer::SelectedMany(sel)
-                            }
-                        }
-                    }
-                })
-                .collect()
+            if answers.len() != qs.len() {
+                return Err(V2Error::invalid_argument(format!(
+                    "the request has {} question(s) but {} answer(s) were given",
+                    qs.len(),
+                    answers.len()
+                )));
+            }
+            qs.iter().zip(answers).map(|(q, a)| answer(q, a)).collect()
         })
         .await
     }
-    pub(crate) async fn reject(&self, session: SessionId, id: &str) -> bool {
-        self.finish(session, id, |qs| vec![QuestionAnswer::Cancelled; qs.len()])
-            .await
+    pub(crate) async fn reject(&self, session: SessionId, id: &str) -> Result<bool, V2Error> {
+        self.finish(session, id, |qs| {
+            Ok(vec![QuestionAnswer::Cancelled; qs.len()])
+        })
+        .await
     }
     async fn finish(
         &self,
         session: SessionId,
         id: &str,
-        build: impl FnOnce(Vec<QuestionPrompt>) -> Vec<QuestionAnswer>,
-    ) -> bool {
-        let e = {
+        build: impl FnOnce(&[QuestionPrompt]) -> Result<Vec<QuestionAnswer>, V2Error>,
+    ) -> Result<bool, V2Error> {
+        let (e, answers) = {
             let mut p = self.inner.lock().await;
-            if p.get(id).and_then(|e| e.session) != Some(session) {
-                return false;
+            let btree_map::Entry::Occupied(o) = p.entry(id.to_owned()) else {
+                return Ok(false);
+            };
+            if o.get().session != Some(session) {
+                return Ok(false);
             }
-            match p.remove(id) {
-                Some(e) => e,
-                None => return false,
-            }
+            let answers = build(&o.get().questions)?;
+            (o.remove(), answers)
         };
-        let ok = e.reply.send_many(build(e.questions)).is_ok();
+        let ok = e.reply.send_many(answers).is_ok();
         let _ = self.events.send(PendingEvent::Resolved {
             session: Some(session),
             id: id.to_owned(),
         });
-        ok
+        Ok(ok)
+    }
+}
+fn answer(q: &QuestionPrompt, labels: Vec<String>) -> Result<QuestionAnswer, V2Error> {
+    let bad =
+        |why: &str| V2Error::invalid_argument(format!("question {:?}: {why}", q.info.question));
+    let n = labels.len();
+    match &q.kind {
+        QuestionKind::FreeText { default } => {
+            if n > 1 {
+                return Err(bad("a free-text question takes at most one answer"));
+            }
+            Ok(QuestionAnswer::FreeText(
+                labels
+                    .into_iter()
+                    .next()
+                    .or_else(|| default.clone())
+                    .unwrap_or_default(),
+            ))
+        }
+        QuestionKind::Select {
+            options,
+            allow_custom,
+        } => {
+            if !q.info.multiple && n != 1 {
+                return Err(bad("a single-choice question takes exactly one answer"));
+            }
+            let mut sel = Vec::new();
+            for label in labels {
+                match options.iter().position(|o| o == &label) {
+                    Some(idx) if sel.contains(&idx) => {
+                        return Err(bad(&format!("{label:?} is selected more than once")));
+                    }
+                    Some(idx) => sel.push(idx),
+                    None if *allow_custom && n == 1 => return Ok(QuestionAnswer::FreeText(label)),
+                    None if *allow_custom => {
+                        return Err(bad("a custom answer must be the only answer"));
+                    }
+                    None => return Err(bad(&format!("{label:?} is not one of its options"))),
+                }
+            }
+            Ok(if sel.len() == 1 {
+                QuestionAnswer::Selected(sel[0])
+            } else {
+                QuestionAnswer::SelectedMany(sel)
+            })
+        }
     }
 }
 /// Drops questions whose asker went away, announcing each as resolved.

@@ -31,8 +31,10 @@ function promptHint(v: PromptView, draft: boolean, mode: string, visible: boolea
   if (!visible) return `Resize taller to view and answer · ${v.id}`
   if (v.group && !draft) return "1–6 or j/k ↑↓ Enter · Esc denies · Space subjects · x next · PgUp/Dn details"
   const n = v.group ? 6 : v.options.length
-  if (v.kind === "question") return draft ? `Enter sends the input as the answer · ${v.id}` : `1-${n} or ↑↓ Enter · type an answer + Enter · Esc rejects · ${v.id}`
-  return draft ? `Clear the input to answer with 1-${n} · or /approve ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`
+  if (v.kind === "permission") return draft ? `Clear the input to answer with 1-${n} · or /approve ${v.id}` : `1-${n} or ↑↓ Enter · Esc denies · ${v.id} · mode ${mode}`
+  const custom = v.options.some((o) => o.choice.kind === "other")
+  if (draft) return `${custom ? "Enter sends the input as the answer" : "Enter accepts a listed option"} · ${v.id}`
+  return `1-${n} or ↑↓ Enter${custom ? " · type an answer + Enter" : ""} · Esc rejects · ${v.id}`
 }
 function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["group"]> }) {
   const { ui } = useApp(); let scroll: ScrollBoxRenderable | undefined
@@ -57,7 +59,7 @@ export function Dock(props: { width: number; promptVisible: () => boolean }) {
         const view = () => shown().view, idx = () => store.promptIndex(view().id)
         return (
           <box width="100%" flexShrink={0} backgroundColor={colors.panel} flexDirection="column" paddingX={1}>
-            <text height={1} wrapMode="none" fg={colors.warning}>{`${view().kind === "question" ? "Question" : "Permission"}${view().total > 1 ? ` · ${view().position + 1} of ${view().total}` : ""}`}</text>
+            <text height={1} wrapMode="none" fg={colors.warning}>{`${view().kind === "question" ? "Question" : "Permission"}${view().step ? ` ${view().step!.index + 1}/${view().step!.count}` : ""}${view().total > 1 ? ` · ${view().position + 1} of ${view().total}` : ""}`}</text>
             <text height={1} wrapMode="none"><b style={{ fg: colors.fg }}>{view().headline}</b><Show when={view().group}>{(g) => <span style={{ fg: colors.warning }}>{` · [${g().effect}]`}</span>}</Show></text>
             <text height={1} wrapMode="none" fg={colors.muted}>{`asked by ${view().asker}`}</text>
             <Show when={view().group} fallback={<Show when={view().body.length > 0}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><For each={view().body}>{(l) => <text width="100%" height={1} wrapMode="none" fg={toneColor(l.tone)}>{l.text || " "}</text>}</For></box></Show>}>{(g) => <GroupDetails view={view()} group={g()} />}</Show>
@@ -88,9 +90,12 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
   const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
   const activePrompt = () => props.focused && !store.state.modeConfirm && !menu() ? currentPrompt(store.state) : undefined
-  let promptShown: { id: string; at: number } | undefined
-  createEffect(on(() => store.state.focused && props.promptVisible() ? activePrompt()?.interaction.id : undefined, (id) => {
-    if (id !== promptShown?.id) promptShown = id ? { id, at: Date.now() } : undefined
+  let promptShown: { id: string; step: number | undefined; at: number } | undefined
+  createEffect(on(() => {
+    const shown = store.state.focused && props.promptVisible() ? activePrompt() : undefined
+    return [shown?.view.id, shown?.view.step?.index] as const
+  }, ([id, step]) => {
+    if (id !== promptShown?.id || step !== promptShown?.step) promptShown = id ? { id, step, at: Date.now() } : undefined
   }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
   onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
@@ -188,7 +193,7 @@ function BaseComposer(props: ComposerLayoutProps & { decorationRows?: () => numb
     const shown = activePrompt()
     if (shown) {
       const draft = editor?.plainText ?? value()
-      const armed = promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs
+      const armed = promptShown?.id === shown.view.id && promptShown.step === shown.view.step?.index && Date.now() - promptShown.at >= promptArmMs
       const r = promptKey(shown.view, { index: store.promptIndex(shown.view.id), draft, armed }, key)
       if (r.type !== "none") {
         consume(); quitGuard.disarm()

@@ -30,6 +30,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn question_batch_is_not_a_legacy_question_on_the_wire() {
+        use prost::Message;
+        use v2::respond_interaction_request::Response;
+
+        // The pre-batch server recognizes the question response at tag 3.
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyRequest {
+            #[prost(string, tag = "1")]
+            request: String,
+            #[prost(message, optional, tag = "3")]
+            question: Option<LegacyQuestion>,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyQuestion {
+            #[prost(string, tag = "1")]
+            answer: String,
+            #[prost(bool, tag = "2")]
+            rejected: bool,
+        }
+
+        let single = v2::RespondInteractionRequest {
+            request: "ask".into(),
+            response: Some(Response::Question(v2::QuestionResponse {
+                answer: "blue".into(),
+                rejected: false,
+            })),
+        };
+        let legacy = LegacyRequest::decode(single.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(legacy.question.as_ref().unwrap().answer, "blue");
+        assert_eq!(
+            v2::RespondInteractionRequest::decode(legacy.encode_to_vec().as_slice()).unwrap(),
+            single
+        );
+
+        let batch = v2::RespondInteractionRequest {
+            request: "ask".into(),
+            response: Some(Response::QuestionBatch(v2::QuestionBatchResponse {
+                answers: vec![
+                    v2::QuestionAnswer {
+                        labels: vec!["blue".into()],
+                    },
+                    v2::QuestionAnswer {
+                        labels: vec!["ship it".into()],
+                    },
+                ],
+            })),
+        };
+        let wire = batch.encode_to_vec();
+        assert_eq!(
+            v2::RespondInteractionRequest::decode(wire.as_slice()).unwrap(),
+            batch
+        );
+        let legacy = LegacyRequest::decode(wire.as_slice()).unwrap();
+        assert_eq!(legacy.request, "ask");
+        assert_eq!(
+            legacy.question, None,
+            "legacy server must see a missing response"
+        );
+    }
+
+    #[test]
     fn v2_protojson_round_trips_messages_enums_bytes_and_oneofs() {
         // 64-bit string encoding, enum string names, camelCase + snake_case aliases, oneofs, bytes.
         let ev = v2::StreamEvent {
