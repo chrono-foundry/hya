@@ -60,7 +60,10 @@ const remoteBackendKey = (remote: string) => sha256(remote).slice(0, 16)
 export const extensionCacheDir = (root: string, remote: false | string = false) => remote === false ? join(root, "local") : join(root, "remote", remoteBackendKey(remote))
 // The fixed backend prefix keeps slashes in the backend identity and bundle ID from aliasing.
 export const enabledKey = (id: string, remote: false | string) => remote === false ? id : `remote:${remoteBackendKey(remote)}/${id}`
-export const sdkCompatible = (req: string, has: string) => { const [maj, min = 0] = req.split(".").map(Number), [hMaj, hMin = 0] = has.split(".").map(Number); return maj === extensionSdkMajor && hMaj === extensionSdkMajor && Number.isInteger(min) && min <= hMin }, bundledScriptPath = (dir: string, sdk: InstalledSdk) => join(dir, `.hya-bundle-${(sdk.cacheTag ?? sdk.version).replace(/[^A-Za-z0-9._-]/g, "_")}.js`), extensionCacheRoot = (env: Record<string, string | undefined>) => join(hyaCacheDir(env) ?? ".cache/hya", "tui-extensions")
+export const sdkCompatible = (req: string, has: string) => { const [maj, min = 0] = req.split(".").map(Number), [hMaj, hMin = 0] = has.split(".").map(Number); return maj === extensionSdkMajor && hMaj === extensionSdkMajor && Number.isInteger(min) && min <= hMin }
+// Store compiled scripts next to source directories, where catalog files cannot supply them.
+export const bundledScriptPath = (dir: string, sdk: InstalledSdk) => `${dir}.bundle-${(sdk.cacheTag ?? sdk.version).replace(/[^A-Za-z0-9._-]/g, "_")}.js`
+export const extensionCacheRoot = (env: Record<string, string | undefined>) => join(hyaCacheDir(env) ?? ".cache/hya", "tui-extensions")
 let tmpSeq = 0
 export async function writeBundledScript(path: string, script: string) { const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${++tmpSeq}`; try { await writeFile(tmp, script, { mode: 0o444 }); await rename(tmp, path) } catch { await rm(tmp, { force: true }).catch(() => undefined) } }
 export async function materialize(ext: CatalogExtension, cacheRoot: string): Promise<string> {

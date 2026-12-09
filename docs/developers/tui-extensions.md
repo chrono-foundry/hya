@@ -2,7 +2,7 @@
 
 With **`@hya/tui-sdk`** (`api_version: 2`), any [`.hyabundle`](bundles.md) can add custom sidebar panels, dynamic multi-instance workspace panes, slash commands, status bar badges, and custom tool-call cards to Hya's terminal UI and browser WebUI.
 
-Third-party TUI extensions run inside an isolated **QuickJS WebAssembly VM** (64 MiB memory limit, 2-second per-call deadline, and OS Landlock/seccomp or `sandbox_init` confinement) with zero direct access to the network, shell, or environment variables. Local first-party bundles—and local extensions you explicitly mark with `/extensions trust <bundle-id>`—run on JavaScriptCore's JIT inside the same OS sandbox and permission model. Extensions from a remote backend always run in the VM.
+Untrusted TUI extensions run inside a **QuickJS WebAssembly VM** with a 64 MiB memory limit, a 2-second per-call deadline, and no direct access to the network, shell, or environment variables. Local first-party bundles and local extensions you mark with `/extensions trust <bundle-id>` use JavaScriptCore's JIT under the same permission model. Every remote extension uses the VM, including entries the remote backend marks as first-party. When OS confinement is active, the extension host can read the SDK and the connected backend's extension cache in addition to system runtime files.
 
 ## Minimal Working Extension
 
@@ -30,6 +30,8 @@ tui:
     - tui.extension_state.read
     - tui.transcript.embed
 ```
+
+Use `@hya/tui-sdk` and relative JavaScript, TypeScript, or JSON imports that resolve inside your extension's materialized directory. Dynamic imports require literal paths. Import attributes, Bun macros, absolute paths, and symlinks that lead outside the directory fail during bundling, including when the OS sandbox is disabled.
 
 Import `defineTuiExtension` and `transcriptNode` from `@hya/tui-sdk` (bundled automatically by the extension host—no `npm install` needed at runtime):
 
@@ -203,7 +205,7 @@ Declare only the permissions your extension uses (inspect active permissions any
 | `tui.session.control` / `tui.project.control` | `session.*` / `project.*` and `fs.complete` host commands. |
 | `fs.read` | Read-only `api.fs.{read, list, stat, watch}` strictly inside active Project roots (`<= 1 MiB` per file). |
 
-Note: extensions advertised by a **remote** backend start `blocked` until you explicitly run `/extensions enable <bundle-id>` while connected to it; that enable applies to that backend only, and `/extensions trust` does not apply to remote extensions.
+Remote extensions the backend marks as first-party can start automatically. Other remote extensions start `blocked` until you run `/extensions enable <bundle-id>` while connected to that backend. Enable preferences are backend-specific, and `/extensions trust` applies only to local extensions.
 
 The extension cache stores local sources under `tui-extensions/local/<digest>/` and remote sources under `tui-extensions/remote/<backend-hash>/<digest>/`. After upgrading from the legacy top-level cache layout, the TUI fetches sources into the scoped cache as needed.
 

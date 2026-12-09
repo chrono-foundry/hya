@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
@@ -45,7 +45,7 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
     return f.error ? { error: f.error } : (f.result as { response: { result?: unknown; error?: { code: number; message: string } } }).response;
   };
   const load = async (ext: string, entry: string, permissions: string[] = [], jit = false, deadlineMs?: number) => {
-    const loaded = await request("host/load", { ext, entry: fixture(entry), permissions, jit, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
+    const loaded = await request("host/load", { ext, entry: fixture(entry), extensionDir: fixture("."), permissions, jit, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
     if (loaded.error) return loaded.error.message;
     await call(ext, "tui/initialize", { api_version: 2, sdk_version: "2.0.0", extension_id: ext, permissions });
     await call(ext, "tui/activate", { context: { terminal: { columns: 80, rows: 24 } } });
@@ -56,6 +56,36 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
 }
 
 describe("extension VM isolation", () => {
+  test("rejects import attributes before bundling extension source", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-attributes-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(join(dir, "data.json"), "{}");
+      for (const source of [
+        'import data from "./data.json" with { type: "json" }; export default data;',
+        'import data from "./data.json" with /* comment */ { type: "json" }; export default data;',
+        'import data from "./data.json" assert { type: "json" }; export default data;',
+        'export { default } from "./data.json" with { type: "json" };',
+        'export default () => import("./data.json", { with: { type: "json" } });',
+      ]) {
+        writeFileSync(entry, source);
+        await expect(bundleExtension(entry)).rejects.toThrow("import attributes are not supported");
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("rejects a symlink whose canonical path leaves the extension directory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-symlink-"));
+    try {
+      const root = join(dir, "extension"), entry = join(root, "main.ts"), empty = join(dir, "empty.ts");
+      mkdirSync(root);
+      writeFileSync(empty, "");
+      symlinkSync(empty, join(root, "helper.ts"));
+      writeFileSync(entry, 'import "./helper"; export default {};');
+      await expect(bundleExtension(entry)).rejects.toThrow("outside the extension or SDK directory");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("bundles relative imports, denies runtime imports, caps WASM memory, and rejects unsettled promises", async () => {
     const [failed, vm] = await Promise.all([
       bundleExtension(fixture("node-import.ts")).then(() => undefined, (e: unknown) => e),
@@ -162,7 +192,7 @@ describe("shared host (VM & JIT)", () => {
         const dir = mkdtempSync(join(tmpdir(), "hya-sdk-bundle-cache-"));
         const h = spawnHost();
         try {
-          const first = await h.request("host/load", { ext: "cached-jit", entry: fixture("hello.ts"), permissions: [], jit: true, returnBundled: true });
+          const first = await h.request("host/load", { ext: "cached-jit", entry: fixture("hello.ts"), extensionDir: fixture("."), permissions: [], jit: true, returnBundled: true });
           const bundled = (first.result as { bundled?: string } | undefined)?.bundled;
           expect(typeof bundled).toBe("string");
           const cachedFile = join(dir, "cached.js"); writeFileSync(cachedFile, bundled!);

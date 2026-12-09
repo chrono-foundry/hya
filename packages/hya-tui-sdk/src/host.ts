@@ -1,18 +1,108 @@
-import { dirname, resolve } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type * as TypeScript from "typescript";
 import type { InterruptHandler, QuickJSContext, QuickJSHandle, QuickJSRuntime } from "quickjs-emscripten-core";
 import { VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE } from "./wire";
 export const VM_MEMORY_BYTES = 64 * 1024 * 1024; const sdkSource = resolve(import.meta.dir);
 export type HostCall = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 export interface VmOptions { readonly memoryBytes?: number; readonly deadlineMs?: number; readonly log?: (line: string) => void; readonly hostCall?: HostCall }
 export class ExtensionBuildError extends Error { override name = "ExtensionBuildError"; }
-export async function bundleExtension(entry: string): Promise<string> {
-  const abs = resolve(entry), res = await Bun.build({
-    entrypoints: ["hya:extension-entry"], target: "browser", format: "iife", root: dirname(abs),
+const sdkImport = "@hya/tui-sdk";
+const loaders: Readonly<Record<string, Bun.Loader>> = {
+  ".tsx": "tsx", ".ts": "ts", ".jsx": "jsx", ".js": "js", ".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".json": "json",
+};
+const inside = (root: string, path: string) => {
+  const rel = relative(root, path);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+};
+function requireInside(root: string, path: string) {
+  if (!inside(root, path)) throw new ExtensionBuildError(`cannot import ${JSON.stringify(path)}: outside the extension or SDK directory`);
+  return path;
+}
+function checkImport(specifier: string) {
+  if (specifier === sdkImport || specifier.startsWith("./") || specifier.startsWith("../")) return;
+  throw new ExtensionBuildError(`cannot import ${JSON.stringify(specifier)}: extensions run in an isolated VM; only relative imports and @hya/tui-sdk are available`);
+}
+function resolveImport(root: string, importer: string, specifier: string) {
+  const base = resolve(dirname(importer), specifier);
+  if (base !== root) requireInside(root, base);
+  const extensions = Object.keys(loaders);
+  const files = base === root ? [] : [base, ...extensions.map((ext) => base + ext)];
+  const candidates = [...files, ...extensions.map((ext) => join(base, `index${ext}`))];
+  for (const candidate of candidates) {
+    try {
+      const path = requireInside(root, realpathSync(candidate));
+      if (statSync(path).isFile()) return path;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
+  }
+  throw new ExtensionBuildError(`cannot resolve ${JSON.stringify(specifier)} from ${importer}`);
+}
+
+function checkedJavaScript(ts: typeof TypeScript, path: string, source: string) {
+  const rejectAttributes = () => { throw new ExtensionBuildError(`${path}: import attributes are not supported`); };
+  const checkSpecifier = (node: TypeScript.Node | undefined) => {
+    if (!node || !ts.isStringLiteralLike(node)) throw new ExtensionBuildError(`${path}: import paths must be string literals`);
+    checkImport(node.text);
+  };
+  // Parse and validate before Bun sees any source, then give Bun the compiler's emitted JavaScript.
+  const result = ts.transpileModule(source, {
+    fileName: path, reportDiagnostics: true,
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.Preserve, jsx: ts.JsxEmit.Preserve, verbatimModuleSyntax: true, removeComments: true },
+    transformers: { before: [() => (file) => {
+      const visit = (node: TypeScript.Node): void => {
+        if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+          if (node.attributes) rejectAttributes();
+          if (node.moduleSpecifier) checkSpecifier(node.moduleSpecifier);
+        } else if (ts.isExternalModuleReference(node)) {
+          checkSpecifier(node.expression);
+        } else if (ts.isCallExpression(node)) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            if (node.arguments.length > 1) rejectAttributes();
+            checkSpecifier(node.arguments[0]);
+          } else if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
+            checkSpecifier(node.arguments[0]);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(file);
+      return file;
+    }] },
+  });
+  const error = result.diagnostics?.find((d) => d.category === ts.DiagnosticCategory.Error);
+  if (error) throw new ExtensionBuildError(`${path}: ${ts.flattenDiagnosticMessageText(error.messageText, "\n")}`);
+  return result.outputText;
+}
+
+export async function bundleExtension(entry: string, extensionDir = dirname(resolve(entry))): Promise<string> {
+  const ts = (await import("typescript")).default;
+  const sdk = realpathSync(sdkSource), root = realpathSync(extensionDir);
+  const abs = requireInside(root, realpathSync(entry));
+  const runtime = requireInside(sdk, realpathSync(join(sdk, "runtime.ts")));
+  const res = await Bun.build({
+    entrypoints: ["hya:extension-entry"], target: "browser", format: "iife", root,
     plugins: [{ name: "hya-tui-extension", setup(b) {
-      b.onResolve({ filter: /^hya:extension-entry$/ }, () => ({ path: "entry", namespace: "hya" }));
-      b.onLoad({ filter: /.*/, namespace: "hya" }, () => ({ loader: "ts", contents: `import e from ${JSON.stringify(abs)}\nimport { TuiExtensionRunner } from ${JSON.stringify(resolve(sdkSource, "runtime.ts"))}\nconst r = new TuiExtensionRunner(e, (m, p) => globalThis.__hyaHost(m, JSON.stringify(p)).then(JSON.parse))\nglobalThis.__hyaHandle = async (j) => JSON.stringify(await r.handle(JSON.parse(j)))` }));
-      b.onResolve({ filter: /^@hya\/tui-sdk$/ }, () => ({ path: resolve(sdkSource, "index.ts") }));
-      b.onResolve({ filter: /^[^./]/ }, (a) => { if (a.namespace !== "hya" && !a.path.startsWith("@hya/tui-sdk")) throw new ExtensionBuildError(`cannot import ${JSON.stringify(a.path)}: extensions run in an isolated VM; only relative imports and @hya/tui-sdk are available`); return undefined; });
+      b.onResolve({ filter: /.*/, namespace: "file" }, (a) => {
+        if (a.kind === "entry-point-build" && a.path === "hya:extension-entry") return { path: "entry", namespace: "hya" };
+        if (a.importer === "entry" && a.path === "extension") return { path: abs };
+        if (a.importer === "entry" && a.path === "runtime") return { path: runtime };
+        checkImport(a.path);
+        if (a.path === sdkImport) return { path: requireInside(sdk, realpathSync(join(sdk, "index.ts"))) };
+        return { path: resolveImport(inside(sdk, a.importer) ? sdk : root, a.importer, a.path) };
+      });
+      b.onLoad({ filter: /.*/, namespace: "hya" }, () => ({ loader: "ts", contents: `import e from "extension"\nimport { TuiExtensionRunner } from "runtime"\nconst r = new TuiExtensionRunner(e, (m, p) => globalThis.__hyaHost(m, JSON.stringify(p)).then(JSON.parse))\nglobalThis.__hyaHandle = async (j) => JSON.stringify(await r.handle(JSON.parse(j)))` }));
+      b.onLoad({ filter: /.*/, namespace: "file" }, (a) => {
+        const path = realpathSync(a.path);
+        requireInside(inside(sdk, a.path) ? sdk : root, path);
+        const loader = loaders[extname(path)];
+        if (!loader) throw new ExtensionBuildError(`${path}: unsupported extension module type`);
+        const contents = readFileSync(path, "utf8");
+        if (loader === "json" || inside(sdk, path)) return { contents, loader };
+        return { contents: checkedJavaScript(ts, path, contents), loader: loader === "tsx" || loader === "jsx" ? "jsx" : "js" };
+      });
     } }],
   }).catch((e: unknown) => { throw new ExtensionBuildError(e instanceof AggregateError ? e.errors.map(String).join("; ") : String(e)); });
   if (!res.success || !res.outputs[0]) throw new ExtensionBuildError(res.logs.map(String).join("; ") || "bundle failed");

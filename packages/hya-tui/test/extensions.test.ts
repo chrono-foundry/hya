@@ -581,6 +581,49 @@ export default defineTuiExtension({ activate(api) {
     await extensions.stopAll()
   }, 20_000)
 
+  test.each(["disabled", "best-effort"] as const)("remote extensions enforce the bundling boundary with OS sandbox %s", async (sandbox) => {
+    const root = join(temp, `bundle-boundary-${sandbox}`), remote = "https://remote.example"
+    const launches: string[][] = []
+    const spawn: Spawn = (argv) => {
+      launches.push(argv)
+      return Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as unknown as ChildProcess
+    }
+    const m = manager({ cacheRoot: root, sandbox, spawn })
+    const firstParty = (id: string, source: string, files: Record<string, string> = {}) => ({
+      ...catalogRow(id, { "tui/main.ts": source, ...files }, ["tui.panel"]), first_party: true,
+    })
+    const ok = firstParty("acme/ok", 'import { label } from "../label"; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => label }) } }', {
+      "label.ts": 'export const label = "inside"',
+    })
+    const absent = join(root, "absent.ts")
+    const rejected = [
+      [firstParty("acme/absolute", `import ${JSON.stringify(absent)}; export default {};`), "only relative imports"],
+      [firstParty("acme/parent", 'import "../../absent.ts"; export default {};'), "outside the extension or SDK directory"],
+      [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "json" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
+    ] as const
+    try {
+      await m.load([ok, ...rejected.map(([row]) => row)], { ...local, remote, trusted: () => true })
+      expect(m.list().find((e) => e.id === ok.bundleId)).toMatchObject({ state: "running", jit: false })
+      expect(await until(() => m.panelView("acme/ok#p", 20, 1).node, "in-root import panel")).toEqual({ kind: "text", text: "inside" })
+      for (const [row, reason] of rejected) {
+        expect(m.list().find((e) => e.id === row.bundleId)).toMatchObject({ state: "failed", jit: false, reason: expect.stringContaining(reason) })
+      }
+      expect(m.panels().map((p) => p.extension)).toEqual([ok.bundleId])
+      expect(launches).toHaveLength(1)
+      if (sandbox === "best-effort" && osUsable) {
+        expect(launches[0]).toContain(extensionCacheDir(root, remote))
+        expect(launches[0]).not.toContain(root)
+      }
+      await m.load([ok], local)
+      expect(m.list()[0]).toMatchObject({ state: "running", jit: true })
+      expect(launches).toHaveLength(2)
+      if (sandbox === "best-effort" && osUsable) {
+        expect(launches[1]).toContain(extensionCacheDir(root))
+        expect(launches[1]).not.toContain(extensionCacheDir(root, remote))
+      }
+    } finally { await m.stopAll() }
+  }, 20_000)
+
   test("a remote backend's cached files never serve a local catalog entry with the same digest", async () => {
     const root = join(temp, "cache-domains"), m = manager({ cacheRoot: root }), digest = sha("shared digest"), remote = "https://remote.example"
     const row = (text: string) => ({ ...catalogRow("acme/shared", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "${text}" }) } })` }, ["tui.panel"]), preparedDigest: digest })
