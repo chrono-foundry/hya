@@ -255,7 +255,6 @@ impl TurnNestedTools {
                     None,
                     reservation,
                     comp,
-                    &ctx.cancel,
                 )
                 .await
                 .map_err(core_err)?;

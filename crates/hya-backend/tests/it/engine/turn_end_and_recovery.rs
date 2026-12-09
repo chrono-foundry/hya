@@ -16,9 +16,9 @@ use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{
-    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
-    RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
-    SidecarStart, TurnBinding,
+    AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, DrivenTurnEnd, EventBus,
+    FencedSidecars, RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment,
+    SidecarHandle, SidecarStart, TurnBinding,
 };
 use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 enum Script {
     PartialText,
     Write,
+    WriteThree,
     Hang,
     Tool,
 }
@@ -120,6 +121,17 @@ impl Provider for ScriptProvider {
                 .into_iter()
                 .map(Ok),
             ))),
+            Some(Script::WriteThree) => {
+                let mut steps: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+                    .map(|path| FakeStep::ToolCall {
+                        name: "write".into(),
+                        input: json!({"path": path, "content": "new"}),
+                    })
+                    .into();
+                steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+                let events = FakeProvider::materialize(&steps, session, message);
+                Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+            }
             Some(Script::PartialText) => {
                 let (part, reasoning) = (PartId::new(), PartId::new());
                 Ok(Box::pin(
@@ -269,6 +281,36 @@ impl Tool for WriteAndCancel {
     }
 }
 
+/// Writes its `path`, then waits for the other calls of the batch so that
+/// all of them finish, and commit, together.
+struct BatchedWrite(tokio::sync::Barrier);
+
+impl Tool for BatchedWrite {
+    fn name(&self) -> &str {
+        "write"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("write"),
+            description: "write in a batch".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            let path = ctx.workdir.join(input["path"].as_str().unwrap());
+            tokio::fs::write(path, input["content"].as_str().unwrap()).await?;
+            self.0.wait().await;
+            Ok(json!({"output": "written"}))
+        })
+    }
+}
+
 struct WriteThenWait {
     written: Notify,
 }
@@ -357,6 +399,27 @@ impl SidecarHandle for StartingSidecar {
             self.release_cleanup.notified().await;
             Ok(())
         })
+    }
+}
+
+struct FailingSidecar;
+
+impl SidecarEnvironment for FailingSidecar {
+    fn factory_for(
+        &self,
+        _: &TurnBinding,
+        _: &str,
+    ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
+        Ok(Some(Arc::new(Self)))
+    }
+}
+
+impl BoundSidecarFactory for FailingSidecar {
+    fn start<'a>(
+        &'a self,
+        _: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async { Err(CoreError::Invalid("sidecar failed to start".into())) })
     }
 }
 
@@ -1298,6 +1361,187 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     assert!(files_pos < finish_pos);
 }
 
+/// A call of a batch whose file capture fails does not discard the results
+/// and file changes of the calls that ran with it.
+async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
+    let provider = Arc::new(ScriptProvider::default());
+    let tools = Arc::new(support::stand_in_registry());
+    tools.remove("write");
+    // Writes to distinct paths run concurrently, as the `write` bundle tool declares.
+    let effects: hya_backend::tool::effects::EffectsFn = Arc::new(|input, wd| {
+        use hya_backend::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+        ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent).with_path(
+            wd,
+            input["path"].as_str(),
+            false,
+            true,
+        )
+    });
+    let write = Arc::new(BatchedWrite(tokio::sync::Barrier::new(3)));
+    tools
+        .register_resolved(
+            hya_backend::tool::ResolvedTool::new(write, hya_backend::tool::ToolPermission::Tool)
+                .with_effects(effects),
+            &[],
+            None,
+        )
+        .unwrap();
+    let dir = support::TestDir::new("batch-capture-failure");
+    let db = dir.path().join("sessions.db");
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let (perm, _) = PermissionPlane::new(crate::common::bypass());
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        support::test_runtime(tools),
+        perm,
+        EventBus::default(),
+    )
+    .with_runtime_owner(owner);
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("c.txt"), "old").unwrap();
+    let mut agent = support::agent_spec("hya-task", "hya/offline", &work);
+    agent.system_prompt = "x".into();
+    let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
+    provider.script(session, Script::WriteThree);
+    engine
+        .admit_user_prompt(session, "write three".into())
+        .await
+        .unwrap();
+    // Keeping the prior content of the overwritten `c.txt` now fails.
+    use sqlx::Connection as _;
+    let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE file_blob")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_turn(session, &agent, CancellationToken::new()),
+    )
+    .await
+    .expect("the batch finishes");
+    assert!(res.is_err(), "{res:?}");
+    let events = engine.replay(session).await.unwrap();
+    let results = events
+        .iter()
+        .filter(|e| matches!(e.event, Event::ToolResult { .. }))
+        .count();
+    assert_eq!(results, 2);
+    let mut changed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::FilesChanged { files, .. } => Some(files.iter().map(|f| f.path.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    changed.sort();
+    assert_eq!(
+        changed,
+        ["a.txt", "b.txt"].map(|f| work.join(f).to_string_lossy().into_owned())
+    );
+}
+
+async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn() {
+    use hya_backend::tool::permission::batch::{ApprovalScope, ScopedGrant};
+    use sqlx::Connection as _;
+
+    let provider = Arc::new(ScriptProvider::default());
+    let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
+    let dir = support::TestDir::new("budgeted-capture-failure");
+    let db = dir.path().join("sessions.db");
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        support::test_runtime(Arc::new(support::stand_in_registry())),
+        permission,
+        EventBus::default(),
+    )
+    .with_runtime_owner(owner);
+    let mut approvals = engine.attach_step_approvals();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("partial.txt"), "old").unwrap();
+    let agent = support::agent_spec("hya-task", "hya/offline", &work);
+    let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
+    provider.script(session, Script::Write);
+    engine
+        .admit_user_prompt(session, "write".into())
+        .await
+        .unwrap();
+
+    // Saving the overwritten file's prior contents fails after the write runs.
+    let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE file_blob")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            async {
+                let batch = approvals.recv().await.expect("the write asks for approval");
+                let [ask] = batch.asks.try_into().ok().expect("one approval request");
+                // Match a session-scoped approval with a budget.
+                engine
+                    .issue_scoped_grant(
+                        session,
+                        ScopedGrant::new(ask.key, ApprovalScope::Session, Some(5), 0),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("the session grant is issued");
+                ask.request
+                    .reply
+                    .send(hya_backend::tool::Decision::AllowAlways)
+                    .unwrap();
+                batch.published.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the approved turn finishes");
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Store(StoreError::Sqlite(ref error)))
+                if error.to_string().contains("no such table: file_blob")
+        ),
+        "{result:?}"
+    );
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::PermissionGrantBudgetChanged { budget: 4, .. }
+    )));
+    assert!(matches!(
+        tool_event_order(&events).as_slice(),
+        [Event::ToolInputStart { call, .. }, Event::ToolCallRequested { call: req, .. }, Event::StepFinished { .. }, Event::ToolError { call: failed, value: Some(value), .. }]
+            if call == req && call == failed && value["code"] == "TURN_FAILED"
+    ));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::MessageFinished {
+            role: Role::Assistant,
+            finish: FinishReason::Error,
+            ..
+        }
+    )));
+}
+
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
@@ -1452,6 +1696,107 @@ async fn take_over_fence(
         epoch: ActorEpoch::from_storage(claim.epoch),
         owner_run_id: owner,
     }
+}
+
+/// Spawn a fenced member turn that answers a prompt admitted on a child
+/// session, with `sidecar` as the engine's sidecar environment.
+async fn spawn_fenced_turn(
+    sidecar: Arc<dyn SidecarEnvironment>,
+) -> (
+    Arc<SessionEngine>,
+    SessionId,
+    tokio::task::JoinHandle<Result<DrivenTurnEnd, CoreError>>,
+) {
+    let (engine, agent, provider) = engine_with_script().await;
+    let root = make_session(&engine, None, "hya-main").await;
+    let child = make_session(&engine, Some(root), "hya-task").await;
+    let claim = acquire_fence(engine.store(), child).await;
+    let engine = Arc::new(next_engine(&engine, provider).with_sidecar_environment(sidecar));
+    let binding = engine
+        .bind_session_runtime(root, Path::new("/tmp"))
+        .await
+        .unwrap();
+    let agents = engine
+        .agent_roster_for_binding(&binding, "hya-task")
+        .unwrap();
+    let resources = engine
+        .agent_resource_policy_for_binding(&binding, "hya-task")
+        .unwrap();
+    let prompt = engine
+        .admit_user_prompt_with_binding(Some(&claim), child, "work".into(), &binding, "hya-task")
+        .await
+        .unwrap();
+    let e = Arc::clone(&engine);
+    let turn = tokio::spawn(async move {
+        let turn = DrivenTurn {
+            agent,
+            binding,
+            resolved: Some((agents, resources)),
+            claim: Some(claim),
+            guidance: None,
+            route: None,
+            lease: None,
+            admitted_prompt: Some(prompt),
+        };
+        e.run_driven_turn(
+            child,
+            turn,
+            &FencedSidecars::default(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    (engine, child, turn)
+}
+
+/// A fenced turn whose sidecar fails to start still answers its admitted
+/// prompt: the answer finishes with the error.
+async fn a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt() {
+    let (engine, child, turn) = spawn_fenced_turn(Arc::new(FailingSidecar)).await;
+    assert!(matches!(turn.await.unwrap(), Err(CoreError::Invalid(_))));
+    let projection = engine.read_projection(child).await.unwrap();
+    let roles: Vec<_> = projection.session.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant]);
+    let answer = projection.session.messages.last().unwrap();
+    assert_eq!(answer.finish, Some(FinishReason::Error));
+    assert!(engine.replay(child).await.unwrap().iter().any(|e| matches!(
+        e.event,
+        Event::Error { failed_message: Some(m), .. } if m == answer.id
+    )));
+}
+
+/// A user stop while a fenced turn's sidecar is still starting aborts the
+/// start and closes the prompt's answer as the user's stop.
+async fn a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting() {
+    let sidecar = Arc::new(StartingSidecar::default());
+    sidecar.release_cleanup.notify_one();
+    let (engine, child, turn) = spawn_fenced_turn(sidecar.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), sidecar.entered.notified())
+        .await
+        .unwrap();
+    assert!(engine.cancel_user_turn(child));
+    let end = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the stop aborts the sidecar start")
+        .unwrap();
+    assert!(matches!(end, Err(CoreError::Cancelled)), "{end:?}");
+    let answer = engine
+        .read_projection(child)
+        .await
+        .unwrap()
+        .session
+        .messages
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (answer.role, answer.finish, answer.cause),
+        (
+            Role::Assistant,
+            Some(FinishReason::Cancelled),
+            Some(FinishCause::UserCancel)
+        )
+    );
 }
 
 async fn stale_claim_fences_tool_and_child_mutations() {
@@ -1826,4 +2171,12 @@ async fn turn_end_and_recovery_suite_2() {
 async fn turn_end_and_recovery_suite_3() {
     superseded_stream_fences_text_reasoning_usage_and_tool_boundaries().await;
     a_stop_that_held_only_hook_work_reports_it_took_effect().await;
+}
+
+#[tokio::test]
+async fn turn_end_and_recovery_suite_4() {
+    a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt().await;
+    a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting().await;
+    a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch().await;
+    a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn().await;
 }

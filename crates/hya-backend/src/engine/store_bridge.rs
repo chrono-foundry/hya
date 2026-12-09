@@ -6,7 +6,6 @@ use crate::store::{
 use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId, now_millis};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use tokio_util::sync::CancellationToken;
 
 pub(crate) fn claim_to_bundle(c: &ActorClaim) -> BundleClaim {
     BundleClaim {
@@ -237,13 +236,9 @@ pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + '
     claim: Option<&ActorClaim>,
     s: SessionId,
     results: Vec<ToolResultBatch>,
-    cancel: &CancellationToken,
     on_commit: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
 ) -> Result<(), CoreError> {
     let (blobs, events) = tool_result_events(claim, s, results)?;
-    if cancel.is_cancelled() {
-        return Err(CoreError::Cancelled);
-    }
     let (store, claim) = (store.clone(), claim.copied());
     tokio::spawn(async move {
         let envs = append_durably(&store, claim.as_ref(), s, blobs, events).await?;

@@ -7,6 +7,8 @@ mod permissions;
 #[cfg(test)]
 pub(crate) mod read_in_code_tests;
 mod roots;
+#[cfg(test)]
+mod round_rebind_tests;
 mod scope_binding;
 mod scoped_grants;
 mod session_hooks;
