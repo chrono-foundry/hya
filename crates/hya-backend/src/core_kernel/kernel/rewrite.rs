@@ -1227,6 +1227,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_uses_latest_round_of_an_assistant_compacted_mid_turn() {
+        assert_fork_usage_after_harness_compaction(true).await;
+    }
+
+    #[tokio::test]
+    async fn fork_estimates_usage_when_compacted_mid_turn_without_round_usage() {
+        assert_fork_usage_after_harness_compaction(false).await;
+    }
+
+    async fn assert_fork_usage_after_harness_compaction(record_rounds: bool) {
+        use crate::engine::engine::read_in_code_tests::engine;
+        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let (_, message) = seed_two_turns(session, &log);
+        let model = ModelRef::new("p/m");
+        let usage = |input| TokenUsage {
+            input,
+            ..TokenUsage::default()
+        };
+        let record = |input| {
+            log.push(Event::UsageRecorded {
+                session,
+                message: Some(message),
+                step: None,
+                model: model.clone(),
+                purpose: UsagePurpose::Turn,
+                tokens: usage(input),
+            });
+        };
+        if record_rounds {
+            record(8_500);
+        }
+        let transcript = MemTranscript(model.clone());
+        assert!(
+            rewrite_now(
+                RewriteCtx {
+                    log: &log,
+                    transcript: &transcript,
+                    session,
+                    message,
+                    model: &model,
+                    workdir: Path::new("/w"),
+                    projection: &log.snap(),
+                    pressure: None,
+                    window: Some(ModelWindow {
+                        max_context: 10_000,
+                        usage_reporting: true,
+                        reasoning_replay: ReasoningReplayPolicy::None,
+                        sends_tool_images: false,
+                    }),
+                    overhead_tokens: 0,
+                    token_accounting: TokenAccountingMode::Provider,
+                    hooks: None,
+                    models: Some(&FakeSummarizer(Some("handoff".into()))),
+                    todo_offered: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap()
+        );
+        let part = PartId::new();
+        log.push(Event::TextStart {
+            session,
+            message,
+            part,
+        });
+        log.push(Event::TextDelta {
+            session,
+            message,
+            part,
+            delta: "short reply".into(),
+        });
+        if record_rounds {
+            record(500);
+        }
+        log.push(Event::MessageFinished {
+            session,
+            message,
+            role: Role::Assistant,
+            finish: FinishReason::Stop,
+            tokens: Some(usage(9_000)),
+            cause: None,
+        });
+
+        let source = log.snap();
+        let engine = engine().await;
+        let fork = SessionId::new();
+        engine
+            .copy_messages_to_session(fork, &source, None)
+            .await
+            .unwrap();
+        let forked = Projection::from_events(&engine.replay(fork).await.unwrap());
+        let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+        let source = accounting.tokens_in_use(&transcript.messages(&source).await.unwrap(), true);
+        let forked = accounting.tokens_in_use(&transcript.messages(&forked).await.unwrap(), true);
+        if record_rounds {
+            assert_eq!(source.tokens, 500);
+        } else {
+            assert_eq!(source.source, TokenSource::Estimate);
+        }
+        assert_eq!(forked, source);
+    }
+
+    #[tokio::test]
     async fn cancelled_round_cannot_revive_pre_compaction_usage() {
         let session = SessionId::new();
         let log = MemLog(Mutex::new(Projection::default()));

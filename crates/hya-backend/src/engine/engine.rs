@@ -979,14 +979,23 @@ impl SessionEngine {
             }
         }
         if let Some(finish) = src.finish {
+            let tokens = match (src.role, marker) {
+                (Role::Assistant, Some(marker)) if usage_in_current_context(src, Some(marker)) => {
+                    // Preserve the context anchor without recording new provider usage.
+                    src.usage
+                        .as_ref()
+                        .map(|usage| usage.last_round)
+                        .or_else(|| src.tokens.filter(|_| src.id > marker.id))
+                }
+                (Role::Assistant, Some(_)) => None,
+                _ => src.tokens,
+            };
             events.push(Event::MessageFinished {
                 session,
                 message,
                 role: src.role,
                 finish,
-                tokens: src.tokens.filter(|_| {
-                    src.role != Role::Assistant || usage_in_current_context(src, marker)
-                }),
+                tokens,
                 cause: None,
             });
         }
