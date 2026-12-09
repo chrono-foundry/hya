@@ -96,7 +96,9 @@ curl -sS -X POST "$base/v2/interactions/$request/respond" \
   -d '{"question": {"answers": [{"labels": ["staging"]}, {"labels": ["ship it"]}]}}'
 ```
 
-A question request lists all its questions in `payload.questions`. `{"question": {"answer": "..."}}` answers a request that has exactly one question, and `{"question": {"rejected": true}}` rejects the whole request. A wrong number of answers, a label that is not an option of a question that takes no custom answer, or more than one entry for a free-text question fails with `400 invalid_argument` and leaves the request pending.
+A question request lists all its questions in `payload.questions`. `{"question": {"answer": "..."}}` answers a request that has exactly one question, and `{"question": {"rejected": true}}` rejects the whole request. Use one response form per request.
+
+With `answers`, supply one entry per question in request order. A single-choice question takes exactly one label. A question with `multiple: true` takes zero or more distinct labels. A custom label must be the only label and is allowed only when the question accepts custom answers. A free-text question takes at most one entry. An invalid response fails with `400 invalid_argument` and leaves the request pending.
 
 ---
 

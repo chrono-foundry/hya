@@ -2051,7 +2051,7 @@ Answer to one question of a question request.
 
 | Field | Type | Description |
 |---|---|---|
-| `labels` (1) | `repeated string` | Chosen option labels. A label that matches no option is a custom answer, allowed only as the sole label of a question that accepts custom answers. A free-text question takes at most one entry, its text; none takes the question's default. |
+| `labels` (1) | `repeated string` | Chosen option labels. A single-choice question takes exactly one label. A multiple-choice question takes zero or more distinct labels. A label that matches no option is a custom answer, allowed only as the sole label of a question that accepts custom answers. A free-text question takes at most one entry, its text; none takes the question's default. |
 
 ### `QuestionResponse`
 

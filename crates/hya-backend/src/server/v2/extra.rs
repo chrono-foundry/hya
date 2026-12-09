@@ -138,6 +138,11 @@ pub(super) async fn respond_interaction(
             Some(R::Question(q)) => {
                 let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
+                    if !q.answer.is_empty() || !q.answers.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "cannot combine `rejected` with `answer` or `answers`",
+                        ));
+                    }
                     st.question_requests.reject(s, &id).await?
                 } else {
                     let answers = match (q.answer, q.answers) {

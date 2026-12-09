@@ -363,6 +363,54 @@ async fn multi_question_asks_take_one_answer_per_question() {
     );
 }
 
+async fn invalid_question_responses_leave_the_ask_pending() {
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_question_requests(q_rx).build());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, mut asker) = select_question(id, SessionId::new());
+    req.questions.push(req.questions[0].clone());
+    req.questions[0].info.multiple = false;
+    req.info.multiple = false;
+    q_tx.send(req).unwrap();
+    requested.await.unwrap();
+
+    let uri = format!("/v2/interactions/{id}/respond");
+    for invalid in [
+        json!({"answers": [{"labels": []}, {"labels": ["dev"]}]}),
+        json!({"answers": [{"labels": ["main", "dev"]}, {"labels": ["dev"]}]}),
+        json!({"answers": [{"labels": ["dev", "dev"]}, {"labels": ["dev"]}]}),
+        json!({"answers": [{"labels": ["dev"]}, {"labels": ["main", "main"]}]}),
+        json!({"rejected": true, "answers": [{"labels": ["dev"]}, {"labels": ["main"]}]}),
+        json!({"rejected": true, "answer": "dev"}),
+    ] {
+        assert_bad(post(&app, &uri, json!({"question": invalid})).await);
+        assert!(matches!(
+            asker.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let pending = ok_get(&app, "/v2/interactions").await;
+        assert_eq!(pending["interactions"][0]["id"], id.to_string());
+    }
+
+    let r = ok_post(
+        &app,
+        &uri,
+        json!({"question": {"answers": [{"labels": ["dev"]}, {"labels": ["dev", "main"]}]}}),
+    )
+    .await;
+    assert_eq!(r["applied"], true);
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::SelectedMany(vec![1, 0])]
+    );
+}
+
 async fn stream_filtering_descendant_questions_interactions_only_and_catalog_notices() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (q_tx, q_rx) = mpsc::unbounded_channel();
@@ -1666,6 +1714,7 @@ async fn v2_interactions_and_tools_suite_1() {
     permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc().await;
     abandoned_questions_are_pruned_and_resolved().await;
     multi_question_asks_take_one_answer_per_question().await;
+    invalid_question_responses_leave_the_ask_pending().await;
     stream_filtering_descendant_questions_interactions_only_and_catalog_notices().await;
     permission_modes_list_update_replay_and_yolo_approves_tree_asks().await;
     bypass_rechecks_pending_and_late_asks_against_explicit_denies().await;

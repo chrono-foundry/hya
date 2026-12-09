@@ -1370,9 +1370,15 @@ fn answer(q: &QuestionPrompt, labels: Vec<String>) -> Result<QuestionAnswer, V2E
             options,
             allow_custom,
         } => {
+            if !q.info.multiple && n != 1 {
+                return Err(bad("a single-choice question takes exactly one answer"));
+            }
             let mut sel = Vec::new();
             for label in labels {
                 match options.iter().position(|o| o == &label) {
+                    Some(idx) if sel.contains(&idx) => {
+                        return Err(bad(&format!("{label:?} is selected more than once")));
+                    }
                     Some(idx) => sel.push(idx),
                     None if *allow_custom && n == 1 => return Ok(QuestionAnswer::FreeText(label)),
                     None if *allow_custom => {
