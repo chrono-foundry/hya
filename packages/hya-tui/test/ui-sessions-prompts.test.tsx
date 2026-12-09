@@ -165,37 +165,64 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     }
   })
 
-  test("Enter preserves the composer draft when a question first appears after /diff", async () => {
+  test.each([
+    ["/diff", "Diff", true],
+    ["/help", "Help · keys and commands", true],
+    ["/permissions bypass", "Enable bypass?", false],
+    ["/connect-remote", "Relay link", false],
+    ["command palette", "Commands", false],
+    ["file suggestions", "Files", false],
+    ["/layout tree", "Layout tree", false],
+  ] as const)("Enter preserves the composer draft after closing %s", async (surface, title, occludesCard) => {
+    app = await renderApp({
+      width: 80,
+      height: 24,
+      preset: "workspace",
+      seed: {
+        files: { "report.txt": "" },
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }],
+      },
+    })
+    const draft = surface === "file suggestions" ? "show logs @report" : "show logs"
+    await app.type(draft)
+    const composerPane = app.store.state.paneLayout.active
+    if (surface === "command palette") {
+      await app.press("x", { ctrl: true })
+      await app.press("/")
+    } else if (surface !== "file suggestions") {
+      await runCmd(app, surface)
+    }
+    await app.waitForText(title)
+    if (surface === "/help") expect(app.store.state.picker).toBeDefined()
+    expect(app.controller.ui.composerInput?.text).toBe(draft)
     let now = Date.now()
     const clock = spyOn(Date, "now").mockImplementation(() => now)
     try {
-      app = await renderApp({
-        seed: {
-          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }],
-        },
-      })
-      await app.type("show logs")
-      expect(app.controller.ui.composerInput?.text).toBe("show logs")
-      await runCmd(app, "/diff")
-      expect(app.store.state.activeView).toBeDefined()
       app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue"] }])
       await app.render()
-      expect(app.frame()).not.toContain("Which color?")
+      if (occludesCard) expect(app.frame()).not.toContain("Which color?")
       now += promptArmMs + 1
 
-      await app.press("ESCAPE")
+      if (surface === "/layout tree") {
+        await app.controller.submit(`/layout focus ${composerPane}`, "command")
+        expect(app.store.state.paneLayout.active).toBe(composerPane)
+        await app.render()
+      } else {
+        await app.press("ESCAPE")
+        expect(app.frame()).not.toContain(title)
+      }
       expect(app.frame()).toContain("Which color?")
       const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
       const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
       await app.press("RETURN")
       expect(answers()).toEqual([])
       expect(turns()).toEqual([])
-      expect(app.controller.ui.composerInput?.text).toBe("show logs")
+      expect(app.controller.ui.composerInput?.text).toBe(draft)
       expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
 
       now += promptArmMs
       await app.press("RETURN")
-      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: "show logs" } }])
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: draft } }])
       expect(turns()).toEqual([])
       expect(app.store.state.interactions).toEqual([])
     } finally {
