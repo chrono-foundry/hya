@@ -70,7 +70,7 @@ mod hidden_terminal {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
     static LOCKED: AtomicBool = AtomicBool::new(false);
     static mut SAVED: Option<Saved> = None;
 

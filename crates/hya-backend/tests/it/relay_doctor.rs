@@ -60,6 +60,12 @@ async fn relay_doctor_restores_echo_after_sigint() -> TestResult {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn relay_doctor_restores_echo_after_sigquit() -> TestResult {
+    relay_doctor_hidden_prompt(Some(libc::SIGQUIT)).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn relay_doctor_restores_echo_after_sigterm_or_sighup() -> TestResult {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         relay_doctor_hidden_prompt(Some(signal)).await?;
@@ -101,9 +107,19 @@ async fn relay_doctor_hidden_prompt(signal: Option<libc::c_int>) -> TestResult {
     assert_ne!(attrs().c_lflag & libc::ECHO, 0);
     let mut command = tokio::process::Command::new(hya_bin());
     if let Some(signal) = signal {
-        // SAFETY: The child hook only resets a signal disposition using libc.
+        // SAFETY: The child hook only resets a signal disposition and sets a
+        // resource limit using a valid pointer to a local value.
         unsafe {
             command.pre_exec(move || {
+                if signal == libc::SIGQUIT {
+                    let limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
                     return Err(std::io::Error::last_os_error());
                 }
