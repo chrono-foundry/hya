@@ -813,6 +813,12 @@ crate::protojson::impl_de_msg!(
     fields: [
         (answer, "answer", plain),
         (rejected, "rejected", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    QuestionBatchResponse,
+    fields: [
         (answers, "answers", plain),
     ]
 );
@@ -826,6 +832,7 @@ crate::protojson::impl_oneof_msg!(
         ("permission") => Permission(plain),
         ("question") => Question(plain),
         ("permissionGroup" | "permission_group") => PermissionGroup(plain),
+        ("questionBatch" | "question_batch") => QuestionBatch(plain),
     }
 );
 crate::protojson::impl_de_msg!(

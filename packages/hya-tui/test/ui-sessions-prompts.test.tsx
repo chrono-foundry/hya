@@ -119,7 +119,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.type("ship it")
     await app.press("RETURN")
     await app.waitForGone("Release note?")
-    expect(app.backend.calls.find((c) => c.path.includes("/respond"))?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+    expect(app.backend.calls.find((c) => c.path.includes("/respond"))?.body).toEqual({ questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
   })
 
   test.each(["a permission approval after resync", "/answer"] as const)("keeps earlier answers to a multi-question ask after %s", async (route) => {
@@ -149,7 +149,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForText("Question 2/2")
     await app.submit("ship it")
     await app.waitForGone("Release note?")
-    expect(app.backend.calls.find((c) => c.path === "/v2/interactions/q-2/respond")?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+    expect(app.backend.calls.find((c) => c.path === "/v2/interactions/q-2/respond")?.body).toEqual({ questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
   })
 
   test.each(["/answer", "switching sessions"] as const)("keeps both multi-question drafts after %s", async (route) => {
@@ -177,8 +177,8 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.controller.submit("/answer q-2 ship it")
     await app.controller.submit("/answer q-other hold")
     expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).map((c) => [c.path, c.body])).toEqual([
-      ["/v2/interactions/q-2/respond", { question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }],
-      ["/v2/interactions/q-other/respond", { question: { answers: [{ labels: ["Staging"] }, { labels: ["hold"] }] } }],
+      ["/v2/interactions/q-2/respond", { questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }],
+      ["/v2/interactions/q-other/respond", { questionBatch: { answers: [{ labels: ["Staging"] }, { labels: ["hold"] }] } }],
     ])
     expect(app.store.state.questionAnswers).toEqual({})
   })
@@ -243,7 +243,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
 
     await app.controller.submit("/answer q-2 ship it")
     await app.waitForGone("Release note?")
-    const body = { question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }
+    const body = { questionBatch: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }
     expect(app.backend.calls.filter((c) => c.path === "/v2/interactions/q-2/respond").map((c) => c.body)).toEqual([body, body])
   })
 
@@ -267,7 +267,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.controller.submit("/answer q-2 ship it")
     await app.waitForGone("Release note?")
     expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).at(-1)?.body).toEqual({
-      question: { answers: [{ labels: ["Staging"] }, { labels: ["ship it"] }] },
+      questionBatch: { answers: [{ labels: ["Staging"] }, { labels: ["ship it"] }] },
     })
   })
 

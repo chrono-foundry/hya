@@ -2014,7 +2014,7 @@ One pending interaction request.
 | `title` (4) | `string` | Short human-readable title (for example the tool call summary). |
 | `detail` (5) | `string` | Longer explanation body when the backend provides one. |
 | `options` (6) | `repeated string` | Selectable option labels when the request is multiple-choice. |
-| `payload` (7) | `google.protobuf.Struct` | Structured payload as a JSON object. For a permission request: `action` (permission action, e.g. `bash`, `edit`), `resource` (the pattern being decided, e.g. the command or path), `always` (patterns an "always" reply saves), and, when the ask is correlated with a tool call, `messageId`, `callId`, `tool` (tool name), and `input` (the call's parsed arguments object exactly as recorded on the tool part: e.g. `command` for bash; the path and old/new text or patch for edit tools). For a question request: `questions`, every question of the request in order, each with `question`, `header`, `options` (`label`, `description`), `multiple` when true, and `custom` (whether a custom answer is accepted) when known. `title`, `detail` and `options` above describe only the first question. |
+| `payload` (7) | `google.protobuf.Struct` | Structured payload as a JSON object. For a permission request: `action` (permission action, e.g. `bash`, `edit`), `resource` (the pattern being decided, e.g. the command or path), `always` (patterns an "always" reply saves), and, when the ask is correlated with a tool call, `messageId`, `callId`, `tool` (tool name), and `input` (the call's parsed arguments object exactly as recorded on the tool part: e.g. `command` for bash; the path and old/new text or patch for edit tools). For a question request: `questions`, every question of the request in order, each with `question`, `header`, `options` (`label`, `description`), `multiple` when true, and `custom` (whether a custom answer is accepted) when known. Omitted `custom` means option-only when options are listed, and free text when there are no options. `title`, `detail` and `options` above describe only the first question. |
 | `time_created` (8) | `google.protobuf.Timestamp` | When the request was created. |
 | `group` (9) | `PermissionGroupInfo` | Typed group details when the request supports grouped responses. |
 
@@ -2055,15 +2055,20 @@ Answer to one question of a question request.
 
 ### `QuestionResponse`
 
-Response to a question request. A request is answered whole: either
-`rejected`, `answer` for a request with one question, or `answers`.
-Anything else fails with `invalid_argument` and leaves the request pending.
+Answer a single-question request or reject a request in its entirety.
 
 | Field | Type | Description |
 |---|---|---|
-| `answer` (1) | `string` | Answer to a request with exactly one question: one of its option labels, or the free-form text. Leave empty when `answers` is set. |
-| `rejected` (2) | `bool` | Reject the question instead of answering it. |
-| `answers` (3) | `repeated QuestionAnswer` | One answer per question, in the order of the request's `payload.questions`. |
+| `answer` (1) | `string` | One option label or the free-form text for a single-question request. |
+| `rejected` (2) | `bool` | Reject the whole request instead of answering it. |
+
+### `QuestionBatchResponse`
+
+Answer a question request in full. Invalid responses leave it pending.
+
+| Field | Type | Description |
+|---|---|---|
+| `answers` (1) | `repeated QuestionAnswer` | One answer per question, in the order of the request's `payload.questions`. |
 
 ### `RespondInteractionRequest`
 
@@ -2072,8 +2077,9 @@ Anything else fails with `invalid_argument` and leaves the request pending.
 |---|---|---|
 | `request` (1) | `string` | Interaction identifier being responded to. |
 | `permission` (2) | `oneof `response`: PermissionResponse` | Response payload; exactly one kind is set and must match the request type. Answer a permission request. |
-| `question` (3) | `oneof `response`: QuestionResponse` | Answer a question request. |
+| `question` (3) | `oneof `response`: QuestionResponse` | Answer one question or reject the whole question request. |
 | `permission_group` (4) | `oneof `response`: PermissionGroupResponse` |  |
+| `question_batch` (5) | `oneof `response`: QuestionBatchResponse` | Answer the whole question request as a batch. Servers predating this field reject the missing response instead of applying an empty answer. |
 
 ### `RespondInteractionResponse`
 

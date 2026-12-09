@@ -118,7 +118,7 @@ export interface PromptView { id: string; kind: "permission" | "question"; sessi
 export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[]; questionAnswers?: QuestionAnswers }
 /** Answers to the leading questions of each pending multi-question ask. */
 export type QuestionAnswers = Record<string, string[]>
-export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { answers: { labels: string[] }[] } | { rejected: true } }
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true } } | { questionBatch: { answers: { labels: string[] }[] } }
 export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
 export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
@@ -247,7 +247,7 @@ export function promptKey(view: PromptView, { index, draft, armed }: { index: nu
   if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
   return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
 }
-export const respondBody = (c: PromptChoice, prior: readonly string[] = []): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: prior.length ? { answers: [...prior, c.answer].map((a) => ({ labels: [a] })) } : { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
+export const respondBody = (c: PromptChoice, prior: readonly string[] = []): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? (prior.length ? { questionBatch: { answers: [...prior, c.answer].map((a) => ({ labels: [a] })) } } : { question: { answer: c.answer } }) : c.kind === "reject" ? { question: { rejected: true } } : undefined
 export function currentPrompt(state: PromptContext & { interactions: readonly Interaction[]; promptMemberPage?: PromptMemberPage }): { interaction: Interaction; view: PromptView } | undefined {
   const queue = promptQueue(state.interactions, state), interaction = queue[0]; if (!interaction) return undefined
   const view = promptView(interaction, state, 0, queue.length), page = state.promptMemberPage

@@ -84,8 +84,9 @@ message Interaction {
   // For a question request: `questions`, every question of the request in
   // order, each with `question`, `header`, `options` (`label`,
   // `description`), `multiple` when true, and `custom` (whether a custom
-  // answer is accepted) when known. `title`, `detail` and `options` above
-  // describe only the first question.
+  // answer is accepted) when known. Omitted `custom` means option-only
+  // when options are listed, and free text when there are no options.
+  // `title`, `detail` and `options` above describe only the first question.
   google.protobuf.Struct payload = 7;
   // When the request was created.
   google.protobuf.Timestamp time_created = 8;
@@ -130,18 +131,22 @@ message QuestionAnswer {
   repeated string labels = 1;
 }
 
-// Response to a question request. A request is answered whole: either
-// `rejected`, `answer` for a request with one question, or `answers`.
-// Anything else fails with `invalid_argument` and leaves the request pending.
+// Answer a single-question request or reject a request in its entirety.
 message QuestionResponse {
-  // Answer to a request with exactly one question: one of its option
-  // labels, or the free-form text. Leave empty when `answers` is set.
+  reserved 3;
+  reserved "answers";
+
+  // One option label or the free-form text for a single-question request.
   string answer = 1;
-  // Reject the question instead of answering it.
+  // Reject the whole request instead of answering it.
   bool rejected = 2;
+}
+
+// Answer a question request in full. Invalid responses leave it pending.
+message QuestionBatchResponse {
   // One answer per question, in the order of the request's
   // `payload.questions`.
-  repeated QuestionAnswer answers = 3;
+  repeated QuestionAnswer answers = 1;
 }
 
 message RespondInteractionRequest {
@@ -152,9 +157,12 @@ message RespondInteractionRequest {
   oneof response {
     // Answer a permission request.
     PermissionResponse permission = 2;
-    // Answer a question request.
+    // Answer one question or reject the whole question request.
     QuestionResponse question = 3;
     PermissionGroupResponse permission_group = 4;
+    // Answer the whole question request as a batch. Servers predating this
+    // field reject the missing response instead of applying an empty answer.
+    QuestionBatchResponse question_batch = 5;
   }
 }
 

@@ -93,12 +93,12 @@ curl -sS -X POST "$base/v2/interactions/$request/respond" \
 # Answer a question request whole: one entry per question of payload.questions, in order
 curl -sS -X POST "$base/v2/interactions/$request/respond" \
   -H 'content-type: application/json' \
-  -d '{"question": {"answers": [{"labels": ["staging"]}, {"labels": ["ship it"]}]}}'
+  -d '{"questionBatch": {"answers": [{"labels": ["staging"]}, {"labels": ["ship it"]}]}}'
 ```
 
 A question request lists all its questions in `payload.questions`. `{"question": {"answer": "..."}}` answers a request that has exactly one question, and `{"question": {"rejected": true}}` rejects the whole request. Use one response form per request.
 
-With `answers`, supply one entry per question in request order. A single-choice question takes exactly one label. A question with `multiple: true` takes zero or more distinct labels. A custom label must be the only label and is allowed only when the question accepts custom answers. A free-text question takes at most one entry. An invalid response fails with `400 invalid_argument` and leaves the request pending.
+With `questionBatch.answers`, supply one entry per question in request order. A single-choice question takes exactly one label. A question with `multiple: true` takes zero or more distinct labels. A custom label must be the only label and is allowed only when the question has `custom: true`. A free-text question takes at most one entry. An invalid response fails with `400 invalid_argument` and leaves the request pending. For binary gRPC, use `RespondInteractionRequest.question_batch`. An older server rejects this batch with `INVALID_ARGUMENT`.
 
 ---
 

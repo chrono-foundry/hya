@@ -138,25 +138,23 @@ pub(super) async fn respond_interaction(
             Some(R::Question(q)) => {
                 let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
                 let ok = if q.rejected {
-                    if !q.answer.is_empty() || !q.answers.is_empty() {
+                    if !q.answer.is_empty() {
                         return Err(V2Error::invalid_argument(
-                            "cannot combine `rejected` with `answer` or `answers`",
+                            "cannot combine `rejected` with `answer`",
                         ));
                     }
                     st.question_requests.reject(s, &id).await?
                 } else {
-                    let answers = match (q.answer, q.answers) {
-                        (a, v) if v.is_empty() => vec![vec![a]],
-                        (a, v) if a.is_empty() => v.into_iter().map(|a| a.labels).collect(),
-                        _ => {
-                            return Err(V2Error::invalid_argument(
-                                "set either `answer` or `answers`, not both",
-                            ));
-                        }
-                    };
-                    st.question_requests.reply(s, &id, answers).await?
+                    st.question_requests
+                        .reply(s, &id, vec![vec![q.answer]])
+                        .await?
                 };
                 (ok, false)
+            }
+            Some(R::QuestionBatch(batch)) => {
+                let s = st.question_requests.session_for(&id).await.ok_or_else(nf)?;
+                let answers = batch.answers.into_iter().map(|a| a.labels).collect();
+                (st.question_requests.reply(s, &id, answers).await?, false)
             }
             None => return Err(V2Error::invalid_argument("missing interaction response")),
         };

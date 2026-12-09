@@ -339,24 +339,74 @@ async fn multi_question_asks_take_one_answer_per_question() {
     assert_eq!(questions[1]["question"], "Release note?");
 
     let uri = format!("/v2/interactions/{id}/respond");
-    // The single-answer form cannot answer a two-question ask, and a label that
-    // matches no option of a non-custom select is not an empty selection.
+    // A single answer cannot resolve a two-question ask. Invalid batch
+    // lengths, labels, or mixtures of response kinds leave the ask pending.
     for bad in [
-        json!({"answer": "main"}),
-        json!({"answers": [{"labels": ["main"]}]}),
-        json!({"answers": [{"labels": ["nope"]}, {"labels": ["x"]}]}),
-        json!({"answer": "main", "answers": [{"labels": ["main"]}, {"labels": ["x"]}]}),
+        json!({"question": {"answer": "main"}}),
+        json!({"questionBatch": {"answers": []}}),
+        json!({"questionBatch": {"answers": [{"labels": ["main"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["nope"]}, {"labels": ["x"]}]}}),
+        json!({"question": {"answer": "main"}, "questionBatch": {"answers": [{"labels": ["main"]}, {"labels": ["x"]}]}}),
     ] {
-        assert_bad(post(&app, &uri, json!({ "question": bad })).await);
+        assert_bad(post(&app, &uri, bad).await);
     }
     let r = ok_post(
         &app,
         &uri,
-        json!({"question": {"answers": [{"labels": ["dev"]}, {"labels": ["ship it"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["ship it"]}]}}),
     )
     .await;
     assert_eq!(r["applied"], true);
     use hya_backend::tool::interaction::QuestionAnswer as A;
+    assert_eq!(
+        asker.await.unwrap(),
+        vec![A::Selected(1), A::FreeText("ship it".into())]
+    );
+}
+
+#[tokio::test]
+async fn v2_interactions_grpc_applies_all_batch_answers() {
+    use hya_backend::tool::interaction::QuestionAnswer as A;
+    use pb::respond_interaction_request::Response;
+
+    let (q_tx, q_rx) = mpsc::unbounded_channel();
+    let state = base_state().await.with_question_requests(q_rx).build();
+    let app = router(state.clone());
+    let requested = collect_sse(&app, "/v2/events/stream", |f| {
+        f["event"]["questionRequested"].is_object()
+    })
+    .await;
+    let id = QuestionRequestId::new();
+    let (mut req, asker) = select_question(id, SessionId::new());
+    req.questions[0].info.custom = None;
+    let note = QuestionKind::FreeText { default: None };
+    req.questions.push(QuestionPrompt::new(
+        QuestionInfo::from_prompt_kind("Release note?", &note),
+        note,
+    ));
+    q_tx.send(req).unwrap();
+    let asked = requested.await.unwrap();
+    let questions =
+        &asked.last().unwrap()["event"]["questionRequested"]["interaction"]["payload"]["questions"];
+    assert!(questions[0].get("custom").is_none());
+    assert_eq!(questions[1]["custom"], true);
+
+    let mut grpc = pb::interactions_client::InteractionsClient::new(grpc_channel(state).await);
+    let response = grpc
+        .respond_interaction(pb::RespondInteractionRequest {
+            request: id.to_string(),
+            response: Some(Response::QuestionBatch(pb::QuestionBatchResponse {
+                answers: ["dev", "ship it"]
+                    .into_iter()
+                    .map(|label| pb::QuestionAnswer {
+                        labels: vec![label.into()],
+                    })
+                    .collect(),
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(response.into_inner().applied);
     assert_eq!(
         asker.await.unwrap(),
         vec![A::Selected(1), A::FreeText("ship it".into())]
@@ -382,14 +432,14 @@ async fn invalid_question_responses_leave_the_ask_pending() {
 
     let uri = format!("/v2/interactions/{id}/respond");
     for invalid in [
-        json!({"answers": [{"labels": []}, {"labels": ["dev"]}]}),
-        json!({"answers": [{"labels": ["main", "dev"]}, {"labels": ["dev"]}]}),
-        json!({"answers": [{"labels": ["dev", "dev"]}, {"labels": ["dev"]}]}),
-        json!({"answers": [{"labels": ["dev"]}, {"labels": ["main", "main"]}]}),
-        json!({"rejected": true, "answers": [{"labels": ["dev"]}, {"labels": ["main"]}]}),
-        json!({"rejected": true, "answer": "dev"}),
+        json!({"questionBatch": {"answers": [{"labels": []}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["main", "dev"]}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev", "dev"]}, {"labels": ["dev"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main", "main"]}]}}),
+        json!({"question": {"rejected": true}, "questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main"]}]}}),
+        json!({"question": {"rejected": true, "answer": "dev"}}),
     ] {
-        assert_bad(post(&app, &uri, json!({"question": invalid})).await);
+        assert_bad(post(&app, &uri, invalid).await);
         assert!(matches!(
             asker.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -401,7 +451,7 @@ async fn invalid_question_responses_leave_the_ask_pending() {
     let r = ok_post(
         &app,
         &uri,
-        json!({"question": {"answers": [{"labels": ["dev"]}, {"labels": ["dev", "main"]}]}}),
+        json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["dev", "main"]}]}}),
     )
     .await;
     assert_eq!(r["applied"], true);

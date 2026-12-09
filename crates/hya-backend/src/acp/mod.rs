@@ -1433,7 +1433,6 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
         R::Question(pb::QuestionResponse {
             rejected: ans.is_none(),
             answer: ans.unwrap_or_default(),
-            ..Default::default()
         })
     } else {
         R::Question(pb::QuestionResponse {

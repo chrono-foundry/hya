@@ -3259,14 +3259,20 @@
       },
       "QuestionResponse": {
         "type": "object",
-        "description": "Response to a question request. A request is answered whole: either `rejected`, `answer` for a request with one question, or `answers`. Anything else fails with `invalid_argument` and leaves the request pending.",
+        "description": "Answer a single-question request or reject a request in its entirety.",
         "properties": {
           "answer": {
             "type": "string"
           },
           "rejected": {
             "type": "boolean"
-          },
+          }
+        }
+      },
+      "QuestionBatchResponse": {
+        "type": "object",
+        "description": "Answer a question request in full. Invalid responses leave it pending.",
+        "properties": {
           "answers": {
             "type": "array",
             "items": {
@@ -3290,6 +3296,9 @@
           },
           "permission_group": {
             "$ref": "#/components/schemas/PermissionGroupResponse"
+          },
+          "question_batch": {
+            "$ref": "#/components/schemas/QuestionBatchResponse"
           }
         }
       },

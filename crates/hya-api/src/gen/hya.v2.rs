@@ -3033,8 +3033,9 @@ pub struct Interaction {
     /// For a question request: `questions`, every question of the request in
     /// order, each with `question`, `header`, `options` (`label`,
     /// `description`), `multiple` when true, and `custom` (whether a custom
-    /// answer is accepted) when known. `title`, `detail` and `options` above
-    /// describe only the first question.
+    /// answer is accepted) when known. Omitted `custom` means option-only
+    /// when options are listed, and free text when there are no options.
+    /// `title`, `detail` and `options` above describe only the first question.
     #[prost(message, optional, tag = "7")]
     #[serde(rename = "payload", skip_serializing_if = "Option::is_none")]
     pub payload: ::core::option::Option<crate::protobuf::Struct>,
@@ -3110,24 +3111,26 @@ pub struct QuestionAnswer {
     #[serde(rename = "labels", skip_serializing_if = "Vec::is_empty")]
     pub labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// Response to a question request. A request is answered whole: either
-/// `rejected`, `answer` for a request with one question, or `answers`.
-/// Anything else fails with `invalid_argument` and leaves the request pending.
+/// Answer a single-question request or reject a request in its entirety.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QuestionResponse {
-    /// Answer to a request with exactly one question: one of its option
-    /// labels, or the free-form text. Leave empty when `answers` is set.
+    /// One option label or the free-form text for a single-question request.
     #[prost(string, tag = "1")]
     #[serde(rename = "answer", skip_serializing_if = "String::is_empty")]
     pub answer: ::prost::alloc::string::String,
-    /// Reject the question instead of answering it.
+    /// Reject the whole request instead of answering it.
     #[prost(bool, tag = "2")]
     #[serde(rename = "rejected", skip_serializing_if = "crate::protojson::is_default")]
     pub rejected: bool,
+}
+/// Answer a question request in full. Invalid responses leave it pending.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionBatchResponse {
     /// One answer per question, in the order of the request's
     /// `payload.questions`.
-    #[prost(message, repeated, tag = "3")]
+    #[prost(message, repeated, tag = "1")]
     #[serde(rename = "answers", skip_serializing_if = "Vec::is_empty")]
     pub answers: ::prost::alloc::vec::Vec<QuestionAnswer>,
 }
@@ -3138,7 +3141,7 @@ pub struct RespondInteractionRequest {
     pub request: ::prost::alloc::string::String,
     /// Response payload; exactly one kind is set and must match the request
     /// type.
-    #[prost(oneof = "respond_interaction_request::Response", tags = "2, 3, 4")]
+    #[prost(oneof = "respond_interaction_request::Response", tags = "2, 3, 4, 5")]
     pub response: ::core::option::Option<respond_interaction_request::Response>,
 }
 /// Nested message and enum types in `RespondInteractionRequest`.
@@ -3150,11 +3153,15 @@ pub mod respond_interaction_request {
         /// Answer a permission request.
         #[prost(message, tag = "2")]
         Permission(super::PermissionResponse),
-        /// Answer a question request.
+        /// Answer one question or reject the whole question request.
         #[prost(message, tag = "3")]
         Question(super::QuestionResponse),
         #[prost(message, tag = "4")]
         PermissionGroup(super::PermissionGroupResponse),
+        /// Answer the whole question request as a batch. Servers predating this
+        /// field reject the missing response instead of applying an empty answer.
+        #[prost(message, tag = "5")]
+        QuestionBatch(super::QuestionBatchResponse),
     }
 }
 #[derive(serde::Serialize)]
