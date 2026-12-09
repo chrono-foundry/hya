@@ -774,11 +774,17 @@ fn missing_kind_msg(who: &str, kind: &str, kinds: &ProviderKinds) -> String {
     )
 }
 
-fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> anyhow::Result<Prep> {
-    let cred = resolve_cred(p)?;
+fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> Prep {
+    let cred = match resolve_cred(p) {
+        Ok(cred) => cred,
+        Err(e) => {
+            let r = format!("provider {}: {e:#}", p.id);
+            return Err(unsupported(p, &ProviderCred::default(), &r));
+        }
+    };
     let Some(pr) = kinds.protocol(&p.kind).cloned() else {
         let r = missing_kind_msg(&format!("provider {}", p.id), &p.kind, kinds);
-        return Ok(Err(unsupported(p, &cred, &r)));
+        return Err(unsupported(p, &cred, &r));
     };
     if let Some(ot) = &cred.oauth_type
         && kinds.auth_flow(ot).is_none()
@@ -788,9 +794,9 @@ fn prepare_provider(p: &ParsedProvider, kinds: &ProviderKinds) -> anyhow::Result
             p.id,
             unavailable_bundles(kinds)
         );
-        return Ok(Err(unsupported(p, &cred, &r)));
+        return Err(unsupported(p, &cred, &r));
     }
-    Ok(Ok((cred, pr)))
+    Ok((cred, pr))
 }
 
 fn variant_labels(kinds: &ProviderKinds, pr: &dyn Protocol) -> Vec<String> {
@@ -1930,7 +1936,7 @@ pub async fn resolve(
     let filtered_reg = declared.iter().any(|p| !is_local(&p.id));
     let (mut providers, mut plans) = (Vec::with_capacity(declared.len()), Vec::new());
     for p in declared {
-        match prepare_provider(&p, kinds)? {
+        match prepare_provider(&p, kinds) {
             Ok((cred, pr)) => {
                 let cached = cred.cached_models(&p.id);
                 providers.push((p, cred, pr, cached));
@@ -2052,7 +2058,7 @@ pub(crate) async fn refresh_pending_catalogs(
         Vec::with_capacity(pending.len()),
     );
     for e in pending {
-        match prepare_provider(&e.provider, &e.kinds)? {
+        match prepare_provider(&e.provider, &e.kinds) {
             Ok((cred, pr)) => prep.push((e, cred, pr)),
             Err(pl) => plans.push(pl),
         }
@@ -2143,7 +2149,7 @@ pub(crate) async fn rebuild_providers(
     let mut plans = Vec::with_capacity(selected.len());
     let mut discovery = BTreeMap::new();
     for mut p in selected {
-        let (cred, pr) = match prepare_provider(&p, kinds)? {
+        let (cred, pr) = match prepare_provider(&p, kinds) {
             Ok(x) => x,
             Err(pl) => {
                 plans.push(pl);
@@ -2870,5 +2876,144 @@ assets:
                 Some(AuthCredential::SignedOut(_))
             ));
         }
+    }
+
+    /// Serves one fixed response per connection and records each request head.
+    async fn models_server(response: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut reader = BufReader::new(&mut s);
+                let mut head = String::new();
+                loop {
+                    let n = reader.read_line(&mut head).await.unwrap();
+                    if n == 0 || head.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(head.to_ascii_lowercase());
+                s.write_all(response.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_active_account_endpoint_and_overrides_headers_case_insensitively() {
+        let (default_url, default_seen) = models_server(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
+        )
+        .await;
+        let body = r#"{"data":[{"id":"relay-model"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (relay_url, relay_seen) = models_server(ok).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        JsonFileCredentialStore::new(path.clone())
+            .save_account(
+                "openai",
+                &AuthCredential::Api {
+                    token: "sk-relay-only".into(),
+                },
+                crate::app::auth::SaveAccountOptions {
+                    mode: crate::app::auth::SaveAccountMode::InsertNew,
+                    label: Some("relay".into()),
+                    base_url: Some(relay_url),
+                    headers: BTreeMap::from([("X-Relay".into(), "on".into())]),
+                },
+            )
+            .unwrap();
+        let kinds = ProviderKinds::core();
+        let provider = ParsedProvider {
+            id: "openai".into(),
+            kind: "openai".into(),
+            base_url: default_url,
+            headers: BTreeMap::from([
+                ("x-relay".into(), "off".into()),
+                ("X-Provider-Default".into(), "keep".into()),
+            ]),
+            ..Default::default()
+        };
+        let cred = ProviderCred {
+            saved: Some(path),
+            ..Default::default()
+        };
+        let protocol = kinds.protocol("openai").unwrap().clone();
+        let r = discover(&kinds, &provider, &cred, protocol).await;
+
+        assert!(default_seen.lock().unwrap().is_empty());
+        let relay = relay_seen.lock().unwrap();
+        assert_eq!(relay.len(), 1);
+        assert!(relay[0].contains("authorization: bearer sk-relay-only"));
+        let routing: Vec<_> = relay[0]
+            .lines()
+            .filter(|line| line.starts_with("x-relay:"))
+            .collect();
+        assert_eq!(routing, ["x-relay: on"]);
+        assert!(
+            relay[0]
+                .lines()
+                .any(|line| line == "x-provider-default: keep")
+        );
+        assert_eq!(r.result, PCR::Models, "{:?}", r.error);
+        assert_eq!(r.rows.unwrap()[0].id, "relay-model");
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_credential_only_disables_its_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", tmp.path());
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("data")).unwrap();
+        std::fs::write(
+            tmp.path().join("config/models.toml"),
+            r#"schema_version = 1
+[catalog]
+discover_local = false
+models_dev = false
+[providers.anthropic]
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+models = ["m"]
+[providers.openai]
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1"
+models = ["m"]
+"#,
+        )
+        .unwrap();
+        // A blank `expires_at` makes the openai entry fail to load.
+        std::fs::write(
+            tmp.path().join("data/auth.json"),
+            r#"{"anthropic":{"type":"api","token":"sk-ant-valid"},"openai":{"type":"oauth","oauth_type":"chatgpt-plan","access_token":"a","refresh_token":"r","expires_at":""}}"#,
+        )
+        .unwrap();
+        let kinds = Arc::new(ProviderKinds::core());
+        let resolved = resolve(parse().unwrap().unwrap(), &kinds).await.unwrap();
+
+        assert!(
+            resolved
+                .catalog
+                .models()
+                .iter()
+                .any(|m| m.provider_id == "anthropic")
+        );
+        let openai = resolved
+            .catalog
+            .providers()
+            .iter()
+            .find(|s| s.provider_id == "openai")
+            .unwrap();
+        assert_eq!(openai.result, PCR::Unsupported);
     }
 }
