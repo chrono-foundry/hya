@@ -113,6 +113,12 @@ async fn sdk_example_uses_real_tool_conduit() {
                     br#"{"managed":true}"#
                 );
             }
+            if record.header.stream_id == 14 {
+                assert_eq!(
+                    record.payload.as_ref().unwrap().bytes(),
+                    b"tool output exceeds completion record cap"
+                );
+            }
         }
         assert_eq!(
             records,
@@ -120,8 +126,8 @@ async fn sdk_example_uses_real_tool_conduit() {
                 (11, ffi::STATUS_OK),
                 (12, ffi::STATUS_INTERNAL),
                 (13, ffi::STATUS_CANCELLED),
-                // Over the conduit's record cap: fails alone, the conduit stays open.
-                (14, ffi::STATUS_RESOURCE_EXHAUSTED),
+                // Oversized output fails the call without triggering overload recovery.
+                (14, ffi::STATUS_FAILED_PRECONDITION),
             ])
         );
         assert!(conduit.drain_batch(0, 1).unwrap().is_empty());

@@ -178,7 +178,8 @@ async fn deliver(conduit: &Conduit<'_>, mut batch: ConduitBatch) -> Res<()> {
                 Err(e) => rejected(e)?,
             }
         }
-        let e = err(EXHAUSTED, "tool output exceeds completion record cap");
+        // RESOURCE_EXHAUSTED on a terminal triggers leaf overload recovery.
+        let e = err(PRECOND, "tool output exceeds completion record cap");
         conduit
             .push(&mut ConduitBatch::from([terminal(id, Err(e))]))
             .await?;
