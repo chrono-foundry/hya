@@ -25,7 +25,9 @@ The `read` tool pages UTF-8 regular files under `local://` and `artifact://` usi
 `offset` and `limit`. URI query projections such as `?head=10` require a source file
 of at most 16 MiB (16,777,216 bytes). The same source-file limit applies to both
 schemes in the native bundle `ReadUri` RPC. When URI resolution reads artifact
-metadata, its file must also be regular and at most 16 MiB.
+metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` or
+`.hya/tool-output` directory disables `artifact://` handles. Large tool results
+still show a shortened excerpt, with no full-output handle.
 
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example

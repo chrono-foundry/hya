@@ -211,6 +211,7 @@ impl ArtifactStore {
         media_type: &str,
         body: &[u8],
     ) -> Result<ArtifactMeta, HandleError> {
+        self.validate_root()?;
         let created_ms = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -235,15 +236,26 @@ impl ArtifactStore {
         write_atomic(&self.root.join(format!("{id}.meta.json")), &enc)?;
         Ok(meta)
     }
-    pub(crate) fn open_body(&self, id: &ArtifactId) -> Result<File, HandleError> {
-        if self.root.is_symlink()
-            || self
-                .root
-                .parent()
-                .is_some_and(|p| p.file_name().is_some_and(|name| name == ".hya") && p.is_symlink())
-        {
-            return Err(HandleError::MalformedPath(self.root.display().to_string()));
+    fn validate_root(&self) -> Result<(), HandleError> {
+        let hya = self
+            .root
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|name| name == ".hya"));
+        for dir in hya.into_iter().chain(std::iter::once(self.root.as_path())) {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(HandleError::MalformedPath(dir.display().to_string()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn open_body(&self, id: &ArtifactId) -> Result<File, HandleError> {
+        self.validate_root()?;
         let path = self.root.join(id.as_str());
         match fs::symlink_metadata(&path).and_then(|meta| open_regular_file(&path, &meta, false)) {
             Ok(file) => Ok(file),

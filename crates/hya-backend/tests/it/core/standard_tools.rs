@@ -1031,6 +1031,60 @@ async fn artifact_reads_refuse_fifos() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn artifact_read_spills_only_into_plain_roots() {
+    use hya_backend::core_kernel::output_cap::cap_tool_output_spilling;
+    use hya_backend::tool::handle::ArtifactStore;
+    use std::os::unix::fs::symlink;
+
+    for symlinked in [None, Some(".hya"), Some(".hya/tool-output")] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if let Some(name) = symlinked {
+            let link = root.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target.path(), link).unwrap();
+        }
+        let store = ArtifactStore::new(root.join(".hya/tool-output"));
+        let full = "line of text\n".repeat(1000);
+        let output =
+            cap_tool_output_spilling(json!(full), ToolResultPolicy::Default, &store, "test");
+        let output = output.as_str().unwrap();
+        let (ctx, _) = ctx_with(root, vec![], allow_all_rules());
+        let read = builtin("read");
+        if let Some(name) = symlinked {
+            assert!(!output.contains("artifact://"), "{name}");
+            assert!(output.contains("chars omitted …]"));
+            assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+            std::fs::create_dir_all(store.root()).unwrap();
+            std::fs::write(store.root().join("existing"), "text").unwrap();
+            assert!(matches!(
+                read.execute(&ctx, json!({"path": "artifact://existing"}))
+                    .await,
+                Err(ToolError::Input(_))
+            ));
+        } else {
+            let id = output
+                .split_once("artifact://")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let result = read
+                .execute(
+                    &ctx,
+                    json!({"path": format!("artifact://{id}"), "limit": 1}),
+                )
+                .await
+                .unwrap();
+            assert!(result["output"].as_str().unwrap().contains("line of text"));
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn handle_reads_refuse_fifos(scheme: &str, directory: &str) {
     use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
     use std::time::Duration;
