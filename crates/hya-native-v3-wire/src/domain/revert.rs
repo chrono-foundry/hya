@@ -59,3 +59,22 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<FileRestore>,
     };
 }
+
+impl FileRestore {
+    /// Whether undo left a recoverable file state for redo.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.error.is_none() && self.restored.restorable() && self.saved.restorable()
+    }
+
+    /// Carry forward the original redo snapshots for paths restored by both undos.
+    pub fn merge_undos(current: &mut Vec<Self>, previous: Vec<Self>) {
+        for old in previous {
+            match current.iter_mut().find(|file| file.path == old.path) {
+                Some(file) if file.can_redo() && old.can_redo() => file.saved = old.saved,
+                Some(_) => {}
+                None => current.push(old),
+            }
+        }
+    }
+}

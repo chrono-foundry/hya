@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use hya_native_v3_wire::domain::{
-    Envelope, Event, MessageId, MessageProjection, Projection, SessionProjection,
+    Envelope, Event, FileRestore, MessageId, MessageProjection, Projection, SessionProjection,
 };
 
 use crate::store::projection_size::{self, btree_storage, message_bytes, vec_storage};
@@ -187,13 +187,7 @@ impl Overlay {
                             .take()
                             .map_or_else(Vec::new, |revert| revert.files)
                     };
-                    for old in previous {
-                        if let Some(file) = merged.iter_mut().find(|file| file.path == old.path) {
-                            file.saved = old.saved;
-                        } else {
-                            merged.push(old);
-                        }
-                    }
+                    FileRestore::merge_undos(&mut merged, previous);
                     self.revert_files_in_base = false;
                     self.scratch.session.revert =
                         Some(hya_native_v3_wire::domain::RevertProjection {
@@ -540,23 +534,34 @@ mod tests {
             agent: None,
             model: None,
         };
-        let revert = |message, origin: &str| Event::SessionReverted {
+        let revert = |message, saved, error| Event::SessionReverted {
             session,
             message,
             files: vec![hya_native_v3_wire::domain::FileRestore {
                 path: "file".into(),
                 restored: hya_native_v3_wire::domain::FileState::Absent,
-                saved: hya_native_v3_wire::domain::FileState::Omitted {
-                    size: 0,
-                    reason: origin.into(),
-                },
+                saved,
                 observed: false,
-                error: None,
+                error,
             }],
         };
         let unrevert = || Event::SessionUnreverted {
             session,
             files: Vec::new(),
+        };
+        let saved = hya_native_v3_wire::domain::FileState::Stored {
+            hash: "original".into(),
+            size: 8,
+        };
+        let skipped = || {
+            revert(
+                tail,
+                hya_native_v3_wire::domain::FileState::Omitted {
+                    size: 3_000_000,
+                    reason: "too_large".into(),
+                },
+                Some("file left unchanged".into()),
+            )
         };
         let initial = [
             started(head),
@@ -567,7 +572,7 @@ mod tests {
                 part,
             },
             started(summary),
-            revert(summary, "first"),
+            revert(summary, saved, None),
         ];
         let projection = || {
             Projection::from_events(
@@ -582,7 +587,7 @@ mod tests {
         check_overlay(
             projection(),
             vec![
-                revert(tail, "second"),
+                skipped(),
                 unrevert(),
                 Event::ContextCompacted {
                     session,
@@ -607,6 +612,6 @@ mod tests {
             ],
         );
         check_overlay(projection(), vec![started(MessageId::new()), unrevert()]);
-        check_overlay(projection(), vec![revert(tail, "second")]);
+        check_overlay(projection(), vec![skipped()]);
     }
 }

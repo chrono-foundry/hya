@@ -17,7 +17,7 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 17;
+pub const PROJECTION_REDUCER_VERSION: u32 = 18;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -699,12 +699,7 @@ impl Projection {
                     let mut merged: Vec<FileRestore> = files.clone();
                     if let Some(prev) = self.session.revert.take() {
                         hidden.extend(prev.hidden);
-                        for old in prev.files {
-                            match merged.iter_mut().find(|f| f.path == old.path) {
-                                Some(f) => f.saved = old.saved,
-                                None => merged.push(old),
-                            }
-                        }
+                        FileRestore::merge_undos(&mut merged, prev.files);
                     }
                     self.session.revert = Some(RevertProjection {
                         message: *message,

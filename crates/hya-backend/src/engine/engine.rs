@@ -24,7 +24,10 @@ mod turn_gate;
 
 use crate::core_kernel::{
     CoreError,
-    kernel::{file_snapshot::BatchBlobBudget, round::CompleteText},
+    kernel::{
+        file_snapshot::{BatchBlobBudget, verify_undo_snapshot},
+        round::CompleteText,
+    },
 };
 use crate::engine::{
     AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, HookChain,
@@ -1074,10 +1077,16 @@ impl SessionEngine {
             .ok_or(RevertError::NoRevertPending)?;
         let mut files = Vec::with_capacity(revert.files.len());
         for f in revert.files {
-            files.push(
+            files.push(if f.can_redo() {
                 self.restore_file(session, f.path, f.saved, f.restored, f.observed, false)
-                    .await,
-            );
+                    .await
+            } else {
+                FileRestore {
+                    restored: f.saved,
+                    saved: f.restored,
+                    ..f
+                }
+            });
         }
         self.emit(
             session,
@@ -1096,15 +1105,18 @@ impl SessionEngine {
         restored: FileState,
         saved: FileState,
         observed: bool,
-        skip_same: bool,
+        undo: bool,
     ) -> FileRestore {
         let error = match (&saved, restored.restorable()) {
             // A revert would lose content that redo could not bring back.
-            (FileState::Omitted { reason, .. }, true) if skip_same => Some(format!(
+            (FileState::Omitted { reason, .. }, true) if undo => Some(format!(
                 "current content could not be saved ({reason}); file left unchanged"
             )),
-            (_, true) if !skip_same || restored != saved => self
-                .write_state(session, Path::new(&path), &restored)
+            (_, true) if undo && restored == saved => {
+                verify_undo_snapshot(Path::new(&path), &saved).await.err()
+            }
+            (_, true) => self
+                .write_state(session, Path::new(&path), &restored, undo.then_some(&saved))
                 .await
                 .err(),
             _ => None,
@@ -1122,16 +1134,25 @@ impl SessionEngine {
         s: SessionId,
         path: &Path,
         state: &FileState,
+        expected: Option<&FileState>,
     ) -> Result<(), String> {
         match state {
-            FileState::Absent => match tokio::fs::metadata(path).await {
-                Ok(m) if m.is_file() => tokio::fs::remove_file(path)
-                    .await
-                    .map_err(|e| e.to_string()),
-                Ok(_) => Err("not a regular file".into()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            },
+            FileState::Absent => {
+                if let Some(expected) = expected {
+                    verify_undo_snapshot(path, expected).await?;
+                    return tokio::fs::remove_file(path)
+                        .await
+                        .map_err(|e| e.to_string());
+                }
+                match tokio::fs::metadata(path).await {
+                    Ok(m) if m.is_file() => tokio::fs::remove_file(path)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Ok(_) => Err("not a regular file".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             FileState::Stored { hash, .. } => {
                 let bytes = self
                     .store
@@ -1139,10 +1160,15 @@ impl SessionEngine {
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("snapshot content {hash} is missing"))?;
-                if let Some(p) = path.parent() {
+                if !matches!(expected, Some(FileState::Stored { .. }))
+                    && let Some(p) = path.parent()
+                {
                     tokio::fs::create_dir_all(p)
                         .await
                         .map_err(|e| e.to_string())?;
+                }
+                if let Some(expected) = expected {
+                    verify_undo_snapshot(path, expected).await?;
                 }
                 tokio::fs::write(path, bytes)
                     .await

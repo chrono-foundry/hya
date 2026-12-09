@@ -273,6 +273,38 @@ async fn write_revert_redo_and_prompt_commit() {
     ));
 }
 
+#[tokio::test]
+async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
+    let dir = support::TestDir::new("revert-skipped-redo");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    let script = ["one", "two"]
+        .map(|content| tool_turn("write", json!({"path": "file.txt", "content": content})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    fx.engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let edit = "x".repeat(3 * 1024 * 1024);
+    std::fs::write(&file, &edit).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(undo.files[0].error.is_some());
+    assert!(std::fs::read_to_string(&file).unwrap() == edit);
+
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), edit.len() as u64);
+    assert!(std::fs::read_to_string(&file).unwrap() == edit);
+}
+
 async fn bash_git_and_concurrent_edit_revert_and_redo() {
     // 1. Direct bash deletes, creates, and modifies tracked/untracked files in a git repo.
     let dir = support::TestDir::new("revert-git");
