@@ -6,8 +6,21 @@ include!(concat!(
     "/tests/fixtures/build_v3.rs"
 ));
 
-fn fixture(mode: u32) -> Vec<u8> {
-    compile_v3_fixture(tempfile::tempdir().unwrap().path(), mode)
+fn fixture(mode: u32) -> &'static [u8] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static BYTES: OnceLock<Mutex<HashMap<u32, &'static [u8]>>> = OnceLock::new();
+    let cache = BYTES.get_or_init(Default::default);
+    if let Some(&bytes) = cache.lock().unwrap().get(&mode) {
+        return bytes;
+    }
+    let compiled = compile_v3_fixture(tempfile::tempdir().unwrap().path(), mode);
+    cache
+        .lock()
+        .unwrap()
+        .entry(mode)
+        .or_insert_with(|| Box::leak(compiled.into_boxed_slice()))
 }
 
 fn digest(payload: &[u8]) -> String {
@@ -38,14 +51,13 @@ fn fixture_metadata(mode: u32) -> crate::bundle::NativeV3Metadata {
 }
 
 fn load_fixture(mode: u32) -> Result<LoadedV3, V3Failure> {
-    let payload = fixture(mode);
-    load(
-        &payload,
-        &digest(&payload),
+    load_entry(
+        fixture_entry(mode),
         "acme/v3-demo",
         "1.0.0",
         false,
         HostRpc::default(),
+        BOOTSTRAP_TIMEOUT,
         Some(&fixture_metadata(mode)),
     )
 }
@@ -67,7 +79,6 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
     );
     assert_eq!(load_fixture(8).unwrap().encoding, wire::Encoding::Protobuf);
 
-    let payload = fixture(21);
     let metadata = crate::bundle::NativeV3Metadata {
         encoding: Some(crate::bundle::NativeV3Encoding::Protojson),
         optional_interfaces: vec![crate::bundle::NativeV3Interface {
@@ -76,13 +87,13 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
         }],
         ..Default::default()
     };
-    let loaded = load(
-        &payload,
-        &digest(&payload),
+    let loaded = load_entry(
+        fixture_entry(21),
         "acme/v3-demo",
         "1.0.0",
         false,
         HostRpc::default(),
+        BOOTSTRAP_TIMEOUT,
         Some(&metadata),
     )
     .unwrap();
@@ -204,12 +215,12 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
 
     // Reuses SHA-256 mapping after failed negotiation.
     let payload = fixture(4);
-    let d = Sha256::digest(&payload).into();
-    let handle = pinned_library(&payload, d).unwrap();
+    let d = Sha256::digest(payload).into();
+    let handle = pinned_library(payload, d).unwrap();
     assert!(
         load(
-            &payload,
-            &digest(&payload),
+            payload,
+            &digest(payload),
             "acme/v3-demo",
             "1.0.0",
             false,
@@ -218,7 +229,7 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
         )
         .is_err()
     );
-    assert_eq!(handle, pinned_library(&payload, d).unwrap());
+    assert_eq!(handle, pinned_library(payload, d).unwrap());
 }
 
 #[test]
@@ -307,8 +318,56 @@ fn entry_from_fixture(handle: usize) -> ffi::EntryFn {
 }
 
 fn fixture_library(mode: u32) -> usize {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static HANDLES: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+    let cache = HANDLES.get_or_init(Default::default);
+    if let Some(&handle) = cache.lock().unwrap().get(&mode) {
+        return handle;
+    }
     let payload = fixture(mode);
-    pinned_library(&payload, Sha256::digest(&payload).into()).unwrap()
+    let handle = pinned_library(payload, Sha256::digest(payload).into()).unwrap();
+    *cache.lock().unwrap().entry(mode).or_insert(handle)
+}
+
+#[test]
+fn host_log_emits_on_the_calling_thread_in_order() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let w = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || w.clone())
+        .finish();
+    let (lease, _inbound, _) = Anchor::open("test/host-log", host_log).unwrap();
+    let ctx = std::ptr::from_ref(lease.get()).cast_mut().cast::<c_void>();
+    let b = |s: &str| ffi::Bytes {
+        ptr: s.as_ptr(),
+        len: s.len(),
+    };
+    const N: usize = 200;
+    tracing::subscriber::with_default(subscriber, || {
+        for i in 0..N {
+            let msg = format!("seq={i};");
+            unsafe { host_log(ctx, ffi::LOG_INFO, b("t"), b(&msg), b("{}")) };
+        }
+    });
+    let seen: Vec<usize> = String::from_utf8_lossy(&buf.0.lock().unwrap())
+        .lines()
+        .filter_map(|l| l.split("seq=").nth(1)?.split(';').next()?.parse().ok())
+        .collect();
+    assert_eq!(seen, (0..N).collect::<Vec<_>>());
 }
 
 #[path = "tests/isolated.rs"]

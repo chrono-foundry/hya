@@ -3,60 +3,20 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use libsqlite3_sys::{
-    SQLITE_ERROR, SQLITE_FULL, SQLITE_IOERR_READ, SQLITE_IOERR_SHMLOCK,
-    SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_SHMSIZE, SQLITE_OK, SQLITE_PERM,
-    SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK, SQLITE_SHM_UNLOCK, sqlite3_file, sqlite3_filename,
-    sqlite3_int64, sqlite3_io_methods, sqlite3_syscall_ptr, sqlite3_vfs, sqlite3_vfs_find,
-    sqlite3_vfs_register,
+    SQLITE_ERROR, SQLITE_FULL, SQLITE_IOERR_READ, SQLITE_IOERR_SHMLOCK, SQLITE_IOERR_SHMOPEN,
+    SQLITE_IOERR_SHMSIZE, SQLITE_OK, SQLITE_PERM, SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK,
+    SQLITE_SHM_UNLOCK, sqlite3_file, sqlite3_filename, sqlite3_int64, sqlite3_io_methods,
+    sqlite3_syscall_ptr, sqlite3_vfs, sqlite3_vfs_find, sqlite3_vfs_register,
 };
 
 type ReadHook = Box<dyn FnOnce() + Send>;
 
 const SQLITE_SHM_LOCK_EXCL: c_int = SQLITE_SHM_LOCK | SQLITE_SHM_EXCLUSIVE;
-
-#[cfg(target_os = "linux")]
-static CLOCK_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
-
-static CLOCK_TEST_GATE: OnceLock<tokio::sync::RwLock<()>> = OnceLock::new();
-
-fn clock_gate() -> &'static tokio::sync::RwLock<()> {
-    CLOCK_TEST_GATE.get_or_init(|| tokio::sync::RwLock::new(()))
-}
-
-/// Interpose Linux monotonic clock reads so connection-lifetime tests do not
-/// need to sleep 30 minutes.
-///
-/// # Safety
-///
-/// Matches the libc `clock_gettime(2)` ABI: `tp` must be either null or a valid
-/// writable pointer to `libc::timespec`.
-#[cfg(target_os = "linux")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn clock_gettime(clk_id: libc::clockid_t, tp: *mut libc::timespec) -> c_int {
-    let rc = unsafe { libc::syscall(libc::SYS_clock_gettime, clk_id, tp) as c_int };
-    if rc == 0
-        && !tp.is_null()
-        && (clk_id == libc::CLOCK_MONOTONIC || clk_id == libc::CLOCK_MONOTONIC_RAW)
-    {
-        unsafe {
-            (*tp).tv_sec = (*tp)
-                .tv_sec
-                .saturating_add(CLOCK_OFFSET_SECS.load(Ordering::Relaxed));
-        }
-    }
-    rc
-}
-
-#[cfg(target_os = "linux")]
-fn advance_monotonic_secs(secs: i64) {
-    assert!(secs >= 0, "monotonic clock offset must never decrease");
-    CLOCK_OFFSET_SECS.fetch_add(secs, Ordering::SeqCst);
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileKind {
@@ -139,7 +99,6 @@ impl FaultPolicy {
             self.write_gate_cv.notify_all();
         }
     }
-
 
     fn record(&self, kind: FileKind, op: &'static str, offset: c_int, arg: i64, rc: c_int) {
         let ev = VfsEvent {

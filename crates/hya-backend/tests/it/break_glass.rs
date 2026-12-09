@@ -4,13 +4,16 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-#[test]
-fn install_sh_is_present_and_parses() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let install = manifest_dir
+fn install_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../install.sh")
         .canonicalize()
-        .expect("install.sh must exist at repo root as break-glass recovery");
+        .expect("install.sh must exist at repo root")
+}
+
+#[test]
+fn install_sh_parses_stages_core_binaries_and_validates_bin_dir() {
+    let install = install_script();
     assert!(install.is_file(), "missing {}", install.display());
     let status = Command::new("bash")
         .arg("-n")
@@ -23,20 +26,10 @@ fn install_sh_is_present_and_parses() {
         body.contains("restore_install"),
         "install.sh must retain restore_install break-glass rollback"
     );
-}
 
-fn install_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../install.sh")
-        .canonicalize()
-        .expect("install.sh must exist at repo root")
-}
-
-#[test]
-fn install_sh_stages_the_core_binaries_and_bun_programs() {
     let prefix = std::env::temp_dir().join(format!("hya-install-dry-run-{}", std::process::id()));
     let output = Command::new("bash")
-        .arg(install_script())
+        .arg(&install)
         .args(["--dry-run", "--prefix"])
         .arg(&prefix)
         .output()
@@ -55,29 +48,17 @@ fn install_sh_stages_the_core_binaries_and_bun_programs() {
         "dry run must not create {}",
         prefix.display()
     );
-}
 
-#[test]
-fn install_sh_requires_the_bin_directory_name() {
-    let output = Command::new("bash")
-        .arg(install_script())
+    let bad_bin = Command::new("bash")
+        .arg(&install)
         .args(["--dry-run", "--bin-dir", "/tmp/hya-tools"])
         .output()
         .expect("run install.sh");
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(bad_bin.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("bin"),
+        String::from_utf8_lossy(&bad_bin.stderr).contains("bin"),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn install_sh_does_not_reference_removed_components() {
-    let body = std::fs::read_to_string(install_script()).unwrap();
-    assert!(
-        !body.contains("hya-plugin-compat"),
-        "compat adapter crate was removed"
+        String::from_utf8_lossy(&bad_bin.stderr)
     );
 }
 

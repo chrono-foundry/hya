@@ -104,6 +104,65 @@ fn handle_ref_parses_schemes_projections_and_rejects_paths_and_malformed() {
     ));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_resolution_refuses_symlinks_and_oversized_metadata() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let router = HandleRouter::new(dir.path());
+    let root = router.artifacts().root();
+    fs::create_dir_all(root).unwrap();
+    fs::write(dir.path().join("outside"), "outside").unwrap();
+    symlink(dir.path().join("outside"), root.join("linked")).unwrap();
+    fs::write(root.join("body"), "text").unwrap();
+    let meta = root.join("body.meta.json");
+    symlink(dir.path().join("outside"), &meta).unwrap();
+
+    for uri in ["artifact://linked", "artifact://body"] {
+        assert!(
+            router
+                .resolve_uri(None, uri)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+    fs::remove_file(&meta).unwrap();
+    fs::File::create(&meta)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    assert!(
+        router
+            .resolve_uri(None, "artifact://body")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("16777216 byte artifact metadata limit")
+    );
+
+    let moved = dir.path().join("moved");
+    fs::rename(root, &moved).unwrap();
+    symlink(&moved, root).unwrap();
+    assert!(matches!(
+        router.resolve_uri(None, "artifact://body").await,
+        Err(HandleError::MalformedPath(_))
+    ));
+    fs::remove_file(root).unwrap();
+    fs::rename(&moved, root).unwrap();
+    let state = dir.path().join(".hya");
+    let moved_state = dir.path().join("moved-state");
+    fs::rename(&state, &moved_state).unwrap();
+    symlink(&moved_state, &state).unwrap();
+    assert!(matches!(
+        router.resolve_uri(None, "artifact://body").await,
+        Err(HandleError::MalformedPath(_))
+    ));
+}
+
 #[test]
 fn handle_router_resolves_spills_projections_local_skills_and_write_targets() {
     let dir = tempdir("handle-router");
@@ -461,4 +520,45 @@ async fn scheme_registry_and_read_write_dispatch() {
             .unwrap()["output"],
         "inner write"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_handles_refuse_symlinks_out_of_the_local_root() {
+    let outside = tempdir("handle-symlink-outside");
+    let _outside = TempDirGuard::new(&outside);
+    std::fs::create_dir_all(outside.join("local")).unwrap();
+    std::fs::write(outside.join("dummy.txt"), "outside\n").unwrap();
+    std::fs::write(outside.join("local/dummy.txt"), "outside\n").unwrap();
+    let dummy: HandleRef = "local://dummy.txt".parse().unwrap();
+
+    // Leaf symlink inside a real `.hya/local`.
+    let dir = tempdir("handle-symlink-leaf");
+    let _guard = TempDirGuard::new(&dir);
+    std::fs::create_dir_all(dir.join(".hya/local")).unwrap();
+    std::os::unix::fs::symlink(outside.join("dummy.txt"), dir.join(".hya/local/link")).unwrap();
+    assert!(matches!(
+        HandleRouter::new(&dir).write_target(&"local://link".parse().unwrap()),
+        Err(HandleError::MalformedPath(_))
+    ));
+
+    // `.hya/local` or `.hya` itself symlinked to an outside directory.
+    for link in [".hya/local", ".hya"] {
+        let dir = tempdir("handle-symlink-root");
+        let _guard = TempDirGuard::new(&dir);
+        std::fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(link)).unwrap();
+        let router = HandleRouter::new(&dir);
+        assert!(
+            matches!(router.resolve(&dummy), Err(HandleError::MalformedPath(_))),
+            "resolve through {link}"
+        );
+        assert!(
+            matches!(
+                router.write_target(&dummy),
+                Err(HandleError::MalformedPath(_))
+            ),
+            "write_target through {link}"
+        );
+    }
 }

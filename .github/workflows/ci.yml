@@ -36,10 +36,8 @@ env:
   # (workspace MSRV is 1.91), so leaving the default linker enables fast LLD
   # linking without installing a system linker package.
   RUSTFLAGS: "-D warnings"
-  # Keep incremental off on ephemeral caches and per-run persistent target dirs
-  # (as well as with RUSTC_WRAPPER such as sccache); enable only when opt-in
-  # workspace caching reuses target/ across runs without a compiler wrapper.
-  CARGO_INCREMENTAL: ${{ vars.CI_RUST_WORKSPACE_CACHE == 'true' && vars.CI_RUSTC_WRAPPER == '' && '1' || '0' }}
+  # Keep incremental off on ephemeral GitHub-hosted caches.
+  CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
@@ -47,26 +45,27 @@ env:
 # - `changes` classifies modified paths into `rust`, `frontend`, `build_bin`,
 #   `tui`, `docs`, and `abi_v3` scopes and emits a deterministic `rust_hash`
 #   over tracked Rust build inputs (`git ls-files -s`).
-# - When `rust=true`, `build-bin` compiles the workspace once with unified
-#   features and runs offline xtask tests, drift checks, MSRV SDK conformance,
-#   workspace unit/integration tests, Track P `hya-e2e`, and real-binary `tui`
-#   PTY specs in-place — eliminating the 200+ MB `ci-nextest-archive` shuttle
-#   and 3 extra VM hops.
+# - When `rust=true`, `build-bin` runs `cargo fmt --check` and compiles the
+#   workspace once with unified features under `RUSTC_WORKSPACE_WRAPPER`
+#   (`.github/scripts/clippy-workspace-wrapper.sh`, enforcing all Clippy lints
+#   and `-D warnings` in the same pass as binary/test codegen), then runs
+#   offline xtask tests, drift checks, SDK conformance, in-process workspace
+#   unit/integration tests, Track P `hya-e2e`, and real-binary `tui` PTY specs
+#   in-place. Cross-toolchain MSRV 1.91.0 and published GitHub release ABI v3
+#   matrices run in `nightly.yml`.
 # - When `rust=false` (frontend-only PRs), `build-bin` checks the hash-keyed
 #   `ci-bins` cache before checkout; on a hit it finishes in ~3s and standalone
-#   `tui` restores the exact prebuilt binaries directly from cache.
+#   `tui` restores the exact prebuilt binaries directly from cache. `frontend`
+#   still runs the xtask boundary and repo_rules tests, which scan `packages/`.
 # - `ci-gate` is the single required status check for `main`, validating that
 #   every `changes` boolean output is explicit and consistent and that every
 #   downstream job matches its exact expected outcome (including `build-bin`'s
 #   co-located PTY suite on Rust runs and standalone `tui` on frontend-only runs).
-# - Optional repository variables (`CI_RUNNER`, `CI_GATE_RUNNER`,
-#   `CI_PERSISTENT_CACHE`, `CI_CARGO_TARGET_DIR`, `CI_RUST_WORKSPACE_CACHE`,
-#   `CI_TUI_EXP_WORKERS`, `CI_RUSTC_WRAPPER`) scale to larger or persistent NVMe
-#   runners without changing workflow definitions (see
-#   `docs/contributing/ci-performance.md`).
+# - All jobs run on GitHub-hosted `ubuntu-latest` runners with ephemeral
+#   GitHub Actions caches (`Swatinem/rust-cache`, `actions/cache`).
 jobs:
   changes:
-    runs-on: ${{ vars.CI_GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -99,156 +98,130 @@ jobs:
           DISPATCH_SCOPE: ${{ inputs.scope || 'all' }}
         run: python3 .github/scripts/ci_changes.py
 
-  abi-v3-matrix:
-    needs: changes
-    if: ${{ needs.changes.outputs.abi_v3 == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 25
-    env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          require-pinned-name: "true"
-          extra-toolchains: "1.91.0"
-          rustc-wrapper: ${{ vars.CI_RUSTC_WRAPPER }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
-        with:
-          cache-on-failure: true
-          cache-workspaces: ${{ vars.CI_RUST_WORKSPACE_CACHE == 'true' }}
-      - name: Fetch locked matrix dependencies
-        run: bash .github/scripts/abi-v3-matrix.sh --fetch-deps
-      - name: Seeded backward, restricted forward, and cross-compiler checks
-        env:
-          CARGO_NET_OFFLINE: "true"
-        run: bash .github/scripts/abi-v3-matrix.sh --cross-compiler
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
-        with:
-          path: target/abi-v3-matrix/releases
-          key: abi-v3-kits-x64-v1-${{ hashFiles('versions.toml') }}
-          restore-keys: abi-v3-kits-x64-v1-
-      - name: Published ABI v3 kit compatibility
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/abi-v3-release-matrix.py --target x86_64-unknown-linux-gnu
-      - name: Clean per-run persistent target directory
-        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
-        shell: bash
-        run: |
-          rm -rf "${CARGO_TARGET_DIR}"
-          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
-
-  lint:
+  # Cross-target type and lint check for macOS (`aarch64-apple-darwin`) running
+  # in parallel beside `build-bin` so platform-specific `libc`/`cfg` divergences
+  # fail the PR gate without adding to `build-bin`'s critical path.
+  darwin-lint:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt,clippy
-          rustc-wrapper: ${{ vars.CI_RUSTC_WRAPPER }}
-      # `cache-on-failure`: a red gate must still leave a warm cache behind.
+          components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
           cache-on-failure: true
-          cache-workspaces: ${{ vars.CI_RUST_WORKSPACE_CACHE == 'true' }}
-      - name: fmt
+          cache-workspaces: false
+          shared-key: darwin-clippy
+      - name: clippy (aarch64-apple-darwin)
         if: ${{ !cancelled() }}
-        run: cargo fmt --all --check
-      # Single unified clippy pass covers every workspace lib, bin, test,
-      # example, and `xtask --all-features` (`codegen`) with one wire compile.
-      - name: clippy
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --workspace --all-targets --features xtask/codegen -- -D warnings
-      - name: Clean per-run persistent target directory
-        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
         shell: bash
         run: |
-          rm -rf "${CARGO_TARGET_DIR}"
-          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin
+          stub="${RUNNER_TEMP:-/tmp}/hya-darwin-stub"
+          mkdir -p "$stub"
+          cat > "$stub/cc" <<'EOF'
+          #!/usr/bin/env bash
+          out=""
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -o) out="$2"; shift 2 ;;
+              -o*) out="${1#-o}"; shift ;;
+              *) shift ;;
+            esac
+          done
+          [[ -z "$out" ]] || { mkdir -p "$(dirname "$out")" && : > "$out"; }
+          EOF
+          cat > "$stub/ar" <<'EOF'
+          #!/usr/bin/env bash
+          [[ $# -lt 2 ]] || { mkdir -p "$(dirname "$2")" && : > "$2"; }
+          EOF
+          chmod +x "$stub/cc" "$stub/ar"
+          CC_aarch64_apple_darwin="$stub/cc" AR_aarch64_apple_darwin="$stub/ar" \
+            cargo clippy --locked --workspace --all-targets --features xtask/codegen --target aarch64-apple-darwin -- -D warnings
 
   build-bin:
     needs: changes
     if: ${{ needs.changes.outputs.build_bin == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
-      bins_from_cache: ${{ steps.bins-cache.outputs.cache-hit == 'true' && needs.changes.outputs.rust == 'false' && vars.CI_PERSISTENT_CACHE != 'true' }}
+      bins_from_cache: ${{ steps.bins-cache.outputs.cache-hit == 'true' && needs.changes.outputs.rust == 'false' }}
       pty_outcome: ${{ steps.tui-parity.outcome }}
     env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       # Check if exact prebuilt `ci-bins` are already cached for this Rust tree.
       # For frontend-only PRs (`rust=false`), a hit skips checkout and Rust
       # compilation completely so standalone `tui` restores binaries in ~2s.
       - id: bins-cache
         name: Lookup cached prebuilt binaries
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' && needs.changes.outputs.rust_hash != '' }}
+        if: ${{ needs.changes.outputs.rust_hash != '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ci-bins
           key: ci-bins-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.rust_hash }}
           lookup-only: true
-      - if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' || vars.CI_PERSISTENT_CACHE == 'true' }}
+      - if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Full workspace test build is the largest build; drop unused SDKs in the
       # background on ephemeral GitHub-hosted runners for disk headroom.
       - name: free runner disk
-        if: ${{ needs.changes.outputs.rust == 'true' && vars.CI_PERSISTENT_CACHE != 'true' }}
+        if: ${{ needs.changes.outputs.rust == 'true' }}
         run: sudo sh -c 'nohup rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &'
-      # `xtask gen-api` runs `rustfmt` on the generated gRPC adapter.
-      - if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' || vars.CI_PERSISTENT_CACHE == 'true' }}
+      # `xtask gen-api` runs `rustfmt` on the generated gRPC adapter, and
+      # `clippy-driver` lints workspace crates in the single build pass.
+      - if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' }}
         uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt
-          rustc-wrapper: ${{ vars.CI_RUSTC_WRAPPER }}
+          components: rustfmt,clippy
+      - name: configure single-pass clippy workspace wrapper
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        run: |
+          echo "HYA_CLIPPY_DRIVER=$(rustup which clippy-driver)" >> "$GITHUB_ENV"
+          echo "RUSTC_WORKSPACE_WRAPPER=${GITHUB_WORKSPACE}/.github/scripts/clippy-workspace-wrapper.sh" >> "$GITHUB_ENV"
       # `hya-app`, `hya-e2e`, and co-located `tui` run Bun sidecars/TUI specs.
       - if: ${{ needs.changes.outputs.rust == 'true' }}
         uses: ./.github/actions/setup-bun
       - if: ${{ needs.changes.outputs.rust == 'true' }}
         uses: ./.github/actions/setup-nextest
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' && (needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' }}
         with:
           cache-on-failure: true
-          cache-workspaces: ${{ vars.CI_RUST_WORKSPACE_CACHE == 'true' }}
-      # Cache the MSRV 1.91.0 `libnative_v3.so` cdylib keyed on its exact inputs
-      # so non-SDK Rust PRs skip downloading 1.91.0 while still executing both
-      # conformance and `sdk_example_uses_real_tool_conduit` on every run.
-      - id: msrv-sdk-cache
-        name: Restore cached MSRV 1.91.0 native_v3 example
-        if: ${{ needs.changes.outputs.rust == 'true' && vars.CI_PERSISTENT_CACHE != 'true' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/msrv-native-v3
-          key: msrv-native-v3-1.91.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', '.github/workflows/ci.yml', 'crates/hya-bundle-sdk/**', 'crates/hya-native-v3-wire/**') }}
-      - name: build workspace binaries, fixtures, and test targets
+          cache-workspaces: false
+      - name: fmt
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+        run: cargo fmt --all --check
+      - name: build and lint workspace binaries, fixtures, and test targets
         id: build-workspace
         if: ${{ needs.changes.outputs.rust == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --locked --workspace --bins --lib \
+            --example conformance_v3 \
+            --example test_v3_host_peer \
+            --example test_v3_provider_peer \
+            --example native_v3 \
+            --features xtask/codegen
+          cargo test --locked --no-run -p hya-backend --lib
           cargo test --locked --no-run --workspace --features xtask/codegen
-          cargo build --locked \
-            -p hya-backend -p xtask -p hya-abi-v3-conformance \
-            -p hya-cli-driver-example -p hya-mini-agents-example \
-            --bins --lib --features xtask/codegen
           test -x "${CARGO_TARGET_DIR}/debug/hya"
           test -x "${CARGO_TARGET_DIR}/debug/xtask"
           test -x "${CARGO_TARGET_DIR}/debug/hya-abi-v3-conformance"
-      # Frontend-only cold cache miss (or persistent runner): build only the
-      # core binaries and fixtures needed for the standalone `tui` PTY gate.
+          test -f "${CARGO_TARGET_DIR}/debug/examples/libnative_v3.so"
+      # Frontend-only cold cache miss: build only the core binaries and fixtures
+      # needed for the standalone `tui` PTY gate.
       - name: build hya and xtask binaries
         id: build-only
-        if: ${{ needs.changes.outputs.rust == 'false' && (steps.bins-cache.outputs.cache-hit != 'true' || vars.CI_PERSISTENT_CACHE == 'true') }}
+        if: ${{ needs.changes.outputs.rust == 'false' && steps.bins-cache.outputs.cache-hit != 'true' }}
         run: |
           cargo build --locked \
             -p hya-backend -p xtask \
@@ -265,7 +238,7 @@ jobs:
           cp "${CARGO_TARGET_DIR}/debug/hya" "${CARGO_TARGET_DIR}/debug/xtask" "$stage/"
           cp "${CARGO_TARGET_DIR}/debug/libhya_cli_driver_example.so" "${CARGO_TARGET_DIR}/debug/libhya_mini_agents_example.so" "$stage/deps/"
       - name: save prebuilt binaries cache
-        if: ${{ (steps.build-workspace.outcome == 'success' || steps.build-only.outcome == 'success') && vars.CI_PERSISTENT_CACHE != 'true' && needs.changes.outputs.rust_hash != '' && steps.bins-cache.outputs.cache-hit != 'true' }}
+        if: ${{ (steps.build-workspace.outcome == 'success' || steps.build-only.outcome == 'success') && needs.changes.outputs.rust_hash != '' && steps.bins-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ci-bins
@@ -278,35 +251,22 @@ jobs:
           path: ${{ runner.temp }}/ci-bins
           retention-days: 1
           if-no-files-found: error
-      - name: load Rust SDK example built with the SDK MSRV
+      - name: load Rust SDK example and verify ABI v3 conformance
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         shell: bash
         env:
-          HYA_V3_CONFORMANCE_LIBRARY: ${{ runner.temp }}/msrv-native-v3/libnative_v3.so
-          MSRV_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/msrv-native-v3', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt) || format('{0}/msrv-target', runner.temp) }}
+          HYA_V3_CONFORMANCE_LIBRARY: ${{ github.workspace }}/target/debug/examples/libnative_v3.so
         run: |
           set -euo pipefail
-          if [ ! -f "$HYA_V3_CONFORMANCE_LIBRARY" ] || [ "${{ vars.CI_PERSISTENT_CACHE }}" = "true" ]; then
-            if ! rustup toolchain list | grep -Eq '^1\.91\.0(-|$)'; then
-              rustup toolchain install 1.91.0 --profile minimal --no-self-update
-            fi
-            cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3 --target-dir "$MSRV_TARGET_DIR"
-            mkdir -p "$(dirname "$HYA_V3_CONFORMANCE_LIBRARY")"
-            cp "$MSRV_TARGET_DIR/debug/examples/libnative_v3.so" "$HYA_V3_CONFORMANCE_LIBRARY"
-          else
-            echo "Using cached MSRV 1.91.0 libnative_v3.so"
-          fi
           "${CARGO_TARGET_DIR}/debug/hya-abi-v3-conformance" "$HYA_V3_CONFORMANCE_LIBRARY"
-          cargo test --locked -p hya-backend --lib sdk_example_uses_real_tool_conduit -- --ignored
-      - name: verify xtask codegen, boundary, and ABI SDK packaging offline
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
-        env:
-          CARGO_NET_OFFLINE: "true"
-        run: cargo nextest run --locked --profile ci -p xtask --all-features --bin xtask
-      - name: generated v2 API drift check
+          cargo test --locked \
+            --workspace --exclude hya-e2e \
+            --features xtask/codegen -- sdk_example_uses_real_tool_conduit --ignored
+      - name: generated v2 API and relay drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
           "${RUNNER_TEMP}/ci-bins/xtask" gen-api
+          "${RUNNER_TEMP}/ci-bins/xtask" gen-relay
           git add --intent-to-add .
           git diff HEAD --exit-code
       # Fails if matrix.toml and the real tests disagree in either direction, or
@@ -322,16 +282,18 @@ jobs:
         run: |
           "${RUNNER_TEMP}/ci-bins/xtask" check-abi-v3
           "${RUNNER_TEMP}/ci-bins/xtask" check-native
-      # Run all workspace unit/integration tests directly from the compiled
-      # target directory (no 200+ MB archive upload/download).
+      # Run all workspace unit/integration tests (including offline xtask tests)
+      # in-process per crate binary so expensive OnceLock fixtures (7z bundles,
+      # C ABI peers, SQLite catalogs) initialize once per binary instead of once
+      # per test process.
       - name: workspace unit and integration tests
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: |
-          cargo nextest run --locked \
-            --profile ci \
-            --workspace \
-            --features xtask/codegen \
-            -E 'not package(hya-e2e) and not package(xtask)'
+          cargo test --locked \
+            --workspace --exclude hya-e2e \
+            --features xtask/codegen
       - name: agent process e2e (Track P, including installed bundle fixtures)
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         env:
@@ -386,21 +348,13 @@ jobs:
           name: tui-exp-results
           path: ${{ runner.temp }}/tui-exp-results/
           if-no-files-found: ignore
-      - name: Clean per-run persistent target directories
-        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
-        shell: bash
-        env:
-          MSRV_TARGET_DIR: ${{ format('{0}/runs/{1}-{2}/msrv-native-v3', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt) }}
-        run: |
-          rm -rf "${CARGO_TARGET_DIR}" "${MSRV_TARGET_DIR}"
-          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
 
   # Type checks and unit tests of the Bun packages need no Rust build, so they
   # run beside the terminal suite instead of in front of it.
   frontend:
     needs: changes
     if: ${{ needs.changes.outputs.frontend == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -425,27 +379,45 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pids=()
-          for pkg in packages/hya-tui packages/hya-tui-web packages/hya-tui-sdk crates/hya-plugin-bun/adapter crates/hya-plugin-claude/adapter; do
-            (cd "$pkg" && bun run typecheck) &
-            pids+=($!)
-            if [[ "$pkg" == packages/hya-tui-web ]]; then
-              (cd "$pkg" && bun test ./test) &
+          max_jobs="${HYA_CI_FRONTEND_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+          if [[ "$max_jobs" -lt 2 ]]; then max_jobs=2; fi
+          run_pkg_cmd() {
+            local pkg="$1" mode="$2"
+            if [[ "$mode" == "typecheck" ]]; then
+              (cd "$pkg" && bun run typecheck)
+            elif [[ "$pkg" == "packages/hya-tui-web" ]]; then
+              (cd "$pkg" && bun test ./test)
             else
-              (cd "$pkg" && bun test) &
+              (cd "$pkg" && bun test)
             fi
-            pids+=($!)
-          done
-          rc=0
-          for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
-          exit "$rc"
+          }
+          export -f run_pkg_cmd
+          printf '%s\n' \
+            "packages/hya-tui test" \
+            "packages/hya-tui typecheck" \
+            "packages/hya-tui-web typecheck" \
+            "packages/hya-tui-sdk typecheck" \
+            "crates/hya-plugin-bun/adapter typecheck" \
+            "crates/hya-plugin-claude/adapter typecheck" \
+            "packages/hya-tui-sdk test" \
+            "packages/hya-tui-web test" \
+            "crates/hya-plugin-bun/adapter test" \
+            "crates/hya-plugin-claude/adapter test" |
+            xargs -P "$max_jobs" -n 2 bash -c 'run_pkg_cmd "$1" "$2"' _
+      # The xtask boundary and repo_rules tests scan `packages/`; `build-bin`
+      # runs them only when `rust=true`.
+      - if: ${{ needs.changes.outputs.rust == 'false' }}
+        uses: ./.github/actions/setup-rust
+      - name: xtask boundary and repo_rules
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'false' }}
+        run: cargo test --locked -p xtask --bin xtask -- repo_rules boundary
 
   # Standalone TUI PTY gate for frontend-only changes (`rust=false`).
   # When `rust=true`, the identical PTY suite runs in-place inside `build-bin`.
   tui:
     needs: [changes, build-bin]
     if: ${{ needs.changes.outputs.tui == 'true' && needs.changes.outputs.rust == 'false' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -497,8 +469,8 @@ jobs:
           wait "$p1" || rc=1
           wait "$p2" || rc=1
           exit "$rc"
-      # e2e/hya-tui.spec.ts and e2e/hya-tui-launch-daemon.spec.ts start
-      # target/debug/hya, and e2e/hya-tui-bundles-ext.spec.ts runs target/debug/xtask.
+      # e2e/hya-tui.spec.ts, e2e/hya-tui-launch-daemon.spec.ts, and
+      # e2e/hya-tui-bundles-ext.spec.ts run target/debug/hya.
       - name: full terminal PTY parity suite
         if: ${{ !cancelled() }}
         working-directory: packages/hya-tui-web
@@ -519,7 +491,7 @@ jobs:
   docs:
     needs: changes
     if: ${{ needs.changes.outputs.docs == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
@@ -533,7 +505,6 @@ jobs:
         with:
           node-version: "24"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
           path: ~/.npm
           key: docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('docs/site/package-lock.json') }}
@@ -547,7 +518,7 @@ jobs:
           key: docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-${{ github.sha }}
           restore-keys: |
             docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-
-      - name: Verify landing page, run Astro tests/check/build, and check assembled Pages output
+      - name: Verify landing page, run Astro tests/build, and check assembled Pages output
         run: npm run ci-check
 
   ci-gate:
@@ -555,13 +526,12 @@ jobs:
     if: ${{ always() && !cancelled() }}
     needs:
       - changes
-      - abi-v3-matrix
-      - lint
+      - darwin-lint
       - build-bin
       - frontend
       - tui
       - docs
-    runs-on: ${{ vars.CI_GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify selected CI jobs succeeded
@@ -615,8 +585,7 @@ jobs:
 
           expected_results = {
               "changes": "success",
-              "abi-v3-matrix": "success" if flags["abi_v3"] else "skipped",
-              "lint": "success" if flags["rust"] else "skipped",
+              "darwin-lint": "success" if flags["rust"] else "skipped",
               "build-bin": "success" if flags["build_bin"] else "skipped",
               "frontend": "success" if flags["frontend"] else "skipped",
               "tui": "success" if (flags["tui"] and not flags["rust"]) else "skipped",

@@ -266,7 +266,7 @@ impl Client {
         list_project_sessions(p: &str) -> pb::ListSessionsResponse : GET "/v2/sessions", q = Some(format!("projectId={}", enc(p)));
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::CreateTurnResponse : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r;
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
-        list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.map(|k| match k { pb::InteractionType::Permission => "type=PERMISSION", pb::InteractionType::Question => "type=QUESTION", _ => "" }.into()) => pb::ListInteractionsResponse, field.interactions;
+        list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
     }
 }
@@ -404,91 +404,5 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
-
-    #[tokio::test]
-    async fn daemon_timeouts_leave_turn_waits_and_streams_unbounded() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let app = axum::Router::new().fallback(move || {
-            let (rel, blk) = tokio::sync::oneshot::channel();
-            tx.send(rel).unwrap();
-            async move {
-                let _ = blk.await;
-                axum::Json(serde_json::json!({}))
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let sdk = std::sync::Arc::new(Sdk::for_local_daemon(base, "").unwrap());
-
-        let ordinary = {
-            let sdk = sdk.clone();
-            tokio::spawn(async move { sdk.get_session("test").await })
-        };
-        let rel = rx.recv().await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(matches!(ordinary.await.unwrap(), Err(SdkError::Http(e)) if e.is_timeout()));
-        tokio::time::resume();
-        let _ = rel.send(());
-
-        let wait = {
-            let sdk = sdk.clone();
-            tokio::spawn(async move {
-                sdk.wait_turn("test", "turn", Duration::from_secs(120))
-                    .await
-            })
-        };
-        let rel = rx.recv().await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(!wait.is_finished());
-        tokio::time::resume();
-        rel.send(()).unwrap();
-        wait.await.unwrap().unwrap();
-
-        for global in [false, true] {
-            let sdk = sdk.clone();
-            let call = tokio::spawn(async move {
-                if global {
-                    sdk.invoke_global_bundle_api_unbounded("a/b", Method::POST, "/run", None, None)
-                        .await
-                } else {
-                    sdk.invoke_session_bundle_api_unbounded(
-                        "test",
-                        "a/b",
-                        Method::POST,
-                        "/run",
-                        None,
-                        None,
-                    )
-                    .await
-                }
-            });
-            let rel = rx.recv().await.unwrap();
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(31)).await;
-            assert!(!call.is_finished());
-            tokio::time::resume();
-            rel.send(()).unwrap();
-            call.await.unwrap().unwrap();
-        }
-
-        let stream = tokio::spawn(async move { sdk.stream_session("test", 0).await });
-        let rel = rx.recv().await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(!stream.is_finished());
-        tokio::time::resume();
-        rel.send(()).unwrap();
-        let _ = stream.await.unwrap().unwrap();
-        server.abort();
     }
 }

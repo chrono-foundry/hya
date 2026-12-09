@@ -13,13 +13,15 @@ async function runCli(args: readonly string[]) {
 }
 
 test("CLI flags handle --version, --help, and reject empty --plugin-id or relative paths", async () => {
-  const ver = await runCli(["--version"])
+  const [ver, help, badId, rel] = await Promise.all([
+    runCli(["--version"]),
+    runCli(["--help"]),
+    runCli(["--plugin-id", ""]),
+    runCli(["--bundle-extension", "relative.js"]),
+  ])
   expect(ver.exitCode).toBe(0); expect(ver.stdout.trim()).toBe("1.0.0")
-  const help = await runCli(["--help"])
   expect(help.exitCode).toBe(0); expect(help.stdout).toContain("--bundle-extension"); expect(help.stdout).toContain("--extension"); expect(help.stdout).toContain("--plugin-id")
-  const badId = await runCli(["--plugin-id", ""])
   expect(badId.exitCode).toBe(1); expect(badId.stderr).toContain("--plugin-id requires a non-empty value")
-  const rel = await runCli(["--bundle-extension", "relative.js"])
   expect(rel.exitCode).toBe(1); expect(rel.stderr).toContain("requires an absolute path")
 })
 

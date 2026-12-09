@@ -1,4 +1,4 @@
-import { defineTuiExtension, transcriptNode } from "../../src";
+import { defineTuiExtension, transcriptNode } from "@hya/tui-sdk";
 
 export default defineTuiExtension({
   activate(api) {

@@ -83,23 +83,37 @@ fn rest_of(mut s: TcpStream) -> String {
 }
 
 #[test]
-fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResult {
-    let scratch = Scratch::new("hya-daemon")?;
-    let db = scratch.0.join("s.db");
-    create_db(&db)?;
-    let mut daemons = Daemons(Vec::new());
-    // Unlocked stale lock file naming a live process must not block start.
-    std::fs::write(
-        format!("{}.runtime-owner.lock", db.display()),
-        format!("{}\n", std::process::id()),
-    )?;
+fn start_runs_a_detached_daemon_that_status_reports_restart_replaces_and_stop_ends() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
 
-    let started = run(&scratch, &db, &["start", "--json"])?;
+    // 1. Default state dir, database, discovery, and log are created owner-only (700 / 600) even under permissive umask,
+    //    followed by status, restart handover, and stop on the same daemon lifecycle.
+    let scratch = Scratch::new("hya-daemon")?;
+    let mut daemons = Daemons(Vec::new());
+    let mut start = scratch.hya();
+    start.args(["server", "start", "--json"]);
+    // SAFETY: umask is async-signal-safe.
+    unsafe {
+        start.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let started = run_bounded(&mut start, Duration::from_secs(60))?;
     assert_success("serve start", &started);
     let info = json(&started)?;
     let pid = pid_of(&info)?;
     daemons.0.push(pid);
+    let db = PathBuf::from(info["db"].as_str().ok_or("no db")?);
     let url = info["url"].as_str().ok_or("no url")?.to_string();
+    let mode =
+        |p: &Path| std::fs::metadata(p).map(|m| format!("{:o}", m.permissions().mode() & 0o777));
+    assert_eq!(mode(db.parent().ok_or("no state dir")?)?, "700");
+    for suffix in ["", "-wal", "-shm", ".server.json", ".server.log"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        assert_eq!(mode(&p)?, "600", "{}", p.display());
+    }
     assert_eq!(
         (&info["started"], &info["version"]),
         (
@@ -107,11 +121,7 @@ fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResul
             &Value::String(env!("CARGO_PKG_VERSION").into())
         )
     );
-    assert_eq!(info["db"].as_str(), Some(db.to_string_lossy().as_ref()));
-    assert!(
-        url.starts_with("http://127.0.0.1:")
-            && PathBuf::from(format!("{}.server.log", db.display())).is_file()
-    );
+    assert!(url.starts_with("http://127.0.0.1:"));
     // SAFETY: getsid only reads process attributes.
     assert!(alive(pid) && unsafe { libc::getsid(0) != libc::getsid(pid) } && healthy(&url));
 
@@ -134,16 +144,47 @@ fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResul
             .is_some()
     );
 
-    let stream = open_events(&url)?;
+    // 2. Restart replaces the daemon and emits `serverStopping: {"reason": "restart"}`.
+    let restart_stream = open_events(&url)?;
+    let restarted = run(&scratch, &db, &["restart", "--json"])?;
+    assert_success("restart", &restarted);
+    let ready = json(&restarted)?;
+    let new_url = ready["url"].as_str().ok_or("no restart url")?.to_string();
+    assert!(ready["restarted"] == true && pid_of(&ready)? != pid);
+    assert!(rest_of(restart_stream).contains(r#""serverStopping":{"reason":"restart"}"#));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let second_pid = loop {
+        if let Ok(out) = run(&scratch, &db, &["status", "--json"])
+            && out.status.success()
+        {
+            let st = json(&out)?;
+            if pid_of(&st)? != pid && st["url"].as_str() == Some(&new_url) && healthy(&new_url) {
+                break pid_of(&st)?;
+            }
+        }
+        if Instant::now() > deadline {
+            return Err("timed out waiting for successor".into());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    daemons.0.push(second_pid);
+    wait_until("old exited", Duration::from_secs(10), || !alive(pid))?;
+
+    // 3. Stop terminates the successor cleanly, emits `serverStopping: {"reason": "stop"}`,
+    //    and unlocked stale lock file naming a live process does not block a fresh start.
+    let stop_stream = open_events(&new_url)?;
     let stopped = run(&scratch, &db, &["stop"])?;
     assert_success("stop", &stopped);
     let stop_out = String::from_utf8_lossy(&stopped.stdout);
     assert!(
-        stop_out.contains(&format!("pid {pid}"))
+        stop_out.contains(&format!("pid {second_pid}"))
             && stop_out.contains("stay disconnected until /reconnect")
     );
-    assert!(rest_of(stream).contains(r#""serverStopping":{"reason":"stop"}"#));
-    wait_until("daemon exited", Duration::from_secs(5), || !alive(pid))?;
+    assert!(rest_of(stop_stream).contains(r#""serverStopping":{"reason":"stop"}"#));
+    wait_until("daemon exited", Duration::from_secs(5), || {
+        !alive(second_pid)
+    })?;
     assert!(
         !PathBuf::from(format!("{}.server.json", db.display())).exists()
             && !PathBuf::from(format!("{}.server.stop", db.display())).exists()
@@ -154,47 +195,44 @@ fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResul
         idle.status.success()
             && String::from_utf8_lossy(&idle.stdout).contains("no hya server is running")
     );
+
+    // Unlocked stale lock file naming a live process must not block start.
+    std::fs::write(
+        format!("{}.runtime-owner.lock", db.display()),
+        format!("{}\n", std::process::id()),
+    )?;
+    let restarted_after_stale = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("start with stale unlocked lockfile", &restarted_after_stale);
+    let third_pid = pid_of(&json(&restarted_after_stale)?)?;
+    daemons.0.push(third_pid);
+    assert_success("stop third", &run(&scratch, &db, &["stop"])?);
+    wait_until("third exited", Duration::from_secs(5), || !alive(third_pid))?;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn restart_replaces_the_daemon() -> TestResult {
-    let scratch = Scratch::new("hya-daemon-restart")?;
-    let db = scratch.0.join("s.db");
-    create_db(&db)?;
-    let mut daemons = Daemons(Vec::new());
-    let first = json(&run(&scratch, &db, &["start", "--json"])?)?;
-    let first_pid = pid_of(&first)?;
-    daemons.0.push(first_pid);
-    let stream = open_events(first["url"].as_str().ok_or("no url")?)?;
+fn server_status_accepts_a_foreign_owned_state_dir() -> TestResult {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
 
-    let restarted = run(&scratch, &db, &["restart", "--json"])?;
-    assert_success("restart", &restarted);
-    let ready = json(&restarted)?;
-    let new_url = ready["url"].as_str().ok_or("no restart url")?;
-    assert!(ready["restarted"] == true && pid_of(&ready)? != first_pid);
-    assert!(rest_of(stream).contains(r#""serverStopping":{"reason":"restart"}"#));
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let second_pid = loop {
-        if let Ok(out) = run(&scratch, &db, &["status", "--json"])
-            && out.status.success()
-        {
-            let st = json(&out)?;
-            if pid_of(&st)? != first_pid && st["url"].as_str() == Some(new_url) && healthy(new_url)
-            {
-                break pid_of(&st)?;
-            }
-        }
-        if Instant::now() > deadline {
-            return Err("timed out waiting for successor".into());
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    };
-    daemons.0.push(second_pid);
-    wait_until("old exited", Duration::from_secs(10), || !alive(first_pid))?;
-    assert!(run(&scratch, &db, &["stop"])?.status.success());
-    wait_until("new exited", Duration::from_secs(5), || !alive(second_pid))?;
+    let foreign = Path::new("/proc/1");
+    let meta = std::fs::metadata(foreign)?;
+    // SAFETY: geteuid only reads process attributes.
+    if meta.uid() == unsafe { libc::geteuid() } {
+        eprintln!("foreign-owned directory fixture unavailable");
+        return Ok(());
+    }
+    assert_ne!(meta.mode() & 0o077, 0);
+    let scratch = Scratch::new("hya-foreign-state")?;
+    std::fs::create_dir(scratch.0.join("state"))?;
+    symlink(foreign, scratch.0.join("state/hya"))?;
+    let out = run_bounded(
+        scratch.hya().args(["server", "status"]),
+        Duration::from_secs(30),
+    )?;
+    let text = crate::common::combined_text(&out);
+    assert!(text.contains("no hya server is running"), "{text}");
+    assert_eq!(std::fs::metadata(foreign)?.mode(), meta.mode());
     Ok(())
 }
 

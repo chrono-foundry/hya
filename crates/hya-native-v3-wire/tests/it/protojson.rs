@@ -52,7 +52,7 @@ where
 #[test]
 fn protojson_and_protobuf_round_trip_64_bit_fields() {
     let mut goldens: Goldens =
-        serde_json::from_str(include_str!("golden/protojson64.json")).unwrap();
+        serde_json::from_str(include_str!("../golden/protojson64.json")).unwrap();
     macro_rules! messages {
         ($($name:ident),+ $(,)?) => {
             $(check::<wire::$name>(&mut goldens, concat!("hya.native.v3.", stringify!($name)));)+
@@ -91,7 +91,8 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
 
 #[test]
 fn goldens_cover_every_64_bit_field() {
-    let goldens: Goldens = serde_json::from_str(include_str!("golden/protojson64.json")).unwrap();
+    let goldens: Goldens =
+        serde_json::from_str(include_str!("../golden/protojson64.json")).unwrap();
     let descriptors = prost_types::FileDescriptorSet::decode(DESCRIPTOR_SET).unwrap();
     let mut expected = BTreeMap::new();
     let is_64_bit = |ty| {
@@ -151,4 +152,33 @@ fn raw_paths_and_zero_attachment_index_preserve_presence() {
     assert_eq!(json, json!({"workdir": "L/8=", "metadata": {}}));
     let decoded: wire::host::SpawnSessionAndRunRequest = serde_json::from_value(json).unwrap();
     assert_eq!(decoded, request);
+}
+
+#[test]
+fn model_cost_preserves_pbjson_float_serialization_and_decoding() {
+    let cost = wire::provider::ModelCost {
+        input: f64::INFINITY,
+        output: f64::NAN,
+        cache_read: Some(f64::INFINITY),
+        cache_write: Some(2.5),
+    };
+    let encoded = serde_json::to_value(cost).unwrap();
+    assert_eq!(
+        encoded,
+        json!({
+            "input": null,
+            "output": null,
+            "cacheRead": null,
+            "cacheWrite": 2.5,
+        })
+    );
+
+    let parsed: wire::provider::ModelCost =
+        serde_json::from_str(r#"{"input": "Infinity", "cacheRead": null, "cacheRead": 1.25}"#)
+            .unwrap();
+    assert!(parsed.input.is_infinite() && parsed.input.is_sign_positive());
+    assert_eq!(parsed.cache_read, Some(1.25));
+
+    assert!(serde_json::from_str::<wire::provider::ModelCost>(r#"{"input": null}"#).is_err());
+    assert!(serde_json::from_str::<wire::provider::ModelCost>("[]").is_err());
 }

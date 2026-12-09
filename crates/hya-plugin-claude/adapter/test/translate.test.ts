@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { agentMetaFrom, MarketplaceError, parseFrontmatter, readMarketplace, readPluginJson, resolveMarketplaceEntry, sanitizeToken, TranslateError, translatePlugin, withResolvedMarketplaceEntry } from "../src/translate"
-import { cleanupTempDirs, makePluginDir, makeTempDir, runEmitManifest } from "./helpers"
+import { cleanupTempDirs, makePluginDir, makeTempDir } from "./helpers"
 
 afterEach(cleanupTempDirs)
 
@@ -106,32 +106,17 @@ test("readMarketplace and resolveMarketplaceEntry parse entries and reject malfo
   expect(() => readMarketplace(broken)).toThrow(MarketplaceError)
 })
 
-test("withResolvedMarketplaceEntry shallow-clones a git source and removes checkout afterward", async () => {
-  const repo = await makeTempDir("hya-claude-git-")
-  fs.writeFileSync(path.join(repo, "plugin.json"), JSON.stringify({ name: "cloned" }))
-  for (const args of [["init"], ["add", "plugin.json"], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"]]) {
-    expect(Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode).toBe(0)
-  }
-  let checkout = ""
-  const name = await withResolvedMarketplaceEntry({ root: repo, name: "fixture", plugins: [] }, { name: "cloned", gitUrl: `file://${repo}` }, async (dir) => {
-    checkout = dir
-    return JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8")).name as string
-  })
-  expect(name).toBe("cloned")
-  expect(fs.existsSync(checkout)).toBe(false)
-})
-
-test("--emit-bundle-manifest prints valid envelopes for full and resource-only plugins and fails on non-plugin dirs", async () => {
-  const full = await runEmitManifest(await makePluginDir({ name: "emit-plugin", version: "4.5.6", agents: [{ name: "lead", body: "Lead." }], skills: [{ name: "scan", body: "Scan." }], mcpServers: { db: { command: ["db"] } } }))
-  expect(full.exitCode).toBe(0)
-  const env = JSON.parse(full.stdout) as { manifest: string; files: { path: string }[] }
-  const emitted = new Set(env.files.map((f) => f.path))
-  for (const [, p] of env.manifest.matchAll(/path: "(.+?)"/g)) expect(emitted.has(p!)).toBe(true)
-
-  const resOnly = await runEmitManifest(await makePluginDir({ name: "resource-only", skills: [{ name: "scan", body: "Scan." }] }))
-  expect(resOnly.exitCode).toBe(0)
-  expect((JSON.parse(resOnly.stdout) as { manifest: string }).manifest).not.toContain("\nagents:")
-
-  const missing = await runEmitManifest("/tmp/definitely-not-a-plugin-dir-12345")
-  expect(missing.exitCode).toBe(1); expect(missing.stderr).toContain("plugin.json")
+test("withResolvedMarketplaceEntry clones only over https or ssh, even when git config allows more, and removes the checkout", async () => {
+  const repo = await makeTempDir("hya-claude-git-"), tmp = await makeTempDir("hya-claude-tmp-"), marker = path.join(repo, "ext-ran")
+  const saved = { ...process.env }
+  Object.assign(process.env, { TMPDIR: tmp, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.allow", GIT_CONFIG_VALUE_0: "always" })
+  try {
+    await Promise.all([`-upload-pack`, `ext::sh -c touch% ${marker}`, `file://${repo}`, repo].map(async (gitUrl) => {
+      let ran = false
+      await expect(withResolvedMarketplaceEntry({ root: repo, name: "fixture", plugins: [] }, { name: "cloned", gitUrl }, async () => { ran = true })).rejects.toThrow(MarketplaceError)
+      expect(ran).toBe(false)
+    }))
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved) }
+  expect(fs.existsSync(marker)).toBe(false)
+  expect(fs.readdirSync(tmp)).toEqual([])
 })

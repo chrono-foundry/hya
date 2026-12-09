@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::engine::hooks::{
     HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
@@ -23,7 +24,6 @@ use hya_backend::provider::{
 use hya_backend::store::SessionStore;
 use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
     ToolPartState,

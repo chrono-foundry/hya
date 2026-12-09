@@ -111,13 +111,12 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(h.previous("")).toBe("fix it")
   })
 
-  test("fileHistory persists prompts per directory, rebuilds paste chips, and drops images", () => {
+  test("fileHistory persists per directory, rebuilds same-size/colliding paste and updated file chips, deduplicates repeats, and drops images", () => {
     const dir = tempDir(), path = promptHistoryPath(dir, "/work/a"), chips = new ChipTable(), errors: string[] = []
     expect(promptHistoryPath(dir, "/work/b")).not.toBe(path)
     const paste = chips.addPaste("line 1\nline 2"), image = chips.addImage("shot.png", { mime: "image/png", data: "AA==", size: 1 })
     const first = new InputHistory(200, fileHistory(path, chips, (e) => errors.push(e)))
     first.push("first"); first.push(`see ${paste.token} and ${image.token}`); first.push(image.token)
-    expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).text)).toEqual(["first", `see ${paste.token} and `])
     const fresh = new ChipTable(), second = new InputHistory(200, fileHistory(path, fresh, (e) => errors.push(e)))
     second.push("this run")
@@ -126,133 +125,88 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     expect(rebuilt.map((c) => [c.kind, c.text])).toEqual([["paste", "line 1\nline 2"]])
     expect(recalled).toBe(`see ${rebuilt[0]!.token} and `)
     expect(second.previous(recalled)).toBe("first")
-    expect(errors).toEqual([])
-  })
 
-  test("fileHistory rebuilds same-size paste chips without mixing them up", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), saved = new ChipTable(), a = saved.addPaste("AAAAA"), b = saved.addPaste("BBBBB")
-    new InputHistory(200, fileHistory(path, saved, () => undefined)).push(`x ${a.token} y ${b.token} z ${a.token}`)
-    const live = new ChipTable(); live.addPaste("other")
-    const h = new InputHistory(200, fileHistory(path, live, () => undefined))
-    expect(live.expand(h.previous("")!, { wrap: false }).text).toBe("x AAAAA y BBBBB z AAAAA")
-  })
+    // Same-size and token-colliding paste chips + updated file chips across restarts
+    const chipPath = promptHistoryPath(dir, "/work/chips")
+    const c1 = new ChipTable(), pA = c1.addPaste("AAAAA"), pB = c1.addPaste("BBBBB"), f1 = c1.addFile("src/app.ts", "export const v = 1\n")
+    const h1 = new InputHistory(200, fileHistory(chipPath, c1, (e) => errors.push(e)))
+    h1.push(`x ${pA.token} y ${pB.token} z ${pA.token}`)
+    h1.push(pA.token)
+    h1.push(`check ${f1.token}`)
 
-  test("fileHistory keeps relay links and oversized entries off disk", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), chips = new ChipTable()
-    const h = new InputHistory(200, fileHistory(path, chips, () => undefined))
-    h.push("kept"); h.push(chips.addPaste("config\nhya://relay.example/room#topsecret\nend").token); h.push(chips.addPaste("x".repeat(historyMaxEntryBytes)).token)
-    const disk = readFileSync(path, "utf8")
-    expect(disk).not.toContain("topsecret"); expect(disk.split("\n").filter(Boolean)).toHaveLength(2)
-    expect(h.previous("")).toStartWith("[paste #2")
-  })
-
-  test("fileHistory reads only the file tail and skips malformed lines", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), chips = new ChipTable()
-    new InputHistory(200, fileHistory(path, chips, () => undefined)).push("old")
-    appendFileSync(path, `${JSON.stringify({ text: "x".repeat(historyTailBytes) })}\nnot json\n{"text":7}\n${JSON.stringify({ text: "kept", chips: [{ token: "[bad]", kind: "image" }] })}\n`)
-    const h = new InputHistory(200, fileHistory(path, chips, () => undefined))
-    expect(h.previous("")).toBe("kept")
-    expect(h.previous("kept")).toBeUndefined()
-  })
-
-  test("fileHistory keeps a whole first line that starts exactly at the tail window", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), first = `${JSON.stringify({ text: "first in window" })}\n`
-    mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, `${JSON.stringify({ text: "before window" })}\n${first}${JSON.stringify({ text: "y".repeat(historyTailBytes - first.length - 12) })}\n`)
-    const h = new InputHistory(200, fileHistory(path, new ChipTable(), () => undefined))
-    h.previous(""); expect(h.previous("")).toBe("first in window"); expect(h.previous("")).toBeUndefined()
-  })
-
-  test("fileHistory does not drop different paste chips with colliding tokens across restarts", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), errors: string[] = []
-    const chips1 = new ChipTable(), p1 = chips1.addPaste("AAAAA")
-    new InputHistory(200, fileHistory(path, chips1, (e) => errors.push(e))).push(p1.token)
-
-    const chips2 = new ChipTable(), h2 = new InputHistory(200, fileHistory(path, chips2, (e) => errors.push(e)))
-    const p2 = chips2.addPaste("BBBBB")
-    expect(p2.token).toBe(p1.token)
-    h2.push(p2.token)
-    expect(readFileSync(path, "utf8").split("\n").filter(Boolean)).toHaveLength(2)
-
-    const first = h2.previous("")!, second = h2.previous(first)!
-    expect(chips2.expand(first, { wrap: false }).text).toBe("BBBBB")
-    expect(chips2.expand(second, { wrap: false }).text).toBe("AAAAA")
-    expect(h2.previous(second)).toBeUndefined()
-
-    const chips3 = new ChipTable(), h3 = new InputHistory(200, fileHistory(path, chips3, (e) => errors.push(e)))
-    // Identical paste content across restart (even with a different #N token) still deduplicates cleanly.
-    chips3.addPaste("unrelated")
-    const dup = chips3.addPaste("BBBBB")
-    h3.push(dup.token)
-    expect(readFileSync(path, "utf8").split("\n").filter(Boolean)).toHaveLength(2)
-    const r1 = h3.previous("")!, r2 = h3.previous(r1)!
-    expect(chips3.expand(r1, { wrap: false }).text).toBe("BBBBB")
-    expect(chips3.expand(r2, { wrap: false }).text).toBe("AAAAA")
-    // Genuine identical plain-text repeats still deduplicate across restarts.
-    h3.push("plain repeat")
-    const h4 = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
-    h4.push("plain repeat")
-    expect(readFileSync(path, "utf8").split("\n").filter(Boolean)).toHaveLength(3)
-    expect(h4.previous("")).toBe("plain repeat")
-    expect(errors).toEqual([])
-  })
-
-  test("fileHistory does not drop updated file chips with the same path across restarts", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), errors: string[] = []
-    const chips1 = new ChipTable(), f1 = chips1.addFile("src/app.ts", "export const v = 1\n")
-    new InputHistory(200, fileHistory(path, chips1, (e) => errors.push(e))).push(`check ${f1.token}`)
-
-    const chips2 = new ChipTable(), h2 = new InputHistory(200, fileHistory(path, chips2, (e) => errors.push(e)))
-    const f2 = chips2.addFile("src/app.ts", "export const v = 2\n")
-    expect(f2.token).toBe(f1.token)
+    const c2 = new ChipTable(), h2 = new InputHistory(200, fileHistory(chipPath, c2, (e) => errors.push(e)))
+    const pC = c2.addPaste("CCCCC"), f2 = c2.addFile("src/app.ts", "export const v = 2\n")
+    h2.push(pC.token)
     h2.push(`check ${f2.token}`)
-    expect(readFileSync(path, "utf8").split("\n").filter(Boolean)).toHaveLength(2)
+    expect(readFileSync(chipPath, "utf8").split("\n").filter(Boolean)).toHaveLength(5)
 
-    const latest = h2.previous("")!, older = h2.previous(latest)!
-    expect(chips2.expand(latest, { wrap: false }).text).toBe("check export const v = 2\n")
-    expect(chips2.expand(older, { wrap: false }).text).toBe("check export const v = 1\n")
-
-    const chips3 = new ChipTable(), h3 = new InputHistory(200, fileHistory(path, chips3, (e) => errors.push(e)))
-    expect(chips3.expand(h3.previous("")!, { wrap: false }).text).toBe("check export const v = 2\n")
-    expect(chips3.expand(h3.previous("")!, { wrap: false }).text).toBe("check export const v = 1\n")
+    // Identical paste content (even with shifted #N token) and plain-text repeats deduplicate across restarts
+    const c3 = new ChipTable(); c3.addPaste("unrelated")
+    const h3 = new InputHistory(200, fileHistory(chipPath, c3, (e) => errors.push(e)))
+    const rFile2 = h3.previous("")!, rPasteC = h3.previous(rFile2)!, rFile1 = h3.previous(rPasteC)!, rPasteA = h3.previous(rFile1)!, rMixed = h3.previous(rPasteA)!
+    expect(c3.expand(rFile2, { wrap: false }).text).toBe("check export const v = 2\n")
+    expect(c3.expand(rPasteC, { wrap: false }).text).toBe("CCCCC")
+    expect(c3.expand(rFile1, { wrap: false }).text).toBe("check export const v = 1\n")
+    expect(c3.expand(rPasteA, { wrap: false }).text).toBe("AAAAA")
+    expect(c3.expand(rMixed, { wrap: false }).text).toBe("x AAAAA y BBBBB z AAAAA")
+    h3.push("plain repeat")
+    const h4 = new InputHistory(200, fileHistory(chipPath, new ChipTable(), (e) => errors.push(e)))
+    h4.push("plain repeat")
+    expect(readFileSync(chipPath, "utf8").split("\n").filter(Boolean)).toHaveLength(6)
     expect(errors).toEqual([])
   })
 
-  test("fileHistory recovers entries written after an unterminated corrupt tail without blank-line drift", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), errors: string[] = []
-    mkdirSync(dirname(path), { recursive: true })
-    writeFileSync(path, '{"text":')
+  test("fileHistory reads only the tail window, keeps exact-boundary first lines, skips malformed entries, and recovers after an unterminated corrupt tail", () => {
+    const dir = tempDir(), errors: string[] = []
+    const tailPath = promptHistoryPath(dir, "/work/tail"), chips = new ChipTable()
+    new InputHistory(200, fileHistory(tailPath, chips, (e) => errors.push(e))).push("old")
+    appendFileSync(tailPath, `${JSON.stringify({ text: "x".repeat(historyTailBytes) })}\nnot json\n{"text":7}\n${JSON.stringify({ text: "kept", chips: [{ token: "[bad]", kind: "image" }] })}\n`)
+    const tailHist = new InputHistory(200, fileHistory(tailPath, chips, (e) => errors.push(e)))
+    expect(tailHist.previous("")).toBe("kept")
+    expect(tailHist.previous("kept")).toBeUndefined()
 
-    const writer = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
-    writer.push("first valid")
-    writer.push("second valid")
+    const boundaryPath = promptHistoryPath(dir, "/work/boundary"), firstLineJson = `${JSON.stringify({ text: "first in window" })}\n`
+    mkdirSync(dirname(boundaryPath), { recursive: true })
+    writeFileSync(boundaryPath, `${JSON.stringify({ text: "before window" })}\n${firstLineJson}${JSON.stringify({ text: "y".repeat(historyTailBytes - firstLineJson.length - 12) })}\n`)
+    const boundaryHist = new InputHistory(200, fileHistory(boundaryPath, new ChipTable(), (e) => errors.push(e)))
+    boundaryHist.previous("")
+    expect(boundaryHist.previous("")).toBe("first in window")
+    expect(boundaryHist.previous("")).toBeUndefined()
 
-    const reloaded = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
-    expect(reloaded.previous("")).toBe("second valid")
-    expect(reloaded.previous("second valid")).toBe("first valid")
-    expect(reloaded.previous("first valid")).toBeUndefined()
-
-    // Blank separator lines must not consume entries from the history limit.
-    writer.push("third valid")
-    const bounded = new InputHistory(2, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
+    const corruptPath = promptHistoryPath(dir, "/work/corrupt")
+    writeFileSync(corruptPath, '{"text":')
+    const writer = new InputHistory(200, fileHistory(corruptPath, new ChipTable(), (e) => errors.push(e)))
+    writer.push("first valid"); writer.push("second valid"); writer.push("third valid")
+    const bounded = new InputHistory(2, fileHistory(corruptPath, new ChipTable(), (e) => errors.push(e)))
     expect(bounded.previous("")).toBe("third valid")
     expect(bounded.previous("third valid")).toBe("second valid")
     expect(bounded.previous("second valid")).toBeUndefined()
     expect(errors).toEqual([])
   })
 
-  test.skipIf(process.platform === "win32")("fileHistory tightens loose permissions on pre-existing history file and directory", () => {
-    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), parent = dirname(path), errors: string[] = []
-    mkdirSync(parent, { recursive: true, mode: 0o755 }); chmodSync(parent, 0o755)
-    writeFileSync(path, `${JSON.stringify({ text: "restored" })}\n`, { mode: 0o644 }); chmodSync(path, 0o644)
-    expect(statSync(parent).mode & 0o777).toBe(0o755)
-    expect(statSync(path).mode & 0o777).toBe(0o644)
+  test("fileHistory keeps relay links and oversized entries off disk and enforces 0700/0600 permissions", () => {
+    const dir = tempDir(), path = promptHistoryPath(dir, "/work"), chips = new ChipTable(), errors: string[] = []
+    const h = new InputHistory(200, fileHistory(path, chips, (e) => errors.push(e)))
+    h.push("kept")
+    h.push(chips.addPaste("config\nhya://relay.example/room#topsecret\nend").token)
+    h.push(chips.addPaste("x".repeat(historyMaxEntryBytes)).token)
+    const disk = readFileSync(path, "utf8")
+    expect(disk).not.toContain("topsecret")
+    expect(disk.split("\n").filter(Boolean)).toHaveLength(2)
+    expect(h.previous("")).toStartWith("[paste #2")
 
-    const h = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
-    h.push("after tighten")
-    expect(statSync(parent).mode & 0o777).toBe(0o700)
-    expect(statSync(path).mode & 0o777).toBe(0o600)
-    expect(h.previous("")).toBe("after tighten")
-    expect(h.previous("after tighten")).toBe("restored")
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+      const loosePath = promptHistoryPath(tempDir(), "/work"), parent = dirname(loosePath)
+      mkdirSync(parent, { recursive: true, mode: 0o755 }); chmodSync(parent, 0o755)
+      writeFileSync(loosePath, `${JSON.stringify({ text: "restored" })}\n`, { mode: 0o644 }); chmodSync(loosePath, 0o644)
+      const tightened = new InputHistory(200, fileHistory(loosePath, new ChipTable(), (e) => errors.push(e)))
+      tightened.push("after tighten")
+      expect(statSync(parent).mode & 0o777).toBe(0o700)
+      expect(statSync(loosePath).mode & 0o777).toBe(0o600)
+      expect(tightened.previous("")).toBe("after tighten")
+      expect(tightened.previous("after tighten")).toBe("restored")
+    }
     expect(errors).toEqual([])
   })
 
@@ -260,12 +214,7 @@ describe("History, editor, escape, quit guard, and Vim mode", () => {
     const dir = tempDir(), path = promptHistoryPath(dir, "/work"), errors: string[] = []
     const a = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
     const b = new InputHistory(200, fileHistory(path, new ChipTable(), (e) => errors.push(e)))
-    a.push("from a 1")
-    b.push("from b 1")
-    a.push("from a 2")
-    b.push("from b 2")
-
-    // Open instances keep independent in-memory lists and do not live-sync.
+    a.push("from a 1"); b.push("from b 1"); a.push("from a 2"); b.push("from b 2")
     expect(a.previous("")).toBe("from a 2")
     expect(a.previous("from a 2")).toBe("from a 1")
     expect(a.previous("from a 1")).toBeUndefined()

@@ -10,9 +10,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::app::agent_model_config::{atomic_replace, lock_for};
+use crate::app::agent_model_config::{lock_for, stage_replace};
 use crate::app::oauth::id_token_email;
 pub(crate) use crate::provider::OAuthCredential;
+use crate::provider::OAuthError;
 
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
@@ -94,13 +95,26 @@ enum StoredAccount {
     SignedOut(SignedOutAccount),
 }
 
+pub(crate) fn merge_account_headers<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::<String, String>::new();
+    // Keep the last spelling and value, matching HeaderMap insertion order.
+    for (name, value) in entries {
+        headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+        headers.insert(name.clone(), value.clone());
+    }
+    headers
+}
+
 impl StoredAccount {
-    fn from_cred_with_meta(
+    fn from_cred_with_meta<'a>(
         cred: &AC,
         label: Option<String>,
         base_url: Option<String>,
-        headers: BTreeMap<String, String>,
+        header_entries: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Self {
+        let headers = merge_account_headers(header_entries);
         match cred {
             AC::Api { token } => Self::SignedIn(StoredCred::Api {
                 token: token.clone(),
@@ -161,6 +175,18 @@ impl StoredAccount {
                 Ok((cred, label, None, BTreeMap::new()))
             }
         }
+    }
+
+    fn to_saved_account(&self, id: u32, active: u32) -> io::Result<SavedAccount> {
+        let (credential, label, base_url, headers) = self.to_parts()?;
+        Ok(SavedAccount {
+            id,
+            active: id == active && credential.signed_in(),
+            credential,
+            label,
+            base_url,
+            headers,
+        })
     }
 
     fn to_cred(&self) -> io::Result<AC> {
@@ -480,9 +506,87 @@ fn read_json<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
     })
 }
 
-fn write_json(path: &Path, val: &impl Serialize) -> io::Result<()> {
+fn stage_json(path: &Path, val: &impl Serialize) -> io::Result<tempfile::NamedTempFile> {
     let json = serde_json::to_string_pretty(val).map_err(io::Error::other)?;
-    atomic_replace(path, &json, None).map_err(io::Error::other)
+    stage_replace(path, json.as_bytes(), None).map_err(io::Error::other)
+}
+
+/// Stages a sibling that rollback renames over `path`. A regular file gets a hard link that pins
+/// its inode, so rollback keeps its other links; a copy is used only where hard links are
+/// unsupported and the file has no other link to lose. On Unix a symlink gets a symlink to the
+/// same target. `None` means `path` did not exist.
+fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::TempPath>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == EK::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if meta.is_file() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let err = match tempfile::Builder::new().make_in(dir, |link| fs::hard_link(path, link)) {
+            Ok(link) => return Ok(Some(link.into_temp_path())),
+            Err(e) => e,
+        };
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            return Err(io_err(
+                err.kind(),
+                format!("back up hard-linked {}: {err}", path.display()),
+            ));
+        }
+        return stage_replace(path, &fs::read(path)?, Some(meta.permissions()))
+            .map(|file| Some(file.into_temp_path()))
+            .map_err(io::Error::other);
+    }
+    #[cfg(unix)]
+    if meta.is_symlink() {
+        let target = fs::read_link(path)?;
+        return tempfile::Builder::new()
+            .make_in(dir, |link| std::os::unix::fs::symlink(&target, link))
+            .map(|link| Some(link.into_temp_path()));
+    }
+    Err(io_err(
+        EK::InvalidInput,
+        format!("{} is not a regular file or symlink", path.display()),
+    ))
+}
+
+fn restore_credential_file(path: &Path, backup: Option<tempfile::TempPath>) -> io::Result<()> {
+    match backup {
+        Some(file) => file.persist(path).map_err(|e| e.error),
+        None => fs::remove_file(path),
+    }
+}
+
+/// Publishes staged files in order. If one fails, restores the files already published and
+/// returns the failed path with the error.
+fn publish_staged(
+    files: Vec<(PathBuf, tempfile::NamedTempFile)>,
+) -> Result<(), (PathBuf, io::Error)> {
+    // A failed rename leaves its target unchanged, so the last file needs no backup.
+    let mut backups = Vec::with_capacity(files.len());
+    for (path, _) in files.iter().take(files.len().saturating_sub(1)) {
+        backups.push(stage_credential_backup(path).map_err(|e| (path.clone(), e))?);
+    }
+    let mut backups = backups.into_iter();
+    let mut published: Vec<(PathBuf, _)> = Vec::with_capacity(files.len());
+    for (path, staged) in files {
+        if let Err(e) = staged.persist(&path) {
+            let mut message = format!("publish {}: {}", path.display(), e.error);
+            for (done, backup) in published.into_iter().rev() {
+                if let Err(e) = restore_credential_file(&done, backup) {
+                    message.push_str(&format!("; restore {}: {e}", done.display()));
+                }
+            }
+            return Err((path, io_err(e.error.kind(), message)));
+        }
+        published.push((path, backups.next().flatten()));
+    }
+    Ok(())
 }
 
 pub struct JsonFileCredentialStore {
@@ -587,10 +691,25 @@ impl JsonFileCredentialStore {
         &self,
         p: &str,
         updated: Option<Accts>,
-        mut raw_creds: BTreeMap<String, serde_json::Value>,
+        raw_creds: BTreeMap<String, serde_json::Value>,
         old_regs: Regs,
         regs_first: bool,
     ) -> io::Result<()> {
+        let files = self.stage_provider(p, updated, raw_creds, old_regs, regs_first)?;
+        let res = publish_staged(files).map_err(|(_, e)| e);
+        self.invalidate_cache();
+        res
+    }
+
+    /// Stages the credential files `updated` changes, in publication order.
+    fn stage_provider(
+        &self,
+        p: &str,
+        updated: Option<Accts>,
+        mut raw_creds: BTreeMap<String, serde_json::Value>,
+        old_regs: Regs,
+        regs_first: bool,
+    ) -> io::Result<Vec<(PathBuf, tempfile::NamedTempFile)>> {
         let mut regs = old_regs.clone();
         match updated {
             Some(mut a) => {
@@ -637,21 +756,13 @@ impl JsonFileCredentialStore {
                 regs.remove(p);
             }
         }
-        let wc = || write_json(&self.path, &raw_creds);
-        let wr = || {
-            if regs != old_regs {
-                write_json(&self.regs_path(), &regs)
-            } else {
-                Ok(())
-            }
-        };
-        let res = if regs_first {
-            wr().and_then(|()| wc())
-        } else {
-            wc().and_then(|()| wr())
-        };
-        self.invalidate_cache();
-        res
+        let mut files = vec![(self.path.clone(), stage_json(&self.path, &raw_creds)?)];
+        if regs != old_regs {
+            let regs_path = self.regs_path();
+            let staged = stage_json(&regs_path, &regs)?;
+            files.insert(usize::from(!regs_first), (regs_path, staged));
+        }
+        Ok(files)
     }
 
     fn invalidate_cache(&self) {
@@ -754,6 +865,13 @@ impl JsonFileCredentialStore {
         self.read_provider(p, |s| s.map(|s| s.map[&s.active].to_cred()).transpose())
     }
 
+    pub(crate) fn load_active_account(&self, p: &str) -> io::Result<Option<SavedAccount>> {
+        self.read_provider(p, |s| {
+            s.map(|s| s.map[&s.active].to_saved_account(s.active, s.active))
+                .transpose()
+        })
+    }
+
     /// Advisory snapshot for read-only previews. Writers must recheck under the store lock.
     pub(crate) fn preview(&self, p: &str) -> io::Result<Option<AC>> {
         validate_provider_id(p)?;
@@ -769,67 +887,106 @@ impl JsonFileCredentialStore {
         cred: &AC,
         stored: StoredAccount,
         opts: &SaveAccountOptions,
-    ) -> io::Result<u32> {
-        let id = match cur.as_mut() {
-            Some(s) => {
-                let id = match opts.mode {
-                    SaveAccountMode::InsertNew => {
-                        if let Some(ref lbl) = opts.label
-                            && s.find_by_label(lbl).is_some()
-                        {
-                            return Err(io_err(
-                                EK::AlreadyExists,
-                                format!("provider `{p}` already has an account labeled `{lbl}`"),
-                            ));
-                        }
-                        s.next_id(p)?
-                    }
-                    SaveAccountMode::ReplaceOrInsert => {
-                        if let Some(ref lbl) = opts.label {
-                            if let Some(existing) = s.find_by_label(lbl) {
-                                existing
-                            } else if matches!(cred, AC::OAuth(_)) {
-                                s.map
-                                    .iter()
-                                    .rfind(|(_, v)| {
-                                        v.label().is_none()
-                                            && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                    })
-                                    .map(|(&i, _)| i)
-                                    .map_or_else(|| s.next_id(p), Ok)?
-                            } else {
-                                s.next_id(p)?
-                            }
-                        } else {
-                            let matched = match cred {
-                                AC::Api { .. } => s
-                                    .map
-                                    .iter()
-                                    .rfind(|(_, v)| {
-                                        v.label().is_none()
-                                            && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                    })
-                                    .map(|(&i, _)| i),
-                                _ => s.find_id(|o| same_account(o, cred)),
-                            };
-                            match matched {
-                                Some(id) => id,
-                                None => s.next_id(p)?,
-                            }
-                        }
-                    }
-                };
-                s.map.insert(id, stored);
-                s.active = id;
-                id
+        account: Option<u32>,
+        fallback_base_url: Option<&str>,
+    ) -> io::Result<SavedAccount> {
+        let s = cur.get_or_insert_with(|| Accts {
+            active: 1,
+            map: BTreeMap::new(),
+        });
+        let id = if let Some(id) = account {
+            if !s.map.contains_key(&id) {
+                return Err(io_err(
+                    EK::NotFound,
+                    format!("account {id} of `{p}` was removed during login; nothing was saved"),
+                ));
             }
-            None => {
-                let map = BTreeMap::from([(1, stored)]);
-                *cur = Some(Accts { active: 1, map });
-                1
+            if let Some(ref label) = opts.label
+                && s.find_by_label(label).is_some_and(|other| other != id)
+            {
+                return Err(io_err(
+                    EK::AlreadyExists,
+                    format!("provider `{p}` already has an account labeled `{label}`"),
+                ));
+            }
+            id
+        } else {
+            match opts.mode {
+                SaveAccountMode::InsertNew => {
+                    if let Some(ref lbl) = opts.label
+                        && s.find_by_label(lbl).is_some()
+                    {
+                        return Err(io_err(
+                            EK::AlreadyExists,
+                            format!("provider `{p}` already has an account labeled `{lbl}`"),
+                        ));
+                    }
+                    s.next_id(p)?
+                }
+                SaveAccountMode::ReplaceOrInsert => {
+                    if let Some(ref lbl) = opts.label {
+                        if let Some(existing) = s.find_by_label(lbl) {
+                            existing
+                        } else if matches!(cred, AC::OAuth(_)) {
+                            s.map
+                                .iter()
+                                .rfind(|(_, v)| {
+                                    v.label().is_none()
+                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
+                                })
+                                .map(|(&i, _)| i)
+                                .map_or_else(|| s.next_id(p), Ok)?
+                        } else {
+                            s.next_id(p)?
+                        }
+                    } else {
+                        let matched = match cred {
+                            AC::Api { .. } => s
+                                .map
+                                .iter()
+                                .rfind(|(_, v)| {
+                                    v.label().is_none()
+                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
+                                })
+                                .map(|(&i, _)| i),
+                            _ => s.find_id(|o| same_account(o, cred)),
+                        };
+                        match matched {
+                            Some(id) => id,
+                            None => s.next_id(p)?,
+                        }
+                    }
+                }
             }
         };
-        Ok(id)
+        let old = s.map.get(&id);
+        let stored = if old.is_some() || fallback_base_url.is_some() {
+            let headers = old
+                .and_then(StoredAccount::headers)
+                .into_iter()
+                .flatten()
+                .chain(stored.headers().into_iter().flatten());
+            StoredAccount::from_cred_with_meta(
+                cred,
+                stored
+                    .label()
+                    .or_else(|| old.and_then(StoredAccount::label))
+                    .map(str::to_owned),
+                // A login fallback applies only to an account without its own endpoint.
+                stored
+                    .base_url()
+                    .or_else(|| old.and_then(StoredAccount::base_url))
+                    .or(fallback_base_url)
+                    .map(str::to_owned),
+                headers,
+            )
+        } else {
+            stored
+        };
+        let saved = stored.to_saved_account(id, id)?;
+        s.map.insert(id, stored);
+        s.active = id;
+        Ok(saved)
     }
 
     pub fn save(&self, p: &str, cred: &AC) -> io::Result<u32> {
@@ -837,28 +994,73 @@ impl JsonFileCredentialStore {
     }
 
     pub fn save_account(&self, p: &str, cred: &AC, opts: SaveAccountOptions) -> io::Result<u32> {
+        let stored = Self::prepare_account(cred, &opts)?;
+        self.edit(p, false, |cur| {
+            let saved = Self::save_account_into(cur, p, cred, stored, &opts, None, None)?;
+            Ok((true, saved.id))
+        })
+    }
+
+    fn prepare_account(cred: &AC, opts: &SaveAccountOptions) -> io::Result<StoredAccount> {
         if let Some(ref lbl) = opts.label {
             validate_account_label(lbl)?;
         }
-        let base_url = match opts.base_url {
-            Some(ref u) => {
-                crate::app::config::validate_base_url(u)
-                    .map_err(|m| io_err(EK::InvalidInput, m))?;
-                Some(u.trim_end_matches('/').to_owned())
-            }
-            None => None,
-        };
-        let stored = StoredAccount::from_cred_with_meta(
-            cred,
-            opts.label.clone(),
-            base_url,
-            opts.headers.clone(),
-        );
-        // Validate credential payload before mutating disk state.
+        let base_url = opts
+            .base_url
+            .as_deref()
+            .map(Self::normalize_endpoint)
+            .transpose()?;
+        let stored =
+            StoredAccount::from_cred_with_meta(cred, opts.label.clone(), base_url, &opts.headers);
         stored.to_parts()?;
-        self.edit(p, false, |cur| {
-            Ok((true, Self::save_account_into(cur, p, cred, stored, &opts)?))
-        })
+        Ok(stored)
+    }
+
+    fn normalize_endpoint(url: &str) -> io::Result<String> {
+        crate::app::config::validate_base_url(url).map_err(|m| io_err(EK::InvalidInput, m))?;
+        Ok(url.trim_end_matches('/').to_owned())
+    }
+
+    pub(super) fn save_login(
+        &self,
+        p: &str,
+        cred: &AC,
+        opts: SaveAccountOptions,
+        account: Option<u32>,
+        fallback_base_url: Option<&str>,
+        models: Option<(&Path, tempfile::NamedTempFile)>,
+    ) -> Result<SavedAccount, OAuthError> {
+        let stored = Self::prepare_account(cred, &opts)?;
+        let fallback = fallback_base_url
+            .map(Self::normalize_endpoint)
+            .transpose()?;
+        validate_provider_id(p)?;
+        // OAuth login takes the models lock first, then keeps this lock through rollback.
+        let _lock = self.lock()?;
+        let (raw_creds, regs) = self.read_raw()?;
+        let mut cur = self.parse_provider(p, &raw_creds, &regs)?;
+        let saved = Self::save_account_into(
+            &mut cur,
+            p,
+            cred,
+            stored,
+            &opts,
+            account,
+            fallback.as_deref(),
+        )?;
+        let mut files = self.stage_provider(p, cur, raw_creds, regs, false)?;
+        let models_path = models.as_ref().map(|(path, _)| path.to_path_buf());
+        files.extend(models.map(|(path, staged)| (path.to_path_buf(), staged)));
+        let res = publish_staged(files);
+        self.invalidate_cache();
+        res.map_err(|(path, e)| {
+            if models_path.as_ref() == Some(&path) {
+                OAuthError::Config(e.to_string())
+            } else {
+                e.into()
+            }
+        })?;
+        Ok(saved)
     }
 
     pub(crate) fn save_if(
@@ -868,7 +1070,7 @@ impl JsonFileCredentialStore {
         accept: impl FnOnce(Option<&AC>) -> bool,
     ) -> io::Result<Option<u32>> {
         let opts = SaveAccountOptions::default();
-        let stored = StoredAccount::from_cred_with_meta(cred, None, None, BTreeMap::new());
+        let stored = StoredAccount::from_cred_with_meta(cred, None, None, std::iter::empty());
         stored.to_parts()?;
         self.edit(p, false, |cur| {
             let existing = cur
@@ -878,8 +1080,8 @@ impl JsonFileCredentialStore {
             if !accept(existing.as_ref()) {
                 return Ok((false, None));
             }
-            let id = Self::save_account_into(cur, p, cred, stored, &opts)?;
-            Ok((true, Some(id)))
+            let saved = Self::save_account_into(cur, p, cred, stored, &opts, None, None)?;
+            Ok((true, Some(saved.id)))
         })
     }
 
@@ -916,17 +1118,7 @@ impl JsonFileCredentialStore {
             let Some(s) = s else { return Ok(Vec::new()) };
             s.map
                 .into_iter()
-                .map(|(id, r)| {
-                    let (credential, label, base_url, headers) = r.to_parts()?;
-                    Ok(SavedAccount {
-                        id,
-                        active: id == s.active && credential.signed_in(),
-                        credential,
-                        label,
-                        base_url,
-                        headers,
-                    })
-                })
+                .map(|(id, r)| r.to_saved_account(id, s.active))
                 .collect()
         })
     }
@@ -1011,61 +1203,6 @@ impl JsonFileCredentialStore {
                 credential: r.to_cred()?,
                 _lock: lock,
             }))
-        })
-    }
-
-    pub(crate) fn replace_account_with_meta(
-        &self,
-        p: &str,
-        id: u32,
-        cred: &AC,
-        label_override: Option<String>,
-        base_url_override: Option<String>,
-    ) -> io::Result<bool> {
-        if let Some(ref lbl) = label_override {
-            validate_account_label(lbl)?;
-        }
-        let base_url_override = match base_url_override {
-            Some(u) => {
-                crate::app::config::validate_base_url(&u)
-                    .map_err(|m| io_err(EK::InvalidInput, m))?;
-                Some(u.trim_end_matches('/').to_owned())
-            }
-            None => None,
-        };
-        self.edit(p, false, |cur| {
-            let Some(s) = cur.as_mut().filter(|s| s.map.contains_key(&id)) else {
-                return Ok((false, false));
-            };
-            if let Some(ref lbl) = label_override
-                && s.find_by_label(lbl).is_some_and(|other| other != id)
-            {
-                return Err(io_err(
-                    EK::AlreadyExists,
-                    format!("provider `{p}` already has an account labeled `{lbl}`"),
-                ));
-            }
-            let (old_label, old_base_url, old_headers) = s
-                .map
-                .get(&id)
-                .map(|existing| {
-                    (
-                        existing.label().map(str::to_owned),
-                        existing.base_url().map(str::to_owned),
-                        existing.headers().cloned().unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default();
-            let stored = StoredAccount::from_cred_with_meta(
-                cred,
-                label_override.or(old_label),
-                base_url_override.or(old_base_url),
-                old_headers,
-            );
-            stored.to_parts()?;
-            s.map.insert(id, stored);
-            s.active = id;
-            Ok((true, true))
         })
     }
 
@@ -1349,6 +1486,11 @@ pub(crate) fn cached_auth(dir: &Path) -> Arc<CachedAuth> {
 }
 
 impl CachedAuth {
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.changes.generation()
+    }
+
     pub(crate) fn store(&self) -> &JsonFileCredentialStore {
         &self.store
     }
@@ -1626,29 +1768,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_account_roundtrip_and_redaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
-        let api = AC::Api {
-            token: "sk-secret-123".into(),
-        };
-        assert!(!format!("{api:?}").contains("sk-secret-123"));
-        assert_eq!(store.save("openai", &api).unwrap(), 1);
-        assert_eq!(
-            load_token_in(dir.path(), "openai").unwrap().as_deref(),
-            Some("sk-secret-123")
-        );
-        assert!(validate_provider_id("../evil").is_err());
-        store
-            .begin_logout("openai", 1)
-            .unwrap()
-            .unwrap()
-            .finish(false)
-            .unwrap();
-        assert!(store.load("openai").unwrap().is_none());
-    }
-
-    #[test]
     fn broken_or_empty_provider_entry_does_not_block_saving_unrelated_provider() {
         let dir = tempfile::tempdir().unwrap();
         let path = auth_file_in(dir.path());
@@ -1716,6 +1835,24 @@ mod tests {
     fn multi_account_api_keys_labels_urls_activation_and_redaction() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+
+        let api = AC::Api {
+            token: "sk-secret-123".into(),
+        };
+        assert!(!format!("{api:?}").contains("sk-secret-123"));
+        assert!(validate_provider_id("../evil").is_err());
+        assert_eq!(store.save("openai", &api).unwrap(), 1);
+        assert_eq!(
+            load_token_in(dir.path(), "openai").unwrap().as_deref(),
+            Some("sk-secret-123")
+        );
+        store
+            .begin_logout("openai", 1)
+            .unwrap()
+            .unwrap()
+            .finish(false)
+            .unwrap();
+        assert!(store.load("openai").unwrap().is_none());
 
         // Insert two distinct API-key accounts with labels, custom base_url, and headers.
         let mut h1 = BTreeMap::new();
@@ -1915,18 +2052,20 @@ mod tests {
             .unwrap()
             .clone();
 
-        // Attach label and base_url via replace_account_with_meta, then refresh OAuth token.
-        assert!(
-            store
-                .replace_account_with_meta(
-                    "anthropic",
-                    1,
-                    &AC::OAuth(old_oauth.clone()),
-                    Some("pro-acct".into()),
-                    Some("https://custom.anthropic.example/v1".into()),
-                )
-                .unwrap()
-        );
+        store
+            .save_login(
+                "anthropic",
+                &AC::OAuth(old_oauth.clone()),
+                SaveAccountOptions {
+                    label: Some("pro-acct".into()),
+                    base_url: Some("https://custom.anthropic.example/v1".into()),
+                    ..Default::default()
+                },
+                Some(1),
+                None,
+                None,
+            )
+            .unwrap();
         let mut next_oauth = old_oauth.clone();
         next_oauth.access_token = "new-access".into();
         next_oauth.expires_at = "2099-01-01T00:00:00Z".into();
@@ -1947,65 +2086,242 @@ mod tests {
     }
 
     #[test]
-    fn unlabeled_replace_or_insert_preserves_named_api_accounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Tenant".into(), "acme".into());
+    fn replace_or_insert_preserves_named_accounts_metadata_and_merges_headers_case_insensitively() {
+        use reqwest::header::{HeaderMap, HeaderName};
 
-        // Save a named API account with custom base_url and headers.
-        let named_id = store
+        let root = tempfile::tempdir().unwrap();
+        let store_in = |sub: &str| {
+            let p = root.path().join(sub);
+            fs::create_dir_all(&p).unwrap();
+            JsonFileCredentialStore::new(auth_file_in(&p))
+        };
+
+        // 1. Unlabeled ReplaceOrInsert preserves named API accounts and replaces only the unlabeled slot.
+        {
+            let store = store_in("unlabeled");
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("X-Tenant".into(), "acme".into());
+            let named_id = store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "sk-named-work".into(),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::ReplaceOrInsert,
+                        label: Some("work".into()),
+                        base_url: Some("https://relay.example/v1".into()),
+                        headers: hdrs.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(named_id, 1);
+            assert_eq!(
+                store
+                    .save(
+                        "openai",
+                        &AC::Api {
+                            token: "sk-plain-1".into(),
+                        },
+                    )
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                store
+                    .save(
+                        "openai",
+                        &AC::Api {
+                            token: "sk-plain-2".into(),
+                        },
+                    )
+                    .unwrap(),
+                2
+            );
+            let accounts = store.accounts("openai").unwrap();
+            assert_eq!(accounts.len(), 2);
+            let work = accounts.iter().find(|a| a.id == 1).unwrap();
+            assert_eq!(work.label.as_deref(), Some("work"));
+            assert_eq!(work.base_url.as_deref(), Some("https://relay.example/v1"));
+            assert_eq!(work.headers, hdrs);
+            assert_eq!(work.credential.access_token(), "sk-named-work");
+            let plain = accounts.iter().find(|a| a.id == 2).unwrap();
+            assert_eq!(plain.label, None);
+            assert_eq!(plain.base_url, None);
+            assert!(plain.headers.is_empty());
+            assert_eq!(plain.credential.access_token(), "sk-plain-2");
+            assert!(plain.active);
+        }
+
+        // 2. ReplaceOrInsert overrides account headers case-insensitively and deduplicates incoming header names.
+        for (idx, (old_name, new_name)) in [
+            ("x-relay-tenant", "X-Relay-Tenant"),
+            ("X-Relay-Tenant", "x-relay-tenant"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = store_in(&format!("override-{idx}"));
+            let id = store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "old".into(),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::InsertNew,
+                        label: Some("work".into()),
+                        headers: BTreeMap::from([
+                            (old_name.into(), "old".into()),
+                            ("X-Other".into(), "keep".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .save_account(
+                        "openai",
+                        &AC::Api {
+                            token: "new".into()
+                        },
+                        SaveAccountOptions {
+                            label: Some("work".into()),
+                            headers: BTreeMap::from([(new_name.into(), "new".into())]),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                id
+            );
+
+            let account = store.accounts("openai").unwrap().remove(0);
+            let mut effective = HeaderMap::new();
+            for (name, value) in &account.headers {
+                effective.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            assert_eq!(
+                effective["x-relay-tenant"], "new",
+                "{old_name} -> {new_name}"
+            );
+            assert_eq!(
+                account.headers,
+                BTreeMap::from([
+                    (new_name.into(), "new".into()),
+                    ("X-Other".into(), "keep".into()),
+                ]),
+                "{old_name} -> {new_name}"
+            );
+        }
+
+        let dedup_store = store_in("dedup");
+        for mode in [SaveAccountMode::InsertNew, SaveAccountMode::ReplaceOrInsert] {
+            dedup_store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "key".into(),
+                    },
+                    SaveAccountOptions {
+                        mode,
+                        label: Some("work".into()),
+                        headers: BTreeMap::from([
+                            ("X-Relay-Tenant".into(), "first".into()),
+                            ("x-relay-tenant".into(), "last".into()),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                dedup_store.accounts("openai").unwrap()[0].headers,
+                BTreeMap::from([("x-relay-tenant".into(), "last".into())]),
+                "{mode:?}"
+            );
+        }
+
+        // 3. ReplaceOrInsert keeps matched account metadata across OAuth re-login and API key rotation.
+        let oauth = |access: &str| {
+            AC::OAuth(OAuthCredential {
+                oauth_type: "claude-plan".into(),
+                client_id: None,
+                access_token: access.into(),
+                refresh_token: format!("{access}-refresh"),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                account_id: Some("acct-42".into()),
+                id_token: None,
+            })
+        };
+        let hdrs = BTreeMap::from([("x-relay-tenant".to_owned(), "t1".to_owned())]);
+        let relay = SaveAccountOptions {
+            mode: SaveAccountMode::InsertNew,
+            label: Some("work".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            headers: hdrs.clone(),
+        };
+
+        let store = store_in("oauth-match");
+        store
+            .save(
+                "anthropic",
+                &AC::Api {
+                    token: "sk-default".into(),
+                },
+            )
+            .unwrap();
+        store
+            .save_account("anthropic", &oauth("tok-old"), relay.clone())
+            .unwrap();
+        let id = store
+            .save_account(
+                "anthropic",
+                &oauth("tok-new"),
+                SaveAccountOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(id, 2);
+        let a = store.accounts("anthropic").unwrap().remove(1);
+        assert_eq!(a.credential.access_token(), "tok-new");
+        assert_eq!(a.label.as_deref(), Some("work"));
+        assert_eq!(a.base_url.as_deref(), Some("https://relay.example.com/v1"));
+        assert_eq!(a.headers, hdrs);
+
+        let store = store_in("rotate");
+        store
             .save_account(
                 "openai",
                 &AC::Api {
-                    token: "sk-named-work".into(),
+                    token: "sk-old".into(),
+                },
+                relay,
+            )
+            .unwrap();
+        store
+            .save_account(
+                "openai",
+                &AC::Api {
+                    token: "sk-new".into(),
                 },
                 SaveAccountOptions {
-                    mode: SaveAccountMode::ReplaceOrInsert,
                     label: Some("work".into()),
-                    base_url: Some("https://relay.example/v1".into()),
-                    headers: hdrs.clone(),
+                    headers: BTreeMap::from([("x-extra".to_owned(), "1".to_owned())]),
+                    ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(named_id, 1);
-
-        // Unlabeled ReplaceOrInsert (e.g. ordinary `hya auth login`) must NOT clobber
-        // the named slot's token, label, endpoint, or headers; it allocates a new slot.
-        let unlabeled_id = store
-            .save(
-                "openai",
-                &AC::Api {
-                    token: "sk-plain-1".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(unlabeled_id, 2);
-
-        // A second unlabeled login replaces the unlabeled slot (2) without touching slot 1.
-        let replaced_id = store
-            .save(
-                "openai",
-                &AC::Api {
-                    token: "sk-plain-2".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(replaced_id, 2);
-
-        let accounts = store.accounts("openai").unwrap();
-        assert_eq!(accounts.len(), 2);
-        let work = accounts.iter().find(|a| a.id == 1).unwrap();
-        assert_eq!(work.label.as_deref(), Some("work"));
-        assert_eq!(work.base_url.as_deref(), Some("https://relay.example/v1"));
-        assert_eq!(work.headers, hdrs);
-        assert_eq!(work.credential.access_token(), "sk-named-work");
-
-        let plain = accounts.iter().find(|a| a.id == 2).unwrap();
-        assert_eq!(plain.label, None);
-        assert_eq!(plain.base_url, None);
-        assert!(plain.headers.is_empty());
-        assert_eq!(plain.credential.access_token(), "sk-plain-2");
-        assert!(plain.active);
+        let a = store.accounts("openai").unwrap().remove(0);
+        assert_eq!(a.credential.access_token(), "sk-new");
+        assert_eq!(a.base_url.as_deref(), Some("https://relay.example.com/v1"));
+        assert_eq!(
+            a.headers,
+            BTreeMap::from([
+                ("x-extra".to_owned(), "1".to_owned()),
+                ("x-relay-tenant".to_owned(), "t1".to_owned()),
+            ])
+        );
     }
 }

@@ -15,14 +15,15 @@ use std::{
 use crate::provider::helpers::{
     captured_request, catalog_headers, credential, fast_retry, json_ok, sse_ok, start_sse_server,
 };
+use crate::provider_test_support::{request as req, start_scripted_server};
 use futures::StreamExt as _;
 use hya_backend::provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
-use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
-    Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -347,6 +348,88 @@ async fn in_stream_error_frames_surface_once_without_replay() {
     assert_eq!(text, "partial");
     assert_eq!(events.iter().filter(|e| e.is_err()).count(), 1);
     assert!(matches!(events.last(), Some(Err(error)) if error.to_string().contains(CONCURRENCY)));
+}
+
+#[tokio::test]
+async fn http_200_json_content_type_streams_sse_and_classifies_bounded_json_errors() {
+    let sse_body = concat!(
+        "\u{feff}\r\n: keepalive\r\n\r\n",
+        "event: message\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let err_body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let blank_line_err_body =
+        "{\"error\":\n\n{\"message\":\"quota exceeded\",\"type\":\"insufficient_quota\"}}";
+    let padding = " ".repeat(512 * 1024);
+    let oversized_err_body =
+        format!("{{\"error\":{padding}\n\n{padding}{{\"message\":\"quota exceeded\"}}}}");
+
+    let (url, _, _) = start_scripted_server(vec![
+        json_ok(sse_body),
+        json_ok(err_body),
+        json_ok(blank_line_err_body),
+        json_ok(&oversized_err_body),
+    ])
+    .await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+
+    let ok_events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        matches!(
+            ok_events.as_slice(),
+            [
+                Event::TextStart { .. },
+                Event::TextDelta { delta, .. },
+                Event::TextEnd { .. },
+                Event::MessageFinished { finish: FinishReason::Stop, .. },
+            ] if delta == "hello"
+        ),
+        "{ok_events:?}"
+    );
+
+    let err1: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(err1.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
+        "{err1:?}"
+    );
+
+    let err2: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(err2.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
+        "{err2:?}"
+    );
+
+    let err3: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(err3.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
+        "{err3:?}"
+    );
 }
 
 #[tokio::test]
@@ -817,6 +900,63 @@ async fn compact_responses_uses_protocol_compact_wire() {
         }
     ));
     assert_eq!(conns.load(Ordering::SeqCst), 2);
+
+    // A body that stalls after its headers ends at the idle timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n{\"kept\":[")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let provider = HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()])
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(100));
+    let result = timeout(
+        Duration::from_secs(10),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .expect("the stalled body read is bounded");
+    assert!(
+        matches!(result, Err(ProviderError::Transport(_))),
+        "{result:?}"
+    );
+    server.abort();
+
+    // A body over the size cap fails instead of buffering without bound.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
+            .await;
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..=64 {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let provider =
+        HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()]).unwrap();
+    let result = timeout(
+        Duration::from_secs(30),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result, Err(ProviderError::Http(m)) if m.contains("exceeds")),
+        "{result:?}"
+    );
+    server.abort();
 }
 
 // ---- mock HTTP test servers ----

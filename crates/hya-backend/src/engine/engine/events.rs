@@ -15,7 +15,6 @@ use hya_native_v3_wire::domain::{
 };
 use tokio::runtime::{Builder, Handle, Id};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
 const OBSERVER_QUEUE_CAP: usize = 4096;
 const OBSERVER_BATCH_MAX: usize = 64;
@@ -244,7 +243,6 @@ impl SessionEngine {
         on_committed: Option<Box<dyn FnOnce() + Send>>,
         reservation: Option<Arc<ToolReservation>>,
         completion: OwnedMutexGuard<()>,
-        cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let mut callbacks = Vec::new();
         for s in staged {
@@ -259,7 +257,6 @@ impl SessionEngine {
             callbacks,
             reservation.into_iter().collect(),
             completion,
-            cancel,
         )
         .await
     }
@@ -273,7 +270,6 @@ impl SessionEngine {
         callbacks: Vec<Box<dyn FnOnce() + Send>>,
         reservations: Vec<Arc<ToolReservation>>,
         completion: OwnedMutexGuard<()>,
-        cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
         let (engine, activation) = (self.clone(), activation_hook_for(session));
         if results.iter().all(|r| r.staged.is_empty()) && artifacts.is_empty() {
@@ -293,7 +289,6 @@ impl SessionEngine {
                 claim,
                 session,
                 results,
-                cancel,
                 move |envs| async move {
                     artifacts.into_iter().for_each(|a| a());
                     let fut = engine.emit_committed(envs);

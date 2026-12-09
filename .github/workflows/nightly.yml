@@ -23,7 +23,7 @@ env:
 
 jobs:
   soak:
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,11 +38,55 @@ jobs:
       - name: build hya binary
         id: build
         run: cargo build --locked -p hya-backend --bin hya
-      - name: hya-relay ignored soak tests
+      # Ignored tests that fit the nightly profile's 120 s limit; an empty
+      # selection fails.
+      - name: hya-backend relay soak, idle cut, FUSE fault, and registry stall tests
         if: ${{ !cancelled() }}
-        run: cargo nextest run --profile nightly --run-ignored=only --no-tests=warn -p hya-relay
+        run: >-
+          cargo nextest run --profile nightly --run-ignored=only -p hya-backend
+          -E 'test(=relay::tunnel::five_mib_round_trip_with_small_records_both_directions) | test(=fault_injection::bundle_registry::slow_bundle_registry_open_survives_32s_stall) | test(=relay_doctor::relay_doctor_measure_idle_reports_the_proxy_idle_cut) | test(=engine::kernel::bash_timeout_and_cancellation_ignore_files_on_stalled_fuse)'
       - name: hya-e2e ignored OS fault and soak tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           HYA_E2E_BACKEND_BIN: ${{ github.workspace }}/target/debug/hya
         run: cargo nextest run --profile nightly --run-ignored=only --no-tests=warn --test-threads=1 -p hya-e2e
+
+  abi-v3-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          require-pinned-name: "true"
+          extra-toolchains: "1.91.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: runner.environment == 'github-hosted'
+        with:
+          cache-on-failure: true
+          cache-workspaces: false
+      - name: Fetch locked matrix dependencies
+        run: bash .github/scripts/abi-v3-matrix.sh --fetch-deps
+      - name: Seeded backward, restricted forward, and cross-compiler MSRV checks
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash .github/scripts/abi-v3-matrix.sh --cross-compiler
+      - name: Build Rust SDK native_v3 example under MSRV 1.91.0 and verify conformance
+        shell: bash
+        run: |
+          set -euo pipefail
+          msrv_target="${RUNNER_TEMP}/msrv-target"
+          cargo +1.91.0 build --locked -p hya-bundle-sdk --example native_v3 --target-dir "$msrv_target"
+          "${CARGO_TARGET_DIR}/abi-v3-matrix/current/host" "$msrv_target/debug/examples/libnative_v3.so"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment == 'github-hosted'
+        with:
+          path: target/abi-v3-matrix/releases
+          key: abi-v3-kits-x64-v1-${{ hashFiles('versions.toml') }}
+          restore-keys: abi-v3-kits-x64-v1-
+      - name: Published ABI v3 kit compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/abi-v3-release-matrix.py --target x86_64-unknown-linux-gnu

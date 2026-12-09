@@ -5,7 +5,7 @@ import * as W from "./wire.gen"
 
 export const HOOK_NAMES = ["event", "command.execute.before", "experimental.text.complete", "message.user.before", "chat.params", "tool.execute.before", "tool.execute.after", "permission.ask", "permission.approve", "model.fallback"] as const satisfies readonly W.HookName[]
 const CHAT_SCOPES = ["params_only", "last_message", "full_history"] as const
-const PATCH_FIELDS = new Set(["model", "system", "messages", "tools", "temperature", "top_p", "max_output_tokens", "reasoning_effort", "extra"])
+const PATCH_FIELDS = new Set(["model", "system", "messages", "tools", "temperature", "max_output_tokens", "reasoning_effort", "extra"])
 type HookFn = (params: unknown) => unknown | Promise<unknown>
 
 const chatScope = (h: ExtensionHooks): W.ChatParamsScope => { const s = h["chat.params.scope"]; if (s === undefined) return "params_only"; if (!W.isChatParamsScope(s)) throw new Error("invalid chat.params.scope"); return s }
@@ -87,7 +87,11 @@ export async function runChatParamsHooks(hooks: readonly ExtensionHooks[], param
     let ret: W.ChatParamsPatch | undefined
     if (isRecord(raw)) {
       const { request, outcome, ...outer } = raw
-      if ((request === undefined || isRecord(request)) && (outcome === undefined || (request !== undefined && outcome === "continue"))) {
+      if (
+        (request === undefined || isRecord(request)) &&
+        (outcome === undefined || (request !== undefined && outcome === "continue")) &&
+        (request === undefined || !Object.hasOwn(request, "top_p") || request.top_p === null)
+      ) {
         const leg = !isRecord(request) ? {} : Object.fromEntries(Object.entries(canon(request)).filter(([k]) => PATCH_FIELDS.has(k)))
         if (scope === "params_only") delete leg.messages; if (scope !== "full_history") delete leg.tools
         const p = { ...leg, ...canon(outer) }

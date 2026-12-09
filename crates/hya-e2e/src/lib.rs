@@ -2,7 +2,6 @@
 
 mod backend;
 mod fake_llm;
-pub mod provider_test_support;
 
 use hya_api::sdk::Client;
 use hya_api::v2 as pb;

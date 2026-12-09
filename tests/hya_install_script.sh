@@ -14,7 +14,7 @@ prefix="$scratch/prefix"
 export profile_log="$scratch/profile.log"
 unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE \
   HYA_BUN_PATH HYA_REUSE_BUN_PATH HYA_BUN_RELEASES_URL HYA_BUN_SHA256 \
-  HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256
+  HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256 HYA_SHA256SUMS_FILE
 mkdir -p "$releases"
 
 fail() { printf 'hya installer contract: %s\n' "$*" >&2; exit 1; }
@@ -230,7 +230,7 @@ grep -Fq 'HYA_REGISTRY_URL=file:///path/to/mirror' <<<"$out" || fail "missing mi
 # --- .tar.xz release & installer-managed pinned Bun 1.4.2 + @opentui/core 0.5.12 tests ---
 
 make_xz_release() {
-  local version=$1 reported=${2:-$1}
+  local version=$1 reported=${2:-$1} pins=${3:-}
   local package="hya-${version}-${target}" archive="$releases/hya-${version}-${target}.tar.xz"
   rm -rf "${scratch:?}/$package"
   mkdir -p \
@@ -262,6 +262,7 @@ EOF
   printf '%s\n' web >"$scratch/$package/lib/hya/tui-web/src/main.ts"
   printf '%s\n' '<html></html>' >"$scratch/$package/lib/hya/tui-web/dist/web/index.html"
   printf '%s\n' sdk >"$scratch/$package/lib/hya/tui-sdk/src/main.ts"
+  [[ -z $pins ]] || cp "$pins" "$scratch/$package/lib/hya/runtime-pins.sh"
   tar -cf - -C "$scratch" "$package" | xz -1 >"$archive"
   mkdir -p "$releases/download/v$version"
   cp "$archive" "$releases/download/v$version/"
@@ -490,5 +491,44 @@ out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$old_bun" 
   fail "HYA_REUSE_* self-heal fallback failed: $out"
 grep -q 'marker: from-mirror' "$scratch/xz-stage-selfheal/lib/hya/bin/bun" || fail 'HYA_REUSE_BUN_PATH did not fall back to mirror'
 grep -q 'opentui-marker: from-mirror' "$scratch/xz-stage-selfheal/$opentui_rel" || fail 'HYA_REUSE_OPENTUI_PATH did not fall back to mirror'
+
+# 6. hya update runs the installed release's installer: the new archive's runtime pins decide
+# Bun and OpenTUI, so the current prefix's runtimes on older pins are not reused.
+new_bun_mirror="$scratch/bun-mirror-new"
+mkdir -p "$new_bun_mirror"
+make_bun_zip "$new_bun_mirror/$bun_zip_name" 1.4.3 new-pins
+new_opentui_tgz="$opentui_mirror/core-linux-x64-0.5.13.tgz"
+make_opentui_tgz "$new_opentui_tgz" 0.5.13 new-pins
+cat >"$scratch/runtime-pins.sh" <<EOF
+bun_version=1.4.3
+opentui_version=0.5.13
+bun_asset_for_target() {
+  bun_zip=$bun_zip_name bun_entry=$bun_zip_entry
+  bun_sha256=$(sha256 "$new_bun_mirror/$bun_zip_name" | awk '{print $1}')
+}
+opentui_asset_for_target() {
+  opentui_pkg=core-linux-x64 opentui_lib=libopentui.so opentui_url=file://$new_opentui_tgz
+  opentui_sha256=$(sha256 "$new_opentui_tgz" | awk '{print $1}')
+}
+EOF
+make_xz_release 10.0.4 10.0.4 "$scratch/runtime-pins.sh"
+out="$(HYA_INSTALL_CURRENT_PREFIX="$reuse_prefix" HYA_REUSE_BUN_PATH="$reuse_prefix/lib/hya/bin/bun" \
+  HYA_REUSE_OPENTUI_PATH="$reuse_prefix/$opentui_rel" HYA_BUN_RELEASES_URL="file://$new_bun_mirror" \
+  install_into "$scratch/xz-new-pins" --bare --version 10.0.4 2>&1)" ||
+  fail "install with the archive's runtime pins failed: $out"
+[[ "$("$scratch/xz-new-pins/lib/hya/bin/bun" --version)" == '1.4.3' ]] || fail "old-pin Bun was reused: $out"
+grep -q 'opentui-marker: new-pins' "$scratch/xz-new-pins/$opentui_rel" || fail "old-pin OpenTUI was reused: $out"
+
+# 7. hya update passes the Sigstore-verified SHA256SUMS in HYA_SHA256SUMS_FILE: the origin's
+# SHA256SUMS is never fetched, so an archive replaced together with it fails the checksum.
+make_release 10.0.5
+cp "$releases/download/v10.0.5/SHA256SUMS" "$scratch/verified-sums"
+rm "$releases/download/v10.0.5/SHA256SUMS"
+out="$(HYA_SHA256SUMS_FILE="$scratch/verified-sums" install_into "$scratch/verified-sums-ok" --bare --version 10.0.5 2>&1)" ||
+  fail "install with HYA_SHA256SUMS_FILE fetched the origin's SHA256SUMS: $out"
+make_release 10.0.5 10.0.5 0 10.0.5 1
+out="$(HYA_SHA256SUMS_FILE="$scratch/verified-sums" install_into "$scratch/verified-sums-tampered" --bare --version 10.0.5 2>&1)" &&
+  fail "installed an archive that does not match HYA_SHA256SUMS_FILE: $out"
+grep -q 'checksum mismatch for hya-10.0.5-' <<<"$out" || fail "unexpected failure for a replaced archive: $out"
 
 printf 'hya installer contract: ok\n'

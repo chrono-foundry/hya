@@ -103,7 +103,35 @@ flowchart TD
 
 #[tokio::test]
 async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
-    let registry = BundleRegistry::connect(&temp_db()).await.unwrap();
+    const MACRO_ROWS: [(i64, &str, &str); 5] = [
+        (
+            1,
+            "init",
+            "47124d51367fbbf7dfdf7e553c4f6463bd905397739773a0d3d45378ec0ccbbb1dd0b20190a73edec41335db88d9b824",
+        ),
+        (
+            2,
+            "disabled",
+            "ab4d92bf015e194200a4ade84438dee34ec53fd3d14e34f7644d3ec56c1f7018182f472a8f679cec0d31f670f66e6091",
+        ),
+        (
+            3,
+            "trust",
+            "ac8203e9a11925e190c40a0930d8748db901eebb6145ef03ad2aaa28aa964a36e2cf94dcd0b1a7610b0a04b379d73666",
+        ),
+        (
+            4,
+            "fastpath cache",
+            "d2936b89c2c6a5ba0861990ae80a55d1af4054e2944fb284e1adb223978d0ab5299b87342cedf536008c1416878eba20",
+        ),
+        (
+            5,
+            "listing cache",
+            "40152df29ca38ea1b5172c33109aa61f93735ba18a0e52beb20d5c8992badc3010242ae04da50da5075521abf435091c",
+        ),
+    ];
+    let path = temp_db();
+    let registry = BundleRegistry::connect(&path).await.unwrap();
     let deny = NamespaceInstallPolicy::DenyConflicts;
     let overwrite = NamespaceInstallPolicy::OverwriteConflicts;
 
@@ -178,6 +206,29 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
         registry.install(&[], overwrite, v0).await.unwrap(),
         BundleInstallOutcome::Replaced { generation: 3 }
     );
+    drop(registry);
+
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{path}"))
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let rows: Vec<(i64, &str, String)> = rows
+        .iter()
+        .map(|(version, description, checksum)| {
+            let hex = checksum.iter().map(|b| format!("{b:02x}")).collect();
+            (*version, description.as_str(), hex)
+        })
+        .collect();
+    let expected: Vec<(i64, &str, String)> = MACRO_ROWS
+        .iter()
+        .map(|&(version, description, hex)| (version, description, hex.to_owned()))
+        .collect();
+    assert_eq!(rows, expected);
 }
 
 #[tokio::test]
@@ -425,9 +476,16 @@ async fn writer_busy_and_concurrent_registry_opens() {
             agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x44; 32], 10),
         )
         .await;
+    let toggled = registry
+        .set_bundle_enabled("default", "hya/pkg", false)
+        .await;
     sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
     assert!(matches!(
         result,
+        Err(BundleRegistryError::BundleRegistryBusy)
+    ));
+    assert!(matches!(
+        toggled,
         Err(BundleRegistryError::BundleRegistryBusy)
     ));
     assert_eq!(registry.snapshot().await.unwrap().generation, 0);
@@ -442,64 +500,5 @@ async fn writer_busy_and_concurrent_registry_opens() {
             assert_eq!(snap.generation, 0);
             assert!(snap.bundles.is_empty());
         }
-    }
-}
-
-/// Existing registries keep validating: the embedded migrator records exactly
-/// the `_sqlx_migrations` rows the former `sqlx::migrate!("./bundle_migrations")` wrote.
-#[tokio::test]
-async fn migration_rows_match_the_sqlx_macro_checksums() {
-    const MACRO_ROWS: [(i64, &str, &str); 5] = [
-        (
-            1,
-            "init",
-            "47124d51367fbbf7dfdf7e553c4f6463bd905397739773a0d3d45378ec0ccbbb1dd0b20190a73edec41335db88d9b824",
-        ),
-        (
-            2,
-            "disabled",
-            "ab4d92bf015e194200a4ade84438dee34ec53fd3d14e34f7644d3ec56c1f7018182f472a8f679cec0d31f670f66e6091",
-        ),
-        (
-            3,
-            "trust",
-            "ac8203e9a11925e190c40a0930d8748db901eebb6145ef03ad2aaa28aa964a36e2cf94dcd0b1a7610b0a04b379d73666",
-        ),
-        (
-            4,
-            "fastpath cache",
-            "d2936b89c2c6a5ba0861990ae80a55d1af4054e2944fb284e1adb223978d0ab5299b87342cedf536008c1416878eba20",
-        ),
-        (
-            5,
-            "listing cache",
-            "40152df29ca38ea1b5172c33109aa61f93735ba18a0e52beb20d5c8992badc3010242ae04da50da5075521abf435091c",
-        ),
-    ];
-    let path = temp_db();
-    drop(BundleRegistry::connect(&path).await.unwrap());
-    let mut conn = SqliteConnection::connect(&format!("sqlite://{path}"))
-        .await
-        .unwrap();
-    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(&mut conn)
-    .await
-    .unwrap();
-    let rows: Vec<(i64, &str, String)> = rows
-        .iter()
-        .map(|(version, description, checksum)| {
-            let hex = checksum.iter().map(|b| format!("{b:02x}")).collect();
-            (*version, description.as_str(), hex)
-        })
-        .collect();
-    let expected: Vec<(i64, &str, String)> = MACRO_ROWS
-        .iter()
-        .map(|&(version, description, hex)| (version, description, hex.to_owned()))
-        .collect();
-    assert_eq!(rows, expected);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{path}{suffix}"));
     }
 }

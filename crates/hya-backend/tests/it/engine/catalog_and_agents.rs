@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream;
@@ -52,12 +53,13 @@ use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_backend::store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
+#[cfg(target_os = "linux")]
+use hya_backend::store::StoreHealth;
+use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::{
     AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
@@ -4315,7 +4317,8 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
         (1, 0)
     );
 
-    // Part C: shutdown failure surfaces as turn error instead of Ok.
+    // Part C: a shutdown failure after the answer finished keeps the turn's
+    // Stop and terminates the sidecar instead.
     let spy_e = Arc::new(SidecarSpy {
         shutdown_failure: Some("root sidecar shutdown failed".into()),
         ..SidecarSpy::default()
@@ -4323,8 +4326,9 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
     let prov_e = RecordingProvider::new();
     let eng_e = sidecar_engine(prov_e.clone(), spy_e.clone()).await;
     let s_e = create_root_session(&eng_e, "hya-main", "session-model", dir.path()).await;
-    assert!(
-        matches!(prompt_turn(&eng_e, s_e, "fail", &spec).await, Err(CoreError::Invalid(ref m)) if m == "root sidecar shutdown failed")
+    assert_eq!(
+        prompt_turn(&eng_e, s_e, "fail", &spec).await.unwrap(),
+        FinishReason::Stop
     );
     assert_eq!(
         (
@@ -4332,7 +4336,15 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
             spy_e.shutdowns.load(Ordering::SeqCst),
             spy_e.terminates.load(Ordering::SeqCst)
         ),
-        (1, 1, 0)
+        (1, 1, 1)
+    );
+    assert!(
+        !eng_e
+            .replay(s_e)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
     );
 }
 
@@ -4884,6 +4896,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
+    #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
     agent_model_configuration_session_override_and_model_selection().await;
     category_routing_resolution_failover_and_child_execution().await;

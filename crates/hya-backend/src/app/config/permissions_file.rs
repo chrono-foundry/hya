@@ -226,15 +226,31 @@ fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
         f.schema_version == 1,
         "permissions.toml requires schema_version = 1"
     );
+    let mut entries = Vec::new();
     for (k, v) in std::mem::take(&mut f.projects) {
         ensure!(
             Path::new(&k).is_absolute(),
             "expected an absolute Project root: {k}"
         );
-        let c = project_key(Path::new(&k))?;
+        // A stale recorded root must not make the whole file unusable; it stays inert.
+        let c = project_key(Path::new(&k)).unwrap_or_else(|e| {
+            tracing::warn!(project = %k, "keeping unresolvable Project root as recorded: {e:#}");
+            k.clone()
+        });
+        entries.push((k, c, v));
+    }
+    // An exact canonical key wins over other keys that now resolve to the same root.
+    entries.sort_by_key(|(k, c, _)| k != c);
+    for (k, c, v) in entries {
+        let key = if f.projects.contains_key(&c) {
+            tracing::warn!(project = %k, root = %c, "ignoring permissions table that resolves to an already recorded Project root");
+            k
+        } else {
+            c
+        };
         ensure!(
-            f.projects.insert(c.clone(), v).is_none(),
-            "multiple permissions tables resolve to Project root {c}"
+            f.projects.insert(key.clone(), v).is_none(),
+            "multiple permissions tables use Project key {key}"
         );
     }
     Ok(f)
@@ -482,7 +498,8 @@ fn stamp(meta: Option<fs::Metadata>, raw: &str) -> Stamp {
 pub struct PermissionsStore {
     path: PathBuf,
     preset: Option<String>,
-    state: Mutex<(Stamp, Arc<PermissionsFile>)>,
+    /// Last load error; the snapshot then stays at the last valid file.
+    state: Mutex<(Option<Stamp>, Arc<PermissionsFile>, Option<String>)>,
 }
 
 fn parse_validated(
@@ -498,7 +515,9 @@ fn parse_validated(
 }
 
 impl PermissionsStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Stamp, Arc<PermissionsFile>)> {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Option<Stamp>, Arc<PermissionsFile>, Option<String>)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn path(&self) -> &Path {
@@ -513,26 +532,41 @@ impl PermissionsStore {
         Ok(Self {
             path,
             preset,
-            state: Mutex::new((stamp(meta, &raw), Arc::new(snap))),
+            state: Mutex::new((Some(stamp(meta, &raw)), Arc::new(snap), None)),
         })
     }
     pub fn snapshot(&self) -> Arc<PermissionsFile> {
         self.lock().1.clone()
     }
+    pub(crate) fn load_error(&self) -> Option<String> {
+        self.lock().2.clone()
+    }
     pub(crate) fn reload_if_changed(&self) -> anyhow::Result<bool> {
         let mut st = self.lock();
-        let (meta, raw) = read(&self.path)?;
+        let (meta, raw) = read(&self.path).inspect_err(|e| {
+            // Revalidate after a read failure even if the same contents return.
+            st.0 = None;
+            st.2 = Some(format!("{e:#}"));
+        })?;
         let cur = stamp(meta, &raw);
-        if st.0 == cur {
+        if st.0.as_ref() == Some(&cur) {
             return Ok(false);
         }
-        let same = st.0.1 == cur.1;
-        st.0 = cur;
+        let same = st.0.as_ref().is_some_and(|last| last.1 == cur.1);
+        st.0 = Some(cur);
         if same {
             return Ok(false);
         }
-        st.1 = Arc::new(parse_validated(&raw, &self.path, self.preset.as_deref())?);
-        Ok(true)
+        match parse_validated(&raw, &self.path, self.preset.as_deref()) {
+            Ok(f) => {
+                (st.1, st.2) = (Arc::new(f), None);
+                Ok(true)
+            }
+            Err(e) => {
+                st.2 = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -601,12 +635,16 @@ fn scope_table<'a>(
     let Some(key) = key else { return Ok(root) };
     let inline = root.get("projects").is_some_and(Item::is_inline_table);
     let ps = ensure_child(root, "projects", false)?;
-    let ex = ps.iter().find_map(|(sp, _)| {
-        project_key(Path::new(sp))
-            .ok()
-            .filter(|c| c == key)
-            .map(|_| sp.to_owned())
-    });
+    // Match `parse`: prefer the exact key, then the first alias in lexical order.
+    let ex = if ps.contains_key(key) {
+        None
+    } else {
+        ps.iter()
+            .map(|(sp, _)| sp)
+            .filter(|sp| project_key(Path::new(sp)).is_ok_and(|c| c == key))
+            .min()
+            .map(str::to_owned)
+    };
     ensure_child(ps, ex.as_deref().unwrap_or(key), inline)
 }
 
@@ -710,7 +748,16 @@ fn edit_rule(
     rem_act: Option<&Action>,
     by_id: bool,
 ) -> anyhow::Result<bool> {
-    let key = dir.map(project_key).transpose()?;
+    let key = if by_id {
+        dir.map(|d| {
+            d.to_str()
+                .map(str::to_owned)
+                .context("non-UTF-8 Project key")
+        })
+        .transpose()?
+    } else {
+        dir.map(project_key).transpose()?
+    };
     let retain = |arr: &mut Array, keep: &mut dyn FnMut(&toml_edit::Value) -> bool| {
         let n = arr.len();
         arr.retain(keep);
@@ -798,6 +845,88 @@ mod tests {
         let spec = effective_permission_spec(&f, Some("review"), &[canon], None)?;
         assert_eq!(spec.default_mode, PM::DontAsk);
         assert_eq!(spec.project_trust, Some(PT::All));
+        Ok(())
+    }
+
+    #[test]
+    fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::write(root.join("file"), "")?;
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop"))?;
+        let healthy = root.join("healthy");
+        fs::create_dir(&healthy)?;
+        std::os::unix::fs::symlink(&healthy, root.join("alias"))?;
+        let perms = root.join("permissions.toml");
+        for (stale, trust) in [
+            (root.join("file/sub"), "all"),
+            (root.join("loop/sub"), "all"),
+            (root.join("alias"), "none"),
+        ] {
+            fs::write(
+                &perms,
+                format!(
+                    "schema_version = 1\n[projects.\"{}\"]\ntrust = 'all'\n[projects.\"{}\"]\ntrust = '{trust}'\n",
+                    healthy.display(),
+                    stale.display()
+                ),
+            )?;
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(recorded_trust(&f, &healthy), Some(PT::All));
+            assert!(f.projects.contains_key(stale.to_str().unwrap_or_default()));
+
+            let mut env = crate::app::test_env::EnvGuard::new();
+            env.set(PERMS_ENV, &perms);
+            set_project_trust(&root.join("config.toml"), &healthy, PT::Limited)?;
+            drop(env);
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_reload_reports_error_until_original_contents_return() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let perms = tmp.path().join("permissions.toml");
+        let valid = "schema_version = 1\ndeny = ['Read(.env)']\n";
+        fs::write(&perms, valid)?;
+        let store = PermissionsStore::open(perms.clone())?;
+
+        fs::write(&perms, b"schema_version = 1\n# caf\xe9\n")?;
+        assert!(store.reload_if_changed().is_err());
+        assert_eq!(store.snapshot().deny, ["Read(.env)"]);
+        assert!(store.load_error().is_some_and(|e| e.contains("UTF-8")));
+
+        fs::write(&perms, valid)?;
+        store.reload_if_changed()?;
+        assert_eq!(store.load_error(), None);
+        assert_eq!(store.snapshot().deny, ["Read(.env)"]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_reload_keeps_reporting_until_fixed() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let perms = tmp.path().join("permissions.toml");
+        fs::write(&perms, "schema_version = 1\n")?;
+        let store = PermissionsStore::open(perms.clone())?;
+        fs::write(
+            &perms,
+            "schema_version = 1\ndeny = ['Bash(rm *)']\ndefualt_mode = 'ask'\n",
+        )?;
+        assert!(store.reload_if_changed().is_err());
+        assert!(!store.reload_if_changed()?);
+        assert!(
+            store
+                .load_error()
+                .is_some_and(|e| e.contains("defualt_mode"))
+        );
+        assert!(store.snapshot().deny.is_empty());
+        fs::write(&perms, "schema_version = 1\ndeny = ['Bash(rm *)']\n")?;
+        assert!(store.reload_if_changed()?);
+        assert_eq!(store.load_error(), None);
+        assert_eq!(store.snapshot().deny, ["Bash(rm *)"]);
         Ok(())
     }
 }

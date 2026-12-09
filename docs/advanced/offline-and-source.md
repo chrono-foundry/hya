@@ -25,7 +25,7 @@ This creates a self-contained static registry directory containing all prebuilt 
 
 Copy `install.sh` (from `https://hya.ed-aisys.com/install.sh`), your `./bundle-mirror` directory, and the core release assets onto your transfer drive or internal mirror:
 
-1. **Hya release archive + checksums:** Place `hya-<version>-<target>.tar.xz` and `SHA256SUMS` under `<mirror>/releases/download/v<version>/` (matching GitHub's release directory layout).
+1. **Hya release archive + checksums:** Place `hya-<version>-<target>.tar.xz` and `SHA256SUMS` under `<mirror>/releases/download/v<version>/` (matching GitHub's release directory layout). A mirror is verified against its own `SHA256SUMS` only: the Sigstore check of `SHA256SUMS` that `hya update` runs applies to the official GitHub releases.
 2. **Pinned Bun `1.4.2` and `@opentui/core` `0.5.12`:** Release `.tar.xz` archives keep downloads small by provisioning the TUI's pinned runtimes separately on first install. Supply them in either of two ways:
    - **Official archives (verified against built-in per-target SHA-256 checksums):**
      - Bun `1.4.2` zip from `oven-sh/bun` `bun-v1.4.2` (`bun-linux-x64.zip`, `bun-linux-x64-baseline.zip` for CPUs without AVX2, `bun-linux-aarch64.zip`, or `bun-darwin-aarch64.zip`) via `HYA_BUN_RELEASES_URL`.
@@ -73,7 +73,9 @@ hya update --force
 hya update --registry https://packages.internal.example/hya
 ```
 
-If a daemon restart or native ABI bundle swap fails partway through `hya update`, Hya automatically rolls back both the binary prefix and any staged bundle replacements so your working installation stays intact.
+If a daemon restart or native ABI bundle swap fails partway through `hya update`, Hya automatically rolls back both the binary prefix and any staged bundle replacements so your working installation stays intact. If `hya update` is interrupted, run `hya update` again using the installed `bin/hya`. Before fetching the requested release, the retry undoes a partial release swap or keeps a finished one, even if the previous run stopped while replacing `lib/hya`. When the requested release is already installed, the retry still replaces native bundles built for an older ABI.
+
+`hya update` uses `HYA_VERSION` when `--version` is omitted. Pass `--version ''` to select the latest release even when `HYA_VERSION` is set.
 
 ### Release installer flags & environment variables
 
@@ -90,7 +92,8 @@ Command-line flags always take precedence over environment variables. `--bare` a
 | `-h`, `--help` | — | Show installer usage and exit. |
 | — | `HYA_INSTALL_SKIP_PROFILE=1` | Skip bundle installation (used internally by `hya update`). |
 | — | `HYA_REPO` | GitHub release repository (`owner/repo`). Defaults to `chrono-foundry/hya`. |
-| — | `HYA_RELEASES_URL` | Base URL serving `latest/download/SHA256SUMS` and `download/v<version>/` archives. |
+| — | `HYA_RELEASES_URL` | Base URL serving `latest/download/SHA256SUMS` and `download/v<version>/` archives. Checksum-only: `hya update` checks the Sigstore signature of `SHA256SUMS` only for the official GitHub releases. |
+| — | `HYA_SHA256SUMS_FILE` | Local, already verified `SHA256SUMS` used instead of downloading it (`hya update` passes the Sigstore-verified file). |
 | — | `HYA_BUN_PATH` | Path to a local Bun `1.4.2` binary to copy instead of downloading. |
 | — | `HYA_BUN_RELEASES_URL` | Base URL (`https://` or `file://`) serving the `oven-sh/bun` `bun-v1.4.2` zip archive. |
 | — | `HYA_OPENTUI_PATH` | Path to a local `@opentui/core` `0.5.12` `libopentui.{so,dylib}` library. |

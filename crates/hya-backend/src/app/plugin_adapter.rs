@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::app::runtime_reconcile::{PreparedResult, ReconcileError, SourceId, update_bytes};
-use crate::engine::hooks::{self as eh, ChatParamsHook, HostHook, HostToolHook};
+use crate::engine::hooks::{self as eh, ChatParamsHook, GUARD_FAILED_SAFE, HostHook, HostToolHook};
 use crate::engine::runtime_registry::RuntimeSourceSkill;
 use crate::engine::{self as eng, HookPoint, NativeHook, RuntimeSource, RuntimeSourceExport};
 use crate::plugin::config::PluginSpec;
@@ -24,8 +24,6 @@ use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId, ToolCallId, Tool
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-const GUARD_FAILED_SAFE: &str = "guard failed safe";
 
 macro_rules! boxed_hooks {
     ($($fn_name:ident(&$self:ident $(, $a:ident : $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
@@ -423,7 +421,6 @@ impl ChatParamsHook for PluginHostAdapter {
                         messages: scope.messages(&req.messages).map(Cow::Borrowed),
                         tools: scope.tools(&req.tools).map(Cow::Borrowed),
                         temperature: req.temperature,
-                        top_p: state.top_p,
                         max_output_tokens: req.max_output_tokens,
                         reasoning_effort: req.reasoning.map(|e| Cow::Borrowed(e.as_str())),
                         extra: Cow::Borrowed(&req.headers),
@@ -451,7 +448,6 @@ impl ChatParamsHook for PluginHostAdapter {
                     model: patch.model,
                     system: patch.system,
                     temperature: patch.temperature,
-                    top_p: patch.top_p,
                     max_output_tokens: patch.max_output_tokens,
                     reasoning,
                     headers: patch.extra,

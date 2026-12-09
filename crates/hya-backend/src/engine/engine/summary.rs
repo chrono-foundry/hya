@@ -75,9 +75,10 @@ impl SessionEngine {
             binding.agent_catalog().default_agent_id(),
             AgentName::as_str,
         );
-        let hooks = std::sync::Arc::new(crate::engine::HookChain::new(
-            binding.bundle_hooks_for_agent(agent),
-        ));
+        let hooks = std::sync::Arc::new(
+            crate::engine::HookChain::new(binding.bundle_hooks_for_agent(agent))
+                .with_scope_pin(binding.scope_pin()),
+        );
         let changed = crate::engine::hooks::scope_activation_hooks(
             session,
             hooks,

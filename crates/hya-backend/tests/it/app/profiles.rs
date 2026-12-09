@@ -228,3 +228,45 @@ fn rejects_forbidden_project_values_and_invalid_profile_chains() -> anyhow::Resu
     }
     Ok(())
 }
+
+#[test]
+fn bypass_preset_guard_covers_local_project_config_and_only_project_selected_presets()
+-> anyhow::Result<()> {
+    let dir = Scratch::new()?;
+    let root = dir.0.as_path();
+    let config = write(root, "config.toml", "schema_version = 3\n")?;
+    let project = root.join("project");
+    write(
+        root,
+        "permissions.toml",
+        "schema_version = 1\n[presets.auto]\ndefault_mode = 'bypass'\n",
+    )?;
+    write(root, "profiles/auto.toml", "permission_preset = 'auto'\n")?;
+    write(root, "profiles/plain.toml", "default_agent = 'build'\n")?;
+
+    write(&project, ".hya/config.local.toml", "profile = 'auto'\n")?;
+    let local = load_effective_config(&config, std::slice::from_ref(&project))
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("config.local.toml selected a bypass preset"))?;
+    assert!(
+        format!("{local:#}").contains("project configuration cannot select profile \"auto\""),
+        "{local:#}"
+    );
+    std::fs::remove_file(project.join(".hya/config.local.toml"))?;
+
+    write(
+        root,
+        "config.toml",
+        "schema_version = 3\npermission_preset = 'auto'\n",
+    )?;
+    write(&project, ".hya/config.toml", "profile = 'plain'\n")?;
+    let plain = load_effective_config(&config, std::slice::from_ref(&project))?;
+    assert!(matches!(
+        plain
+            .provenance
+            .get(&vec!["permission_preset".to_owned()])
+            .and_then(|s| s.last()),
+        Some(ConfigSource::BaseConfig(_))
+    ));
+    Ok(())
+}

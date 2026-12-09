@@ -8,8 +8,10 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use axum::body::{Body, Bytes};
 use axum::http::{Method, StatusCode};
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_api::v2 as pb;
 use hya_backend::app::PersistentAgentModelControl;
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
@@ -22,7 +24,6 @@ use hya_backend::provider::{
 use hya_backend::server::{AppState, router};
 use hya_backend::store::{OwnerRunId, SessionStore};
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
@@ -527,6 +528,160 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn raw_put(
+    app: &axum::Router,
+    uri: &str,
+    content_type: Option<&str>,
+    body: impl Into<Body>,
+) -> StatusCode {
+    use tower::ServiceExt as _;
+    let mut req = axum::http::Request::builder().method(Method::PUT).uri(uri);
+    if let Some(ct) = content_type {
+        req = req.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    let req = req.body(body.into()).unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+async fn optional_bodies_reject_malformed_json_instead_of_clearing() {
+    let dir = support::tempdir("agent-models-bodies");
+    let app = agent_models_app(true, &dir.join("config.toml")).await;
+    let general = "/v2/agent-models/general";
+    let remembered = async |app: &axum::Router| {
+        let list = ok_get(app, "/v2/agent-models").await;
+        list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agentId"] == "general")
+            .unwrap()["source"]
+            == json!("AGENT_MODEL_SOURCE_REMEMBERED")
+    };
+    let offline = json!({"preference": {"providerId": "hya", "modelId": "offline"}});
+    let _ = ok_put(&app, general, offline.clone()).await;
+    for (ct, body) in [
+        (
+            Some("application/json"),
+            r#"{"preference": {"providerId": "hya", "modelId": "#,
+        ),
+        (Some("text/plain"), r#"{"preference": null}"#),
+        (None, r#"{"preference": null}"#),
+    ] {
+        assert_eq!(
+            raw_put(&app, general, ct, body).await,
+            StatusCode::BAD_REQUEST,
+            "{ct:?} {body}"
+        );
+        assert!(
+            remembered(&app).await,
+            "{ct:?} {body} cleared the preference"
+        );
+    }
+    // An absent body and `{}` still clear it.
+    assert_eq!(raw_put(&app, general, None, "").await, StatusCode::OK);
+    assert!(!remembered(&app).await);
+    let _ = ok_put(&app, general, offline).await;
+    let _ = ok_put(&app, general, json!({})).await;
+    assert!(!remembered(&app).await);
+
+    let effort = "/v2/model-effort-preferences/hya/offline";
+    let _ = ok_put(&app, effort, json!({"effort": "high"})).await;
+    assert_err(
+        put(&app, effort, json!({"effort": 5})).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert_eq!(
+        ok_get(&app, "/v2/model-effort-preferences").await["preferences"][0]["effort"],
+        json!("high")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn optional_json_accepts_empty_streams_and_preserves_the_body_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = agent_models_app(true, &dir.path().join("config.toml")).await;
+    let uri = "/v2/model-effort-preferences/hya/offline";
+    for content_type in [None, Some("application/json")] {
+        let _ = ok_put(&app, uri, json!({"effort": "high"})).await;
+        // Like an empty chunked request, the body has no exact size hint.
+        let empty = Body::from_stream(futures::stream::empty::<Result<Bytes, std::io::Error>>());
+        assert_eq!(
+            raw_put(&app, uri, content_type, empty).await,
+            StatusCode::OK
+        );
+        let list = ok_get(&app, "/v2/model-effort-preferences").await;
+        assert!(list["preferences"][0].is_null());
+    }
+
+    let oversized = Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+        Bytes::from(vec![b' '; 2 * 1024 * 1024 + 1]),
+    )]));
+    assert_eq!(
+        raw_put(&app, uri, Some("application/json"), oversized).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn catalog_puts_reject_non_object_json_without_clearing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = agent_models_app(true, &dir.path().join("config.toml")).await;
+    let model = json!({"providerId": "hya", "modelId": "offline"});
+    let settings = [
+        ("/v2/agent-models/general", json!({"preference": model})),
+        (
+            "/v2/agent-models/plan/configuration",
+            json!({"model": model}),
+        ),
+        (
+            "/v2/model-effort-preferences/hya/offline",
+            json!({"effort": "high"}),
+        ),
+        ("/v2/agent-efforts/general", json!({"effort": "low"})),
+    ];
+    let read = async || {
+        let agents = ok_get(&app, "/v2/agent-models").await;
+        let agent = |id| {
+            agents["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["agentId"] == id)
+                .unwrap()
+                .clone()
+        };
+        let efforts = ok_get(&app, "/v2/model-effort-preferences").await;
+        (agent("general"), agent("plan"), efforts)
+    };
+    for (uri, value) in &settings {
+        let _ = ok_put(&app, uri, value.clone()).await;
+    }
+    let before = read().await;
+    assert_eq!(before.0["preference"]["modelId"], "offline");
+    assert_eq!(before.1["configuration"]["modelId"], "offline");
+    assert_eq!(before.0["effort"], "low");
+    assert_eq!(before.2["preferences"][0]["effort"], "high");
+
+    for (uri, _) in &settings {
+        for body in [json!(["high"]), json!("high"), json!(5), json!(true)] {
+            assert_err(
+                put(&app, uri, body).await,
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+            );
+            assert_eq!(read().await, before, "invalid PUT {uri} changed state");
+        }
+        // The harness sends Value::Null as an absent body, so send literal null.
+        assert_eq!(
+            raw_put(&app, uri, Some("application/json"), "null").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(read().await, before, "PUT {uri} null changed state");
+    }
+}
+
 // ---- Reasoning Effort Wire Contract ----
 
 struct EffortProvider(Arc<Mutex<Vec<CompletionRequest>>>);
@@ -792,6 +947,7 @@ async fn v2_providers_and_agents_suite_1() {
     providers_models_validation_and_test_probe().await;
     provider_rpcs_match_between_http_and_grpc().await;
     agent_models_crud_config_body_scope_and_error_codes().await;
+    optional_bodies_reject_malformed_json_instead_of_clearing().await;
 }
 
 #[tokio::test]

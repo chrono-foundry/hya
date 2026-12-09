@@ -108,8 +108,18 @@ pub(crate) mod package {
     fn io_at<T>(p: &Path, r: io::Result<T>) -> Result<T, BundleError> {
         r.map_err(|e| io_err(p, e))
     }
+    /// `None` when the entry is gone: a concurrent cleaner or its owner removed it.
+    fn unless_gone<T>(p: &Path, r: io::Result<T>) -> Result<Option<T>, BundleError> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(p, e)),
+        }
+    }
     fn lone_package(dir: &Path) -> Result<Option<PathBuf>, BundleError> {
-        let mut it = io_at(dir, fs::read_dir(dir))?;
+        let Some(mut it) = unless_gone(dir, fs::read_dir(dir))? else {
+            return Ok(None);
+        };
         let Some(first) = it.next() else {
             return Ok(None);
         };
@@ -120,16 +130,13 @@ pub(crate) mod package {
             return Ok(None);
         }
         let fp = first.path();
-        Ok(io_at(&fp, fs::symlink_metadata(&fp))?
-            .file_type()
-            .is_file()
+        Ok(unless_gone(&fp, fs::symlink_metadata(&fp))?
+            .is_some_and(|m| m.file_type().is_file())
             .then_some(fp))
     }
     pub fn cleanup_orphaned_staging(root: &Path) -> Result<(), BundleError> {
-        let entries = match fs::read_dir(root) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(io_err(root, e)),
+        let Some(entries) = unless_gone(root, fs::read_dir(root))? else {
+            return Ok(());
         };
         for e in entries {
             let e = io_at(root, e)?;
@@ -138,21 +145,23 @@ pub(crate) mod package {
                 .file_name()
                 .to_str()
                 .is_some_and(|n| n.starts_with(STAGE_PFX))
-                || !io_at(&dir, fs::symlink_metadata(&dir))?
-                    .file_type()
-                    .is_dir()
+                || !unless_gone(&dir, fs::symlink_metadata(&dir))?
+                    .is_some_and(|m| m.file_type().is_dir())
             {
                 continue;
             }
             let Some(fp) = lone_package(&dir)? else {
                 continue;
             };
-            let f = io_at(&fp, OpenOptions::new().read(true).write(true).open(&fp))?;
+            let Some(f) = unless_gone(&fp, OpenOptions::new().read(true).write(true).open(&fp))?
+            else {
+                continue;
+            };
             match f.try_lock() {
                 Ok(()) => {
                     drop(f);
-                    io_at(&fp, fs::remove_file(&fp))?;
-                    io_at(&dir, fs::remove_dir(&dir))?;
+                    unless_gone(&fp, fs::remove_file(&fp))?;
+                    unless_gone(&dir, fs::remove_dir(&dir))?;
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(io_err(&fp, e)),

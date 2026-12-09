@@ -90,8 +90,7 @@
         "reasoning_effort": "high",
         "extra": {
           "x-test": "live"
-        },
-        "top_p": null
+        }
       },
       "scope": "full_history"
     },
@@ -128,7 +127,6 @@
         "request": {
           "system": null,
           "temperature": null,
-          "top_p": null,
           "max_output_tokens": null,
           "reasoning_effort": null,
           "model": "dev/echo",

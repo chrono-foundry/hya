@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
@@ -37,7 +38,6 @@ use hya_backend::tool::{
     Action, AskRequest, Decision, InteractionPlane, PermissionModel, PermissionPlane,
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
     ToolPartState, ToolSchema,
@@ -369,6 +369,59 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
             .unwrap();
         assert_eq!(engine.permission_mode(session).await.unwrap(), canonical);
     }
+}
+
+#[tokio::test]
+async fn undecodable_persisted_grant_does_not_block_permission_checks() {
+    use hya_native_v3_wire::domain::PermissionRequestId;
+    use hya_native_v3_wire::domain::permission::{
+        PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
+    };
+    let dir = support::TestDir::new("perm-bad-grant");
+    let (engine, mut asks) = mode_engine(
+        &["printf one"],
+        PermissionModel::Default,
+        support::builtin_test_runtime(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    engine
+        .store()
+        .append_event(
+            session,
+            &Event::PermissionGrantIssued {
+                session,
+                grant: PermissionGrant {
+                    id: PermissionRequestId::new().to_string(),
+                    source: PermissionSource::User,
+                    scope: PermissionGrantScope::Session,
+                    pattern: "printf *".into(),
+                    snapshot_generation: 1,
+                    budget: None,
+                    binding: Some(PermissionGrantBinding {
+                        selector: json!("written by an older bundle"),
+                        roots: vec![],
+                        project: None,
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let task = spawn_mode_turn(&engine, session, dir.path());
+    next_ask(&mut asks)
+        .await
+        .reply
+        .send(Decision::AllowOnce)
+        .unwrap();
+    assert_eq!(join_turn(task).await, FinishReason::Stop);
+    assert!(
+        engine
+            .list_session_grants(session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {

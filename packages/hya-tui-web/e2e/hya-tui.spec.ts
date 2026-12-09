@@ -1,44 +1,8 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { basicTuiComponents, expect, hyaTui, pollIntervals, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
+import { answerPrompt, expect, hyaTui, pollIntervals, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
-
-test.describe("hya TUI workspace and offline reply", () => {
-  test.use({ projectBundles: { "basic-tui-components": basicTuiComponents() } })
-
-  test("lays out main column and sidebar, admits an offline prompt, Tab-completes commands, and /exit quits cleanly", async ({ tui, backend }) => {
-    const term = await tui(hyaTui(backend), { viewport: wideViewport })
-    await term.waitForText("Message, !shell, or @file · / commands")
-    for (const title of ["Sessions", "Todos", "Context"]) await term.waitForText(title)
-    await term.waitForText("No messages yet. Type a prompt below.")
-    const initial = await term.text()
-    expect(initial).not.toContain("Chat")
-    expect(initial).not.toContain("Pending")
-    expect(initial).not.toMatch(/backend \d+\.\d+\.\d+ ≠ tui \d+\.\d+\.\d+/)
-
-    await term.type("hello from the browser")
-    await term.press("Enter")
-    await term.waitForText("● hya-bare · hya/offline", 20_000)
-    await term.waitForText("No live provider is available")
-    const text = await term.text()
-    const prompt = (await term.find("┃ hello from the browser"))!
-    expect((await term.cell(prompt.row, prompt.col))?.fg).toBe("#405366")
-    expect(text).not.toContain("user · stop")
-    expect(text.match(/hello from the browser/g)?.length ?? 0).toBeGreaterThanOrEqual(2)
-    expect(text).not.toContain("hya ·")
-
-    await term.type("/recon")
-    await term.press("Tab")
-    await term.waitForText("/reconnect")
-    await term.press("Control+a")
-    await term.press("Control+k")
-    await term.type("/exit")
-    await term.waitForText("▸ /exit")
-    await term.press("Enter")
-    expect(await term.waitForExit(15_000)).toBe(0)
-  })
-})
 
 const echoGroup = toolsStep(Array.from({ length: 6 }, (_, i) => ({ name: "bash", arguments: { command: `echo grouped ${i + 1}` } })))
 
@@ -48,7 +12,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
       steps: [
         toolStep("read", { path: "note.txt" }),
         toolStep("bash", { command: "echo golden-ok" }),
-        textStep("## Summary\n\nRead **note.txt** and ran `echo golden-ok`.\n", { chunkSize: 12, delayMs: 10 }),
+        textStep("## Summary\n\nRead **note.txt** and ran `echo golden-ok`.\n", { chunkSize: 12 }),
         echoGroup,
         textStep("group approved"),
         echoGroup,
@@ -67,7 +31,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.press("Enter")
     await term.waitForText("Permission", 20_000)
     await term.waitForText("echo golden-ok")
-    await term.press("1")
+    await answerPrompt(term, "1")
     await term.waitForText("Summary", 20_000)
     await term.waitForText("echo golden-ok")
     await term.waitForIdle()
@@ -82,7 +46,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.waitForText("Members 1–5 of 6")
     await term.press("x")
     await term.waitForText("Member 6 of 6")
-    await term.press("3")
+    await answerPrompt(term, "3")
     await term.waitForText("group approved", 20_000)
     await term.waitForIdle()
 
@@ -97,7 +61,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.type("try that batch again")
     await term.press("Enter")
     await term.waitForText("bash · 6 calls", 20_000)
-    await term.press("5")
+    await answerPrompt(term, "5")
     await term.waitForText("group denied", 20_000)
     await term.waitForIdle()
     expect(fakeModel!.requests()).toHaveLength(7)

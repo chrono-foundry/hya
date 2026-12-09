@@ -19,6 +19,8 @@ mod core;
 mod db_ownership;
 mod db_writers;
 mod engine;
+#[cfg(unix)]
+mod fault_injection;
 mod http_retry_body;
 mod installed_cli;
 mod loop_cli;
@@ -29,6 +31,8 @@ mod plugin;
 mod profiles;
 mod provider;
 mod provider_cli;
+#[path = "../../../../tests/fixtures/provider_test_support.rs"]
+pub mod provider_test_support;
 mod proxy_cli;
 mod relay;
 mod relay_doctor;

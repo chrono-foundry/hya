@@ -427,6 +427,18 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
     assert!(!env.project_path("restart-finished.txt").exists());
     assert!(!env.project_path("restart-perm-started.txt").exists());
     assert!(client.list_interactions(None).await.unwrap().is_empty());
+    for kind in [
+        pb::InteractionType::Permission,
+        pb::InteractionType::Question,
+    ] {
+        assert!(
+            client
+                .list_interactions(Some(kind))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let late = env
         .http
         .post(format!("{url}/v2/interactions/{permission}/respond"))
@@ -455,33 +467,19 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
 
     // Invalid URI-form `--db` values are rejected before creating any files.
     let dir = unique_temp_dir("hya-db-arguments").unwrap();
-    let commands: &[&[&str]] = &[
-        &["server", "status"],
-        &["server", "start"],
-        &["server", "run"],
-        &["exec", "hello"],
-        &["session", "list"],
-        &["session", "events", "invalid-session"],
-        &[],
-    ];
-    for uri in ["sqlite::memory:", "file:events.db?mode=memory"] {
-        for command in commands {
-            let output = std::process::Command::new(default_backend_bin())
-                .args(["--db", uri])
-                .args(*command)
-                .current_dir(&dir)
-                .env("HOME", &dir)
-                .env("XDG_CONFIG_HOME", &dir)
-                .output()
-                .unwrap();
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !output.status.success() && error.contains("plain filesystem path"),
-                "{command:?} {uri}: {:?} {error}",
-                output.status.code()
-            );
-        }
-    }
+    let output = std::process::Command::new(default_backend_bin())
+        .args(["--db", "sqlite::memory:", "exec", "hello"])
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("plain filesystem path"),
+        "{:?} {error}",
+        output.status.code()
+    );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

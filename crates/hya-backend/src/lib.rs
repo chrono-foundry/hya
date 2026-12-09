@@ -14,7 +14,7 @@ pub mod migrate;
 pub mod plugin;
 pub mod provider;
 #[cfg(test)]
-#[path = "../../hya-e2e/src/provider_test_support.rs"]
+#[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod relay_net;
 pub mod server;
@@ -64,8 +64,24 @@ pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
 pub(crate) fn state_dir() -> PathBuf {
     let dir =
         crate::version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"));
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = create_private_dir(&dir);
     dir
+}
+
+/// Creates `dir` owner-only and narrows existing directories owned by this user.
+/// State directories hold session databases, logs and unauthenticated server URLs.
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let metadata = std::fs::metadata(dir)?;
+    // SAFETY: geteuid only reads process attributes.
+    if metadata.mode() & 0o077 != 0 && metadata.uid() == unsafe { libc::geteuid() } {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// `default` keeps its state in the state directory itself; other profiles in `profiles/<name>`.
@@ -93,7 +109,7 @@ pub(crate) fn profile_dbs() -> Result<Vec<(String, String)>> {
 /// The active profile's state directory, created on demand.
 pub(crate) fn active_state_dir() -> Result<PathBuf> {
     let dir = profile_state_dir(&state_dir(), &app::config::state_profile()?);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
 

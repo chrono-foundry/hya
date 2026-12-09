@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest import mock
 
@@ -27,68 +29,67 @@ from ci_changes import (
 
 
 class ClassifyPathsTests(unittest.TestCase):
-    def test_pure_website_runs_unified_docs_job_only(self) -> None:
-        res = classify_paths(["public/index.html", "public/style.css", "public/assets/hya-logo.png"])
-        self.assertEqual(res, ScopeResult(docs=True))
-        self.assertFalse(res.rust)
-        self.assertFalse(res.frontend)
-        self.assertFalse(res.build_bin)
-        self.assertFalse(res.tui)
-
-    def test_pure_docs_only_runs_docs(self) -> None:
-        res = classify_paths(["docs/guide/workflows.md", "docs/site/astro.config.mjs"])
-        self.assertEqual(res, ScopeResult(docs=True))
-        self.assertFalse(res.build_bin)
-        self.assertFalse(res.tui)
-
-    def test_pure_meta_docs_skip_everything(self) -> None:
-        res = classify_paths([
-            "README.md",
-            "AGENTS.md",
-            ".agents/spec/index.md",
-            ".planning/note.md",
-            ".github/workflows/install-smoke.yml",
-        ])
-        self.assertEqual(res, ScopeResult())
-        self.assertFalse(res.build_bin)
-        self.assertFalse(res.tui)
-
-    def test_pure_frontend_skips_rust_heavy_jobs_but_runs_build_bin_and_tui(self) -> None:
-        res = classify_paths([
-            "packages/hya-tui/src/app.tsx",
-            "packages/hya-tui/package.json",
-            "packages/hya-tui-web/src/main.ts",
-            "packages/hya-tui-web/package.json",
-            "packages/hya-tui-sdk/src/main.ts",
-            "packages/hya-tui-sdk/package.json",
-        ])
-        self.assertEqual(res, ScopeResult(frontend=True))
-        self.assertTrue(res.build_bin)
-        self.assertTrue(res.tui)
-        self.assertFalse(res.rust)
-
-    def test_unknown_package_manifest_fails_safe_to_rust_and_frontend(self) -> None:
-        res = classify_paths(["packages/hya-new-client/package.json"])
-        self.assertTrue(res.rust)
-        self.assertTrue(res.frontend)
-
-    def test_pure_rust_internal_runs_rust_and_tui_but_skips_frontend(self) -> None:
-        for paths in [
-            ["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"],
-            ["crates/hya-backend/src/store/mod.rs"],
-            ["crates/hya-backend/src/engine/mod.rs"],
-            ["crates/hya-backend/src/provider/anthropic.rs"],
-            ["crates/hya-backend/src/main.rs"],
+    def test_scope_result_derived_properties(self) -> None:
+        self.assertEqual(
+            ScopeResult().as_dict(),
+            {"rust": False, "frontend": False, "build_bin": False, "tui": False, "docs": False, "abi_v3": False},
+        )
+        for res, build_bin, tui in [
+            (ScopeResult(docs=True), False, False),
+            (ScopeResult(frontend=True), True, True),
+            (ScopeResult(rust=True), True, True),
+            (ALL_SCOPES, True, True),
         ]:
-            with self.subTest(paths=paths):
-                res = classify_paths(paths)
-                self.assertEqual(res, ScopeResult(rust=True))
-                self.assertTrue(res.build_bin)
-                self.assertTrue(res.tui)
-                self.assertFalse(res.frontend)
+            with self.subTest(res=res):
+                self.assertEqual(res.build_bin, build_bin)
+                self.assertEqual(res.tui, tui)
 
-    def test_backend_contract_crates_trigger_both_rust_and_frontend(self) -> None:
-        for path in [
+    def test_classify_paths_table(self) -> None:
+        exact_cases: list[tuple[list[str], ScopeResult]] = [
+            (["public/index.html", "public/style.css", "public/assets/hya-logo.png"], ScopeResult(docs=True)),
+            (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(docs=True)),
+            (["docs/extend/native-abi-compatibility.md"], ScopeResult(docs=True)),
+            (["public/index.html", "docs/README.md"], ScopeResult(docs=True)),
+            ([".github/workflows/docs.yml"], ScopeResult(docs=True)),
+            ([".github/scripts/check_web.py"], ScopeResult(docs=True)),
+            (
+                ["README.md", "AGENTS.md", ".agents/spec/index.md", ".planning/note.md", ".github/workflows/install-smoke.yml"],
+                ScopeResult(),
+            ),
+            (
+                [
+                    "packages/hya-tui/src/app.tsx",
+                    "packages/hya-tui/package.json",
+                    "packages/hya-tui-web/src/main.ts",
+                    "packages/hya-tui-web/package.json",
+                    "packages/hya-tui-sdk/src/main.ts",
+                    "packages/hya-tui-sdk/package.json",
+                ],
+                ScopeResult(frontend=True),
+            ),
+            (["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"], ScopeResult(rust=True)),
+            (["crates/hya-backend/src/store/mod.rs"], ScopeResult(rust=True)),
+            (["crates/hya-backend/src/engine/mod.rs"], ScopeResult(rust=True)),
+            (["crates/hya-backend/src/provider/anthropic.rs"], ScopeResult(rust=True)),
+            (["crates/hya-backend/src/main.rs"], ScopeResult(rust=True)),
+            (["crates/hya-backend/src/code_mode/mod.rs"], ScopeResult(rust=True)),
+            (["CHANGELOG.md"], ScopeResult(rust=True)),
+            (["proto/hya/v2/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
+            (["proto/hya/v1/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
+            (["proto/hya/native/v3/host.proto"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
+            (["crates/hya-native-v3-wire/include/hya_bundle.h"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
+            (["docs/protocol/openapi.json"], ScopeResult(rust=True, docs=True)),
+            (["public/schema/v3/config.json"], ScopeResult(rust=True, docs=True)),
+            ([".cargo/config.toml"], ScopeResult(rust=True, abi_v3=True)),
+            ([".github/workflows/ci.yml"], ALL_SCOPES),
+            (["packages/hya-new-client/package.json"], ScopeResult(rust=True, frontend=True)),
+            (["new-crate/src/lib.rs"], ScopeResult(rust=True, frontend=True)),
+        ]
+        for paths, expected in exact_cases:
+            with self.subTest(paths=paths):
+                self.assertEqual(classify_paths(paths), expected)
+
+        for contract_path in [
             "crates/hya-backend/src/server/v2/session.rs",
             "crates/hya-api/src/lib.rs",
             "crates/hya-native-v3-wire/src/domain/event.rs",
@@ -102,29 +103,11 @@ class ClassifyPathsTests(unittest.TestCase):
             "packages/hya-tui/frontend-version.ts",
             "packages/hya-tui/src/operations.json",
         ]:
-            with self.subTest(path=path):
-                res = classify_paths([path])
-                self.assertTrue(res.rust)
-                self.assertTrue(res.frontend)
-                self.assertTrue(res.build_bin)
-                self.assertTrue(res.tui)
+            with self.subTest(contract_path=contract_path):
+                res = classify_paths([contract_path])
+                self.assertTrue(res.rust and res.frontend and res.build_bin and res.tui)
 
-    def test_v2_and_v1_proto_triggers_rust_frontend_and_docs(self) -> None:
-        for path in ["proto/hya/v2/session.proto", "proto/hya/v1/session.proto"]:
-            with self.subTest(path=path):
-                res = classify_paths([path])
-                self.assertEqual(res, ScopeResult(rust=True, frontend=True, docs=True))
-
-    def test_native_abi_v3_sources_trigger_rust_and_frontend(self) -> None:
-        for path in [
-            "proto/hya/native/v3/host.proto",
-            "crates/hya-native-v3-wire/include/hya_bundle.h",
-        ]:
-            with self.subTest(path=path):
-                self.assertEqual(classify_paths([path]), ScopeResult(rust=True, frontend=True, abi_v3=True))
-
-    def test_native_abi_matrix_paths(self) -> None:
-        for path in [
+        for abi_path in [
             "crates/hya-abi-v3-conformance/src/bin/hya-abi-v3-conformance.rs",
             "crates/hya-abi-v3-conformance/tests/it/main.rs",
             "crates/hya-backend/src/tool_loader/v3/conduit/abi.rs",
@@ -139,121 +122,40 @@ class ClassifyPathsTests(unittest.TestCase):
             "Cargo.lock",
             "rust-toolchain.toml",
         ]:
-            with self.subTest(path=path):
-                self.assertTrue(classify_paths([path]).abi_v3)
-        self.assertFalse(classify_paths(["docs/extend/native-abi-compatibility.md"]).abi_v3)
-        self.assertFalse(classify_paths(["crates/hya-backend/src/store/mod.rs"]).abi_v3)
-
-    def test_native_code_mode_triggers_rust_scope(self) -> None:
-        res = classify_paths(["crates/hya-backend/src/code_mode/mod.rs"])
-        self.assertTrue(res.rust)
-
-    def test_generated_protocol_docs_trigger_rust_and_docs(self) -> None:
-        res = classify_paths(["docs/protocol/openapi.json"])
-        self.assertEqual(res, ScopeResult(rust=True, docs=True))
-
-    def test_changelog_triggers_rust_for_xtask_validation(self) -> None:
-        res = classify_paths(["CHANGELOG.md"])
-        self.assertEqual(res, ScopeResult(rust=True))
-
-    def test_ci_workflow_change_runs_all_scopes(self) -> None:
-        res = classify_paths([".github/workflows/ci.yml"])
-        self.assertEqual(res, ALL_SCOPES)
-
-    def test_docs_workflow_change_runs_docs(self) -> None:
-        res = classify_paths([".github/workflows/docs.yml"])
-        self.assertEqual(res, ScopeResult(docs=True))
-
-    def test_web_checker_script_runs_docs(self) -> None:
-        res = classify_paths([".github/scripts/check_web.py"])
-        self.assertEqual(res, ScopeResult(docs=True))
-
-    def test_unknown_file_fails_safe_to_code_checks(self) -> None:
-        res = classify_paths(["new-crate/src/lib.rs"])
-        self.assertTrue(res.rust)
-        self.assertTrue(res.frontend)
-        self.assertFalse(res.docs)
-
-    def test_public_schema_triggers_rust_and_docs(self) -> None:
-        res = classify_paths(["public/schema/v3/config.json"])
-        self.assertEqual(res, ScopeResult(rust=True, docs=True))
-
-    def test_cargo_config_triggers_rust_and_abi_v3(self) -> None:
-        res = classify_paths([".cargo/config.toml"])
-        self.assertEqual(res, ScopeResult(rust=True, abi_v3=True))
-        self.assertTrue(res.build_bin)
-        self.assertTrue(res.tui)
-        self.assertFalse(res.frontend)
-
-    def test_mixed_web_and_docs_skips_code(self) -> None:
-        res = classify_paths(["public/index.html", "docs/README.md"])
-        self.assertEqual(res, ScopeResult(docs=True))
-        self.assertFalse(res.rust)
-        self.assertFalse(res.frontend)
-        self.assertFalse(res.build_bin)
+            with self.subTest(abi_path=abi_path):
+                self.assertTrue(classify_paths([abi_path]).abi_v3)
 
 
 class HeadShaFallbackTests(unittest.TestCase):
-    def test_empty_pr_head_sha_falls_back_to_github_sha(self) -> None:
-        self.assertEqual(
-            resolve_head_sha({"PR_HEAD_SHA": "", "GITHUB_SHA": "abc123"}),
-            "abc123",
-        )
-        self.assertEqual(
-            resolve_head_sha({"PR_HEAD_SHA": "prhead999", "GITHUB_SHA": "abc123"}),
-            "prhead999",
-        )
+    def test_resolve_head_sha_and_push_fallback_outputs(self) -> None:
+        self.assertEqual(resolve_head_sha({"PR_HEAD_SHA": "", "GITHUB_SHA": "abc123"}), "abc123")
+        self.assertEqual(resolve_head_sha({"PR_HEAD_SHA": "prhead999", "GITHUB_SHA": "abc123"}), "prhead999")
         self.assertEqual(resolve_head_sha({"GITHUB_SHA": "abc123"}), "abc123")
 
-    def test_push_event_with_empty_pr_head_sha_classifies_docs_only_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = pathlib.Path(tmp) / "repo"
-            repo.mkdir()
             out_file = pathlib.Path(tmp) / "github_output.txt"
-
-            def git(*args: str) -> str:
-                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
-
-            git("init", "-b", "main")
-            git("config", "user.email", "ci@example.com")
-            git("config", "user.name", "CI")
-            (repo / "README.md").write_text("init\n", encoding="utf-8")
-            (repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "chore: init")
-            before_sha = git("rev-parse", "HEAD")
-
-            (repo / "docs").mkdir()
-            (repo / "docs/page.md").write_text("# Doc\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "docs: add page")
-            head_sha = git("rev-parse", "HEAD")
-
             env = {
-                **os.environ,
                 "GITHUB_EVENT_NAME": "push",
                 "PR_BASE_SHA": "",
                 "PR_HEAD_SHA": "",
-                "GITHUB_SHA": head_sha,
-                "PUSH_BEFORE_SHA": before_sha,
+                "GITHUB_SHA": "headsha456",
+                "PUSH_BEFORE_SHA": "beforesha123",
                 "GITHUB_OUTPUT": str(out_file),
             }
-            orig_cwd = os.getcwd()
-            try:
-                os.chdir(repo)
-                with mock.patch.dict(os.environ, env, clear=True):
-                    rc = ci_changes_main([])
-            finally:
-                os.chdir(orig_cwd)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("ci_changes.compute_rust_inputs_hash", return_value="a" * 32),
+                mock.patch("ci_changes.collect_changed_files", return_value=(["docs/page.md"], "push diff")) as collect_mock,
+            ):
+                rc = ci_changes_main([])
 
             self.assertEqual(rc, 0)
+            collect_mock.assert_called_once_with("push", "", "headsha456", "beforesha123")
             outputs = dict(
                 line.split("=", 1)
                 for line in out_file.read_text(encoding="utf-8").splitlines()
                 if "=" in line
             )
-            rust_hash = outputs.pop("rust_hash")
-            self.assertEqual(len(rust_hash), 32)
             self.assertEqual(
                 outputs,
                 {
@@ -263,6 +165,7 @@ class HeadShaFallbackTests(unittest.TestCase):
                     "tui": "false",
                     "docs": "true",
                     "abi_v3": "false",
+                    "rust_hash": "a" * 32,
                 },
             )
 
@@ -389,8 +292,7 @@ class CiGateScriptTests(unittest.TestCase):
             outputs.pop(key, None)
         res = {
             "changes": "success",
-            "abi-v3-matrix": "skipped",
-            "lint": "skipped",
+            "darwin-lint": "skipped",
             "build-bin": "skipped",
             "frontend": "skipped",
             "tui": "skipped",
@@ -406,18 +308,18 @@ class CiGateScriptTests(unittest.TestCase):
         return payload
 
     def test_accepts_valid_rust_frontend_docs_and_metadocs_paths(self) -> None:
-        # Rust-only path: lint + build-bin (with co-located PTY success), standalone tui skipped.
+        # Rust-only path: darwin-lint + build-bin (single-pass lint + tests + co-located PTY success), standalone tui skipped.
         rust_needs = self.make_needs(
             rust="true",
             build_bin="true",
             tui="true",
-            results={"lint": "success", "build-bin": "success"},
+            results={"darwin-lint": "success", "build-bin": "success"},
             build_bin_outputs={"pty_outcome": "success"},
         )
         res = self.run_gate(rust_needs)
         self.assertEqual(res.returncode, 0, res.stderr)
 
-        # Frontend-only path: frontend + build-bin + standalone tui succeed, lint skipped.
+        # Frontend-only path: frontend + build-bin + standalone tui succeed.
         fe_needs = self.make_needs(
             frontend="true",
             build_bin="true",
@@ -454,7 +356,7 @@ class CiGateScriptTests(unittest.TestCase):
             rust="true",
             build_bin="true",
             tui="false",
-            results={"lint": "success", "build-bin": "success"},
+            results={"darwin-lint": "success", "build-bin": "success"},
         )
         res = self.run_gate(bad_scope)
         self.assertNotEqual(res.returncode, 0)
@@ -466,7 +368,7 @@ class CiGateScriptTests(unittest.TestCase):
             rust="true",
             build_bin="true",
             tui="true",
-            results={"lint": "success", "build-bin": "skipped"},
+            results={"darwin-lint": "success", "build-bin": "skipped"},
         )
         res = self.run_gate(skipped_build)
         self.assertNotEqual(res.returncode, 0)
@@ -477,7 +379,7 @@ class CiGateScriptTests(unittest.TestCase):
             rust="true",
             build_bin="true",
             tui="true",
-            results={"lint": "success", "build-bin": "success"},
+            results={"darwin-lint": "success", "build-bin": "success"},
             build_bin_outputs={"pty_outcome": "skipped"},
         )
         res = self.run_gate(skipped_pty)
@@ -552,6 +454,75 @@ class CheckWebHelpersTests(unittest.TestCase):
             iter_html_refs(html),
             ["#live", "assets/a.webp", "assets/a-1x.webp", "assets/a-2x.webp"],
         )
+
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def repo_text(rel: str) -> str:
+    return (REPO / rel).read_text(encoding="utf-8")
+
+
+def job_block(workflow: str, job: str) -> str:
+    match = re.search(rf"(?m)^  {re.escape(job)}:\n((?:(?:    .*)?\n)*)", workflow)
+    assert match is not None, f"job {job} not found"
+    return match.group(1)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_release_calls_install_smoke_after_publishing(self) -> None:
+        # A release published with GITHUB_TOKEN fires no `release` event, so
+        # release.yml calls the smoke itself.
+        smoke = repo_text(".github/workflows/install-smoke.yml")
+        self.assertRegex(smoke, r"(?m)^  workflow_call:$")
+        self.assertNotRegex(smoke, r"(?m)^  release:")
+        # Release archives ship no bundles; the profile lands in the registry.
+        self.assertIn('test ! -d "$prefix/bundles"', smoke)
+        job = job_block(repo_text(".github/workflows/release.yml"), "install-smoke")
+        self.assertIn("needs: release\n", job)
+        self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
+
+    def test_release_build_requires_tag_on_main_with_green_ci_gate(self) -> None:
+        build = job_block(repo_text(".github/workflows/release.yml"), "build")
+        self.assertIn("      checks: read\n", build)
+        validate = build.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('compare/$GITHUB_SHA...main', validate)
+        self.assertIn("check_name=ci-gate", validate)
+
+    def test_ci_bun_is_checksum_pinned_like_the_release_installer(self) -> None:
+        for path in [*REPO.glob(".github/workflows/*.yml"), *REPO.glob(".github/actions/*/action.yml")]:
+            self.assertNotIn("bun.sh/install", path.read_text(encoding="utf-8"), path)
+        sha256 = re.compile(r"\b[0-9a-f]{64}\b")
+        pinned = set(sha256.findall(repo_text(".github/actions/setup-bun/action.yml")))
+        self.assertEqual(len(pinned), 4)
+        self.assertLessEqual(pinned, set(sha256.findall(repo_text("scripts/hya-install.sh"))))
+
+    def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
+        guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
+        frontend = job_block(repo_text(".github/workflows/ci.yml"), "frontend")
+        self.assertIn(guards, frontend)
+        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
+        check_changed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check_changed)
+        cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
+        self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
+
+    def test_generated_code_drift_check_covers_relay(self) -> None:
+        build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")
+        drift = re.search(r'(?s)"\$\{RUNNER_TEMP\}/ci-bins/xtask" gen-api\n(.*?)git diff HEAD --exit-code', build)
+        self.assertIsNotNone(drift)
+        self.assertIn('"${RUNNER_TEMP}/ci-bins/xtask" gen-relay\n', drift.group(1))
+
+    def test_workflow_cargo_packages_exist_in_the_workspace(self) -> None:
+        workspace = tomllib.loads(repo_text("Cargo.toml"))["workspace"]
+        manifests = [m for pattern in workspace["members"] for m in REPO.glob(f"{pattern}/Cargo.toml")]
+        packages = {tomllib.loads(m.read_text(encoding="utf-8"))["package"]["name"] for m in manifests}
+        for path in REPO.glob(".github/workflows/*.yml"):
+            text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+            for line in text.splitlines():
+                if "cargo " in line:
+                    for package in re.findall(r"\s-p\s+([\w-]+)", line):
+                        self.assertIn(package, packages, f"{path.name}: {line.strip()}")
 
 
 if __name__ == "__main__":

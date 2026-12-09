@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { hookRegistrationsFrom, runChatParamsHooks, runToolExecuteAfterHooks, runToolExecuteBeforeHooks } from "../src/hooks"
 import { loadExtensionContributions, type ExtensionHooks } from "../src/loader"
-import { cleanupTempDirs, initializeRequest, makeTempDir, runAdapterProcess, shutdownRequest } from "./helpers"
+import { cleanupTempDirs, initializeRequest, makeTempDir, runAdapterInProcess, shutdownRequest } from "./helpers"
 
 afterEach(cleanupTempDirs)
 const writeExt = async (name: string, body: string) => { const r = await makeTempDir(), f = path.join(r, `${name}.ts`); await writeFile(f, body); return f }
@@ -13,11 +13,11 @@ const afterBase = { session: "s1", message: "m1", call: "c1", tool: "read", inpu
 test("initialize declares wire hooks and event notifications deliver raw envelopes", async () => {
   const root = await makeTempDir(), marker = path.join(root, "ev.json"), ext = path.join(root, "ext.ts")
   await writeFile(ext, `import { writeFile } from "node:fs/promises"\nexport default { id: "ev", server: async () => ({
-    event: async (env) => { await writeFile(process.env.HYA_EVENT_MARKER!, JSON.stringify(env)) },
+    event: async (env) => { await writeFile(${JSON.stringify(marker)}, JSON.stringify(env)) },
     "tool.execute.before": async () => {}, "permission.ask": async () => "defer",
   }) }`)
   const envelope = { seq: 9, ts_millis: 12, event: { type: "session_unarchived", session: "session-1" } }
-  const res = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", method: "event", params: { envelope } }, shutdownRequest(2)], { argv: ["--bundle-extension", ext], env: { HYA_EVENT_MARKER: marker } })
+  const res = await runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", method: "event", params: { envelope } }, shutdownRequest(2)], { argv: ["--bundle-extension", ext] })
   expect(res[0]?.result).toMatchObject({ hooks: [{ name: "event" }, { name: "tool.execute.before" }, { name: "permission.ask" }] })
   expect(JSON.parse(await readFile(marker, "utf8"))).toEqual(envelope)
 })
@@ -29,7 +29,7 @@ test("text rewrite and chat.params hooks dispatch over adapter stdio", async () 
     "command.execute.before": async () => "rewritten",
     "chat.params": async (p) => ({ ...p.request, temperature: 0, extra: { ...p.request.extra, "x-plugin": "live" } }),
   }) }`)
-  const res = await runAdapterProcess([
+  const res = await runAdapterInProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 2, method: "hook/message.user.before", params: { session: "s", text: "hello" } },
     { jsonrpc: "2.0", id: 3, method: "hook/experimental.text.complete", params: { session: "s", message: "m", part: "p", text: "done" } },
@@ -105,7 +105,7 @@ test("tool.execute.after folds ok results, preserves err results, handles null m
 
 test("chat.params handles lineage, legacy headers/wrapped requests, frozen shared history, and throwing isolation", async () => {
   const ext = await writeExt("lineage", `export default { id: "l", server: async () => ({ "chat.params": async (p) => ({ ...p.request, model: (p.agent ?? "none") + "@" + (p.root_session ?? "none") }) }) }`)
-  const res = await runAdapterProcess([
+  const res = await runAdapterInProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 2, method: "hook/chat.params", params: { session: "child", root_session: "root", agent: "explore", message: "m", request: { model: "x" } } },
     { jsonrpc: "2.0", id: 3, method: "hook/chat.params", params: { session: "legacy", message: "m", request: { model: "x" } } },
@@ -140,13 +140,33 @@ test("chat.params handles lineage, legacy headers/wrapped requests, frozen share
   expect(reply).toEqual({ outcome: "continue", patch: { system: "first, original" } })
 })
 
+test("chat.params rejects a legacy top_p reply without applying its temperature edit", async () => {
+  const params = { session: "s", message: "m", request: { model: "m", temperature: 0.2 } }
+  const spy = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    const reply = await runChatParamsHooks([
+      { "chat.params": () => ({ outcome: "continue", request: { top_p: 0.25, temperature: 0.5 } }) },
+    ], params)
+    expect(reply).toEqual({ outcome: "continue", patch: {} })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy.mock.calls[0]?.[0]).toContain("chat.params: invalid return")
+  } finally { spy.mockRestore() }
+})
+
+test("chat.params accepts a legacy null top_p placeholder", async () => {
+  const reply = await runChatParamsHooks([
+    { "chat.params": () => ({ outcome: "continue", request: { top_p: null, temperature: 0.5 } }) },
+  ], { session: "s", message: "m", request: { model: "m", temperature: 0.2 } })
+  expect(reply).toEqual({ outcome: "continue", patch: { temperature: 0.5 } })
+})
+
 test("chat.params full_history negotiates a 2.41 MB rewrite over adapter stdio", async () => {
   const ext = await writeExt("history", `export default { id: "h", server: async () => ({
     "chat.params.scope": "full_history",
     "chat.params": ({ request }) => ({ ...request, messages: request.messages.map((m) => ({ ...m, parts: m.parts.map((p) => ({ ...p, text: p.text + " rewritten" })) })) }),
   }) }`)
   const text = "x".repeat(2_410_000)
-  const replies = await runAdapterProcess([
+  const replies = await runAdapterInProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 2, method: "hook/chat.params", params: { session: "s", message: "m", scope: "full_history", request: { model: "m", tools: [], messages: [{ id: "u", role: "user", parts: [{ id: "p", type: "text", text }] }] } } },
     shutdownRequest(3),
@@ -159,7 +179,7 @@ test("permission.ask and permission.approve pass params verbatim, pick first non
   const askExt = await writeExt("ask", `export default { id: "ask", server: async () => ({
     "permission.ask": async (p) => p.action === "bash" && p.resource.value === "git status" ? { outcome: "reject", feedback: "not today" } : p.action === "edit" ? "allow_once" : p.action === "glob" ? "allow_always" : "defer",
   }) }`)
-  const askRes = await runAdapterProcess([
+  const askRes = await runAdapterInProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 2, method: "hook/permission.ask", params: { session: "s1", action: "bash", resource: { type: "command", value: "git status" } } },
     { jsonrpc: "2.0", id: 3, method: "hook/permission.ask", params: { session: "s1", action: "edit", resource: { type: "path", value: "README.md" } } },
@@ -168,18 +188,18 @@ test("permission.ask and permission.approve pass params verbatim, pick first non
     shutdownRequest(6),
   ], { argv: ["--bundle-extension", askExt] })
   expect(askRes.slice(1, 5).map((r) => r.result)).toEqual([{ outcome: "reject", feedback: "not today" }, { outcome: "allow_once" }, { outcome: "allow_always" }, { outcome: "defer" }])
-  expect((await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.ask", params: { session: "s1", action: "bash", resource: { type: "command", value: "ls" } } }, shutdownRequest(3)]))[1]?.result).toEqual({ outcome: "defer" })
+  expect((await runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.ask", params: { session: "s1", action: "bash", resource: { type: "command", value: "ls" } } }, shutdownRequest(3)]))[1]?.result).toEqual({ outcome: "defer" })
 
   const pParams = { session: "child", root_session: "root", agent: "build", mode: "careful", action: "bash", resource: { type: "command", value: "git status" } }
   const defers = await writeExt("d", `export default { id: "d", server: async () => ({ "permission.approve": async () => "defer" }) }`)
   const throws = await writeExt("t", `export default { id: "t", server: async () => ({ "permission.approve": async () => { throw new Error("boom") } }) }`)
   const rejects = await writeExt("r", `export default { id: "r", server: async () => ({ "permission.approve": async () => ({ outcome: "reject", feedback: "not in careful mode" }) }) }`)
   const allows = await writeExt("a", `export default { id: "a", server: async () => ({ "permission.approve": async () => "allow_always" }) }`)
-  const chain = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.approve", params: pParams }, shutdownRequest(3)], { argv: [defers, throws, rejects, allows].flatMap((f) => ["--bundle-extension", f]) })
+  const chain = await runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.approve", params: pParams }, shutdownRequest(3)], { argv: [defers, throws, rejects, allows].flatMap((f) => ["--bundle-extension", f]) })
   expect(chain[0]?.result).toMatchObject({ hooks: [{ name: "permission.approve" }] })
   expect(chain[1]?.result).toEqual({ outcome: "reject", feedback: "not in careful mode" })
   const { mode: _, ...missingMode } = pParams
-  const bad = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.approve", params: pParams }, { jsonrpc: "2.0", id: 3, method: "hook/permission.approve", params: missingMode }, shutdownRequest(4)], { argv: ["--bundle-extension", defers] })
+  const bad = await runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/permission.approve", params: pParams }, { jsonrpc: "2.0", id: 3, method: "hook/permission.approve", params: missingMode }, shutdownRequest(4)], { argv: ["--bundle-extension", defers] })
   expect(bad.find((r) => r.id === 2)?.result).toEqual({ outcome: "defer" }); expect(bad.find((r) => r.id === 3)?.error?.code).toBe(-32602)
 })
 
@@ -191,7 +211,7 @@ test("model.fallback registers, picks first retry/bare string, gives up on fallb
   const empty = await mk("e", 'async () => ({ outcome: "retry", model: "" })')
   const first = await mk("f", 'async () => "first/model"')
   const second = await mk("s", 'async () => ({ outcome: "retry", model: "second/model" })')
-  const run = (exts: string[], p: unknown = params) => runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/model.fallback", params: p }, shutdownRequest(3)], { argv: exts.flatMap((f) => ["--bundle-extension", f]) })
+  const run = (exts: string[], p: unknown = params) => runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "hook/model.fallback", params: p }, shutdownRequest(3)], { argv: exts.flatMap((f) => ["--bundle-extension", f]) })
   const r1 = await run([givesUp, throws, empty, first, second])
   expect(r1[0]?.result).toMatchObject({ hooks: [{ name: "model.fallback" }] })
   expect(r1[1]?.result).toEqual({ outcome: "retry", model: "first/model" })

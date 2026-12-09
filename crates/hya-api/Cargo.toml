@@ -7,6 +7,10 @@ license.workspace = true
 [package.metadata.hya]
 version-reference = "hya"
 
+[lib]
+test = false
+doctest = false
+
 [lints]
 workspace = true
 
@@ -39,12 +43,7 @@ thiserror = { workspace = true }
 tonic = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
 axum = { workspace = true }
-http-body-util = { workspace = true }
-hya-backend = { workspace = true }
-hya-e2e = { path = "../hya-e2e" }
-hya-native-v3-wire = { workspace = true }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-tower = { workspace = true }

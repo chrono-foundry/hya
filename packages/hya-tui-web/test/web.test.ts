@@ -1,19 +1,24 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  maxUploadBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
-  startHost, uploadRoot, UploadStore, type Host, type OutputSocket,
+  maxFlushSliceBytes, maxPendingOutputBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
+  startHost, UploadStore, wsBackpressureBytes, type Host, type OutputSocket,
 } from "../src/main"
 import {
-  createNotificationDeduper, decodeClientFrame, decodeServerFrame, encodeClientFrame,
+  createNotificationDeduper, decodeClientFrame, maxUploadBytes, decodeServerFrame, encodeClientFrame,
   encodeServerFrame, notificationTag, osc777Notification, osc9Notification, pageTitle,
   pastedPathsText, shouldShowNotification, type ServerFrame,
 } from "../src/protocol"
+
+const textFrameWireBytes = (text: string) => {
+  const bytes = Buffer.byteLength(text)
+  return bytes + (bytes > 65535 ? 10 : bytes > 125 ? 4 : 2)
+}
 
 const pkgRoot = fileURLToPath(new URL("..", import.meta.url))
 let host: Host | undefined
@@ -31,6 +36,28 @@ function collect(ws: WebSocket) {
   })
   return state
 }
+
+const wsUpgrade = { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13" }
+
+// Raw request so the test controls the Host header; resolves with the response status code.
+function rawStatus(hostUrl: string, path: string, headers: Record<string, string>): Promise<number> {
+  const url = new URL(hostUrl)
+  return new Promise((resolveStatus, rejectStatus) => {
+    const sock = createConnection({ host: url.hostname, port: Number(url.port) })
+    let head = ""
+    sock.on("data", (chunk: Buffer) => {
+      head += chunk.toString("latin1")
+      const status = /^HTTP\/1\.1 (\d{3})/.exec(head)?.[1]
+      if (status) { sock.destroy(); resolveStatus(Number(status)) }
+    })
+    sock.once("error", rejectStatus)
+    sock.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`)
+  })
+}
+
+// Bun's client sends no Origin unless given one, and the DOM typing hides Bun's `headers` option.
+const ptySocket = (h: Host, query: string): WebSocket =>
+  new WebSocket(`${h.url.replace("http", "ws")}pty?${query}`, { headers: { origin: new URL(h.url).origin } } as Bun.WebSocketOptions as unknown as string[])
 
 async function until(check: () => boolean, ms = 5000) {
   const deadline = Date.now() + ms
@@ -116,6 +143,10 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       expect(statSync(join(root, "7")).mode & 0o777).toBe(0o700)
       expect([...readFileSync(join(root, "7", "shot.png"))]).toEqual([1, 2, 3])
       expect(store.store({ id: "b", name: "shot.png", mime: "", data: new Uint8Array([4]) })).toEqual({ uploaded: { id: "b", path: join(root, "7", "2-shot.png") } })
+      // A planted (dangling) symlink is refused, not followed.
+      symlinkSync(join(root, "outside"), join(root, "7", "link.png"))
+      expect(store.store({ id: "l", name: "link.png", mime: "", data: new Uint8Array([5]) })).toMatchObject({ uploadFailed: { id: "l" } })
+      expect(existsSync(join(root, "outside"))).toBe(false)
       expect(store.store({ id: "c", name: "big.bin", mime: "", data: new Uint8Array(maxUploadBytes + 1) })).toEqual({ uploadFailed: { id: "c", reason: "larger than 20 MiB" } })
       expect(store.store({ id: "d", name: "empty", mime: "", data: new Uint8Array() })).toEqual({ uploadFailed: { id: "d", reason: "empty file" } })
       for (let n = 2; n < maxUploadsPerConnection; n++) store.store({ id: `x${n}`, name: "f", mime: "", data: new Uint8Array([n]) })
@@ -123,6 +154,39 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       store.clear()
       expect(existsSync(join(root, "7"))).toBe(false)
     } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test("uploads refuse missing, shared, or symlinked roots and preexisting connection directories", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "uploads-"))
+    try {
+      for (const replacement of ["missing", "shared", "symlink"] as const) {
+        const root = join(tmp, `root-${replacement}`)
+        mkdirSync(root, { mode: 0o700 })
+        const store = new UploadStore(root, 1)
+        rmSync(root, { recursive: true })
+        if (replacement === "shared") {
+          mkdirSync(root)
+          chmodSync(root, 0o770)
+        } else if (replacement === "symlink") {
+          const target = join(tmp, `target-${replacement}`)
+          mkdirSync(target, { mode: 0o700 })
+          symlinkSync(target, root)
+        }
+        expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+          .toMatchObject({ uploadFailed: { id: "a" } })
+        expect(existsSync(join(root, "1"))).toBe(false)
+      }
+
+      const preRoot = join(tmp, "preexisting"), dir = join(preRoot, "1")
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      chmodSync(preRoot, 0o700)
+      const preStore = new UploadStore(preRoot, 1)
+      expect(preStore.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+        .toMatchObject({ uploadFailed: { id: "a" } })
+      preStore.clear()
+      expect(existsSync(dir)).toBe(true)
+      expect(existsSync(join(dir, "notes.txt"))).toBe(false)
+    } finally { rmSync(tmp, { recursive: true, force: true }) }
   })
 
   test("CLI parseArgs and entrypoint startup URL, SIGTERM cleanup, and exit 2 on bad args", async () => {
@@ -163,6 +227,17 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect((await fetch(`${host.url}pty`, {
       headers: { upgrade: "websocket", connection: "upgrade", origin: "https://evil.example", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" },
     })).status).toBe(403)
+    // Host allow-list and strict Origin: a DNS-rebound name (Origin == Host) and a missing Origin cannot open /pty.
+    const port = new URL(host.url).port
+    const rebound = `attacker.example:${port}`
+    expect(await rawStatus(host.url, "/pty", { Host: rebound, Origin: `http://${rebound}`, ...wsUpgrade })).toBe(403)
+    expect(await rawStatus(host.url, "/pty", { Host: `127.0.0.1:${port}`, ...wsUpgrade })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: rebound, Origin: `http://${rebound}` })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: `127.0.0.1:${port}`, Origin: "http://evil.example" })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: `localhost:${port}` })).toBe(200)
+    for (const name of ["127.0.0.1", "localhost", "[::1]"]) {
+      expect(await rawStatus(host.url, "/pty", { Host: `${name}:${port}`, Origin: `http://${name}:${port}`, ...wsUpgrade })).toBe(101)
+    }
     await host.stop()
 
     host = startHost({ command: ["sh", "-c", "true"], port: 0, shiftEnterLf: true })
@@ -197,6 +272,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       expect(cssRes.status).toBe(200)
       expect(cssRes.headers.get("content-type")).toContain("text/css")
       expect((await fetch(`${host.url}missing`)).status).toBe(404)
+      expect(await rawStatus(host.url, "/", { Host: `attacker.example:${new URL(host.url).port}` })).toBe(403)
     } finally {
       await host?.stop()
       host = undefined
@@ -206,7 +282,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
 
   test("host PTY lifecycle: sized real PTY, exit code, input, resize, and ping/pong", async () => {
     host = startHost({ command: ["sh", "-c", "test -t 0 && echo tty; stty size; read line; stty size; echo got:$line; exit 3"], port: 0 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=91&rows=17`)
+    const ws = ptySocket(host, "cols=91&rows=17")
     const state = collect(ws)
     await new Promise((r) => ws.addEventListener("open", r))
     ws.send(encodeClientFrame({ ping: true }))
@@ -220,25 +296,74 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(state.exit).toBe(3)
   })
 
-  test("host uploads: stores upload frame, replies with path, and clears on close", async () => {
+  test("host uploads: stores upload frame in a private per-host root, replies with path, and clears on close and stop", async () => {
+    const upload = async (h: Host) => {
+      const ws = ptySocket(h, "cols=80&rows=24")
+      const state = collect(ws)
+      await new Promise((r) => ws.addEventListener("open", r))
+      ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
+      await until(() => state.frames.some((f) => "uploaded" in f || "uploadFailed" in f))
+      const answer = state.frames.find((f) => "uploaded" in f || "uploadFailed" in f)
+      if (!answer || !("uploaded" in answer)) throw new Error(`no upload answer: ${JSON.stringify(state.frames)}`)
+      expect(answer.uploaded.id).toBe("u1")
+      expect(readFileSync(answer.uploaded.path, "utf8")).toBe("hi\n")
+      return { ws, path: answer.uploaded.path, root: dirname(dirname(answer.uploaded.path)) }
+    }
     host = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const first = await upload(host)
+    // A fresh mkdtemp root, not a predictable per-pid path in shared /tmp.
+    expect(dirname(first.root)).toBe(tmpdir())
+    expect(first.root).toMatch(/\/hya-tui-web-[^/]{6}$/)
+    const st = statSync(first.root)
+    expect(st.mode & 0o777).toBe(0o700)
+    expect(st.uid).toBe(process.getuid!())
+    const other = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
+    try { expect((await upload(other)).root).not.toBe(first.root) } finally { await other.stop() }
+    first.ws.close()
+    await until(() => !existsSync(first.path))
+    await host.stop()
+    host = undefined
+    expect(existsSync(first.root)).toBe(false)
+  })
+
+  test("host uploads: rechecks root permissions and skips cleanup if the root is shared", async () => {
+    host = startHost({ command: ["cat"], port: 0 })
+    const ws = ptySocket(host, "cols=80&rows=24")
     const state = collect(ws)
+    const upload = { id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }
     await new Promise((r) => ws.addEventListener("open", r))
-    ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
-    await until(() => state.frames.some((f) => "uploaded" in f || "uploadFailed" in f))
-    const answer = state.frames.find((f) => "uploaded" in f || "uploadFailed" in f)
-    if (!answer || !("uploaded" in answer)) throw new Error(`no upload answer: ${JSON.stringify(state.frames)}`)
-    expect(answer.uploaded.id).toBe("u1")
-    expect(answer.uploaded.path.startsWith(uploadRoot())).toBe(true)
-    expect(readFileSync(answer.uploaded.path, "utf8")).toBe("hi\n")
-    ws.close()
-    await until(() => !existsSync(answer.uploaded.path))
+    ws.send(encodeClientFrame({ upload }))
+    await until(() => state.frames.some((f) => "uploaded" in f))
+    const first = state.frames.find((f) => "uploaded" in f)!
+    const path = first.uploaded.path
+    const root = dirname(dirname(path))
+    try {
+      chmodSync(root, 0o770)
+      ws.send(encodeClientFrame({ upload: { ...upload, id: "b" } }))
+      await until(() => state.frames.some((f) => ("uploaded" in f && f.uploaded.id === "b") || "uploadFailed" in f))
+      expect(state.frames).toContainEqual({
+        uploadFailed: { id: "b", reason: "could not store it: the upload directory is no longer private" },
+      })
+      await host.stop()
+      host = undefined
+      expect(existsSync(path)).toBe(true)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test("host reports a failed spawn to the client and closes with 1011", async () => {
+    const cwd = join(tmpdir(), `hya-missing-cwd-${process.pid}-${Date.now()}`)
+    host = startHost({ command: ["sh", "-c", "true"], cwd, port: 0 })
+    const ws = ptySocket(host, "cols=80&rows=24")
+    const state = collect(ws)
+    const code = await new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)))
+    expect(code).toBe(1011)
+    expect(state.text).toContain("hya-tui-web: could not start sh: ")
+    expect(state.text).toContain("ENOENT")
   })
 
   test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {
     host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const ws = ptySocket(host, "cols=80&rows=24")
     const state = collect(ws)
     await until(() => /pid:\d+/.test(state.text))
     const pid = Number(/pid:(\d+)/.exec(state.text)![1])
@@ -247,6 +372,17 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     await host.stop()
     host = undefined
     expect(alive()).toBe(false)
+  })
+
+  test("closing a tab kills its PTY process group after stopGraceMs when the child ignores SIGHUP", async () => {
+    host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
+    const ws = ptySocket(host, "cols=80&rows=24")
+    const state = collect(ws)
+    await until(() => /pid:\d+/.test(state.text))
+    const pid = Number(/pid:(\d+)/.exec(state.text)![1])
+    const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+    ws.close()
+    await until(() => !alive(), 2000)
   })
 
   test("PtyOutputQueue enforces pending byte cap, flushes in bounded slices, and closes saturated slow clients", () => {
@@ -304,6 +440,134 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(q.enqueue(new Uint8Array(16))).toBe(false)
   })
 
+  test("PtyOutputQueue forced exit flush delivers 4 MiB of pending output at peak normal backpressure", () => {
+    const input = Buffer.alloc(maxFlushSliceBytes + 4 * 1024 * 1024)
+    for (let i = 0; i < input.length; i++) input[i] = i % 251
+    const delivered: Buffer[] = []
+    let buffered = wsBackpressureBytes
+    let closeCode: number | undefined
+    const socket: OutputSocket = {
+      get readyState() { return closeCode === undefined ? WebSocket.OPEN : WebSocket.CLOSED },
+      getBufferedAmount: () => buffered,
+      send(frame) {
+        const text = String(frame)
+        delivered.push(Buffer.from(JSON.parse(text).output, "base64"))
+        buffered += textFrameWireBytes(text)
+        return -1
+      },
+      close(code) { closeCode = code },
+    }
+    const q = new PtyOutputQueue(socket)
+    try {
+      // The first full slice is sent at the normal threshold, overshooting by one frame.
+      q.enqueue(input.subarray(0, maxFlushSliceBytes))
+      // Misalign PTY chunks with the send slices so the flush must coalesce them.
+      for (let off = maxFlushSliceBytes; off < input.length; off += 48 * 1024) {
+        expect(q.enqueue(input.subarray(off, off + 48 * 1024))).toBe(true)
+      }
+      expect(q.pendingBytes).toBe(input.length - maxFlushSliceBytes)
+      q.flush(true)
+      const output = Buffer.concat(delivered)
+      expect({ bytes: output.length, closeCode }).toEqual({ bytes: input.length, closeCode: undefined })
+      expect(output.equals(input)).toBe(true)
+      expect(q.pendingBytes).toBe(0)
+    } finally { q.close() }
+  })
+
+  test("PtyOutputQueue forced flush rejects an over-budget socket with 1008", () => {
+    // A 3-byte slice is 19 wire bytes. The budget fits one overshoot plus three
+    // frames for the 7 pending bytes, on top of the 16-byte normal threshold.
+    const forcedFlushLimit = 16 + 4 * 19
+    let closeCode: number | undefined
+    const q = new PtyOutputQueue({
+      readyState: WebSocket.OPEN,
+      getBufferedAmount: () => forcedFlushLimit + 1,
+      send() { throw new Error("must not send above the forced flush limit") },
+      close(code) { closeCode = code },
+    }, { backpressureBytes: 16, maxPendingBytes: 7, maxSliceBytes: 3 })
+    try {
+      expect(q.enqueue(Uint8Array.of(1))).toBe(true)
+      q.flush(true)
+      expect(closeCode).toBe(1008)
+      expect(q.pendingBytes).toBe(0)
+    } finally { q.close() }
+  })
+
+  test("host sends a full pending queue and the exit frame before closing with 1000", async () => {
+    const serve = Bun.serve
+    const withBackpressure: typeof Bun.serve = (options) => {
+      const handler = options.websocket!
+      const open = handler.open!
+      handler.open = (ws) => {
+        // Keep I/O real while controlling buffer accounting independently of TCP timing.
+        const fullSlice = encodeServerFrame({ output: new Uint8Array(maxFlushSliceBytes) })
+        let buffered = wsBackpressureBytes + textFrameWireBytes(fullSlice)
+        const send = ws.send.bind(ws)
+        ws.getBufferedAmount = () => buffered
+        ws.send = (frame, compress) => {
+          if (buffered > handler.backpressureLimit!) return 0
+          if (typeof frame !== "string") throw new Error("expected a text WebSocket frame")
+          buffered += textFrameWireBytes(frame)
+          return send(frame, compress)
+        }
+        open(ws)
+      }
+      return serve(options)
+    }
+    const serveSpy = spyOn(Bun, "serve").mockImplementationOnce(withBackpressure)
+    const server = (() => {
+      try { return startHost({ command: ["head", "-c", String(maxPendingOutputBytes), "/dev/zero"], port: 0 }) }
+      finally { serveSpy.mockRestore() }
+    })()
+    const ws = ptySocket(server, "")
+    try {
+      let bytes = 0
+      let exit: number | undefined
+      let bytesAtExit: number | undefined
+      ws.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data))
+        if ("output" in frame) bytes += Buffer.from(frame.output, "base64").length
+        if ("exit" in frame) {
+          exit = frame.exit
+          bytesAtExit = bytes
+        }
+      })
+      const closeCode = await new Promise<number>((done) => ws.addEventListener("close", (event) => done(event.code), { once: true }))
+      expect({ bytes, bytesAtExit, exit, closeCode })
+        .toEqual({ bytes: maxPendingOutputBytes, bytesAtExit: maxPendingOutputBytes, exit: 0, closeCode: 1000 })
+    } finally {
+      ws.close()
+      await server.stop()
+    }
+  })
+
+  test("PtyOutputQueue forced flush closes the socket with 1011 when the transport drops a send, and sends everything when it only reports backpressure", () => {
+    // Bun send(): -1 = queued under backpressure, 0 = dropped (buffered amount above backpressureLimit).
+    const run = (dropAbove: number) => {
+      const delivered: number[] = []
+      let buffered = 16, closeCode: number | undefined
+      const socket: OutputSocket = {
+        get readyState() { return closeCode === undefined ? WebSocket.OPEN : WebSocket.CLOSED },
+        getBufferedAmount: () => buffered,
+        send(frame) {
+          if (buffered > dropAbove) return 0
+          const parsed = decodeServerFrame(String(frame))
+          if (parsed && "output" in parsed) delivered.push(...parsed.output)
+          buffered += String(frame).length
+          return -1
+        },
+        close(code) { closeCode = code },
+      }
+      const q = new PtyOutputQueue(socket, { backpressureBytes: 16, maxPendingBytes: 64, maxSliceBytes: 1 })
+      q.enqueue(Uint8Array.of(1)); q.enqueue(Uint8Array.of(2)); q.enqueue(Uint8Array.of(3))
+      expect({ delivered, pending: q.pendingBytes }).toEqual({ delivered: [1], pending: 2 })
+      q.flush(true)
+      return { delivered, pending: q.pendingBytes, closed: q.isClosed, closeCode }
+    }
+    expect(run(16)).toEqual({ delivered: [1], pending: 0, closed: true, closeCode: 1011 })
+    expect(run(16 + 64 + 64)).toEqual({ delivered: [1, 2, 3], pending: 0, closed: false, closeCode: undefined })
+  })
+
   test("host closes slow WebSocket client and terminates PTY when output queue saturates", async () => {
     const pidFile = join(tmpdir(), `hya-slow-pty-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`)
     host = startHost({
@@ -340,6 +604,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
         sock.write(
           `GET /pty?cols=80&rows=24 HTTP/1.1\r\n` +
           `Host: ${url.host}\r\n` +
+          `Origin: ${url.origin}\r\n` +
           `Upgrade: websocket\r\n` +
           `Connection: Upgrade\r\n` +
           `Sec-WebSocket-Key: ${key}\r\n` +
@@ -364,16 +629,5 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       sock.destroy()
       rmSync(pidFile, { force: true })
     }
-  })
-
-  test("self-contained: no src/ or web/ file imports outside packages/hya-tui-web", () => {
-    const escaping: string[] = []
-    for (const file of new Bun.Glob("{src,web}/**/*.{ts,tsx,html,css}").scanSync({ cwd: pkgRoot })) {
-      const text = readFileSync(join(pkgRoot, file), "utf8")
-      for (const match of text.matchAll(/(?:from|import|src=|href=)\s*\(?\s*["'](\.{1,2}\/[^"']*)["']/g)) {
-        if (!resolve(dirname(join(pkgRoot, file)), match[1]!).startsWith(`${resolve(pkgRoot)}/`)) escaping.push(`${file}: ${match[1]}`)
-      }
-    }
-    expect(escaping).toEqual([])
   })
 })

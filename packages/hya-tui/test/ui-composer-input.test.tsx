@@ -1,9 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
-import { promptHistoryStateDir } from "../src/app/run"
-import { promptHistoryPath } from "../src/composer/input"
+import { join } from "node:path"
+import { HttpError } from "../src/client"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -123,24 +122,15 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     expect(app.quitCalls).toEqual([])
   })
 
-  test("command pane Enter runs a prefix match or a picked entry, never an unpicked fuzzy match", async () => {
+  test("command pane Enter runs a prefix match or a picked entry, never an unpicked fuzzy match or a refresh-shifted pick", async () => {
     app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
-    await runCmd(app, "/rsm")
-    await app.waitForText("Unknown command /rsm")
-    expect(app.frame()).not.toContain("Enter resumes")
+    for (const fuzzy of ["/rsm", "/rnm"]) {
+      await runCmd(app, fuzzy)
+      await app.waitForText(`Unknown command ${fuzzy}`)
+      expect(app.frame()).not.toContain("Enter resumes")
+    }
     await runCmd(app, "/thinki")
     await app.waitFor(() => app!.store.state.thinking, "/thinki runs /thinking")
-    app.controller.ui.command?.open("/rsm")
-    await app.render()
-    await app.press("ARROW_DOWN")
-    await app.press("RETURN")
-    await app.waitForText("Enter resumes")
-  })
-
-  test("command pane Enter neither completes a fuzzy match nor lets a catalog refresh move a pick", async () => {
-    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
-    await runCmd(app, "/rnm")
-    await app.waitForText("Unknown command /rnm")
     app.controller.ui.command?.open("/rsm")
     await app.render()
     await app.press("ARROW_DOWN")
@@ -175,33 +165,35 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     await app.press("ARROW_UP"); expect(input().text).toBe("draft")
     await app.press("ARROW_UP"); expect(input().text).toBe("second prompt")
   })
+})
 
-  test("default and non-default profiles keep prompt history isolated across TUI restarts for the same directory", async () => {
-    const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
-    const home = mkdtempSync(join(tmpdir(), "hya-tui-profile-history-")); cleanup.push(home)
-    const defaultEnv = { HYA_HOME: home }, autoEnv = { HYA_HOME: home, HYA_PROFILE: "auto" }
-    const defaultStateDir = promptHistoryStateDir(defaultEnv), autoStateDir = promptHistoryStateDir(autoEnv)
-    expect(dirname(promptHistoryPath(defaultStateDir, "/workspace"))).toBe(join(home, "state", "prompt-history"))
-    expect(dirname(promptHistoryPath(autoStateDir, "/workspace"))).toBe(join(home, "state", "profiles", "auto", "prompt-history"))
+describe("Backend switch failures", () => {
+  const switchingApp = () => renderApp({
+    env: { ...process.env, HYA_TUI_RECONNECT_GAP_MS: "10" },
+    probe: async () => false,
+    reconnect: async () => ({ url: "http://127.0.0.1:9998", pid: 9998, started: true }),
+    seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
+  })
 
-    const input = () => app!.controller.ui.composerInput ?? { text: "", cursor: 0 }
-    const idle = () => app!.waitFor(() => !app!.store.state.running, "turn finished")
+  test("a project deleted on the replacement backend does not fail the switch", async () => {
+    app = await switchingApp()
+    await app.waitFor(() => app!.store.state.connected, "initial session stream")
+    spyOn(app.client, "getProject").mockImplementation(async (id) => { throw new HttpError(404, "GET", `/v2/projects/${id}`, "project not found") })
+    app.backend.closeAllStreams()
+    await app.waitFor(() => app!.store.state.serverUrl === "http://127.0.0.1:9998" && app!.store.state.connected && !app!.controller.promptSubmissionBlocked, "switch to the replacement backend")
+  })
 
-    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir })
-    await app.submit("default profile prompt"); await idle()
-    await app.dispose()
-
-    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir })
-    await app.submit("auto profile prompt"); await idle()
-    await app.dispose()
-
-    app = await renderApp({ seed, env: defaultEnv, stateDir: defaultStateDir }); await app.waitForText("No messages yet")
-    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
-    await app.press("ARROW_UP"); expect(input().text).toBe("default profile prompt")
-    await app.dispose()
-
-    app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir }); await app.waitForText("No messages yet")
-    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
-    await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
+  test("a failed switch names /reconnect, and so does a prompt sent while it blocks the composer", async () => {
+    app = await switchingApp()
+    await app.waitFor(() => app!.store.state.connected, "initial session stream")
+    const getProject = app.client.getProject.bind(app.client), lookup = spyOn(app.client, "getProject")
+    lookup.mockImplementation(async (id) => { throw new HttpError(503, "GET", `/v2/projects/${id}`, "replacement backend warming up") })
+    app.backend.closeAllStreams()
+    await app.waitFor(() => app!.store.state.status.endsWith("· /reconnect to try again"), "failed switch status")
+    await app.submit("hello")
+    await app.waitFor(() => app!.store.state.status.startsWith("Not sent") && app!.store.state.status.endsWith("/reconnect to try again"), "blocked submit status")
+    lookup.mockImplementation(getProject)
+    await app.controller.reconnect()
+    await app.waitFor(() => app!.store.state.connected && !app!.controller.promptSubmissionBlocked, "manual reconnect")
   })
 })

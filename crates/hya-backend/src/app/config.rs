@@ -12,7 +12,7 @@ use toml::Value as TV;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use crate::app::agent_model_config::{
-    AgentFileSettings, agent_configuration, atomic_replace, lock_for,
+    AgentFileSettings, agent_configuration, atomic_replace, lock_for, stage_replace,
 };
 use crate::app::bundle_config as bc;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
@@ -24,7 +24,7 @@ use crate::plugin::{
     config::{PluginEntry, PluginSpec},
     mcp::McpServerConfig,
 };
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{OAuthError, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
@@ -916,7 +916,7 @@ pub fn load_effective_config(
     roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
     let mut r = load_existing_layers(cfg, roots)?;
-    if r.shared_project_preset().is_some() {
+    if r.project_selected_preset().is_some() {
         let path = permissions_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
         r.validate_project_permission_preset(&PermissionsStore::open(path)?.snapshot())?;
     }
@@ -1177,28 +1177,28 @@ fn add_external_bundles(cfg: &Path, r: &mut EffectiveConfigReport) -> anyhow::Re
 }
 
 impl EffectiveConfigReport {
-    fn shared_project_preset(&self) -> Option<&str> {
+    /// The permission preset, when it comes from a profile that a Project file selected.
+    fn project_selected_preset(&self) -> Option<&str> {
+        let src = |k: &str| self.provenance.get(&vec![k.into()]).and_then(|s| s.last());
         self.settings.file.permission_preset.as_deref().filter(|_| {
             matches!(
-                self.provenance
-                    .get(&vec!["profile".into()])
-                    .and_then(|s| s.last()),
-                Some(CS::ProjectShared(_))
-            )
+                src("profile"),
+                Some(CS::ProjectShared(_) | CS::ProjectLocal(_))
+            ) && matches!(src("permission_preset"), Some(CS::Profile { .. }))
         })
     }
     pub(crate) fn validate_project_permission_preset(
         &self,
         f: &PermissionsFile,
     ) -> anyhow::Result<()> {
-        if let Some(name) = self.shared_project_preset() {
+        if let Some(name) = self.project_selected_preset() {
             let p = f
                 .presets
                 .get(name)
                 .with_context(|| format!("unknown permission preset {name:?}"))?;
             ensure!(
                 p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
-                "shared project configuration cannot select profile {:?} with a bypass permission preset",
+                "project configuration cannot select profile {:?} with a bypass permission preset",
                 self.settings.active_profile()
             );
         }
@@ -1291,13 +1291,19 @@ pub enum ConfigEditError {
 }
 
 fn save_doc(path: &Path, s: &str) -> Result<(), ConfigEditError> {
+    stage_doc(path, s)?
+        .persist(path)
+        .map_err(|e| anyhow::Error::from(e.error))?;
+    Ok(())
+}
+
+fn stage_doc(path: &Path, s: &str) -> anyhow::Result<tempfile::NamedTempFile> {
     let perms = match std::fs::metadata(path) {
         Ok(m) => Some(m.permissions()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(anyhow::Error::from(e).into()),
+        Err(e) => return Err(e.into()),
     };
-    atomic_replace(path, s, perms)?;
-    Ok(())
+    stage_replace(path, s.as_bytes(), perms)
 }
 
 pub(crate) fn parse_user_config_document(
@@ -1366,9 +1372,17 @@ pub(crate) fn parse_models_document(
 }
 
 pub(crate) fn validate_models_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
+    validate_models_document_for(doc, None)
+}
+
+/// Validates the enabled providers in `only`, or all of them when `only` is `None`.
+fn validate_models_document_for(
+    doc: &DocumentMut,
+    only: Option<&BTreeSet<String>>,
+) -> Result<String, ConfigEditError> {
     let s = doc.to_string();
     provider::parse_models(&s)
-        .and_then(|f| provider::resolve_providers_filtered(&f, None, None, false))
+        .and_then(|f| provider::resolve_providers_filtered(&f, None, only, false))
         .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
     Ok(s)
 }
@@ -1395,14 +1409,84 @@ fn edit_models<R>(
     edit_models_at(&path, f)
 }
 
-pub(crate) fn upsert_oauth_provider(
+/// Creates `[providers.<id>]` for an OAuth login when it is missing and leaves an
+/// existing entry untouched. Returns the entry's `kind` and `base_url`.
+pub fn ensure_oauth_provider(
     cfg: &Path,
     id: &str,
     kind: &str,
     url: &str,
-) -> anyhow::Result<()> {
-    upsert_provider_entry(cfg, id, kind, url)?;
-    Ok(())
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let provider = edit_models(cfg, |doc| oauth_provider_entry(doc, id, kind, url))?;
+    Ok((provider.kind, provider.base_url))
+}
+
+fn oauth_provider_entry(
+    doc: &mut DocumentMut,
+    id: &str,
+    kind: &str,
+    url: &str,
+) -> Result<(bool, provider::ProviderConfig), ConfigEditError> {
+    let providers = table_at(doc.as_table_mut(), "providers")?;
+    let created = !providers
+        .get(id)
+        .is_some_and(|p| p.as_table_like().is_some());
+    if created {
+        let entry = table_at(providers, id)?;
+        set_value(entry, "kind", kind);
+        set_value(entry, "base_url", url);
+        entry.insert("models", value(Array::new()));
+    }
+    let provider = provider::parse_models(&doc.to_string())?
+        .providers
+        .remove(id)
+        .with_context(|| format!("read provider {id}"))?;
+    Ok((created, provider))
+}
+
+pub(super) struct OAuthProviderConfig {
+    pub path: PathBuf,
+    pub kind: Option<String>,
+    pub base_url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+pub(super) fn with_oauth_provider<R>(
+    cfg: &Path,
+    id: &str,
+    kind: &str,
+    url: &str,
+    save_credential: impl FnOnce(
+        &OAuthProviderConfig,
+        Option<tempfile::NamedTempFile>,
+    ) -> Result<R, OAuthError>,
+) -> Result<(OAuthProviderConfig, R), OAuthError> {
+    let config_error = |e: anyhow::Error| OAuthError::Config(e.to_string());
+    let report = load_existing_layers(cfg, &[]).map_err(config_error)?;
+    let path = models_path_from_report(cfg, &report);
+    let _lock = lock_for(&path).map_err(config_error)?;
+    let mut doc = parse_models_document(&path, read_opt(&path).map_err(config_error)?)
+        .map_err(|e| config_error(e.into()))?;
+    let (created, provider) =
+        oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
+    // A new entry publishes the whole document, so validate all of it. An existing entry
+    // leaves models.toml untouched and runtime rebuilds only this provider, so validate it alone.
+    let only = (!created).then(|| BTreeSet::from([id.to_owned()]));
+    let body =
+        validate_models_document_for(&doc, only.as_ref()).map_err(|e| config_error(e.into()))?;
+    let pending = created
+        .then(|| stage_doc(&path, &body))
+        .transpose()
+        .map_err(config_error)?;
+    let provider_config = OAuthProviderConfig {
+        path,
+        kind: provider.effective_kind(id).map(str::to_owned),
+        base_url: provider.effective_base_url(id).map(str::to_owned),
+        headers: provider::expand_hdrs(&provider.headers, true).map_err(config_error)?,
+    };
+    // Keep the models lock through credential save and publication or rollback.
+    let saved = save_credential(&provider_config, pending)?;
+    Ok((provider_config, saved))
 }
 
 pub fn upsert_provider_entry(

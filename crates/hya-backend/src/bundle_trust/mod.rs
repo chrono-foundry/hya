@@ -240,13 +240,21 @@ impl BundleVerifier {
         p: &OfficialPolicy,
     ) -> Res<VerifiedProvenance> {
         let b = Bundle::from_json(json).map_err(|e| Box::new(sigstore_verify::Error::from(e)))?;
+        self.verify_bundle(sha, &b, p)
+    }
+    pub(crate) fn verify_bundle(
+        &self,
+        sha: [u8; 32],
+        b: &Bundle,
+        p: &OfficialPolicy,
+    ) -> Res<VerifiedProvenance> {
         let cert = b
             .signing_certificate()
             .ok_or(TrustError::MissingCertificate)?;
         self.0
             .verify(
                 ArtifactDigest::from(Sha256Hash::new(sha)),
-                &b,
+                b,
                 &VerificationPolicy::any_identity(),
             )
             .map_err(Box::new)?;

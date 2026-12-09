@@ -9,6 +9,9 @@ publish = false
 [package.metadata.hya]
 version-reference = "hya"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "hya-abi-v3-conformance"
 path = "src/bin/hya-abi-v3-conformance.rs"

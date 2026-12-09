@@ -9,12 +9,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, V2Grpc, build, router};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};

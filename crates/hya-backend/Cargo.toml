@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 default-run = "hya"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "hya"
 path = "src/main.rs"
@@ -31,6 +34,7 @@ arc-swap = "1.7"
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+brush-parser = "0.5"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { workspace = true }
@@ -102,7 +106,6 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tower = { workspace = true, features = ["limit"] }
-tower-http = { workspace = true }
 tracing = { workspace = true }
 url = "2"
 uuid = { workspace = true }
@@ -113,7 +116,6 @@ zune-jpeg = "0.5"
 
 [dev-dependencies]
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
-hya-e2e = { path = "../hya-e2e" }
 rcgen = { workspace = true }
 ring = "0.17"
 serde_json_canonicalizer = "0.4"

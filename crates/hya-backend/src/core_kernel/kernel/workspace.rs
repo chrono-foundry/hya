@@ -223,6 +223,9 @@ mod linux {
         mwd: i32,
         wds: HashMap<i32, PathBuf>,
         pub dirs: BTreeMap<PathBuf, i32>,
+        /// Watched roots and their exclusions, so re-watched subtrees keep the
+        /// root's skip list.
+        roots: BTreeMap<PathBuf, Vec<PathBuf>>,
         failed: HashMap<PathBuf, Instant>,
         rev: u64,
         floor: u64,
@@ -250,6 +253,7 @@ mod linux {
             !rel.components().any(skip)
                 && !rel.starts_with(".hya/tool-output")
                 && !rel.starts_with(".hya/local")
+                && !rel.starts_with(".hya/jobs")
         });
         ok && !ex.iter().any(|e| e == path)
     }
@@ -268,6 +272,7 @@ mod linux {
                 mwd,
                 wds: HashMap::new(),
                 dirs: BTreeMap::new(),
+                roots: BTreeMap::new(),
                 failed: HashMap::new(),
                 rev: 0,
                 floor: 0,
@@ -383,7 +388,16 @@ mod linux {
                 self.drop_prefix(p);
             }
             for p in topo {
-                let _ = self.watch_tree(&p, &p, &[]);
+                let Some((root, ex)) = self
+                    .roots
+                    .iter()
+                    .filter(|(r, _)| p.starts_with(r))
+                    .max_by_key(|(r, _)| r.as_os_str().len())
+                    .map(|(r, ex)| (r.clone(), ex.clone()))
+                else {
+                    continue;
+                };
+                let _ = self.watch_tree(&root, &p, &ex);
             }
             Ok(self.rev)
         }
@@ -422,10 +436,13 @@ mod linux {
                 return Ok(None);
             }
             let watched = h.dirs.contains_key(root);
-            if !watched && h.watch_tree(root, root, &ex).is_err() {
-                h.failed
-                    .insert(root.to_owned(), Instant::now() + Duration::from_secs(30));
-                return Ok(None);
+            if !watched {
+                if h.watch_tree(root, root, &ex).is_err() {
+                    h.failed
+                        .insert(root.to_owned(), Instant::now() + Duration::from_secs(30));
+                    return Ok(None);
+                }
+                h.roots.insert(root.to_owned(), ex.clone());
             }
             let rev = h.fence()?;
             let mut rm = lock(readers);
@@ -586,6 +603,29 @@ mod tests {
         );
         watches.remove_sessions(&[session]).await;
         assert!(lock(&watches.readers).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn directories_created_later_keep_the_root_skip_list() -> io::Result<()> {
+        let (temp, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = temp.path().canonicalize()?;
+        let readers = Readers::default();
+        let session = SessionId::new();
+        let known = BTreeMap::new();
+        linux::changes(&readers, &root, None, session, &known, true)?;
+        for d in ["src/new", "target/debug", "node_modules/pkg", ".hya/jobs"] {
+            fs::create_dir_all(root.join(d))?;
+        }
+        fs::create_dir(outside.path().join("venv"))?;
+        fs::rename(outside.path().join("venv"), root.join(".venv"))?;
+        linux::changes(&readers, &root, None, session, &known, true)?;
+        let hub = lock(HUB.as_ref().unwrap());
+        assert!(hub.dirs.contains_key(&root.join("src/new")));
+        assert!(hub.dirs.contains_key(&root.join(".hya")));
+        for d in ["target", "node_modules", ".hya/jobs", ".venv"] {
+            assert!(!hub.dirs.contains_key(&root.join(d)), "{d} is watched");
+        }
         Ok(())
     }
 }

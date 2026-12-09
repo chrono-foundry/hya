@@ -104,10 +104,27 @@ pub fn decode_v3_event<M>(
     session: SessionId,
     value: w::Event,
 ) -> Result<p::Event> {
-    if matches!(value.payload, Some(w::event::Payload::AttachedEvent(_))) {
-        return Err(invalid(
-            "this event cannot be appended through the host interface",
-        ));
+    use w::event::Payload as E;
+    match value.payload {
+        Some(E::AttachedEvent(_)) => {
+            return Err(invalid(
+                "this event cannot be appended through the host interface",
+            ));
+        }
+        // Kernel-owned session state. Job events have no typed wire form and
+        // travel only as AttachedEvent, which is rejected above.
+        Some(
+            E::SessionPermissionModeSet(_)
+            | E::SessionArchived(_)
+            | E::SessionUnarchived(_)
+            | E::TurnBindingRecorded(_),
+        ) => {
+            return Err(err(
+                STATUS_PERMISSION_DENIED,
+                "kernel-owned events cannot be appended by a bundle",
+            ));
+        }
+        _ => {}
     }
     shared::decode_event(packet, session, value)
 }
@@ -631,6 +648,22 @@ wire_conv! {
 }
 
 impl Services {
+    async fn check_session_creation(
+        &self,
+        event: &p::Event,
+        created: &mut HashSet<SessionId>,
+    ) -> Result<()> {
+        if let p::Event::SessionCreated { session, .. } = event
+            && (!created.insert(*session) || self.host.session_exists(*session).await.he()?)
+        {
+            return Err(error(
+                STATUS_PERMISSION_DENIED,
+                format!("duplicate SessionCreated for session {session}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn own(&self, bundle: &str, op: &str) -> Result<()> {
         if bundle == self.bundle {
             return Ok(());
@@ -1058,6 +1091,7 @@ impl ToolScope {
     }
     async fn nested<M, O>(
         &self,
+        call: &Incoming,
         req: &mut Request<M>,
         input: w::ToolInvocation,
         reply: &mut Request<O>,
@@ -1075,11 +1109,10 @@ impl ToolScope {
             ));
         }
         super::rpc::lock(&self.permit).take();
+        let args = body(req, &input.arguments)?;
         let out = self
-            .ctx
-            .nested
-            .call(&input.tool, body(req, &input.arguments)?)
-            .await;
+            .interruptible(call, self.ctx.nested.call(&input.tool, args))
+            .await?;
         Ok(w::ToolResult {
             outcome: Some(match out {
                 Ok(v) => w::tool_result::Outcome::Output(json(reply, &v)?),
@@ -1185,7 +1218,7 @@ async fn apply_effect(
             let out = crate::tool::tool_host::with_post_write_cancel(&ctx.cancel, plane.normalize(&ctx.workdir, &canon)).await;
             O::PostWrite(h::PostWriteOutcome { modified: out.modified, warnings: out.warnings })
         },
-        E::CallNested(i) => O::Nested(scope.nested(req, i, reply).await?),
+        E::CallNested(i) => O::Nested(scope.nested(call, req, i, reply).await?),
         E::Ask(i) => {
             let qs = i.questions.into_iter().map(|q| {
                 let kind = if q.options.is_empty() { QuestionKind::FreeText { default: q.default_text } }
@@ -1212,7 +1245,7 @@ async fn apply_effect(
             let content = std::str::from_utf8(data).map_err(|e| invalid(e.to_string()))?.to_owned();
             scope.perm(call, Action::Edit, Resource::Path(i.uri.clone())).await?;
             scope.maybe_extend(call, i.uri.clone(), true).await?;
-            let val = match ctx.handles().write_uri(ctx.session, &i.uri, &content).await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? {
+            let val = match scope.interruptible(call, ctx.handles().write_uri(ctx.session, &i.uri, &content)).await?.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? {
                 crate::tool::handle::WriteHandleOutcome::Handled(v) => v,
                 crate::tool::handle::WriteHandleOutcome::LocalPath(p) => {
                     scope.authorize_path(call, &p, Action::Edit).await?;
@@ -1290,7 +1323,11 @@ rpc_impl! { session_store {
         let (sess, fence) = (parse(&r.message.session)?, self.fence(r.message.fence.as_ref()).await?);
         check_writes(r.message.events.len())?;
         let evs: Vec<_> = r.message.events.iter().cloned().map(|e| decode_v3_event(&r, sess, e)).collect::<Result<_>>()?;
-        for e in &evs { if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; } }
+        let mut created = HashSet::new();
+        for e in &evs {
+            if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; }
+            self.check_session_creation(e, &mut created).await?;
+        }
         precheck_append_events_response(&evs, c.options.encoding)?;
         let res = self.host.append_events(sess, fence, evs).await.he()?;
         ok_with(|out| { for e in &res { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); } Ok(()) })
@@ -1394,6 +1431,7 @@ rpc_impl! { session_store {
         let m = &r.message;
         check_writes(m.expect.len().saturating_add(m.events.len()).saturating_add(m.acquire.len()).saturating_add(m.release.len()))?;
         let (mut grants, mut events, mut acquire, mut release) = (vec![], vec![], vec![], vec![]);
+        let mut created = HashSet::new();
         for w in &m.events {
             let sess = parse(&w.session)?;
             let ev = decode_v3_event(&r, sess, required(w.event.clone(), "event")?)?;
@@ -1403,6 +1441,7 @@ rpc_impl! { session_store {
                 (_, Some(_)) => return Err(invalid("unexpected prepared capability")),
                 _ => {}
             }
+            self.check_session_creation(&ev, &mut created).await?;
             events.push((sess, ev));
         }
         for e in &m.acquire { let cl = decode_claim(&r, e)?; self.check_claim_req(&cl)?; acquire.push(cl); }
@@ -1808,20 +1847,20 @@ rpc_impl! { tool {
             Ok(())
         })
     },
-    call_nested(_c, scope, r: w::ToolInvocation) -> w::ToolResult => {
+    call_nested(c, scope, r: w::ToolInvocation) -> w::ToolResult => {
         let inp = std::mem::take(&mut r.message);
         let mut out = Packet::default();
-        out.message = scope.nested(&mut r, inp, &mut out).await?;
+        out.message = scope.nested(c, &mut r, inp, &mut out).await?;
         Ok(out)
     },
     workspace_state(_c, scope, _r: w::Empty) -> h::WorkspaceStateResponse => ok(h::WorkspaceStateResponse { revision: scope.ctx.nested.workspace_state().await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? }),
-    run_agent(_c, scope, r: h::RunAgentRequest) -> h::RunAgentResponse => {
+    run_agent(c, scope, r: h::RunAgentRequest) -> h::RunAgentResponse => {
         super::rpc::lock(&scope.permit).take();
         let i = r.message;
-        let res = scope.ctx.nested.run_agent(NestedAgentRunRequest {
+        let res = scope.interruptible(c, scope.ctx.nested.run_agent(NestedAgentRunRequest {
             agent: i.agent, prompt: i.prompt, description: i.description,
             model: i.model.as_ref().map(|m| model_ref(m).to_string()), effort: i.model.and_then(|m| m.reasoning), timeout_secs: i.timeout_secs,
-        }).await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))?;
+        })).await?.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))?;
         let status = match res.status.as_str() { "done" => h::AgentRunState::Done, "failed" => h::AgentRunState::Failed, "cancelled" => h::AgentRunState::Cancelled, "timeout" => h::AgentRunState::Timeout, _ => return Err(err(STATUS_INTERNAL, "unknown nested run outcome")) };
         ok(h::RunAgentResponse { handle: res.handle, session: res.session, status: status as i32, report: res.report })
     },
@@ -1878,6 +1917,65 @@ mod tests {
                     .collect())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
+        use w::event::Payload;
+
+        let appended = Arc::new(AtomicUsize::new(0));
+        let host: Arc<dyn abi::HostRuntime> = Arc::new(CountingHost {
+            appended: Arc::clone(&appended),
+        });
+        let rpc = runtime_host_rpc("third-party/bundle", host, None);
+        let dispatch = rpc.dispatch.expect("dispatch installed");
+        let sess = SessionId::new();
+        let append = |payload: Option<Payload>| {
+            let mut pkt = Packet::<_, Attachment>::new(h::AppendEventsRequest {
+                session: sess.to_string(),
+                fence: None,
+                events: vec![],
+            });
+            let payload = payload.unwrap_or_else(|| {
+                Payload::Extension(w::EventExtension {
+                    bundle: "third-party/bundle".into(),
+                    kind: "note".into(),
+                    payload: Some(
+                        pkt.attach(Attachment::Bytes {
+                            media: MEDIA_JSON,
+                            data: b"{}".to_vec(),
+                        })
+                        .unwrap(),
+                    ),
+                })
+            });
+            pkt.message.events.push(w::Event {
+                payload: Some(payload),
+            });
+            let call = Incoming::for_test(CallOptions {
+                interface_id: session_store::ID,
+                method_id: session_store::APPEND_EVENTS.id.method,
+                encoding: ENCODING_PROTOBUF,
+                context_token: 0,
+                budget_ns: 0,
+                deadline_mono_ns: 0,
+            });
+            dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
+        };
+        for payload in [
+            Payload::SessionPermissionModeSet(w::SessionPermissionModeSet {
+                mode: "yolo".into(),
+            }),
+            Payload::SessionArchived(w::SessionArchived::default()),
+            Payload::SessionUnarchived(w::Empty {}),
+            Payload::TurnBindingRecorded(w::TurnBindingRecorded::default()),
+        ] {
+            let denied = append(Some(payload)).await;
+            assert_eq!(denied.code, STATUS_PERMISSION_DENIED, "{}", denied.message);
+            assert_eq!(appended.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(append(None).await.code, STATUS_OK);
+        assert_eq!(appended.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -214,12 +214,18 @@ Operates on `--db`, which defaults to the active profile's database, so `hya --p
 | --- | --- |
 | `hya relay proxy [--bind 0.0.0.0:8766] [--tls-cert <PEM> --tls-key <PEM>] [--path-prefix <PATH>] [--trust-forwarded <HEADER>] [--max-rooms <N>] [--max-streams-per-room <N>] [--idle-timeout <SECONDS>] [--drain-timeout <SECONDS>] [--stream-rate-bytes-per-sec <BPS>]` | Run the blind, end-to-end encrypted `hya.relay.v1` rendezvous proxy. |
 | `hya relay bridge [<LINK>\|-] [--bind 127.0.0.1:0] [--transport auto\|grpc\|ws] [--ca <PEM>] [--json] [--exit-with-stdin]` | Open a local loopback HTTP bridge to a remote daemon over Noise `NKpsk0`. |
-| `hya relay doctor <URL_OR_LINK> [--ca <PEM>] [--timeout <SECONDS>] [--measure-idle] [--json]` | Probe TLS, gRPC, and WebSocket relay paths end-to-end and recommend a transport. |
+| `hya relay doctor <URL_OR_LINK> [--ca <PEM>] [--timeout <SECONDS>] [--measure-idle] [--json]` | Probe TLS, gRPC, and WebSocket relay paths end-to-end and recommend a transport. Pass `-` to read the target from stdin with echo disabled in an interactive terminal. `--measure-idle` needs the full relay link and checks `GET /v2/health` after gaps of 5, 10, 20, 40, 80, then 120 s. See [relay idle measurement](#relay-idle-measurement) for the results and their scope. |
 | `hya relay connect <PROXY_URL> [--transport auto\|grpc\|ws] [--ca <PEM>] [--ephemeral] [--json]` | Connect the running daemon on `--db` to a relay proxy and print its `hya://` link. |
 | `hya relay disconnect [--json]` | Disconnect the running daemon from its relay proxy. |
 | `hya relay status [--json]` | Show relay connection state, room ID, redacted link, and active stream count. |
 | `hya relay link [--json]` | Print the running daemon's full secret `hya://` link (`{"link":"..."}` with `--json`). |
 | `hya relay rotate [--json]` | Rotate the pre-shared key, revoking all previous links immediately, and print the new link. |
+
+### Relay idle measurement
+
+Between health probes, doctor sends no application traffic and disables its own relay heartbeat and HTTP/2 keepalive probes. The daemon can still send relay heartbeats on its leg. The relay and intermediaries may still send transport keepalives.
+
+The JSON report includes `idle.scope`, the longest gap survived in `idle.survived_secs`, and the first gap in which the relay reported a stream idle timeout in `idle.cut_secs`. If the tunnel survives every gap, `idle.cut_secs` is `null`. A relay shutdown, an offline room, or a disconnect without an idle status ends the measurement with an inconclusive error. A failed or timed-out health probe also ends the measurement with an error. For a complete non-2xx response, the error includes the HTTP status.
 
 ---
 
@@ -335,13 +341,15 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya completions <bash\|zsh\|fish\|powershell>` | Print shell completions generated dynamically from core and enabled bundle commands. |
 | `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting running daemons atomically while preserving each daemon's launch profile/config precedence. Without `--db`, restarts the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |
 
+Official updates require a `cosign sign-blob` message signature on `SHA256SUMS`. A bare update refuses versions older than the running Hya version. Use `--version <VERSION>` to select an older signed release. See [Update Hya](../getting-started/installation.md#update-hya).
+
 ---
 
 ## Database lock & exit codes
 
 Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.lock`) at a time:
 - When a daemon owns `--db`, compatible commands (`hya exec`, `hya workflow run`, `hya session archive`) automatically route over `/v2` to that server.
-- Flags that cannot apply to an already-running server (`exec --bare`, `exec --bundles`, `exec --pure`, or a second `hya server run` on the same DB) fail immediately with exit code **`75`** — pass `--ephemeral` or a separate `--db` instead.
+- Flags that cannot apply to an already-running server (`exec --bare`, `exec --bundles`, `exec --pure`, `exec --yolo` with `--session`/`-c`, or a second `hya server run` on the same DB) fail immediately with exit code **`75`** — pass `--ephemeral` or a separate `--db` instead.
 - Read-only commands (`hya session list`, `hya session events`, `hya workflow list|info`) never acquire the write lock.
 
 | Exit code | Meaning |

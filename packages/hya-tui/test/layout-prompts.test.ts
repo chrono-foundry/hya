@@ -97,10 +97,20 @@ describe("Permission modes, prompts, pickers, projects, and revert/fork", () => 
     expect(mergeInteractions([perm], new Map(), new Set())).toHaveLength(1)
     const view = promptView(perm, ctx, 0, 1)
     expect(view.options.length).toBeGreaterThanOrEqual(2)
-    expect(promptKey(view, { index: 0, draft: "" }, k("1")).type).toBe("choose")
+    expect(promptKey(view, { index: 0, draft: "", armed: true }, k("1")).type).toBe("choose")
     expect(respondBody({ kind: "allowOnce" })).toEqual({ permission: { allowed: true, persist: false } })
     expect(askFrameRoute({ session: "s1", permissionRequested: { interaction: perm } }, "s1")).toBe("own")
     expect(globalAskRoute({ session: "s2", permissionRequested: { interaction: perm } }, ctx)).toBe("other")
+  })
+
+  test("a prompt that just appeared ignores digits and Enter typed for the empty composer", () => {
+    const s1: SessionInfo = { id: "s1", agent: "a", workdir: "/w" }
+    const perm: Interaction = { id: "i1", session: "s1", type: "INTERACTION_TYPE_PERMISSION", title: "Allow bash?", payload: { action: "bash", resource: "echo hi", always: ["echo *"] } }
+    const view = promptView(perm, { selected: s1, sessions: [s1], messages: [] }, 0, 1)
+    const kind = (r: ReturnType<typeof promptKey>) => r.type === "choose" ? r.choice.kind : r.type
+    expect([kind(promptKey(view, { index: 0, draft: "", armed: false }, k("2"))), kind(promptKey(view, { index: 0, draft: "", armed: false }, k("return")))]).toEqual(["none", "none"])
+    expect(kind(promptKey(view, { index: 0, draft: "", armed: false }, k("escape")))).toBe("deny")
+    expect([kind(promptKey(view, { index: 0, draft: "", armed: true }, k("2"))), kind(promptKey(view, { index: 0, draft: "", armed: true }, k("return")))]).toEqual(["allowAlways", "allowOnce"])
   })
 
   test("picker filtering, navigation, rename, and confirm actions", () => {

@@ -233,6 +233,67 @@ async fn restore_reports_noncompleted_tools_and_interrupted_children() {
     }
 }
 
+/// Only an unarchived root gets a restore prompt, also when the archive and the
+/// shutdown cancellation commit in one batch.
+#[tokio::test]
+async fn shutdown_resume_only_for_unarchived_roots() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let root = SessionId::new();
+    create(&store, root).await;
+    let child = SessionId::new();
+    store
+        .append_event(
+            child,
+            &Event::SessionCreated {
+                session: child,
+                parent: Some(root),
+                project: None,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                agent: AgentName::new("test"),
+                model: ModelRef::new("test/model"),
+                workdir: "/tmp".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let archived = SessionId::new();
+    create(&store, archived).await;
+    let cancelled = |session, message| Event::MessageFinished {
+        session,
+        message,
+        role: Role::Assistant,
+        finish: FinishReason::Cancelled,
+        tokens: None,
+        cause: Some(FinishCause::Shutdown),
+    };
+    for session in [root, child] {
+        let message = open_turn(&store, session).await;
+        store
+            .append_event(session, &cancelled(session, message))
+            .await
+            .unwrap();
+    }
+    let message = open_turn(&store, archived).await;
+    store
+        .append_events(
+            archived,
+            vec![
+                Event::SessionArchived {
+                    session: archived,
+                    archived: 123.into(),
+                },
+                cancelled(archived, message),
+            ],
+        )
+        .await
+        .unwrap();
+    let resumes = store.list_pending_resumes().await.unwrap();
+    assert_eq!(
+        resumes.iter().map(|r| r.session).collect::<Vec<_>>(),
+        [root]
+    );
+}
+
 #[tokio::test]
 async fn shutdown_resume_honors_archive_changes_after_projection_snapshot() {
     for snapshot_archived in [true, false] {

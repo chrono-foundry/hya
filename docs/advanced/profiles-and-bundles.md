@@ -130,6 +130,8 @@ Installing, upgrading, enabling, or disabling a bundle hot-reloads into a runnin
 
 Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove, from the CLI or the API, refreshes the running default-database server of every profile in the active config directory (servers on a custom `--db` or profiles under another `--config` are outside that set). When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and the next `hya bundle` command that reads the installed bundles (such as `list`, `enable`, or `install`) prints which ones, once. Earlier hya releases keep opening the bundle registry, but they still see the old global disables.
 
+Hya starts stdio plugin adapters in their own sessions without a controlling terminal. Configure the adapter and any tools it starts to run without prompts on `/dev/tty`. See [Skills, Commands & MCP](../guide/skills-commands-and-mcp.md#external-tool-servers-with-mcp) for SSH-backed servers.
+
 ### Importing Claude Code plugins (`--claude`)
 
 Already have a Claude Code plugin directory (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace checkout? Convert and install it directly as a Hya bundle:
@@ -142,6 +144,8 @@ hya bundle install --scope project --claude ./my-claude-plugin
 ```
 
 Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and standard lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, `SessionEnd`) automatically.
+
+Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
 
 ---
 

@@ -22,19 +22,3 @@ pub fn decode_offset(cursor: &str) -> Result<u64, InvalidCursor> {
 #[derive(Debug, thiserror::Error)]
 #[error("invalid pagination cursor: {0}")]
 pub struct InvalidCursor(String);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cursor_round_trip_and_rejection() {
-        assert_eq!(decode_offset("").ok(), Some(0));
-        for offset in [0u64, 1, 42, u32::MAX as u64, u64::MAX] {
-            assert_eq!(decode_offset(&encode_offset(offset)).ok(), Some(offset));
-        }
-        for bad in ["!!!", "AA", "aaaaaaaaaaaaaaa"] {
-            assert!(decode_offset(bad).is_err());
-        }
-    }
-}

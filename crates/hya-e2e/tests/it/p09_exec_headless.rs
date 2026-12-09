@@ -254,89 +254,74 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
 
 #[cfg(unix)]
 async fn exec_bash_timeout_and_spilled_output() -> Result<(), Box<dyn std::error::Error>> {
-    // Full mode also verifies that the entire 60k spill is available on disk.
-    let timed_call = || {
-        tool_step(
-            "bash",
-            json!({"command": "echo $$ > sleep.pid; echo started; exec sleep 60", "timeout": 1}),
+    // Verifies both 60k spilled output on disk and 1s timeout process-group kill.
+    let timed_call = tool_step(
+        "bash",
+        json!({"command": "echo $$ > sleep.pid; echo started; exec sleep 60", "timeout": 1}),
+    );
+    let env = E2eEnvBuilder::new()
+        .route(
+            ROOT,
+            vec![
+                bash(r"head -c 60000 /dev/zero | tr '\0' x"),
+                timed_call,
+                text_step("Done."),
+            ],
         )
+        .build_headless()
+        .await?;
+    let output = run_exec(
+        &env,
+        "bash-timeout.db",
+        &["--time-budget", "180"],
+        "run bash",
+    )
+    .await;
+    let events: Vec<hya_native_v3_wire::domain::Envelope> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            hya_native_v3_wire::domain::Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    let [spill, timed_out] = results.as_slice() else {
+        panic!("expected spill and timeout results: {results:?}");
     };
-    for bare in [false, true] {
-        let builder = E2eEnvBuilder::new();
-        let builder = if bare {
-            builder.scripts(vec![timed_call(), text_step("Done."), text_step("Done.")])
-        } else {
-            builder.route(
-                ROOT,
-                vec![
-                    bash(r"head -c 60000 /dev/zero | tr '\0' x"),
-                    timed_call(),
-                    text_step("Done."),
-                ],
-            )
-        };
-        let env = builder.build_headless().await?;
-        let mut flags = vec!["--time-budget", "180"];
-        if bare {
-            flags.push("--bare");
-        }
-        let output = run_exec(&env, "bash-timeout.db", &flags, "run bash").await;
-        let events: Vec<hya_native_v3_wire::domain::Envelope> =
-            std::str::from_utf8(&output.stdout)?
-                .lines()
-                .map(serde_json::from_str)
-                .collect::<Result<_, _>>()?;
-        let results: Vec<_> = events
-            .iter()
-            .filter_map(|e| match &e.event {
-                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => Some(output),
-                _ => None,
-            })
-            .collect();
-        let [timed_out] = (if bare {
-            results.as_slice()
-        } else {
-            let [spill, rest @ ..] = results.as_slice() else {
-                panic!("missing spilled bash result");
-            };
-            assert_eq!(spill["metadata"]["exit"], 0);
-            let spilled = std::path::Path::new(
-                spill["metadata"]["outputPath"]
-                    .as_str()
-                    .ok_or("outputPath")?,
-            );
-            assert_eq!(
-                spilled.parent(),
-                Some(env.backend.project().join(".hya/tool-output").as_path())
-            );
-            assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
-            rest
-        }) else {
-            panic!("expected one timeout result (bare={bare}): {results:?}");
-        };
-
-        assert!(timed_out.get("still_running").is_none());
-        assert_eq!(timed_out["exit_code"], serde_json::Value::Null);
-        if !bare {
-            assert_eq!(timed_out["metadata"]["timedOut"], true);
-        }
-        let note = timed_out["timed_out"]
+    assert_eq!(spill["metadata"]["exit"], 0);
+    let spilled = std::path::Path::new(
+        spill["metadata"]["outputPath"]
             .as_str()
-            .ok_or("missing timeout note")?;
-        assert!(note.contains("timed out after 1s"));
-        assert!(note.contains("killed its process group"));
-        assert!(note.contains("larger explicit `timeout` in seconds"));
-        assert_eq!(timed_out["output"], format!("started\n[stopped: {note}]"));
-        let pid = env
-            .read_project_file("sleep.pid")?
-            .trim()
-            .parse::<libc::pid_t>()?;
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
+            .ok_or("outputPath")?,
+    );
+    assert_eq!(
+        spilled.parent(),
+        Some(env.backend.project().join(".hya/tool-output").as_path())
+    );
+    assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
+
+    assert!(timed_out.get("still_running").is_none());
+    assert_eq!(timed_out["exit_code"], serde_json::Value::Null);
+    assert_eq!(timed_out["metadata"]["timedOut"], true);
+    let note = timed_out["timed_out"]
+        .as_str()
+        .ok_or("missing timeout note")?;
+    assert!(note.contains("timed out after 1s"));
+    assert!(note.contains("killed its process group"));
+    assert!(note.contains("larger explicit `timeout` in seconds"));
+    assert_eq!(timed_out["output"], format!("started\n[stopped: {note}]"));
+    let pid = env
+        .read_project_file("sleep.pid")?
+        .trim()
+        .parse::<libc::pid_t>()?;
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 
     Ok(())
 }

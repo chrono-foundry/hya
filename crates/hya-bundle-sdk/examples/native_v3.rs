@@ -412,6 +412,13 @@ impl Tool for Managed {
         match request.message.operation_id.as_str() {
             "wait" => ctx.cancellation().cancelled().await,
             "panic" => panic!("managed example tool panic"),
+            "oversize" => {
+                return Ok(ToolOutput {
+                    bytes: vec![0; 8192],
+                    opaque: true,
+                    notices: wire::NoticesPolicy::Unspecified,
+                });
+            }
             _ => {}
         }
         Ok(ToolOutput {

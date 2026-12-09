@@ -352,7 +352,7 @@ fn read_only_shell_stage(words: &[String]) -> bool {
             };
             args.split_first().is_some_and(|(program, files)| {
                 !program.starts_with('-')
-                    && !program.contains(['<', '>', '@', '\\'])
+                    && !program.contains(['<', '>', '|', '@', '\\'])
                     && !program.contains("system")
                     && !program.contains("getline")
                     && files.iter().all(|f| !f.starts_with('-') || f == "-")
@@ -503,6 +503,8 @@ mod tests {
             "awk 'BEGIN {getline < \"file\"}'",
             "awk '{print > \"file\"}'",
             "awk '@load \"ext\"'",
+            "awk '{print | \"cat\"}' notes.txt",
+            "awk 'BEGIN{print \"x\" |& \"cat\"}'",
             "awk -f script",
             "sed -i 's/a/b/' file",
             "sed -n 'w file'",

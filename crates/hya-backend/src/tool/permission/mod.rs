@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 #[doc(hidden)]
 pub mod batch;
 mod policy;
+mod shell_ast;
 pub use policy::{
     ParsedRule, PermissionPolicy, PermissionRuleError, PermissionRuleSpec, ProjectTrust,
     ProjectTrustStatus, format_rule_for_grant,
@@ -64,6 +65,8 @@ pub struct Invocation {
     pub(crate) primary: ExactSubject,
     pub(crate) fallback: Mode,
     pub(crate) resource: Option<(Action, Resource)>,
+    /// Text typed into a job's terminal rather than run by `bash -c`.
+    pub(crate) terminal: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvocationDecision {
@@ -207,6 +210,7 @@ impl Invocation {
             primary,
             fallback,
             resource: None,
+            terminal: false,
         }
     }
     pub fn mcp(name: impl Into<String>) -> Self {
@@ -216,6 +220,7 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            terminal: false,
         }
     }
     pub fn command(tool: impl Into<String>, cmd: impl Into<String>) -> Self {
@@ -228,6 +233,16 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            terminal: false,
+        }
+    }
+    /// Text typed into a job's terminal. An interactive shell reads it with
+    /// line editing and history expansion, so prefix allow rules, which vouch
+    /// for `bash -c` commands, do not apply; deny rules and exact allow rules do.
+    pub fn terminal_input(tool: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            terminal: true,
+            ..Self::command(tool, text)
         }
     }
     pub fn with_resource(mut self, a: Action, r: Resource) -> Self {
@@ -343,15 +358,16 @@ impl PolicyBackend {
         a: &Action,
         r: &Resource,
         wd: Option<&Path>,
+        terminal: bool,
     ) -> Option<Mode> {
         match self {
-            Self::Static(p) => p.resource_rule(m, a, r, wd),
-            Self::Snapshot(s) => Some(s.resource_decision(a, r, wd)),
+            Self::Static(p) => p.resource_rule(m, a, r, wd, terminal),
+            Self::Snapshot(s) => Some(s.resource_decision(a, r, wd, terminal)),
             Self::Live {
                 current,
                 generation,
                 resources,
-            } => batch::live_resource_rule(current, *generation, resources, a, r, wd),
+            } => batch::live_resource_rule(current, *generation, resources, a, r, wd, terminal),
         }
     }
     fn resource_fallback(&self, m: PermissionModel, a: &Action, r: &Resource) -> Mode {
@@ -625,6 +641,7 @@ impl PermissionPlane {
         a: &Action,
         r: &Resource,
         check_own: bool,
+        terminal: bool,
     ) -> Mode {
         let (m, wd) = (
             self.active_model(policy),
@@ -634,7 +651,7 @@ impl PermissionPlane {
             Arc::ptr_eq(ap, policy) && aa == a && same_resource(ar, r, wd)
         });
         let own = check_own && self.approves_own(a) && m != PermissionModel::DontAsk;
-        match policy.resource_rule(m, a, r, wd) {
+        match policy.resource_rule(m, a, r, wd, terminal) {
             Some(Mode::Ask) if app || own => Mode::Allow,
             Some(mode) => mode,
             None if app || own => Mode::Allow,
@@ -654,14 +671,29 @@ impl PermissionPlane {
         }
     }
     fn resource_mode(&self, a: &Action, r: &Resource) -> Mode {
-        self.resource_mode_with_policy(&self.current_policy(), a, r, true)
+        self.resource_mode_with_policy(&self.current_policy(), a, r, true, false)
     }
     pub async fn is_resource_allowed(&self, a: Action, r: &Resource) -> bool {
         self.resource_mode(&self.resource_action(a), r) == Mode::Allow
     }
     pub async fn assert(&self, a: Action, r: Resource) -> Result<(), PermissionError> {
-        let (p, a) = (self.current_policy(), self.resource_action(a));
-        let mode = self.resource_mode_with_policy(&p, &a, &r, true);
+        let a = self.resource_action(a);
+        self.assert_with(a, r, false).await
+    }
+    /// Checks text typed into a job's terminal like a Bash command, except
+    /// that prefix allow rules do not approve it (`Invocation::terminal_input`).
+    pub async fn assert_terminal_input(&self, text: String) -> Result<(), PermissionError> {
+        self.assert_with(Action::Bash, Resource::Command(text), true)
+            .await
+    }
+    async fn assert_with(
+        &self,
+        a: Action,
+        r: Resource,
+        terminal: bool,
+    ) -> Result<(), PermissionError> {
+        let p = self.current_policy();
+        let mode = self.resource_mode_with_policy(&p, &a, &r, true, terminal);
         self.enforce_policy_decision(self.active_model(&p), mode, a, r)
             .await
     }

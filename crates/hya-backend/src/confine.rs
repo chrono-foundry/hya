@@ -133,13 +133,18 @@ fn run_confine(args: &[OsString]) -> ! {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     die(97, "seccomp filter not defined for this CPU architecture");
 
+    // EPERM for x32 numbers (bit 30), socket, socketpair, and io_uring 425..=427
+    // (IORING_OP_SOCKET); everything else is allowed. Mirrored in confine.ts.
     let flt = [
         Bpf(0x20, 0, 0, 4),
         Bpf(0x15, 1, 0, audit),
         Bpf(0x06, 0, 0, 0x8000_0000),
         Bpf(0x20, 0, 0, 0),
-        Bpf(0x15, 2, 0, s_sock),
-        Bpf(0x15, 1, 0, s_pair),
+        Bpf(0x35, 5, 0, 0x4000_0000),
+        Bpf(0x15, 4, 0, s_sock),
+        Bpf(0x15, 3, 0, s_pair),
+        Bpf(0x35, 0, 1, 425),
+        Bpf(0x25, 0, 1, 427),
         Bpf(0x06, 0, 0, 0x7fff_0000),
         Bpf(0x06, 0, 0, 0x0005_0001),
     ];

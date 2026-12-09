@@ -210,6 +210,7 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     XDG_CACHE_HOME: env.cache!,
     HYA_DISABLE_LOCAL_DISCOVERY: "1",
     HYA_DISABLE_MODELS_FETCH: "1",
+    HYA_EPHEMERAL_UNWATCHED_GRACE_MS: "150",
   }
   for (const [name, files] of Object.entries(setup.userBundles ?? {})) {
     await installBundleFixture(root, name, files, isolated)

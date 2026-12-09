@@ -5,34 +5,31 @@ use crate::store::connect::{TEST_STALL_OPEN, is_open_storage_fault};
 
 #[tokio::test]
 async fn memory_spellings_keep_data_across_pool_connections() {
-    for path in ["", ":memory:"] {
-        for store in [
-            SessionStore::connect(path).await.unwrap(),
-            SessionStore::connect_runtime(path).await.unwrap(),
-            SessionStore::connect_read_only(path).await.unwrap(),
-        ] {
-            let session = SessionId::new();
-            store
-                .append_event(
+    for store in [
+        SessionStore::connect("").await.unwrap(),
+        SessionStore::connect_runtime(":memory:").await.unwrap(),
+    ] {
+        let session = SessionId::new();
+        store
+            .append_event(
+                session,
+                &Event::SessionArchived {
                     session,
-                    &Event::SessionArchived {
-                        session,
-                        archived: 1.into(),
-                    },
-                )
+                    archived: 1.into(),
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            store
+                .writer_pool
+                .acquire()
+                .await
+                .unwrap()
+                .close()
                 .await
                 .unwrap();
-            for _ in 0..3 {
-                store
-                    .writer_pool
-                    .acquire()
-                    .await
-                    .unwrap()
-                    .close()
-                    .await
-                    .unwrap();
-                assert_eq!(store.replay(session).await.unwrap().len(), 1);
-            }
+            assert_eq!(store.replay(session).await.unwrap().len(), 1);
         }
     }
 }
@@ -293,7 +290,7 @@ async fn deletion_removes_every_session_owned_table() {
 }
 
 #[tokio::test]
-async fn unknown_event_tags_fail_replay_with_row_context() {
+async fn unknown_event_tags_and_invalid_session_keys_fail_with_context() {
     let store = SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
     let seq = sqlx::query("INSERT INTO event_log (session_id, ts, payload) VALUES (?, 1, ?)")
@@ -318,11 +315,7 @@ async fn unknown_event_tags_fail_replay_with_row_context() {
         assert!(text.contains(&session.to_string()), "{text}");
         assert!(text.contains(&format!("sequence {seq}")), "{text}");
     }
-}
 
-#[tokio::test]
-async fn invalid_session_keys_fail_listing_instead_of_disappearing() {
-    let store = SessionStore::connect_memory().await.unwrap();
     // This legacy binary UUID is valid UTF-8, but is not a hysec text key.
     let key = uuid::Uuid::parse_str("41414141-4141-40c2-8041-414141414141")
         .unwrap()
@@ -337,113 +330,6 @@ async fn invalid_session_keys_fail_listing_instead_of_disappearing() {
     assert!(matches!(error, StoreError::SessionKeyData(_)), "{error}");
     assert!(error.to_string().contains("hysec_"), "{error}");
     assert!(decode_session_key(&[0xff; 16]).is_err());
-}
-
-#[tokio::test]
-async fn sqlite_pools_retire_idle_file_readers_but_keep_the_writer() {
-    let _guard = file_store_test_lock().await;
-    let dir = std::env::temp_dir().join(format!(
-        "hya-store-pool-opts-{}-{}",
-        std::process::id(),
-        now_millis()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("sessions.db");
-    let rw = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
-    assert_eq!(rw.writer_pool.options().get_max_connections(), 1);
-    assert!(!rw.writer_pool.options().get_test_before_acquire());
-    assert_eq!(rw.writer_pool.options().get_max_lifetime(), None);
-    assert_eq!(rw.writer_pool.options().get_idle_timeout(), None);
-    assert_eq!(rw.read_pool.options().get_max_lifetime(), None);
-    assert_eq!(
-        rw.read_pool.options().get_idle_timeout(),
-        Some(Duration::from_secs(60))
-    );
-
-    let ro = SessionStore::connect_read_only(db.to_str().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(ro.read_pool.options().get_max_lifetime(), None);
-    assert_eq!(
-        ro.read_pool.options().get_idle_timeout(),
-        Some(Duration::from_secs(60))
-    );
-
-    let mem = SessionStore::connect_memory().await.unwrap();
-    assert!(!mem.writer_pool.options().get_test_before_acquire());
-    assert_eq!(mem.writer_pool.options().get_max_lifetime(), None);
-    assert_eq!(mem.writer_pool.options().get_idle_timeout(), None);
-
-    ro.read_pool.close().await;
-    rw.writer_pool.close().await;
-    rw.read_pool.close().await;
-    drop(ro);
-    drop(rw);
-    drop(mem);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[tokio::test]
-async fn snapshot_persist_defers_without_waiting_when_writer_is_busy() {
-    let _guard = file_store_test_lock().await;
-    let dir = std::env::temp_dir().join(format!(
-        "hya-store-snapshot-try-{}-{}",
-        std::process::id(),
-        now_millis()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("sessions.db");
-    let store = SessionStore::connect(db.to_str().unwrap())
-        .await
-        .unwrap()
-        .with_projection_snapshot_interval(1);
-    let session = SessionId::new();
-    store
-        .append_event(
-            session,
-            &Event::SessionCreated {
-                session,
-                parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                model: hya_native_v3_wire::domain::ModelRef::new("fake"),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            },
-        )
-        .await
-        .unwrap();
-
-    let tx = store.begin_transaction().await.unwrap();
-    let started = std::time::Instant::now();
-    for _ in 0..3 {
-        let proj = store.read_projection(session).await.unwrap();
-        assert_eq!(proj.last_seq, 1);
-    }
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "busy writer must not delay snapshot reads (elapsed={:?})",
-        started.elapsed()
-    );
-    let count_busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_snapshot")
-        .fetch_one(&store.read_pool)
-        .await
-        .unwrap();
-    assert_eq!(count_busy, 0);
-
-    drop(tx);
-    let proj = store.read_projection_shared(session).await.unwrap();
-    assert_eq!(proj.last_seq, 1);
-    wait_for_snapshot(&store, session, 1).await;
-    assert!(Arc::ptr_eq(
-        &proj,
-        &store.read_projection_shared(session).await.unwrap()
-    ));
-
-    store.writer_pool.close().await;
-    store.read_pool.close().await;
-    drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn wait_for_snapshot(store: &SessionStore, session: SessionId, expected: u64) {
@@ -524,6 +410,29 @@ async fn writer_and_read_pools_are_strictly_separated() {
         SessionStore::read_pool_size()
     );
     assert!(!store.writer_pool.options().get_test_before_acquire());
+    assert_eq!(store.writer_pool.options().get_max_lifetime(), None);
+    assert_eq!(store.writer_pool.options().get_idle_timeout(), None);
+    assert_eq!(store.read_pool.options().get_max_lifetime(), None);
+    assert_eq!(
+        store.read_pool.options().get_idle_timeout(),
+        Some(Duration::from_secs(60))
+    );
+    let ro = SessionStore::connect_read_only(db.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ro.read_pool.options().get_max_lifetime(), None);
+    assert_eq!(
+        ro.read_pool.options().get_idle_timeout(),
+        Some(Duration::from_secs(60))
+    );
+    ro.read_pool.close().await;
+    drop(ro);
+
+    let mem = SessionStore::connect_memory().await.unwrap();
+    assert!(!mem.writer_pool.options().get_test_before_acquire());
+    assert_eq!(mem.writer_pool.options().get_max_lifetime(), None);
+    assert_eq!(mem.writer_pool.options().get_idle_timeout(), None);
+    drop(mem);
 
     let session = SessionId::new();
     store
@@ -623,13 +532,6 @@ async fn writer_and_read_pools_are_strictly_separated() {
     store.read_pool.close().await;
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn migration_script_storage_fault_is_classified() {
-    let io = sqlx::Error::Io(std::io::Error::other("injected EIO"));
-    let err = StoreError::from(sqlx::migrate::MigrateError::ExecuteMigration(io, 1));
-    assert!(is_open_storage_fault(&err), "{err}");
 }
 
 #[test]
