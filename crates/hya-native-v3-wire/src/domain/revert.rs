@@ -67,11 +67,19 @@ impl FileRestore {
         self.error.is_none() && self.restored.restorable() && self.saved.restorable()
     }
 
-    /// Carry forward the original redo snapshots for paths restored by both undos.
+    /// Carry forward the original redo snapshots when the second undo restores or leaves the file intact.
     pub fn merge_undos(current: &mut Vec<Self>, previous: Vec<Self>) {
         for old in previous {
             match current.iter_mut().find(|file| file.path == old.path) {
                 Some(file) if file.can_redo() && old.can_redo() => file.saved = old.saved,
+                Some(file)
+                    if file.error.is_none()
+                        && !file.restored.restorable()
+                        && old.can_redo()
+                        && file.saved == old.restored =>
+                {
+                    *file = old;
+                }
                 Some(_) => {}
                 None => current.push(old),
             }

@@ -318,6 +318,42 @@ async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions
 }
 
 #[tokio::test]
+async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
+    let dir = support::TestDir::new("revert-omitted-preimage");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, vec![b'x'; 3 * 1024 * 1024]).unwrap();
+    let script = ["one", "two"]
+        .map(|content| tool_turn("write", json!({"path": "file.txt", "content": content})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    fx.engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert!(matches!(undo.files[0].restored, FileState::Omitted { .. }));
+    assert!(undo.files[0].error.is_none());
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let cached = fx.engine.read_projection(fx.session).await.unwrap();
+    let replayed = hya_native_v3_wire::domain::Projection::from_events(
+        &fx.engine.replay(fx.session).await.unwrap(),
+    );
+    assert_eq!(cached.session.revert, replayed.session.revert);
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("two"));
+}
+
+#[tokio::test]
 async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let dir = support::TestDir::new("revert-skipped-redo");
     let root = dir.path().canonicalize().unwrap();
