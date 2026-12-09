@@ -216,6 +216,8 @@ hya bundle install --scope project --claude './marketplace#code-review'
 
 Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `hya/multi-agent:spawn`, plus custom `hook_aliases` in `hooks/hooks.json`).
 
+A marketplace entry with a `git` source is cloned over `https` or `ssh` only (including `git@host:path`); `file://`, local paths, `ext::`, and other git transports are refused whatever your git config allows.
+
 ### Loading Precedence & Hot Refresh
 
 Hya resolves bundles in order from highest to lowest priority:

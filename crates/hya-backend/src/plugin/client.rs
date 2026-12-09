@@ -237,14 +237,14 @@ impl ChildGuard {
                 let st = match tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
                     Ok(Ok(s)) => Ok(s),
                     _ => {
-                        let _ = child.start_kill();
+                        let _ = child.kill_group();
                         child.wait().await.map_err(io)
                     }
                 };
                 (st, rpc.map(drop))
             }
             1 => {
-                let kill = child.start_kill().map_err(io);
+                let kill = child.kill_group().map_err(io);
                 (child.wait().await.map_err(io), kill)
             }
             _ => (child.wait().await.map_err(io), Ok(())),

@@ -1,4 +1,7 @@
+import { dlopen } from "bun:ffi"
+import { createWriteStream } from "node:fs"
 import path from "node:path"
+import { finished } from "node:stream/promises"
 import { HOOK_RUNNERS, hookRegistrationsFrom, runEventHooks } from "./hooks"
 import { buildToolRegistry, callRegisteredTool, loadExtensionContributions, type ExtensionHooks, type ExtensionToolDefinition } from "./loader"
 import { ERROR_CODES, errMsg, errorResponse, isNonEmptyString, isRecord, okResponse, type JsonRpcMessage } from "./protocol"
@@ -54,5 +57,21 @@ if (import.meta.main) {
     else if (f === "--bundle-extension" || f === "--extension") { if (!v || (!path.isAbsolute(v) && !v.startsWith("file://"))) fail(`${f} requires an absolute path`); extensions.push(v) }
     else fail(`unknown startup argument: ${f ?? ""}`)
   }
-  await runAdapter({ input: Bun.stdin.stream(), stdout: { write: (d) => writeWithDrain(process.stdout, d) }, stderr: { write: (d) => process.stderr.write(d) }, version: VERSION, extensions, pluginId, env: process.env })
+  // Keep the protocol pipe private across exec, and redirect fd 1 before importing extensions.
+  const darwin = process.platform === "darwin"
+  const libc = dlopen(darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+    dup: { args: ["i32"], returns: "i32" },
+    ioctl: { args: ["i32", "u64"], returns: "i32" },
+    dup2: { args: ["i32", "i32"], returns: "i32" },
+  })
+  const protocolFd = libc.symbols.dup(1)
+  if (protocolFd < 0) fail("cannot duplicate adapter stdout for JSON-RPC")
+  const FIOCLEX = darwin ? 0x20006601n : 0x5451n
+  if (libc.symbols.ioctl(protocolFd, FIOCLEX) < 0) fail("cannot make adapter protocol fd close on exec")
+  if (libc.symbols.dup2(2, 1) < 0) fail("cannot redirect extension stdout to stderr")
+  libc.close()
+  const protocolOut = createWriteStream("", { fd: protocolFd })
+  await runAdapter({ input: Bun.stdin.stream(), stdout: { write: (d) => writeWithDrain(protocolOut, d) }, stderr: { write: (d) => process.stderr.write(d) }, version: VERSION, extensions, pluginId, env: process.env })
+  protocolOut.end()
+  await finished(protocolOut)
 }
