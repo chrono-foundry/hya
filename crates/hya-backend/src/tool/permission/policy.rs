@@ -607,12 +607,13 @@ fn step_substitution<'a>(
             ((body, ShellScope::Subcommand), end)
         }
         (b'$', Some(b'(')) => {
-            let (body, end, scope) = find_parens(full, next + 1, depth + 1)?;
+            // A substitution reads its own here-documents.
+            let (body, end, scope) = find_parens(full, next + 1, depth + 1, false, true)?;
             ((Cow::Borrowed(body), scope), end)
         }
         (b'<' | b'>', Some(b'(')) if process => {
             let scope = ShellScope::Subcommand;
-            let (body, end) = find_delim(full, next + 1, b')', depth + 1, scope)?;
+            let (body, end) = find_delim(full, next + 1, b')', depth + 1, scope, false, true)?;
             ((Cow::Borrowed(body), scope), end)
         }
         _ => return Ok(None),
@@ -718,7 +719,11 @@ fn step_shell_common<'a>(
         if b == if q == b'$' { b'\'' } else { q } {
             *quote = None;
         }
-    } else if b == b'"' || (!arithmetic && b == b'\'') {
+    } else if arithmetic && b == b'\'' {
+        // Bash pairs apostrophes when it finds the end of `((`, but arithmetic
+        // has no quotes of its own.
+        return Err(ShellScanError::AmbiguousExpansion);
+    } else if b == b'"' || b == b'\'' {
         *quote = Some(b);
     } else {
         return Ok(None);
@@ -812,7 +817,12 @@ impl Heredoc {
         ))
     }
 
-    fn consume<'a>(&self, full: &'a str, start: usize) -> Result<(&'a str, usize), ShellScanError> {
+    fn consume<'a>(
+        &self,
+        full: &'a str,
+        start: usize,
+        in_substitution: bool,
+    ) -> Result<(&'a str, usize), ShellScanError> {
         let bytes = full.as_bytes();
         let mut i = start;
         while i < bytes.len() {
@@ -843,6 +853,11 @@ impl Heredoc {
             };
             if line == self.delimiter {
                 return Ok((&full[start..line_start], i.min(bytes.len())));
+            }
+            // In a substitution Bash also ends the body at a line that starts
+            // with the delimiter, and reads the rest of that line as commands.
+            if in_substitution && line.starts_with(&self.delimiter) {
+                return Err(ShellScanError::AmbiguousExpansion);
             }
         }
         Err(ShellScanError::Unclosed)
@@ -877,10 +892,16 @@ fn parse_shell(
     }
     let (bytes, mut start, mut i, mut quote, mut ws) = (full.as_bytes(), 0, 0, None, true);
     let (mut command_start, mut after_compound) = (true, false);
+    let (mut allow_time, mut loop_body) = (true, None);
     let mut cases = CaseScan::default();
     let (mut fragments, mut heredocs, mut continuations) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(&b) = bytes.get(i) {
         let at = i;
+        if loop_body == Some(i) {
+            record_unit(full, start..i, &mut continuations, scan, top)?;
+            start = i;
+            (ws, command_start, after_compound, allow_time) = (true, true, false, true);
+        }
         let step = if scope == ShellScope::Heredoc {
             step_heredoc(full, &mut i, depth, &mut |f| fragments.push(f))?;
             Some(ShellStep::Word)
@@ -930,20 +951,27 @@ fn parse_shell(
                 scan.inner.push(full[case_start..i].into());
             }
             (ws, command_start, after_compound) = step.position(b);
+            allow_time = true;
             continue;
         }
         if !case_syntax && command_start {
+            if scope != ShellScope::Parameter {
+                check_subscripts(full, i, depth)?;
+                if let Some(body) = loop_body_start(full, i, depth)? {
+                    loop_body = Some(body);
+                }
+            }
             let header = function_header(bytes, i);
             // A function definition changes what later commands run.
             scan.requires_explicit_allow |= header.is_some();
-            if let Some(end) = command_prefix(bytes, i)?.or(header) {
+            if let Some((end, time)) =
+                command_prefix(full, i, depth, allow_time)?.or(header.map(|end| (end, true)))
+            {
                 i = end;
+                allow_time = time;
                 // `)` is a metacharacter, so `f()#` starts a comment.
                 ws = bytes[end - 1] == b')';
                 continue;
-            }
-            if scope != ShellScope::Parameter {
-                check_subscripts(full, i, depth)?;
             }
             // In a parameter word, `[[` is pattern text.
             let compound_end = if scope != ShellScope::Parameter
@@ -979,17 +1007,26 @@ fn parse_shell(
             }
             b'(' | b'{' if b == b'(' || command_start && brace_word_ends(bytes, i) => {
                 scan.requires_explicit_allow = true;
+                let pending = !heredocs.is_empty();
+                if b == b'('
+                    && scope != ShellScope::Parameter
+                    && byte_before(bytes, i) == Some(b'=')
+                {
+                    check_compound_value(full, i + 1, depth)?;
+                }
                 let group = if b == b'(' {
-                    find_parens(full, i + 1, depth + 1)
+                    find_parens(full, i + 1, depth + 1, pending, false)
                 } else {
-                    find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)
-                        .map(|(sub, end)| (sub, end, ShellScope::Subcommand))
+                    let scope = ShellScope::Subcommand;
+                    find_delim(full, i + 1, b'}', depth + 1, scope, pending, false)
+                        .map(|(sub, end)| (sub, end, scope))
                 };
                 match group {
                     Ok((sub, end, sub_scope)) => {
                         parse_shell(sub, depth + 1, scan, sub_scope)?;
                         i = end;
-                        ws = b == b'(';
+                        // `)` ends a word after a subshell, but not in `a=(x)#` or `@(x)#`.
+                        ws &= b == b'(';
                         command_start = false;
                         after_compound = true;
                     }
@@ -1004,6 +1041,7 @@ fn parse_shell(
                         ws = true;
                         command_start = true;
                         after_compound = false;
+                        allow_time = true;
                     }
                     Err(e) => return Err(e),
                 }
@@ -1033,10 +1071,22 @@ fn parse_shell(
                 } else {
                     record_unit(full, start..i, &mut continuations, scan, top)?;
                 }
-                i += 1;
+                let next = after_continuations(bytes, i + 1);
+                // `time` after `|` or `|&`, even on the next line, is a command
+                // rather than a reserved word.
+                allow_time = match b {
+                    b'|' => bytes.get(next) == Some(&b'|'),
+                    b'\n' => allow_time || !command_start,
+                    _ => true,
+                };
+                i = if b == b'|' && matches!(bytes.get(next), Some(b'|' | b'&')) {
+                    next + 1
+                } else {
+                    i + 1
+                };
                 if b == b'\n' {
                     for doc in heredocs.drain(..) {
-                        let (body, end) = doc.consume(full, i)?;
+                        let (body, end) = doc.consume(full, i, false)?;
                         if !doc.quoted {
                             parse_shell(body, depth + 1, scan, ShellScope::Heredoc)?;
                         }
@@ -1062,7 +1112,13 @@ fn parse_shell(
     if !matches!(scope, ShellScope::Arithmetic | ShellScope::Heredoc) {
         record_unit(full, start..i, &mut continuations, scan, top)?;
     }
-    scan.requires_explicit_allow |= quote.is_some();
+    if quote.is_some() {
+        // An unterminated quote leaves the rest of the command unread.
+        if scope != ShellScope::Parameter {
+            return Err(ShellScanError::Unclosed);
+        }
+        scan.requires_explicit_allow = true;
+    }
     Ok(())
 }
 
@@ -1078,23 +1134,38 @@ fn parse_fragments(
     Ok(())
 }
 
+/// Find the end of a `(` group or `((` arithmetic. A group starts its commands
+/// with the here-documents of the enclosing line still pending, but a
+/// substitution reads its own.
 fn find_parens(
     full: &str,
     start: usize,
     depth: usize,
+    pending_heredoc: bool,
+    in_substitution: bool,
 ) -> Result<(&str, usize, ShellScope), ShellScanError> {
     let bytes = full.as_bytes();
     let after = after_continuations(bytes, start);
     if bytes.get(after) == Some(&b'(') {
-        let (sub, end) = find_delim(full, after + 1, b')', depth, ShellScope::Arithmetic)?;
+        let scope = ShellScope::Arithmetic;
+        let (sub, end) = find_delim(full, after + 1, b')', depth, scope, false, in_substitution)?;
         let end = after_continuations(bytes, end);
         if bytes.get(end) != Some(&b')') {
             return Err(ShellScanError::AmbiguousExpansion);
         }
-        Ok((sub, end + 1, ShellScope::Arithmetic))
+        Ok((sub, end + 1, scope))
     } else {
-        let (sub, end) = find_delim(full, start, b')', depth, ShellScope::Subcommand)?;
-        Ok((sub, end, ShellScope::Subcommand))
+        let scope = ShellScope::Subcommand;
+        let (sub, end) = find_delim(
+            full,
+            start,
+            b')',
+            depth,
+            scope,
+            pending_heredoc,
+            in_substitution,
+        )?;
+        Ok((sub, end, scope))
     }
 }
 
@@ -1108,54 +1179,65 @@ fn shell_keyword(bytes: &[u8], mut i: usize, word: &[u8]) -> Option<usize> {
     bytes.get(i).is_none_or(|&b| shell_word_end(b)).then_some(i)
 }
 
-fn command_prefix(bytes: &[u8], i: usize) -> Result<Option<usize>, ShellScanError> {
-    if let Some(mut end) = shell_keyword(bytes, i, b"time") {
+fn compound_command_start(bytes: &[u8], i: usize) -> bool {
+    match bytes.get(i) {
+        Some(b'(') => true,
+        Some(b'{') => brace_word_ends(bytes, i),
+        _ => [
+            b"if".as_slice(),
+            b"while",
+            b"until",
+            b"for",
+            b"case",
+            b"select",
+            b"[[",
+        ]
+        .iter()
+        .any(|word| shell_keyword(bytes, i, word).is_some()),
+    }
+}
+
+/// The end of a reserved word that a command may follow, and whether `time`
+/// is still a reserved word after it. Bash reads `time` as one only where a
+/// pipeline may start, so not after `|`, `|&`, or `coproc`.
+fn command_prefix(
+    full: &str,
+    i: usize,
+    depth: usize,
+    allow_time: bool,
+) -> Result<Option<(usize, bool)>, ShellScanError> {
+    let bytes = full.as_bytes();
+    if allow_time && let Some(mut end) = shell_keyword(bytes, i, b"time") {
         for option in [b"-p".as_slice(), b"--"] {
             end = shell_keyword(bytes, skip_blanks(bytes, end), option).unwrap_or(end);
         }
-        return Ok(Some(end));
+        return Ok(Some((end, true)));
     }
     if let Some(end) = shell_keyword(bytes, i, b"coproc") {
-        // `coproc NAME` names the coprocess only when a compound command follows.
         let name = skip_blanks(bytes, end);
-        let (mut word, mut quote, mut expands) = (name, None, false);
-        while let Some(&b) = bytes.get(word) {
-            if quote.is_none() && shell_word_end(b) {
-                break;
-            }
-            match b {
-                b'\\' if quote != Some(b'\'') => word += 1,
-                b'\'' | b'"' if quote.is_none() => quote = Some(b),
-                _ if quote == Some(b) => quote = None,
-                b'$' | b'\x60' if quote != Some(b'\'') => expands = true,
-                _ => {}
-            }
-            word = after_continuations(bytes, word + 1);
+        if compound_command_start(bytes, name) {
+            return Ok(Some((end, false)));
         }
+        // Bash reads `name[...]` here, and the word after a NAME that no
+        // compound command follows, as in an assignment.
+        check_subscripts(full, name, depth)?;
+        // `coproc NAME` names the coprocess only when a compound command follows.
+        let word = word_end(full, name, depth)?;
         let open = skip_blanks(bytes, word);
-        let compound = match bytes.get(open) {
-            Some(b'(') => true,
-            Some(b'{') => brace_word_ends(bytes, open),
-            _ => [
-                b"if".as_slice(),
-                b"while",
-                b"until",
-                b"for",
-                b"case",
-                b"select",
-                b"[[",
-            ]
-            .iter()
-            .any(|word| shell_keyword(bytes, open, word).is_some()),
-        };
-        if !(word > name && open > word && compound) {
-            return Ok(Some(end));
+        if !(word > name && open > word && compound_command_start(bytes, open)) {
+            if word > name {
+                check_subscripts(full, open, depth)?;
+            }
+            return Ok(Some((end, false)));
         }
         // An expansion in NAME runs before the compound command.
-        if expands {
+        if bytes[name..word]
+            .iter()
+            .any(|b| matches!(b, b'$' | b'`' | b'<' | b'>'))
+        {
             return Err(ShellScanError::AmbiguousExpansion);
         }
-        return Ok(Some(open));
+        return Ok(Some((open, false)));
     }
     let prefix = [
         b"if".as_slice(),
@@ -1169,15 +1251,154 @@ fn command_prefix(bytes: &[u8], i: usize) -> Result<Option<usize>, ShellScanErro
     ]
     .iter()
     .find_map(|word| shell_keyword(bytes, i, word));
-    Ok(prefix)
+    Ok(prefix.map(|end| (end, true)))
 }
 
-/// Bash reads `name[...]` in an assignment position as one word up to the
-/// matching `]`, where blanks and metacharacters neither end the word nor
-/// start a comment. Such a subscript fails closed.
+/// Bash starts a `for` or `select` loop body at `do`, or at `{` after
+/// `for ((...))`, right after the header without a separator.
+fn loop_body_start(full: &str, i: usize, depth: usize) -> Result<Option<usize>, ShellScanError> {
+    let bytes = full.as_bytes();
+    let Some(end) = shell_keyword(bytes, i, b"for").or_else(|| shell_keyword(bytes, i, b"select"))
+    else {
+        return Ok(None);
+    };
+    let mut header = skip_blanks(bytes, end);
+    let arithmetic = bytes[i] == b'f'
+        && bytes.get(header) == Some(&b'(')
+        && bytes.get(after_continuations(bytes, header + 1)) == Some(&b'(');
+    if arithmetic {
+        header = find_parens(full, header + 1, depth + 1, false, false)?.1;
+    } else {
+        let name = header;
+        while bytes
+            .get(header)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            header = after_continuations(bytes, header + 1);
+        }
+        if header == name {
+            return Ok(None);
+        }
+    }
+    let body = skip_blanks(bytes, header);
+    let starts = shell_keyword(bytes, body, b"do").is_some()
+        || arithmetic && bytes.get(body) == Some(&b'{') && brace_word_ends(bytes, body);
+    Ok(starts.then_some(body))
+}
+
+/// The end of the shell word at `i`.
+fn word_end(full: &str, mut i: usize, depth: usize) -> Result<usize, ShellScanError> {
+    let bytes = full.as_bytes();
+    let mut quote = None;
+    while let Some(&b) = bytes.get(i) {
+        let sink = &mut |_| {};
+        if step_shell_common(
+            full,
+            &mut i,
+            &mut quote,
+            depth,
+            ShellScope::Subcommand,
+            sink,
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        if shell_word_end(b) {
+            break;
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+/// The end of a redirection at `i`, including its target word.
+fn redirection_end(full: &str, i: usize, depth: usize) -> Result<Option<usize>, ShellScanError> {
+    let bytes = full.as_bytes();
+    let next = |j: usize| after_continuations(bytes, j + 1);
+    let mut op = i;
+    while bytes.get(op).is_some_and(u8::is_ascii_digit) {
+        op = next(op);
+    }
+    // `{name}>file` stores the file descriptor in `name`.
+    if op == i && bytes.get(op) == Some(&b'{') {
+        let mut close = next(op);
+        while bytes
+            .get(close)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            close = next(close);
+        }
+        if close > next(op) && bytes.get(close) == Some(&b'}') {
+            op = next(close);
+        }
+    }
+    let (first, second) = (bytes.get(op), bytes.get(next(op)));
+    let end = match (first, second) {
+        (Some(b'<' | b'>'), Some(b'(')) => return Ok(None),
+        (Some(b'<'), Some(b'<')) => {
+            let third = next(next(op));
+            if matches!(bytes.get(third), Some(b'<' | b'-')) {
+                third + 1
+            } else {
+                third
+            }
+        }
+        (Some(b'<'), Some(b'&' | b'>')) | (Some(b'>'), Some(b'>' | b'&' | b'|')) => next(op) + 1,
+        (Some(b'<' | b'>'), _) => op + 1,
+        (Some(b'&'), Some(b'>')) if op == i => {
+            let third = next(next(op));
+            if bytes.get(third) == Some(&b'>') {
+                third + 1
+            } else {
+                third
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(word_end(full, skip_blanks(bytes, end), depth)?))
+}
+
+/// The end of a `[...]` subscript at `i`. Bash reads one as a single word up
+/// to the matching `]`, where blanks and metacharacters neither end the word
+/// nor start a comment, so such a subscript fails closed.
+fn subscript_end(full: &str, mut i: usize, depth: usize) -> Result<usize, ShellScanError> {
+    let bytes = full.as_bytes();
+    let (mut quote, mut nest) = (None, 0usize);
+    while bytes.get(i) == Some(&b'[') || nest > 0 {
+        let b = *bytes.get(i).ok_or(ShellScanError::Unclosed)?;
+        let sink = &mut |_| {};
+        if step_shell_common(
+            full,
+            &mut i,
+            &mut quote,
+            depth,
+            ShellScope::Subcommand,
+            sink,
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        match b {
+            b'[' => nest += 1,
+            b']' => nest -= 1,
+            _ if shell_word_end(b) => return Err(ShellScanError::AmbiguousExpansion),
+            _ => {}
+        }
+        i = after_continuations(bytes, i + 1);
+    }
+    Ok(i)
+}
+
+/// Check the `name[...]` subscripts that Bash reads in assignment positions:
+/// the words after any leading redirections at the start of a command.
 fn check_subscripts(full: &str, mut i: usize, depth: usize) -> Result<(), ShellScanError> {
     let bytes = full.as_bytes();
     let name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    while let Some(end) = redirection_end(full, skip_blanks(bytes, i), depth)? {
+        i = end;
+    }
     loop {
         i = skip_blanks(bytes, i);
         if !bytes.get(i).is_some_and(|b| name(b) && !b.is_ascii_digit()) {
@@ -1186,62 +1407,59 @@ fn check_subscripts(full: &str, mut i: usize, depth: usize) -> Result<(), ShellS
         while bytes.get(i).is_some_and(name) {
             i = after_continuations(bytes, i + 1);
         }
-        let (mut quote, mut nest) = (None, 0usize);
-        while bytes.get(i) == Some(&b'[') || nest > 0 {
-            let b = *bytes.get(i).ok_or(ShellScanError::Unclosed)?;
-            let sink = &mut |_| {};
-            if step_shell_common(
-                full,
-                &mut i,
-                &mut quote,
-                depth,
-                ShellScope::Subcommand,
-                sink,
-            )?
-            .is_some()
-            {
-                continue;
-            }
-            match b {
-                b'[' => nest += 1,
-                b']' => nest -= 1,
-                _ if shell_word_end(b) => return Err(ShellScanError::AmbiguousExpansion),
-                _ => {}
-            }
-            i = after_continuations(bytes, i + 1);
-        }
+        i = subscript_end(full, i, depth)?;
         i = match (bytes.get(i), bytes.get(after_continuations(bytes, i + 1))) {
             (Some(b'='), _) => i + 1,
             (Some(b'+'), Some(b'=')) => after_continuations(bytes, i + 1) + 1,
             _ => return Ok(()),
         };
         // Skip the assigned value; a compound array value is a parenthesized list.
-        if bytes.get(i) == Some(&b'(') {
-            i = find_delim(full, i + 1, b')', depth + 1, ShellScope::Subcommand)?.1;
+        let value = after_continuations(bytes, i);
+        if bytes.get(value) == Some(&b'(') {
+            check_compound_value(full, value + 1, depth)?;
+            let scope = ShellScope::Subcommand;
+            i = find_delim(full, value + 1, b')', depth + 1, scope, false, false)?.1;
         }
-        while let Some(&b) = bytes.get(i) {
-            let sink = &mut |_| {};
-            if step_shell_common(
-                full,
-                &mut i,
-                &mut quote,
-                depth,
-                ShellScope::Subcommand,
-                sink,
-            )?
-            .is_some()
-            {
-                continue;
-            }
-            if shell_word_end(b) {
-                break;
-            }
-            i += 1;
-        }
-        if quote.is_some() || !matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i = word_end(full, i, depth)?;
+        if !matches!(bytes.get(i), Some(b' ' | b'\t')) {
             return Ok(());
         }
     }
+}
+
+/// Bash reads a word that starts with `[` in a compound array value, which
+/// starts at `i` after `(`, like a subscript.
+fn check_compound_value(full: &str, mut i: usize, depth: usize) -> Result<(), ShellScanError> {
+    let bytes = full.as_bytes();
+    let (mut quote, mut word_start) = (None, true);
+    while let Some(&b) = bytes.get(i) {
+        if word_start && b == b'[' {
+            i = subscript_end(full, i, depth)?;
+            word_start = false;
+            continue;
+        }
+        let sink = &mut |_| {};
+        if let Some(step) = step_shell_common(
+            full,
+            &mut i,
+            &mut quote,
+            depth,
+            ShellScope::Subcommand,
+            sink,
+        )? {
+            word_start &= matches!(step, ShellStep::Continuation);
+            continue;
+        }
+        match b {
+            b')' => return Ok(()),
+            b'#' if word_start => i = next_newline(bytes, i),
+            _ => {
+                word_start = matches!(b, b' ' | b'\t' | b'\n');
+                i += 1;
+            }
+        }
+    }
+    Err(ShellScanError::Unclosed)
 }
 
 /// The end of `name ()` or `function name [()]`, where a compound command starts.
@@ -1253,8 +1471,9 @@ fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let mut end = name;
+    // `name[` starts a subscript word.
     while bytes.get(end).is_some_and(|&b| {
-        !shell_word_end(b) && !matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`' | b'=')
+        !shell_word_end(b) && !matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`' | b'=' | b'[')
     }) {
         end = after_continuations(bytes, end + 1);
     }
@@ -1262,7 +1481,8 @@ fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let open = skip_blanks(bytes, end);
-    if bytes.get(open) == Some(&b'(') {
+    // `@(`, `*(`, and the like start an extglob pattern word.
+    if bytes.get(open) == Some(&b'(') && !(open == end && follows_pattern_operator(bytes, open)) {
         let close = skip_blanks(bytes, open + 1);
         if bytes.get(close) == Some(&b')') {
             return Some(close + 1);
@@ -1297,8 +1517,9 @@ enum CondPos {
 /// `=~` keeps `|` and `(...)` groups, and `@(...)`-style groups continue any
 /// word; a group's text up to its matching `)` is literal apart from quotes.
 /// Bash pairs a group's parentheses without reading substitutions, so one in
-/// a group fails closed, as does a newline where Bash would read the body of
-/// a pending here-document.
+/// a group fails closed, as does a parameter that holds parentheses, quotes,
+/// or other expansions, and a newline where Bash would read the body of a
+/// pending here-document.
 fn find_cond_end<'a>(
     full: &'a str,
     mut i: usize,
@@ -1312,10 +1533,25 @@ fn find_cond_end<'a>(
     let (mut pos, mut group) = (CondPos::Term, 0usize);
     while let Some(&b) = bytes.get(i) {
         if group > 0 && matches!(quote, None | Some(b'"')) {
-            let next = bytes.get(after_continuations(bytes, i + 1));
+            let at = after_continuations(bytes, i + 1);
+            let next = bytes.get(at);
             if match b {
                 b'\x60' => true,
-                b'$' => matches!(next, Some(b'{' | b'(' | b'[')),
+                b'$' => match next {
+                    Some(b'(' | b'[') => true,
+                    // A plain `${name}` holds nothing that could pair differently.
+                    Some(b'{') => {
+                        bytes[at + 1..]
+                            .iter()
+                            .position(|&c| c == b'}')
+                            .is_none_or(|len| {
+                                bytes[at + 1..at + 1 + len]
+                                    .iter()
+                                    .any(|c| b"()'\"\\$`<>".contains(c))
+                            })
+                    }
+                    _ => false,
+                },
                 b'<' | b'>' => quote.is_none() && next == Some(&b'('),
                 _ => false,
             } {
@@ -1426,11 +1662,19 @@ fn find_cond_end<'a>(
     Err(ShellScanError::Unclosed)
 }
 
-fn follows_pattern_operator(bytes: &[u8], mut i: usize) -> bool {
+/// The byte before `i`, skipping line continuations.
+fn byte_before(bytes: &[u8], mut i: usize) -> Option<u8> {
     while i >= 2 && bytes.get(i - 2..i) == Some(b"\\\n") {
         i -= 2;
     }
-    i > 0 && matches!(bytes[i - 1], b'?' | b'*' | b'+' | b'@' | b'!')
+    i.checked_sub(1).map(|p| bytes[p])
+}
+
+fn follows_pattern_operator(bytes: &[u8], i: usize) -> bool {
+    matches!(
+        byte_before(bytes, i),
+        Some(b'?' | b'*' | b'+' | b'@' | b'!')
+    )
 }
 
 enum CasePhase {
@@ -1627,19 +1871,29 @@ impl CaseScan {
     }
 }
 
+/// Find the unquoted `close` that ends a group or substitution. Inside a
+/// substitution Bash also ends a here-document body at a line that only
+/// starts with the delimiter; inside a group, the first line break reads the
+/// bodies of here-documents still pending from the enclosing line.
 fn find_delim(
     full: &str,
     start: usize,
     close: u8,
     depth: usize,
     scope: ShellScope,
+    pending_heredoc: bool,
+    in_substitution: bool,
 ) -> Result<(&str, usize), ShellScanError> {
     check_depth(depth)?;
     let (bytes, mut i, mut quote, mut ws, mut command_start) =
         (full.as_bytes(), start, None, true, true);
     let (mut nest, mut after_compound, mut heredocs) = (0, false, Vec::new());
+    let (mut allow_time, mut loop_body) = (true, None);
     let mut cases = CaseScan::default();
     while let Some(&b) = bytes.get(i) {
+        if loop_body == Some(i) {
+            (ws, command_start, after_compound, allow_time) = (true, true, false, true);
+        }
         if let Some(step) = step_shell_common(full, &mut i, &mut quote, depth, scope, &mut |_| {})?
         {
             if !matches!(step, ShellStep::Continuation) {
@@ -1650,20 +1904,28 @@ fn find_delim(
             }
             continue;
         }
+        let pending = pending_heredoc || !heredocs.is_empty();
         if scope == ShellScope::Subcommand {
             if let Some(step) = cases.step(bytes, &mut i, ws, command_start, after_compound)? {
                 (ws, command_start, after_compound) = step.position(b);
+                allow_time = true;
                 continue;
             }
             if !cases.in_syntax() && command_start {
-                if let Some(end) = command_prefix(bytes, i)?.or_else(|| function_header(bytes, i)) {
+                check_subscripts(full, i, depth)?;
+                if let Some(body) = loop_body_start(full, i, depth)? {
+                    loop_body = Some(body);
+                }
+                if let Some((end, time)) = command_prefix(full, i, depth, allow_time)?
+                    .or_else(|| function_header(bytes, i).map(|end| (end, true)))
+                {
                     i = end;
+                    allow_time = time;
                     ws = bytes[end - 1] == b')';
                     continue;
                 }
-                check_subscripts(full, i, depth)?;
                 if let Some(end) = shell_keyword(bytes, i, b"[[") {
-                    i = find_cond_end(full, end, depth, !heredocs.is_empty(), &mut |_| {})?;
+                    i = find_cond_end(full, end, depth, pending, &mut |_| {})?;
                     ws = false;
                     command_start = false;
                     after_compound = true;
@@ -1690,14 +1952,18 @@ fn find_delim(
                     continue;
                 }
                 b'(' => {
-                    i = find_parens(full, i + 1, depth + 1)?.1;
-                    ws = true;
+                    if byte_before(bytes, i) == Some(b'=') {
+                        check_compound_value(full, i + 1, depth)?;
+                    }
+                    i = find_parens(full, i + 1, depth + 1, pending, in_substitution)?.1;
+                    // `)` ends a word after a subshell, but not in `a=(x)#` or `@(x)#`.
                     command_start = false;
                     after_compound = true;
                     continue;
                 }
                 b'{' if command_start && brace_word_ends(bytes, i) => {
-                    i = find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)?.1;
+                    let sub = ShellScope::Subcommand;
+                    i = find_delim(full, i + 1, b'}', depth + 1, sub, pending, in_substitution)?.1;
                     ws = false;
                     command_start = false;
                     after_compound = true;
@@ -1711,10 +1977,15 @@ fn find_delim(
                     continue;
                 }
                 b'\n' => {
+                    if pending_heredoc {
+                        return Err(ShellScanError::AmbiguousExpansion);
+                    }
                     i += 1;
                     for doc in heredocs.drain(..) {
-                        i = doc.consume(full, i)?.1;
+                        i = doc.consume(full, i, in_substitution)?.1;
                     }
+                    // `time` on the line after `|` is a command.
+                    allow_time |= !command_start;
                     ws = true;
                     command_start = true;
                     after_compound = false;
@@ -1730,6 +2001,16 @@ fn find_delim(
                     }
                     ws = shell_word_end(b);
                     command_start = matches!(b, b';' | b'&' | b'|');
+                    if b == b'|' {
+                        // `time` after `|` or `|&` is a command.
+                        let next = after_continuations(bytes, i + 1);
+                        allow_time = bytes.get(next) == Some(&b'|');
+                        if matches!(bytes.get(next), Some(b'|' | b'&')) {
+                            i = next;
+                        }
+                    } else if command_start {
+                        allow_time = true;
+                    }
                 }
             }
         }
@@ -1852,10 +2133,25 @@ fn find_param_end<'a>(
         let next = after_continuations(bytes, i + 1);
         let quoted = quotes != ParamQuotes::Unquoted;
         if b == b'\\' && quote != Some(b'\'') {
+            // In a here-document, a pattern word's nested `"..."` ends at `\"`.
+            if quotes == ParamQuotes::Heredoc
+                && quote == Some(b'"')
+                && bytes.get(i + 1) == Some(&b'"')
+            {
+                return Err(ShellScanError::AmbiguousExpansion);
+            }
             i = (i + 2).min(bytes.len());
             continue;
         }
         if b == b'$' {
+            // A quoted word may read `$$'...'` as `$` and `$'...'`, and expand
+            // the decoded text again.
+            if quoted
+                && bytes.get(next) == Some(&b'$')
+                && bytes.get(after_continuations(bytes, next + 1)) == Some(&b'\'')
+            {
+                return Err(ShellScanError::AmbiguousExpansion);
+            }
             if step_pid_or_legacy(bytes, next, &mut i)? {
                 continue;
             }
@@ -1875,8 +2171,16 @@ fn find_param_end<'a>(
             if bytes.get(next) == Some(&b'\'') && quote.is_none() {
                 // Escapes in `$'...'` can hide quotes and substitutions, and
                 // Bash may still run `<(`/`>(` in it when the word is quoted.
-                let ambiguous: &[u8] = if quoted { b"}\"$`\\<>" } else { b"$`\\" };
-                i = quoted_span_end(bytes, next + 1, ambiguous)?;
+                let ambiguous: &[u8] = if quoted { DOUBLE_QUOTED_SPAN } else { b"$`\\" };
+                let end = quoted_span_end(bytes, next + 1, ambiguous)?;
+                if quoted
+                    && bytes[next + 1..end]
+                        .windows(2)
+                        .any(|w| matches!(w, [b'<' | b'>', b'(']))
+                {
+                    return Err(ShellScanError::AmbiguousExpansion);
+                }
+                i = end;
                 continue;
             }
         }
@@ -1897,10 +2201,16 @@ fn find_param_end<'a>(
             }
         } else {
             // In nested `"..."` within a quoted word, Bash removes backslashes
-            // from a backtick body by rules the scanner does not model.
+            // from a backtick body by rules the scanner does not model; only
+            // `\$` reads the same either way.
             if b == b'\x60' && quoted && quote == Some(b'"') {
                 let end = find_backtick(full, i + 1, true)?.1;
-                if bytes[i + 1..end - 1].contains(&b'\\') {
+                let body = &bytes[i + 1..end - 1];
+                if body
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &c)| c == b'\\' && body.get(k + 1) != Some(&b'$'))
+                {
                     return Err(ShellScanError::AmbiguousExpansion);
                 }
             }
@@ -2055,7 +2365,11 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
         while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
             idx += 1;
         }
-        if let Some(end) = command_prefix(bytes, idx)?.or_else(|| function_header(bytes, idx)) {
+        // `time` before a command name also runs it, reserved word or not.
+        if let Some(end) = command_prefix(unit, idx, 0, true)?
+            .map(|(end, _)| end)
+            .or_else(|| function_header(bytes, idx))
+        {
             idx = end;
             stripped = true;
             continue;

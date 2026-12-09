@@ -1226,6 +1226,115 @@ fn bash_scanner_rejects_hidden_commands() {
                 "time a[ #]; hidden",
             ],
         ),
+        (
+            "subscript and extglob words that look like function headers",
+            &[
+                "a[()#]; hidden",
+                "git diff;a[()#]|hidden",
+                "(a[()#]; hidden\n)",
+                "coproc a[ ()#]; hidden",
+                "shopt -s extglob\n@()#x; hidden",
+            ],
+        ),
+        (
+            "here-document pattern words",
+            &[
+                "git diff <<E\n${HOME#$\"\\\"<(hidden)\"}\nE",
+                "git diff <<E\n${HOME#${y:-\"\"$$'(hidden)'}}\nE",
+                "git diff <<E\n${HOME#\"\\\"<(hidden)\"}\nE",
+                "git diff <<E\n${HOME#${y:-$$'(hidden)'}}\nE",
+                "git diff <<E\n${HOME%%\"\\\"<(hidden)\"}\nE",
+            ],
+        ),
+        (
+            "line breaks in groups while a here-document is pending",
+            &[
+                "cat <<E; { :\nE\n}\nhidden\nE",
+                "cat <<E; ( :\nE\n)\nhidden\nE",
+                "git diff <<E; f() { :\nE\n}\nhidden\nE",
+                "cat <<E; { [[ -n x\nE\n]]; }\nhidden\nE",
+                "cat <<E; { ( :\nE\n) }\nhidden\nE",
+            ],
+        ),
+        (
+            "`#` after a compound assignment or extglob group",
+            &[
+                "A=(x)#; hidden",
+                "a+=(:)#; hidden",
+                "a=1 B=(x)#; hidden",
+                "shopt -s extglob\ngit diff @(a)#x; hidden",
+            ],
+        ),
+        (
+            "`time` after a pipe or coproc",
+            &[
+                ": | time [[ x | hidden ]]",
+                "git diff | time [[ x & hidden ]]",
+                ": |& time [[ x ;hidden ]]",
+                ": |\ntime [[ x | hidden ]]",
+                "coproc time -p [[ x | hidden ]]",
+                "echo $(: | time [[ x | hidden ]])",
+                "! time hidden",
+                "time -- hidden",
+                "time -p -- case a in a) hidden;; esac",
+            ],
+        ),
+        (
+            "here-document delimiter prefixes in substitutions",
+            &[
+                "echo $(cat <<E\nE)\nhidden\nE\n)",
+                "echo $(cat <<'E'\nE\"$(hidden)\"\nE\n:\n)",
+                "cat <(cat <<E\nE)\nhidden\nE\n)",
+                "echo $(cat <<E\nE hidden)\nE\n)",
+            ],
+        ),
+        (
+            "quotes in arithmetic",
+            &[
+                "(( ' )) ' )) || hidden",
+                "(('))'()));hidden",
+                "for (( '))' ;0;)); do :; done; hidden",
+            ],
+        ),
+        (
+            "subscripts after redirections, coproc names, and in compound values",
+            &[
+                ">f a[ #]; hidden",
+                "<<<x a[ #]; hidden",
+                "2>f a[ #]; hidden",
+                "&>f a[ #]; hidden",
+                ">f >g a[ #]; hidden",
+                "coproc x a[ #]; hidden",
+                "A=\\\n(x) b[ #]; hidden",
+                "declare -A a=([ #]=1); hidden\n)",
+                "a=(x [ #]=1); hidden\n)",
+                ">f a[<#]; hidden",
+                ">f a[<<E ]\nhidden\nE",
+            ],
+        ),
+        (
+            "coproc names and loop headers",
+            &[
+                "coproc N$(:) { hidden; }; wait",
+                "coproc N${x:+ } { hidden; }; wait",
+                "coproc case if in *) hidden;; esac; wait",
+                "for ((i=0;i<1;i++)) do hidden; done",
+                "for ((i=0;i<1;i++)) { hidden; }",
+                "set -- 1; for x do hidden; done",
+            ],
+        ),
+        (
+            "process substitutions in regex groups and quoted parameter words",
+            &[
+                "[[ a =~ (${x:-)} ]]; hidden",
+                "[[ a =~ (${x:-(}) ]]; hidden",
+                "git diff \"${x:-$'<(hidden)'}\"",
+                "git diff \"${x:-$'>(hidden)'}\"",
+                "git diff \"${x:-\"`: \\;hidden`\"}\"",
+                "git diff \"${x:-\"`echo a\\|hidden`\"}\"",
+                "git diff \"${x:-\"`\\\"|hidden`\"}\"",
+            ],
+        ),
     ];
     let mut failures = Vec::new();
     for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
@@ -1293,6 +1402,17 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "a[i+1]=2 b[$k]=3",
         "arr[${#arr[@]}]=x; echo ok",
         "time -- echo ok",
+        "p=ab; [[ abc =~ ^(${p})c$ ]] && echo ok",
+        "f=a.txt; ext=txt; [[ $f == *.@(${ext}|md) ]] && echo ok",
+        "v=abc; echo \"${v:-$'->'}\"",
+        "v=abc; echo \"${v:-\"`echo \\$HOME`\"}\"",
+        "declare -A a=([k]=1 [foo]=bar); echo ok",
+        "for x in a; do echo ok; done",
+        "for ((i=0;i<1;i++)) do echo ok; done",
+        "set -- a; for x do echo ok; done",
+        "cat <<E; echo $(echo a\nb)\nE",
+        "(echo ok)#c",
+        "echo a | time cat",
     ];
     let mut failures = Vec::new();
     for (default_mode, deny, expected) in [
