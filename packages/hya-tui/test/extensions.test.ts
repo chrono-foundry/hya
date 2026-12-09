@@ -606,6 +606,27 @@ export default defineTuiExtension({ activate(api) {
     ]),
     ["acme/jsx-tsconfig-factory", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
     ["acme/jsx-tsconfig-external-extends", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ extends: "/etc/passwd", compilerOptions: classicJsx }) }],
+    ...[["plain", ""], ["attributed", ' with { type: "json" }']].map(([name, attributes]): [string, string, Record<string, string>] => [
+      `acme/json-import-${name}`, "ts", {
+        "main.ts": `import row from "./data.json"${attributes};
+          export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`,
+        "data.json": '{"label":"a:hi"}',
+      },
+    ]),
+    ["acme/json-import-dynamic", "ts", {
+      "main.ts": `export default { activate(api) {
+        api.registerPanel({ id: "p", title: "P", render: async () => (await import("./data.json", { with: { type: "json" } })).default.label })
+      } }`,
+      "data.json": '{"label":"a:hi"}',
+    }],
+    ["acme/jsonc-tsconfig-jsx", "tsx", { "main.tsx": jsxSource, "tsconfig.json": `{
+      // Use the extension's classic factory.
+      "compilerOptions": { "jsx": "react", "jsxFactory": "h", "jsxFragmentFactory": "fragment", },
+    }` }],
+    ["acme/jsonc-tsconfig-no-jsx", "ts", {
+      "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }',
+      "tsconfig.json": '{ /* Typechecking only. */ "compilerOptions": { "strict": true, }, }',
+    }],
     ["control/no-jsx", "ts", { "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
   ]
   function panelSource(specifier: string, imports: string, init: string) {
@@ -692,7 +713,7 @@ export default defineTuiExtension({ activate(api) {
         "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { outside: [absent] } } }),
       }), "only relative imports"],
       [firstParty("acme/sqlite", 'import data from "./data.txt" with { type: "sqlite" }; export default data;', { "tui/data.txt": "inert" }), "external imports are not supported"],
-      [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "json" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
+      [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "text" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
     ] as const
     try {
       await m.load([ok, ...rejected.map(([row]) => row)], { ...local, remote, trusted: () => true })

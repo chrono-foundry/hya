@@ -56,21 +56,34 @@ function spawnHost(serveFs: (method: string, params: Record<string, unknown>) =>
 }
 
 describe("extension VM isolation", () => {
-  test("rejects import attributes on otherwise supported modules", async () => {
+  test("rejects import attributes other than type json on a JSON module", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hya-sdk-import-attributes-"));
     try {
       const entry = join(dir, "main.ts");
       writeFileSync(join(dir, "data.json"), "{}");
-      for (const source of [
-        'import data from "./data.json" with { type: "json" }; export default data;',
-        'import data from "./data.json" with /* comment */ { type: "json" }; export default data;',
-        'import data from "./data.json" assert { type: "json" }; export default data;',
-        'export { default } from "./data.json" with { type: "json" };',
-        'export default () => import("./data.json", { with: { type: "json" } });',
-      ]) {
+      writeFileSync(join(dir, "a.ts"), 'export default "inside";');
+      const cases = [
+        ...["text", "json", "file", "toml", "wasm", "sqlite"].map((type) =>
+          `import value from "./a.ts" with { type: "${type}" }; export default value;`),
+        'import data from "./data.json" with { type: "json", extra: "value" }; export default data;',
+        'export default () => import("./a.ts", { with: { type: "json" } });',
+      ];
+      for (const source of cases) {
         writeFileSync(entry, source);
-        await expect(bundleExtension(entry)).rejects.toThrow("import attributes are not supported");
+        await expect(bundleExtension(entry)).rejects.toThrow(ExtensionBuildError);
       }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reports malformed tsconfig.json as an extension build error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-tsconfig-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), '{ "compilerOptions": /* missing value */ }');
+      await expect(bundleExtension(entry)).rejects.toMatchObject({
+        name: "ExtensionBuildError", message: expect.stringContaining("invalid tsconfig.json"),
+      });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
