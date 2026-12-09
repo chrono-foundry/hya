@@ -1,6 +1,7 @@
 //! Resolve native, Bun extension, and Claude Code plugin specs for the plugin host.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::plugin::config::{PluginEntry, PluginSpec};
@@ -118,28 +119,45 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(windows)]
+const BUN_NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
+#[cfg(not(windows))]
+const BUN_NAMES: &[&str] = &["bun"];
+
 pub(crate) fn find_bun() -> Option<PathBuf> {
     if let Some(bun) = env_path("BUN") {
         return Some(bun);
     }
-    #[cfg(windows)]
-    const NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
-    #[cfg(not(windows))]
-    const NAMES: &[&str] = &["bun"];
     if let Ok(exe) = std::env::current_exe()
-        && let Some(b) = std::iter::once(exe_lib_hya(&exe, &format!("bin/{}", NAMES[0])))
+        && let Some(b) = std::iter::once(exe_lib_hya(&exe, &format!("bin/{}", BUN_NAMES[0])))
             .chain(
                 exe.canonicalize()
                     .ok()
-                    .map(|r| exe_lib_hya(&r, &format!("bin/{}", NAMES[0]))),
+                    .map(|r| exe_lib_hya(&r, &format!("bin/{}", BUN_NAMES[0]))),
             )
             .find(|c| c.is_file())
     {
         return Some(b);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|d| NAMES.iter().map(move |n| d.join(n)))
-        .find(|c| c.is_file())
+    find_bun_on_path(&std::env::var_os("PATH")?)
+}
+
+fn find_bun_on_path(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .flat_map(|d| BUN_NAMES.iter().map(move |n| d.join(n)))
+        .find(|candidate| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                candidate
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                candidate.is_file()
+            }
+        })
 }
 
 pub(crate) fn claude_adapter_dir() -> PathBuf {
@@ -241,4 +259,30 @@ pub(crate) fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
         }
     }
     any
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::find_bun_on_path;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn find_bun_on_path_skips_non_executable_files() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let first_bun = first.path().join("bun");
+        let second_bun = second.path().join("bun");
+        for (bun, mode) in [(&first_bun, 0o644), (&second_bun, 0o755)] {
+            fs::write(bun, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(bun, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_bun_on_path(&path), Some(second_bun.clone()));
+
+        fs::set_permissions(second_bun, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_bun_on_path(&path), None);
+    }
 }
