@@ -467,6 +467,53 @@ async fn redo_checks_for_edits_after_a_second_undo_fails_to_stage_a_file() {
 }
 
 #[tokio::test]
+async fn redo_preserves_a_restorable_edit_between_two_undos() {
+    for edit in [None, Some("user edit")] {
+        let dir = support::TestDir::new("revert-edit-between-undos");
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, "zero").unwrap();
+        let script = [
+            tool_turn("write", json!({"path": "other.txt", "content": "one"})),
+            tool_turn("write", json!({"path": "file.txt", "content": "two"})),
+        ]
+        .concat();
+        let fx = revert_fixture(&root, script).await;
+        let first = fx.prompt("write the other file").await;
+        let second = fx.prompt("write the file").await;
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(second))
+            .await
+            .unwrap();
+        assert!(undo.files[0].can_redo());
+        assert_eq!(read_opt(&file).as_deref(), Some("zero"));
+        if let Some(content) = edit {
+            std::fs::write(&file, content).unwrap();
+        }
+
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(first))
+            .await
+            .unwrap();
+        assert!(undo.files.iter().all(|file| file.can_redo()));
+        assert!(!root.join("other.txt").exists());
+        assert_eq!(read_opt(&file).as_deref(), Some("zero"));
+        let cached = fx.engine.read_projection(fx.session).await.unwrap();
+        let replayed = hya_native_v3_wire::domain::Projection::from_events(
+            &fx.engine.replay(fx.session).await.unwrap(),
+        );
+        assert_eq!(cached.session.revert, replayed.session.revert);
+
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert!(redo.iter().all(|file| file.error.is_none()), "{redo:?}");
+        assert_eq!(read_opt(&root.join("other.txt")).as_deref(), Some("one"));
+        assert_eq!(read_opt(&file).as_deref(), Some(edit.unwrap_or("two")));
+    }
+}
+
+#[tokio::test]
 async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let dir = support::TestDir::new("revert-skipped-redo");
     let root = dir.path().canonicalize().unwrap();
