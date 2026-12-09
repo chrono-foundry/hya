@@ -321,7 +321,7 @@ impl ResolvedTool {
             return input
                 .get("text")
                 .and_then(Value::as_str)
-                .map(|t| Invocation::command(name, t))
+                .map(|t| Invocation::terminal_input(name, t))
                 .ok_or_else(|| ToolError::Input("text must be a string".into()));
         }
         let fb = match self.permission {

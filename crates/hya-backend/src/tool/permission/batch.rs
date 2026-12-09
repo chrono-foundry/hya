@@ -414,8 +414,20 @@ impl CompiledPermissionSnapshot {
             subject: inv.primary.clone(),
         }
     }
-    pub(crate) fn resource_decision(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
-        self.decide(&self.resolve(|res| ResolvedSubject::resource(a, r, wd, res)))
+    pub(crate) fn resource_decision(
+        &self,
+        a: &Action,
+        r: &Resource,
+        wd: Option<&Path>,
+        terminal: bool,
+    ) -> Mode {
+        self.decide(&self.resolve(|res| {
+            let mut s = ResolvedSubject::resource(a, r, wd, res);
+            for sub in &mut s.subjects {
+                sub.mark_terminal(terminal);
+            }
+            s
+        }))
     }
     pub(crate) fn combined_resource(
         &self,
@@ -1002,11 +1014,12 @@ pub(crate) fn live_resource_rule(
     a: &Action,
     r: &Resource,
     wd: Option<&Path>,
+    terminal: bool,
 ) -> Option<Mode> {
     let (cur_gen, plane) = current();
     let policy = plane.current_policy();
-    let res = policy.resource_rule(plane.active_model(&policy), a, r, wd);
-    if res == Some(Mode::Ask)
+    let res = policy.resource_rule(plane.active_model(&policy), a, r, wd, terminal);
+    if matches!(res, None | Some(Mode::Ask))
         && cur_gen == generation
         && resources
             .iter()
@@ -1035,7 +1048,13 @@ impl PermissionPlane {
     pub fn grep_resource_check(&self) -> impl Fn(&Resource) -> Mode + Send + Sync + 'static {
         let plane = self.clone();
         move |res| {
-            plane.resource_mode_with_policy(&plane.current_policy(), &Action::Grep, res, false)
+            plane.resource_mode_with_policy(
+                &plane.current_policy(),
+                &Action::Grep,
+                res,
+                false,
+                false,
+            )
         }
     }
     pub fn compile_batch_with_scan(

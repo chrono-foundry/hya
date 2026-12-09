@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Action, Invocation, InvocationDecision, Mode, PermissionModel, PermissionTarget, Resource,
-    glob_match, grant_directory,
+    glob_match, grant_directory, shell_ast,
 };
 use crate::tool::{
     path::{absolutize, normalize},
@@ -96,6 +96,7 @@ pub(crate) struct ShellCommand {
     pub(crate) units: Vec<String>,
     inner_units: Vec<String>,
     requires_explicit_allow: bool,
+    unanalyzable: bool,
 }
 #[derive(Clone, Debug)]
 pub struct PermissionPolicy {
@@ -330,6 +331,13 @@ impl ParsedRule {
 }
 
 impl Subject {
+    /// Marks a shell command as text typed into a terminal, which prefix
+    /// allow rules do not approve (`Invocation::terminal_input`).
+    pub(crate) fn mark_terminal(&mut self, terminal: bool) {
+        if let Target::Shell(sh) = &mut self.target {
+            sh.requires_explicit_allow |= terminal;
+        }
+    }
     fn new(a: Action, r: &Resource, wd: Option<&Path>) -> Self {
         Self::resolve(a, r, wd, &mut resolve_path)
     }
@@ -453,14 +461,16 @@ fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_
 
 impl ShellCommand {
     fn new(cmd: &str) -> Self {
+        // Bash reads `\r` and a blank after a here-document delimiter, so
+        // the analysis sees the command untrimmed.
         let full = cmd.trim();
-        let (mut units, mut inner_units, mut req) = (Vec::new(), Vec::new(), false);
-        parse_shell(full, 0, &mut units, &mut inner_units, &mut req, true);
+        let a = shell_ast::analyze(cmd);
         Self {
             full: full.into(),
-            units,
-            inner_units,
-            requires_explicit_allow: req,
+            units: a.units,
+            inner_units: a.inner,
+            requires_explicit_allow: !a.literal,
+            unanalyzable: a.unanalyzable,
         }
     }
     fn targets(&self) -> impl Iterator<Item = &str> {
@@ -501,278 +511,6 @@ impl ShellCommand {
         });
         Some(sub.map_or_else(|| format!("{exe} *"), |s| format!("{exe} {s} *")))
     }
-}
-
-fn step_shell_common<'a>(
-    s: &'a str,
-    i: &mut usize,
-    quote: &mut Option<u8>,
-    depth: usize,
-    mut on_sub: impl FnMut(&'a str),
-    req: Option<&mut bool>,
-) -> Option<bool> {
-    let bytes = s.as_bytes();
-    let (b, next) = (bytes[*i], bytes.get(*i + 1).copied());
-    if b == b'\\'
-        && *quote != Some(b'\'')
-        && (*quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-    {
-        if let Some(r) = req {
-            *r |= next.is_none() || next == Some(b'\n');
-        }
-        *i += usize::from(next.is_some()) + 1;
-        return Some(false);
-    }
-    if let Some(q) = *quote {
-        if b == if q == b'$' { b'\'' } else { q } {
-            *quote = None;
-            *i += 1;
-        } else if q == b'"' && b == b'$' && next == Some(b'(') {
-            let (sub, a) = find_delim(s, *i + 2, b'(', b')', depth);
-            on_sub(sub);
-            *i = a;
-        } else if q == b'"' && b == b'\x60' {
-            let (sub, a) = find_backtick(s, *i + 1);
-            on_sub(sub);
-            *i = a;
-        } else {
-            *i += 1;
-        }
-        return Some(true);
-    }
-    match (b, next) {
-        (b'$', Some(b'\'')) => {
-            *quote = Some(b'$');
-            if let Some(r) = req {
-                *r = true;
-            }
-            *i += 2;
-            Some(false)
-        }
-        (b'\'' | b'"', _) => {
-            *quote = Some(b);
-            *i += 1;
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-fn parse_shell(
-    input: &str,
-    depth: usize,
-    units: &mut Vec<String>,
-    inner: &mut Vec<String>,
-    req: &mut bool,
-    top: bool,
-) {
-    let full = input.trim();
-    if full.is_empty() {
-        return;
-    }
-    if depth >= 32 {
-        *req = true;
-        return record_unit(full, units, inner, top);
-    }
-    let (bytes, mut start, mut i, mut quote, mut ws) = (full.as_bytes(), 0, 0, None, true);
-    while let Some(&b) = bytes.get(i) {
-        let mut sub_hit = None;
-        if let Some(in_q) = step_shell_common(
-            full,
-            &mut i,
-            &mut quote,
-            depth + 1,
-            |sub| sub_hit = Some(sub),
-            Some(req),
-        ) {
-            if let Some(sub) = sub_hit {
-                *req = true;
-                parse_shell(sub, depth + 1, units, inner, req, false);
-            }
-            if !in_q {
-                ws = false;
-            }
-            continue;
-        }
-        match (b, bytes.get(i + 1).copied()) {
-            (b'#', _) if ws => {
-                record_unit(&full[start..i], units, inner, top);
-                i += bytes[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(bytes.len() - i);
-                start = i;
-                ws = true;
-            }
-            (b'$' | b'<' | b'>', Some(b'(')) | (b'(', _) => {
-                *req = true;
-                let (sub, a) = find_delim(
-                    full,
-                    i + if b == b'(' { 1 } else { 2 },
-                    b'(',
-                    b')',
-                    depth + 1,
-                );
-                parse_shell(sub, depth + 1, units, inner, req, false);
-                i = a;
-                ws = false;
-            }
-            (b'\x60', _) => {
-                *req = true;
-                let (sub, a) = find_backtick(full, i + 1);
-                parse_shell(sub, depth + 1, units, inner, req, false);
-                i = a;
-                ws = false;
-            }
-            (b'{', _) if full[start..i].trim().is_empty() => {
-                *req = true;
-                let (sub, a) = find_delim(full, i + 1, b'{', b'}', depth + 1);
-                parse_shell(sub, depth + 1, units, inner, req, false);
-                i = a;
-                ws = false;
-            }
-            (b'&', Some(b'>')) => {
-                *req = true;
-                i += 2;
-                ws = false;
-            }
-            (b'>' | b'<' | b')', _) => {
-                *req = true;
-                i += 1;
-                ws = false;
-            }
-            (b'&' | b'|' | b';' | b'\n', _) => {
-                record_unit(&full[start..i], units, inner, top);
-                start = i + 1;
-                ws = true;
-                i += 1;
-            }
-            _ => {
-                ws = matches!(b, b' ' | b'\t');
-                i += 1;
-            }
-        }
-    }
-    record_unit(&full[start..], units, inner, top);
-    if quote.is_some() {
-        *req = true;
-    }
-}
-
-fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) -> (&str, usize) {
-    if depth > 32 {
-        return (&full[open_after..], full.len());
-    }
-    let (bytes, mut i, mut nest, mut quote, mut ws) =
-        (full.as_bytes(), open_after, 1usize, None, true);
-    while let Some(&b) = bytes.get(i) {
-        if let Some(in_q) = step_shell_common(full, &mut i, &mut quote, depth + 1, |_| {}, None) {
-            if !in_q {
-                ws = false;
-            }
-            continue;
-        }
-        match b {
-            b'\x60' => {
-                i = find_backtick(full, i + 1).1;
-                ws = false;
-            }
-            b'#' if ws => {
-                i += bytes[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(bytes.len() - i);
-                ws = true;
-            }
-            c if c == open => {
-                nest += 1;
-                i += 1;
-                ws = true;
-            }
-            c if c == close => {
-                nest -= 1;
-                if nest == 0 {
-                    return (&full[open_after..i], i + 1);
-                }
-                i += 1;
-                ws = false;
-            }
-            _ => {
-                ws = matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
-                i += 1;
-            }
-        }
-    }
-    (&full[open_after..], full.len())
-}
-
-fn find_backtick(full: &str, open_after: usize) -> (&str, usize) {
-    let (bytes, mut i) = (full.as_bytes(), open_after);
-    while let Some(&b) = bytes.get(i) {
-        if b == b'\\' {
-            i += usize::from(bytes.get(i + 1).is_some()) + 1;
-        } else if b == b'\x60' {
-            return (&full[open_after..i], i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    (&full[open_after..], full.len())
-}
-
-fn record_unit(u: &str, units: &mut Vec<String>, inner: &mut Vec<String>, top: bool) {
-    let u = u.trim();
-    if u.is_empty() {
-        return;
-    }
-    (if top { &mut *units } else { &mut *inner }).push(u.into());
-    if let Some(s) = strip_leading_env(u) {
-        inner.push(s.into());
-    }
-}
-
-fn strip_leading_env(unit: &str) -> Option<&str> {
-    let (bytes, mut idx, mut stripped) = (unit.as_bytes(), 0, false);
-    loop {
-        while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
-            idx += 1;
-        }
-        let Some(&first) = bytes.get(idx) else { break };
-        if !(first.is_ascii_alphabetic() || first == b'_') {
-            break;
-        }
-        let mut end = idx + 1;
-        while bytes
-            .get(end)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            end += 1;
-        }
-        let mut i = match (bytes.get(end), bytes.get(end + 1)) {
-            (Some(b'='), _) => end + 1,
-            (Some(b'+'), Some(b'=')) => end + 2,
-            _ => break,
-        };
-        let mut quote = None;
-        while let Some(&b) = bytes.get(i) {
-            if step_shell_common(unit, &mut i, &mut quote, 0, |_| {}, None).is_some() {
-                continue;
-            }
-            match (b, bytes.get(i + 1).copied()) {
-                (b' ' | b'\t', _) => break,
-                (b'$', Some(b'(')) => i = find_delim(unit, i + 2, b'(', b')', 0).1,
-                (b'\x60', _) => i = find_backtick(unit, i + 1).1,
-                _ => i += 1,
-            }
-        }
-        if i == idx {
-            break;
-        }
-        stripped = true;
-        idx = i;
-    }
-    let rest = unit[idx..].trim();
-    (stripped && !rest.is_empty()).then_some(rest)
 }
 
 fn dns_name(host: &str) -> bool {
@@ -844,19 +582,21 @@ impl RuleTier {
         self.0.get(a).map_or(&[], Vec::as_slice)
     }
     pub(crate) fn matches(&self, subs: &[Subject]) -> bool {
-        self.matching(subs).is_some()
+        self.matching(subs, true).is_some()
     }
-    fn matching(&self, subs: &[Subject]) -> Option<&ParsedRule> {
+    fn matching(&self, subs: &[Subject], restrictive: bool) -> Option<&ParsedRule> {
         subs.iter().find_map(|s| {
             let aliased = match &s.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
                 a if a.as_str() == "write" => self.for_action(&Action::Edit),
                 _ => &[],
             };
-            self.for_action(&s.action)
-                .iter()
-                .chain(aliased)
-                .find(|r| r.matches_target(&s.target))
+            self.for_action(&s.action).iter().chain(aliased).find(|r| {
+                (restrictive
+                    && r.action == Action::Bash
+                    && matches!(&s.target, Target::Shell(sh) if sh.unanalyzable))
+                    || r.matches_target(&s.target)
+            })
         })
     }
 }
@@ -915,14 +655,26 @@ impl PermissionPolicy {
         mut matched: impl FnMut(&str, &str),
     ) -> Option<Mode> {
         if !(m == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && let Some(r) = self.deny.matching(subs)
+            && let Some(r) = self.deny.matching(subs, true)
         {
             matched("deny", &r.selector);
             return Some(Mode::Deny);
         }
-        if let Some(r) = self.ask.matching(subs) {
+        let unanalyzable = subs
+            .iter()
+            .any(|s| matches!(&s.target, Target::Shell(sh) if sh.unanalyzable));
+        if let Some(r) = self.ask.matching(subs, true) {
             matched("ask", &r.selector);
-            return Some(m.resolve_ask());
+            if !unanalyzable {
+                return Some(m.resolve_ask());
+            }
+        }
+        if unanalyzable {
+            return Some(if m == PermissionModel::DontAsk {
+                Mode::Deny
+            } else {
+                Mode::Ask
+            });
         }
         let compound = || {
             subs.iter().filter_map(|s| match &s.target {
@@ -948,7 +700,7 @@ impl PermissionPolicy {
             }
             Some(Mode::Allow)
         } else {
-            let r = self.allow.matching(subs)?;
+            let r = self.allow.matching(subs, false)?;
             matched("allow", &r.selector);
             Some(Mode::Allow)
         }
@@ -997,8 +749,11 @@ impl PermissionPolicy {
         a: &Action,
         r: &Resource,
         wd: Option<&Path>,
+        terminal: bool,
     ) -> Option<Mode> {
-        self.live_decision(m, &[Subject::new(a.clone(), r, wd)])
+        let mut sub = Subject::new(a.clone(), r, wd);
+        sub.mark_terminal(terminal);
+        self.live_decision(m, &[sub])
     }
     pub(crate) fn resource_fallback(&self, m: PermissionModel, a: &Action, r: &Resource) -> Mode {
         if *a == Action::ExternalDirectory
@@ -1022,7 +777,7 @@ impl PermissionPolicy {
     }
     pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
         let m = self.default_mode();
-        self.resource_rule(m, a, r, wd)
+        self.resource_rule(m, a, r, wd, false)
             .unwrap_or_else(|| self.resource_fallback(m, a, r))
     }
     pub fn evaluate_invocation(&self, inv: &Invocation, wd: Option<&Path>) -> InvocationDecision {
@@ -1093,7 +848,9 @@ pub(crate) fn resolved_invocation_subjects(
         .iter()
         .map(|s| {
             let (a, r) = s.permission();
-            Subject::resolve(a, &r, wd, resolve)
+            let mut sub = Subject::resolve(a, &r, wd, resolve);
+            sub.mark_terminal(inv.terminal);
+            sub
         })
         .collect();
     if let Some((a, r)) = &inv.resource {
@@ -1107,4 +864,40 @@ pub(crate) fn resolved_invocation_subjects(
         });
     }
     subs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShellCommand;
+
+    #[test]
+    fn literal_command_keeps_the_shell_command_contract() {
+        for cmd in [
+            "git diff --stat",
+            "git diff --stat\n",
+            "  git diff --stat  ",
+        ] {
+            let sh = ShellCommand::new(cmd);
+            assert_eq!(sh.full, "git diff --stat", "{cmd:?}");
+            assert_eq!(sh.units, ["git diff --stat"], "{cmd:?}");
+            assert!(sh.inner_units.is_empty(), "{cmd:?}");
+            assert!(!sh.requires_explicit_allow && !sh.unanalyzable, "{cmd:?}");
+            assert_eq!(sh.group_prefix().as_deref(), Some("git diff *"), "{cmd:?}");
+        }
+
+        let chain = ShellCommand::new("git diff a && git status");
+        assert_eq!(chain.units, ["git diff a", "git status"]);
+        assert!(chain.is_compound() && !chain.requires_explicit_allow);
+        assert_eq!(chain.group_prefix(), None);
+
+        let dynamic = ShellCommand::new("git diff $(git rev-parse HEAD)");
+        assert!(dynamic.requires_explicit_allow && !dynamic.unanalyzable);
+        assert!(
+            dynamic
+                .inner_units
+                .iter()
+                .any(|u| u == "git rev-parse HEAD")
+        );
+        assert_eq!(dynamic.group_prefix(), None);
+    }
 }
