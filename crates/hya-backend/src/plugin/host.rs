@@ -562,11 +562,14 @@ async fn connect_one(
         let weak: Weak<PluginConn> = Arc::downgrade(&conn);
         *lock(&conn.event_task) = Some(io_tasks::spawn(async move {
             while let Some(envelope) = event_rx.recv().await {
-                let Some(c) = weak
-                    .upgrade()
-                    .and_then(|c| c.lock_live().as_ref().map(|l| l.client.clone()))
-                else {
+                let Some(conn) = weak.upgrade() else {
                     break;
+                };
+                let live = conn.lock_live().as_ref().map(|l| l.client.clone());
+                drop(conn);
+                // No live client during a reap or restart window: drop this envelope only.
+                let Some(c) = live else {
+                    continue;
                 };
                 if let Ok(p) = serde_json::to_value(EventNotificationParams { envelope }) {
                     let _ = c.notify(METHOD_EVENT, p).await;
@@ -932,6 +935,78 @@ for line in sys.stdin:
             .unwrap();
     }
 
+    async fn event_delivery_survives_plugin_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.log");
+        let spec = crate::plugin::config::PluginSpec {
+            id: "events".into(), kind: PluginKindWire::Rust,
+            command: vec!["python3".into(), "-c".into(), r#"
+import json,os,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r:
+  if r['method']=='event': open(sys.argv[1],'a').write(json.dumps(r)+'\n')
+  continue
+ if r['method']=='initialize':
+  result={'protocol_version':1,'plugin':{'id':'events','version':'1','kind':'rust'},'hooks':[{'name':'event'},{'name':'tool.execute.before'}]}
+ elif r['params'].get('crash'): os._exit(1)
+ else: result={}
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#.into(), log.to_string_lossy().into_owned()],
+            timeout_ms: Some(2000), env: Default::default(), config: Default::default(), plugin_dir: None, launch: Default::default(),
+        };
+        let conn = super::connect_one(
+            spec,
+            crate::plugin::messages::HostInfo {
+                name: "test".into(),
+                version: "1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let envelope = |title: &str| hya_native_v3_wire::domain::Envelope {
+            seq: hya_native_v3_wire::domain::EventSeq(0),
+            ts_millis: 0,
+            event: hya_native_v3_wire::domain::Event::SessionTitled {
+                session: hya_native_v3_wire::domain::SessionId::new(),
+                title: title.into(),
+            },
+        };
+        let delivered = async |title: &str| {
+            for _ in 0..40 {
+                if std::fs::read_to_string(&log).is_ok_and(|l| l.contains(title)) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(
+            conn.call_hook_value(HookName::ToolExecuteBefore, json!({"crash": true}))
+                .await
+                .is_err()
+        );
+        assert!(conn.lock_live().is_none());
+        conn.enqueue_event(&envelope("while-down"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        conn.call_hook_value(HookName::ToolExecuteBefore, json!({}))
+            .await
+            .unwrap();
+        conn.enqueue_event(&envelope("after-restart"));
+        let ok = delivered("after-restart").await;
+        super::PluginHost {
+            plugins: vec![conn],
+        }
+        .terminate()
+        .await
+        .unwrap();
+        assert!(
+            ok,
+            "an event sent while the plugin is down must not stop later delivery"
+        );
+    }
+
     async fn concurrent_old_failures_do_not_invalidate_replacement() {
         let (conn, listener, mut child) = controlled_connection(5000).await;
         let mut calls = (0..8)
@@ -1142,5 +1217,6 @@ for line in sys.stdin:
     async fn event_queue_backpressure_and_canonical_declaration() {
         initialize_declaration_is_order_independent_and_complete();
         full_event_queue_skips_clones_and_worker_joins_on_shutdown().await;
+        event_delivery_survives_plugin_restart().await;
     }
 }

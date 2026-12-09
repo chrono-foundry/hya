@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { apiOperationNames, closestCommand, CommandRegistry, completeCommand, createCommandRegistry, filterCommands, helpPickerRows, helpRows, mergeCommandEntries, nativeCommandSpecs, operations, requiresArgument, SecretEntry, suggestCommandInput, unknownCommandMessage, type CompletionContext } from "../src/commands"
+import { apiOperationNames, closestCommand, CommandRegistry, completeCommand, createCommandRegistry, filterCommands, helpPickerRows, helpRows, mergeCommandEntries, nativeCommandSpecs, operations, requiresArgument, SecretEntry, suggestCommandInput, unknownCommandMessage, type AppActions, type CompletionContext } from "../src/commands"
 import { activeInheritedBindingRows, bindingSettings, customKeybindings, findBindingSetting, inheritedBindingRows, isKeyDisabled, isKeyOverridden, isShiftTab, keyBindings, parseShortcut, resolveBinding, resolveCommandBinding, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type KeyLike } from "../src/keys"
-import { reloadAllTargets, reloadSummary, reloadTargets } from "../src/state/store"
+import { HyaClient, type SessionInfo } from "../src/client"
+import { createAppStore, promptKey, promptView, reloadAllTargets, reloadSummary, reloadTargets } from "../src/state/store"
 
 afterEach(() => setCustomKeybindings({}))
 
@@ -10,6 +11,13 @@ const key = (name: string, opts: Partial<KeyLike> = {}): KeyLike => ({
 })
 
 describe("Keybindings catalog and custom overrides", () => {
+  test("Enter holds a question draft until the prompt is armed", () => {
+    const view = promptView({ id: "q1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue"] }, { selected: undefined, sessions: [], messages: [] }, 0, 1)
+    const draft = { index: 0, draft: "show logs" }
+    expect(promptKey(view, { ...draft, armed: false }, key("return"))).toEqual({ type: "blocked" })
+    expect(promptKey(view, { ...draft, armed: true }, key("return"))).toEqual({ type: "choose", choice: { kind: "answer", answer: "show logs" } })
+  })
+
   test("parseShortcut normalizes aliases, modifiers, and rejects invalid shortcuts", () => {
     expect(parseShortcut("ctrl+x").label).toBe("Ctrl+X")
     expect(parseShortcut("control+option+pgup").label).toBe("Ctrl+Alt+PgUp")
@@ -172,4 +180,25 @@ describe("Command registry, catalog, completion, and help", () => {
     await reg.dispatch("/unknown x", fakeCtx)
     expect(calls).toEqual(["ping:a,b", "fb:/unknown:x"])
   })
+})
+
+describe("Session commands answered after a switch", () => {
+  const a: SessionInfo = { id: "a", agent: "hya-main", workdir: "/workspace", title: "Original", lastSeq: "1" }
+  for (const command of ["/rename Renamed", "/model fake/model"]) {
+    test(`${command} keeps session B open when A's response arrives after the switch`, async () => {
+      const store = createAppStore()
+      store.openSession(a)
+      const patchStarted = Promise.withResolvers<void>(), patchResponse = Promise.withResolvers<SessionInfo>()
+      const client = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => {
+        if (request?.method === "PATCH") { patchStarted.resolve(); return Response.json(await patchResponse.promise) }
+        return Response.json({})
+      })
+      const dispatched = createCommandRegistry().dispatch(command, { store, client, actions: { refresh: async () => {} } as AppActions })
+      await Promise.race([patchStarted.promise, dispatched])
+      store.openSession({ ...a, id: "b" })
+      patchResponse.resolve({ ...a, title: "Renamed", lastSeq: "2" })
+      await dispatched
+      expect(store.state.selected?.id).toBe("b")
+    })
+  }
 })

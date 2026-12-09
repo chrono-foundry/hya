@@ -38,11 +38,11 @@ test("initialize declares claude kind, configured id, hooks, and rejects non-plu
   expect(bad.responses[0]?.error?.code).toBe(-32602); expect(bad.responses[0]?.error?.message).toContain("plugin.json")
 })
 
-test("initializes and runs lifecycle hooks from a materialized --bundle-runtime snapshot after source removal", async () => {
+test("initializes and runs hooks from a materialized --bundle-runtime snapshot after source removal", async () => {
   const plugin = await makePluginDir({
     skills: [{ name: "scan", body: "Scan." }],
     hooksJson: {
-      PreToolUse: [{ hooks: [{ type: "command", command: "true" }] }],
+      PreToolUse: [{ matcher: "^Edit$", hooks: [{ type: "command", command: `printf '{"decision":"block","reason":"edits denied"}'` }] }],
       SessionStart: [{ hooks: [{ type: "command", command: "printf started > ${CLAUDE_PLUGIN_ROOT}/marker" }] }],
     },
   })
@@ -53,11 +53,30 @@ test("initializes and runs lifecycle hooks from a materialized --bundle-runtime 
   const run = await runAdapterProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 3, method: "hook/session.start", params: { session: "ses_test" } },
+    { jsonrpc: "2.0", id: 4, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c1", tool: "edit", input: {} } },
+    { jsonrpc: "2.0", id: 5, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c2", tool: "read", input: {} } },
     { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} },
   ], { argv: ["--bundle-runtime", runtimeFile, "--plugin-id", "installed"] })
   expect(run.exitCode).toBe(0)
   expect(run.responses[0]?.result).toMatchObject({ skills: [{ id: "scan" }], hooks: [{ name: "session.start" }, { name: "tool.execute.before" }] })
+  expect(run.responses.find((r) => r.id === 4)?.result).toEqual({ outcome: "veto", reason: "edits denied" })
+  expect(run.responses.find((r) => r.id === 5)?.result).toEqual({ outcome: "continue", input: {} })
   expect(await readFile(path.join(root, "claude-plugin/marker"), "utf8")).toBe("started")
+})
+
+test("initialize rejects an installed snapshot with an invalid hook matcher", async () => {
+  const snapshot = path.join(await makeTempDir(), "claude-plugin.json")
+  await writeFile(snapshot, JSON.stringify({
+    format_version: 1,
+    skills: [],
+    hookGroups: { "tool.execute.before": [{ matcher: "*Edit*", commands: [{ command: "true", timeoutSeconds: 60 }] }] },
+  }))
+  const { responses } = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} },
+  ], { argv: ["--bundle-runtime", snapshot] })
+  expect(responses[0]).toMatchObject({ id: 1, error: { code: -32602 } })
+  expect(responses[0]?.error?.message).toContain('PreToolUse matcher "*Edit*" is not a valid regular expression')
 })
 
 test("tool.execute.before translates CC block decision to veto and lets non-matching tools continue", async () => {
@@ -73,6 +92,17 @@ test("tool.execute.before translates CC block decision to veto and lets non-matc
   ], { argv: ["--plugin-dir", dir] })
   expect(responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "veto", reason: "denied by policy" })
   expect(responses.find((r) => r.id === 3)?.result).toEqual({ outcome: "continue", input: { path: "x" } })
+})
+
+test("a regex-matcher guard vetoes the tools it matches", async () => {
+  const dir = await makePluginDir({ name: "regex-guard", hooksJson: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: `printf '{"decision":"block","reason":"all tools blocked"}'` }] }] } })
+  const { responses } = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "bash", input: { command: "ls" } } },
+    { jsonrpc: "2.0", id: 3, method: "shutdown", params: {} },
+  ], { argv: ["--plugin-dir", dir] })
+  expect(responses[0]?.result).toMatchObject({ hooks: [{ name: "tool.execute.before" }] })
+  expect(responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "veto", reason: "all tools blocked" })
 })
 
 test("failed guard blocks tool.execute.before with stderr diagnostics", async () => {

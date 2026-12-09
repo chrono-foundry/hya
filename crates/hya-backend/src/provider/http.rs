@@ -34,6 +34,9 @@ const CLIENT_SHARDS: usize = 16;
 const STREAMS_PER_SHARD: usize = 80;
 const ROUTE_REQUESTS: usize = CLIENT_SHARDS * STREAMS_PER_SHARD;
 const MAX_STREAM_BYTES: u32 = 1024 * 1024;
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+/// Far above the compacted output of any context window.
+const MAX_COMPACT_BYTES: usize = 64 * 1024 * 1024;
 static UPSTREAM_REQUESTS: Semaphore = Semaphore::const_new(2048);
 
 type BoxRes<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send>>;
@@ -1328,13 +1331,27 @@ impl Provider for HttpProvider {
             )
             .await?
         };
-        let bytes = resp
-            .bytes()
+        let (mut bytes, mut chunks) = (Vec::new(), resp.bytes_stream());
+        while let Some(chunk) = timeout(self.stream_idle_timeout, chunks.next())
             .await
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
+            .map_err(|_| {
+                ProviderError::Transport(format!(
+                    "stalled compaction body: no read within {:#?}",
+                    self.stream_idle_timeout
+                ))
+            })?
+        {
+            let chunk = chunk.map_err(|e| ProviderError::Http(e.to_string()))?;
+            if bytes.len() + chunk.len() > MAX_COMPACT_BYTES {
+                return Err(ProviderError::Http(format!(
+                    "compaction body exceeds {MAX_COMPACT_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         drop(slot);
         let items = match &self.host_codec {
-            Some(c) => c.compact_reply(bytes.to_vec()).await?,
+            Some(c) => c.compact_reply(bytes).await?,
             None => self
                 .protocol
                 .compaction()
@@ -1684,13 +1701,25 @@ fn start_decoder(
     decoder: ReadDecoder,
     idle: Duration,
 ) -> BatchEventStream {
+    let json_content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            let media_type = media_type.trim();
+            media_type.eq_ignore_ascii_case("application/json")
+                || media_type.rsplit_once('+').is_some_and(|(base, suffix)| {
+                    base.contains('/') && suffix.eq_ignore_ascii_case("json")
+                })
+        });
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let budget = Arc::new(Semaphore::new(MAX_STREAM_BYTES as usize));
         tokio::select! {
             biased;
             () = tx.closed() => {}
-            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle, &budget, MAX_STREAM_BYTES) => {}
+            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle, &budget, MAX_STREAM_BYTES, json_content_type) => {}
         }
         drop(slot);
     });
@@ -1723,16 +1752,23 @@ fn decode_frame(
         first
     };
     if data.contains("\"error\"")
-        && let Ok(val) = serde_json::from_slice::<Value>(data.as_bytes())
-        && let Some(err) = val.get("error").filter(|e| e.is_object() || e.is_string())
+        && let Some(err) = error_frame(data.as_bytes())
     {
-        return Err(classify_error_frame(
-            err,
-            &val,
-            "provider returned an error",
-        ));
+        return Err(err);
     }
     accept(data)
+}
+
+fn error_frame(data: &[u8]) -> Option<ProviderError> {
+    let val = serde_json::from_slice::<Value>(data).ok()?;
+    let err = val
+        .get("error")
+        .filter(|e| e.is_object() || e.is_string())?;
+    Some(classify_error_frame(
+        err,
+        &val,
+        "provider returned an error",
+    ))
 }
 
 impl Framing {
@@ -1741,14 +1777,13 @@ impl Framing {
         mut read: &[u8],
         mut accept: impl FnMut(&str) -> Result<(), ProviderError>,
     ) -> Result<(), ProviderError> {
-        const BOM: &[u8] = b"\xef\xbb\xbf";
-        while self.bom < BOM.len() {
+        while self.bom < UTF8_BOM.len() {
             let Some((&b, rest)) = read.split_first() else {
                 return Ok(());
             };
-            if b != BOM[self.bom] {
-                self.pending.extend_from_slice(&BOM[..self.bom]);
-                (self.in_line, self.bom) = (self.bom != 0, BOM.len());
+            if b != UTF8_BOM[self.bom] {
+                self.pending.extend_from_slice(&UTF8_BOM[..self.bom]);
+                (self.in_line, self.bom) = (self.bom != 0, UTF8_BOM.len());
                 break;
             }
             (self.bom, read) = (self.bom + 1, rest);
@@ -1793,7 +1828,7 @@ impl Framing {
             (self.skip_lf, self.skip_lf_count) = (is_cr, false);
             let piece = &read[start..index];
             if self.pending.is_empty() {
-                Self::check_len(piece.len())?;
+                check_stream_len(piece.len(), "SSE frame")?;
                 decode_frame(piece, &mut accept)?;
             } else {
                 self.retain(piece)?;
@@ -1809,24 +1844,51 @@ impl Framing {
     }
 
     fn retain(&mut self, bytes: &[u8]) -> Result<(), ProviderError> {
-        let (max, len) = (MAX_STREAM_BYTES as usize, self.pending.len() + bytes.len());
-        Self::check_len(len)?;
-        if len > self.pending.capacity() {
-            let target = len.max(self.pending.capacity().saturating_mul(2)).min(max);
-            self.pending.reserve_exact(target - self.pending.len());
-        }
-        self.pending.extend_from_slice(bytes);
-        Ok(())
+        retain_stream_bytes(&mut self.pending, bytes, "SSE frame")
     }
+}
 
-    fn check_len(len: usize) -> Result<(), ProviderError> {
-        if len > MAX_STREAM_BYTES as usize {
-            return Err(ProviderError::Http(format!(
-                "SSE frame exceeds {MAX_STREAM_BYTES} bytes"
-            )));
+fn sniff_json(prefix: &[u8], read: &[u8]) -> Option<bool> {
+    // A longer prefix already contains only whitespace and an optional BOM.
+    let at_start = prefix.len() < UTF8_BOM.len();
+    let prefix = if at_start { prefix } else { &[] };
+    let mut bytes = prefix.iter().chain(read).copied().peekable();
+    if at_start && bytes.peek() == UTF8_BOM.first() {
+        for &expected in UTF8_BOM {
+            if bytes.next()? != expected {
+                return Some(false);
+            }
         }
-        Ok(())
     }
+    bytes
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .map(|b| matches!(b, b'{' | b'['))
+}
+
+fn retain_stream_bytes(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    kind: &str,
+) -> Result<(), ProviderError> {
+    let len = pending.len() + bytes.len();
+    check_stream_len(len, kind)?;
+    if len > pending.capacity() {
+        let target = len
+            .max(pending.capacity().saturating_mul(2))
+            .min(MAX_STREAM_BYTES as usize);
+        pending.reserve_exact(target - pending.len());
+    }
+    pending.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn check_stream_len(len: usize, kind: &str) -> Result<(), ProviderError> {
+    if len > MAX_STREAM_BYTES as usize {
+        return Err(ProviderError::Http(format!(
+            "{kind} exceeds {MAX_STREAM_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(
@@ -1870,9 +1932,12 @@ async fn pump_decoder(
     idle_timeout: Duration,
     budget: &Arc<Semaphore>,
     max_stream_bytes: u32,
+    json_content_type: bool,
 ) {
     const MAX_HOST_COALESCE_BYTES: usize = 64 * 1024;
     let (mut framing, mut idle) = (Framing::default(), pin!(sleep(Duration::ZERO)));
+    let mut is_json = (!json_content_type).then_some(false);
+    let mut json_body = Vec::new();
     let min_permits = size_of::<Queued>().min(max_stream_bytes as usize) as u32;
     let res: Result<(), ProviderError> = async {
         loop {
@@ -1908,6 +1973,17 @@ async fn pump_decoder(
             };
             let read = read
                 .map_err(|e| ProviderError::StreamInterrupted(format!("Transport error: {e}")))?;
+            if is_json.is_none() {
+                is_json = sniff_json(&json_body, read.as_ref());
+                if is_json == Some(false) {
+                    // The buffered prefix has no data fields. Replay it for the SSE line state.
+                    framing.frames(&std::mem::take(&mut json_body), |_| Ok(()))?;
+                }
+            }
+            if is_json != Some(false) {
+                retain_stream_bytes(&mut json_body, read.as_ref(), "JSON response body")?;
+                continue;
+            }
             let mut batch = Vec::new();
             let mut pending_err = None;
             let mut stream_eof = false;
@@ -2003,6 +2079,15 @@ async fn pump_decoder(
                 break;
             }
         }
+        // Keep recognizing unframed errors from providers without a JSON content type.
+        let error_body = if is_json == Some(true) {
+            json_body.strip_prefix(UTF8_BOM).unwrap_or(&json_body)
+        } else {
+            &framing.pending
+        };
+        if let Some(err) = error_frame(error_body) {
+            return Err(err);
+        }
         let mut events = Vec::new();
         match &mut decoder {
             ReadDecoder::Legacy(dec) => {
@@ -2028,6 +2113,43 @@ async fn pump_decoder(
 mod stream_tests {
     use super::*;
     use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
+
+    #[tokio::test]
+    async fn json_content_type_sniffs_across_reads() {
+        let bom_and_whitespace = [b"\xef".as_slice(), b"\xbb", b"\xbf\r\n", b"\r\n"];
+        for body in [
+            b"event: message\ndata: [DONE]\n\n".as_slice(),
+            b"{\"error\":\r\n\r\n{\"message\":\"quota exceeded\"}}",
+        ] {
+            let reads = futures::stream::iter(bom_and_whitespace.into_iter().chain([body]).map(Ok));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let dec = Box::new(crate::provider::OpenAiChatDecoder::new(
+                SessionId::new(),
+                MessageId::new(),
+            ));
+            pump_decoder(
+                reads,
+                ReadDecoder::Legacy(dec),
+                &tx,
+                Duration::from_secs(1),
+                &Arc::new(Semaphore::new(MAX_STREAM_BYTES as usize)),
+                MAX_STREAM_BYTES,
+                true,
+            )
+            .await;
+            let item = rx.try_recv().unwrap().item;
+            if body.starts_with(b"{") {
+                assert!(
+                    matches!(item, Err(ProviderError::Http(message)) if message == "quota exceeded")
+                );
+            } else {
+                assert!(
+                    matches!(item, Ok(events) if matches!(events.as_slice(), [Event::MessageFinished { .. }]))
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn sse_framing_coalescing_and_byte_budget() {
@@ -2115,6 +2237,7 @@ mod stream_tests {
                 Duration::from_millis(80),
                 &budget,
                 512,
+                false,
             )
             .await;
         });

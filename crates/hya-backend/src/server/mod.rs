@@ -13,7 +13,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockW
 use axum::Router;
 use futures::future::BoxFuture;
 use serde_json::Value;
-use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
 use crate::plugin::mcp::{McpServerConfig, McpStatus};
 use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
@@ -184,19 +183,13 @@ pub(crate) fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Build the full HTTP app: `/v2` routes + CORS behind Host/relay admission guard.
+/// Build the full HTTP app: `/v2` routes behind the Host/browser admission guard.
 pub fn router(state: AppState) -> Router {
     let (handlers, hosts) = (state.handlers.clone(), state.hosts.clone());
     v2::router()
         .with_state(state.server_state())
         .layer(axum::Extension(handlers))
         .layer(axum::middleware::from_fn(v2::directory_header_guard))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::mirror_request())
-                .allow_headers(AllowHeaders::mirror_request())
-                .allow_methods(Any),
-        )
         .layer(axum::middleware::from_fn(move |req, next| {
             runtime::host_guard(hosts.clone(), req, next)
         }))

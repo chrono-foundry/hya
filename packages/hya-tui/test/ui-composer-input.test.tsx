@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { promptHistoryStateDir } from "../src/app/run"
+import { HttpError } from "../src/client"
 import { promptHistoryPath } from "../src/composer/input"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
@@ -203,5 +204,35 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     app = await renderApp({ seed, env: autoEnv, stateDir: autoStateDir }); await app.waitForText("No messages yet")
     await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
     await app.press("ARROW_UP"); expect(input().text).toBe("auto profile prompt")
+  })
+})
+
+describe("Backend switch failures", () => {
+  const switchingApp = () => renderApp({
+    probe: async () => false,
+    reconnect: async () => ({ url: "http://127.0.0.1:9998", pid: 9998, started: true }),
+    seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
+  })
+
+  test("a project deleted on the replacement backend does not fail the switch", async () => {
+    app = await switchingApp()
+    await app.waitFor(() => app!.store.state.connected, "initial session stream")
+    spyOn(app.client, "getProject").mockImplementation(async (id) => { throw new HttpError(404, "GET", `/v2/projects/${id}`, "project not found") })
+    app.backend.closeAllStreams()
+    await app.waitFor(() => app!.store.state.serverUrl === "http://127.0.0.1:9998" && app!.store.state.connected && !app!.controller.promptSubmissionBlocked, "switch to the replacement backend")
+  })
+
+  test("a failed switch names /reconnect, and so does a prompt sent while it blocks the composer", async () => {
+    app = await switchingApp()
+    await app.waitFor(() => app!.store.state.connected, "initial session stream")
+    const getProject = app.client.getProject.bind(app.client), lookup = spyOn(app.client, "getProject")
+    lookup.mockImplementation(async (id) => { throw new HttpError(503, "GET", `/v2/projects/${id}`, "replacement backend warming up") })
+    app.backend.closeAllStreams()
+    await app.waitFor(() => app!.store.state.status.endsWith("· /reconnect to try again"), "failed switch status")
+    await app.submit("hello")
+    await app.waitFor(() => app!.store.state.status.startsWith("Not sent") && app!.store.state.status.endsWith("/reconnect to try again"), "blocked submit status")
+    lookup.mockImplementation(getProject)
+    await app.controller.reconnect()
+    await app.waitFor(() => app!.store.state.connected && !app!.controller.promptSubmissionBlocked, "manual reconnect")
   })
 })

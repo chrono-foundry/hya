@@ -340,6 +340,10 @@ impl RuntimeReconciler {
         if plan.tickets.is_empty() {
             return Ok(());
         }
+        let _cancel = CancelUnfinished {
+            state: &self.state,
+            tickets: &plan.tickets,
+        };
         let mut set = tokio::task::JoinSet::new();
         let mut tasks = BTreeMap::new();
         for source in plan.sources.iter().cloned() {
@@ -388,6 +392,32 @@ impl RuntimeReconciler {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+/// Fails every attempt of a plan that `finish` did not reach, when `reconcile_plan` is stopped
+/// or its future is dropped; otherwise the stale attempt blocks identical upserts and retries.
+struct CancelUnfinished<'a> {
+    state: &'a Mutex<ReconcileState>,
+    tickets: &'a BTreeMap<SourceId, u64>,
+}
+impl Drop for CancelUnfinished<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoison(self.state);
+        for (id, &ticket) in self.tickets {
+            if state.attempt.get(id) == Some(&ticket) {
+                state.attempt.remove(id);
+                state.observed.insert(
+                    id.clone(),
+                    ObservedRecord {
+                        ticket: Some(ticket),
+                        state: ObservedState::Failed,
+                        declaration_digest: None,
+                        typed_error: Some("cancelled".into()),
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -598,4 +628,68 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
     let src = RuntimeSource::new(id, digest, Arc::new(McpOwner(server)), exports)
         .with_resources(resources);
     Ok((src, digest))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::server::McpControl as _;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    fn reconciler() -> Arc<RuntimeReconciler> {
+        let catalog = Arc::new(
+            crate::engine::agent_catalog::AgentCatalog::new(Arc::new(
+                crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap(),
+            ))
+            .unwrap(),
+        );
+        Arc::new(RuntimeReconciler::new(Arc::new(RuntimeRegistry::new(
+            crate::core_kernel::kernel::tools::standard_registry(),
+            catalog,
+        ))))
+    }
+
+    // A stdio MCP server that never answers the handshake.
+    fn silent_server() -> McpServerConfig {
+        McpServerConfig {
+            command: vec!["sleep".into(), "5".into()],
+            ..McpServerConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_reconcile_fails_the_attempt_and_allows_a_retry() {
+        let r = reconciler();
+        let plan = r.upsert_mcp("dropped".into(), silent_server()).unwrap();
+        let run = r.reconcile_plan(plan, CancellationToken::new());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), run)
+                .await
+                .is_err()
+        );
+        let plan = r.upsert_mcp("stopped".into(), silent_server()).unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert!(r.reconcile_plan(plan, stop).await.is_err());
+
+        let status = RuntimeMcpControl::new(r.clone()).status().await;
+        for name in ["dropped", "stopped"] {
+            assert!(
+                matches!(status.get(name), Some(McpStatus::Failed { error }) if error == "cancelled"),
+                "{name}: {status:?}"
+            );
+            assert!(
+                !lock_unpoison(&r.state)
+                    .attempt
+                    .contains_key(&SourceId::mcp(name))
+            );
+            let retry = r.upsert_mcp(name.into(), silent_server()).unwrap();
+            assert!(
+                !retry.tickets.is_empty(),
+                "{name}: identical upsert is a no-op"
+            );
+        }
+    }
 }

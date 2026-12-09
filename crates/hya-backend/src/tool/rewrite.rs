@@ -2,8 +2,8 @@ use std::{path::Path, sync::Arc};
 
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
-    Event, Message, MessageId, ModelRef, Projection, SessionId, context::ReasoningReplayPolicy,
-    context_tokens::TokenAccountingMode,
+    Event, Message, MessageId, ModelRef, Projection, SessionId, TokenUsage,
+    context::ReasoningReplayPolicy, context_tokens::TokenAccountingMode,
 };
 
 pub use hya_native_v3_wire::domain::tool_error::ToolError;
@@ -61,6 +61,8 @@ pub trait SessionLog: Send + Sync {
 pub trait Transcript: Send + Sync {
     fn messages<'a>(&'a self, p: &'a Projection) -> BoxFuture<'a, Result<Vec<Message>, ToolError>>;
 }
+/// Summary text, if accepted, and the usage the summarizer call reported either way.
+pub type Summary = (Option<String>, Option<TokenUsage>);
 pub trait ModelHost: Send + Sync {
     fn compact_window<'a>(
         &'a self,
@@ -72,8 +74,8 @@ pub trait ModelHost: Send + Sync {
         _: &'a ModelRef,
         _: &'a str,
         _: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+        Box::pin(async { Ok((None, None)) })
     }
 }
 pub trait CompactionHooks: Send + Sync {

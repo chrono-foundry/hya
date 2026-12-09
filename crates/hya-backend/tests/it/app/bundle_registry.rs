@@ -425,9 +425,16 @@ async fn writer_busy_and_concurrent_registry_opens() {
             agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x44; 32], 10),
         )
         .await;
+    let toggled = registry
+        .set_bundle_enabled("default", "hya/pkg", false)
+        .await;
     sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
     assert!(matches!(
         result,
+        Err(BundleRegistryError::BundleRegistryBusy)
+    ));
+    assert!(matches!(
+        toggled,
         Err(BundleRegistryError::BundleRegistryBusy)
     ));
     assert_eq!(registry.snapshot().await.unwrap().generation, 0);

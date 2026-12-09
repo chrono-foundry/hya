@@ -795,6 +795,7 @@ mod views {
             config_generation: row.config_generation.map(p::ConfigGeneration::from_raw),
             cause: nz(row.finish_cause, decode_cause)?,
             usage: None,
+            context_seq: 0,
             files: WireField::from_wire(atts, row.files)?,
             agents: WireField::from_wire(atts, row.agents)?,
             parts,

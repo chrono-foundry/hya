@@ -35,3 +35,20 @@ checks cannot catch.
   `packages/hya-tui-web/e2e` only for terminal, daemon, transport, or bundle seams.
 - Do not bump versions or edit `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
+
+## Review
+
+Whenever you review work or raise review feedback, back every finding with a
+PoC so claims stay grounded in evidence. Omit any point you cannot prove
+instead of guessing or fabricating a PoC.
+
+A valid review has two sections:
+
+1. **Summary**: overall verdict and highest-impact risks.
+2. **Findings** (`None` if no verified findings): numbered items, each with:
+   - **Detailed explanation**: exact location (`path:line` or symbol), full
+     root cause, and concrete impact.
+   - **PoC**: a minimal defect reproduction (runnable command or snippet,
+     executed with observed output quoted when the workspace allows, leaving
+     the working tree clean), or a step-by-step input/state trace when
+     execution does not apply.

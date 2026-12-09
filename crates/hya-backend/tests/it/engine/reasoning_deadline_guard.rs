@@ -22,7 +22,7 @@ use hya_backend::tool::deadline::{self, Stage};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
-    SessionKind, TokenUsage, ToolCallId, ToolName,
+    SessionKind, TokenUsage, ToolCallId, ToolName, UsagePurpose,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -517,7 +517,28 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
                     ));
                     paced(events.into_iter())
                 }),
-                thinks(secs(0), "plan the next file"),
+                Box::new(|turn| {
+                    let part = PartId::new();
+                    // The first compaction invalidates step 0's usage. Record fresh
+                    // usage for this step so the deadline cut triggers compaction.
+                    let usage = Event::UsageRecorded {
+                        session: turn.session,
+                        message: Some(turn.message),
+                        step: Some(1),
+                        model: ModelRef::new("paced/model"),
+                        purpose: UsagePurpose::Turn,
+                        tokens: TokenUsage {
+                            input: 7_000,
+                            ..TokenUsage::default()
+                        },
+                    };
+                    paced(
+                        turn.reasoning(secs(0), part, "plan the next file", false)
+                            .into_iter()
+                            .chain(std::iter::once((secs(0), usage)))
+                            .chain(turn.think_on(secs(0), part, " more")),
+                    )
+                }),
                 Box::new(|turn| paced(turn.text(WRAP_UP, "done").into_iter())),
             ],
         )

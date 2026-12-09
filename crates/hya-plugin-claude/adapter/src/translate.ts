@@ -143,7 +143,8 @@ export async function withResolvedMarketplaceEntry<T>(m: Marketplace, e: Marketp
   if (e.gitUrl.startsWith("-")) throw new MarketplaceError(`marketplace entry ${e.name} has an invalid git URL`)
   const tmp = await mkdtemp(path.join(os.tmpdir(), "hya-claude-marketplace-")), checkout = path.join(tmp, "plugin")
   try {
-    const clone = Bun.spawn(["git", "clone", "--depth", "1", "--", e.gitUrl, checkout], { stdout: "pipe", stderr: "pipe" })
+    // GIT_ALLOW_PROTOCOL overrides git config: only https and ssh (scp-style included), never ext, file or local paths.
+    const clone = Bun.spawn(["git", "clone", "--depth", "1", "--", e.gitUrl, checkout], { env: { ...process.env, GIT_ALLOW_PROTOCOL: "https:ssh", GIT_TERMINAL_PROMPT: "0" }, stdout: "pipe", stderr: "pipe" })
     const [stderr, status] = await Promise.all([new Response(clone.stderr).text(), clone.exited])
     if (status !== 0) throw new MarketplaceError(`cannot clone marketplace entry ${e.name}: ${stderr.trim()}`)
     return await action(checkout)

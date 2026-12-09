@@ -33,7 +33,7 @@ async function serve(method: string, p: Params): Promise<JsonValue> {
       await prev?.catch(() => undefined); await unload(ext);
       try {
         if (!jit) loaded.add(ext);
-        let script = cached ? await Bun.file(cached).text().catch(() => "") : ""; if (!script) { script = await bundleExtension(field(p, "entry")); if (p.returnBundled === true) built = script; }
+        let script = cached ? await Bun.file(cached).text().catch(() => "") : ""; if (!script) { script = await bundleExtension(field(p, "entry"), field(p, "extensionDir")); if (p.returnBundled === true) built = script; }
         if (!jit) { await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) })); return; }
         const t: JitThread = new JitThread(ext, (call, m, ps) => askTui(ext, m, ps, { call, jit: t }), (l) => log(ext, l), deadlineMs); jits.set(ext, t); await t.load(script);
       } catch (e) { loaded.delete(ext); jits.get(ext)?.stop(); jits.delete(ext); throw e; }
