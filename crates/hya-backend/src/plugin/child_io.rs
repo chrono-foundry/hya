@@ -1066,8 +1066,8 @@ mod tests {
                             &raw mut master,
                             &raw mut slave,
                             std::ptr::null_mut(),
-                            std::ptr::null(),
-                            std::ptr::null(),
+                            std::ptr::null_mut::<libc::termios>() as _,
+                            std::ptr::null_mut::<libc::winsize>() as _,
                         )
                     },
                     0
@@ -1086,7 +1086,8 @@ mod tests {
                 // SAFETY: the hook uses only async-signal-safe operations before exec.
                 unsafe {
                     cmd.pre_exec(|| {
-                        if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                        #[allow(clippy::useless_conversion)]
+                        if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
                             return Err(io::Error::last_os_error());
                         }
                         Ok(())
