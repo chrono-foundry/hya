@@ -230,6 +230,57 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     }
   })
 
+  test.each(["terminal refocus", "resize from 80×11 to 80×24"] as const)("a question re-arms after %s", async (reveal) => {
+    const resize = reveal !== "terminal refocus"
+    app = await renderApp({
+      width: 80,
+      height: resize ? 11 : 24,
+      preset: "workspace",
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
+    })
+    const draft = resize ? Array.from({ length: 8 }, (_, i) => `draft line ${i + 1}`).join("\n") : "show logs"
+    if (resize) await app.paste(draft)
+    else {
+      await app.type(draft)
+      expect(app.store.state.focused).toBe(true)
+      app.terminal.setFocused(false)
+      expect(app.store.state.focused).toBe(false)
+    }
+    expect(app.controller.ui.composerInput?.text).toBe(draft)
+
+    let now = Date.now()
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const answers = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path === "/v2/interactions/q1/respond")
+      const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
+      app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue", "Green"] }])
+      await app.render()
+      if (resize) expect(app.frame()).not.toMatch(/Question|Which color\?|Blue|Green|q1/)
+      now += promptArmMs + 1
+
+      if (resize) await app.resize(80, 24)
+      else {
+        app.terminal.setFocused(true)
+        expect(app.store.state.focused).toBe(true)
+        await app.render()
+      }
+      expect(app.frame()).toContain("Which color?")
+      await app.press("RETURN")
+      expect(answers()).toEqual([])
+      expect(turns()).toEqual([])
+      expect(app.controller.ui.composerInput?.text).toBe(draft)
+      expect(app.store.state.interactions.map((i) => i.id)).toEqual(["q1"])
+
+      now += promptArmMs
+      await app.press("RETURN")
+      expect(answers().map((c) => c.body)).toEqual([{ question: { answer: draft } }])
+      expect(turns()).toEqual([])
+      expect(app.store.state.interactions).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   test("renders grouped permission prompt and handles group approval", async () => {
     app = await renderApp({
       seed: {

@@ -65,7 +65,7 @@ export function Dock(props: { width: number }) {
   )
 }
 
-type ComposerProps = Pick<PaneRenderProps, "width" | "focused">
+type ComposerProps = Pick<PaneRenderProps, "width" | "height" | "focused">
 
 function BaseComposer(props: ComposerProps & { decorationRows?: () => number }) {
   const { store, controller, ui } = useApp(), band = () => store.state.structure.composer.style === "band"
@@ -79,9 +79,15 @@ function BaseComposer(props: ComposerProps & { decorationRows?: () => number }) 
   const history = ui.composerHistory ??= new InputHistory(), quitGuard = createQuitGuard()
   const overlayOpen = () => Boolean(store.state.activeView || store.state.extensionOverlay), readOnly = () => Boolean(store.state.selected?.parent), shell = () => isShellInput(value())
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
-  const visiblePrompt = () => props.focused && !store.state.modeConfirm && !menu() ? currentPrompt(store.state) : undefined
+  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
+  const activePrompt = () => props.focused && !store.state.modeConfirm && !menu() ? currentPrompt(store.state) : undefined
+  const promptVisible = () => {
+    // The dock is bottom-aligned above the composer and footer. Its last row is the hint.
+    const footerRows = Number(Boolean(store.state.selected?.bundlesOutdated)) + Number(statusLineShown(store.state, store.state.columns))
+    return props.height - composerHeight() - footerRows > 1
+  }
   let promptShown: { id: string; at: number } | undefined
-  createEffect(on(() => visiblePrompt()?.interaction.id, (id) => {
+  createEffect(on(() => store.state.focused && promptVisible() ? activePrompt()?.interaction.id : undefined, (id) => {
     if (id !== promptShown?.id) promptShown = id ? { id, at: Date.now() } : undefined
   }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
@@ -177,7 +183,7 @@ function BaseComposer(props: ComposerProps & { decorationRows?: () => number }) 
     if (isShiftTab(key) && open) { consume(); setMenu({ ...open, index: (open.index - 1 + open.items.length) % open.items.length }); return }
     if (open && !key.ctrl && !key.meta && !key.shift && (key.name === "tab" || key.name === "return" || key.name === "kpenter")) { consume(); const p = open.items[open.index]; if (editor && p !== undefined) { const n = insertMention(editor.plainText, open.token, p); closeMenu(); replace(n.text, n.cursor) }; return }
     if (store.state.vim && vim.mode === "insert" && !open && editor) { const r = vimKey(vim, { text: editor.plainText, cursor: editor.cursorOffset }, key); if (r.type === "handled") { consume(); quitGuard.disarm(); applyVim(r); return } }
-    const shown = visiblePrompt()
+    const shown = activePrompt()
     if (shown) {
       const draft = editor?.plainText ?? value()
       const armed = promptShown?.id === shown.interaction.id && Date.now() - promptShown.at >= promptArmMs
@@ -224,7 +230,6 @@ function BaseComposer(props: ComposerProps & { decorationRows?: () => number }) 
 
   ui.pasteClipboard = pasteClipboard; ui.expandChip = (i) => { const exp = controller.chips.present(editor?.plainText ?? "").filter((c) => c.kind !== "image"), c = i === undefined ? exp[0] : exp[i - 1]; return c ? expandChip(c.id) : false }
   const workspaceInput = { onKey: onWorkspaceKey, onPaste: onWorkspacePaste }, editorInput = { onKey: onEditorKey, onPaste: onEditorPaste }; ui.workspaceInput = workspaceInput
-  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
   ui.composerHeight = composerHeight; queueMicrotask(() => ui.invalidateLayout?.())
   createEffect(() => { if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId); editorPaneId = paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer")?.id; ui.paneInputs ??= new Map(); if (editorPaneId) ui.paneInputs.set(editorPaneId, editorInput) })
   onCleanup(() => { if (ui.pasteClipboard === pasteClipboard) ui.pasteClipboard = undefined; ui.expandChip = undefined; if (ui.workspaceInput === workspaceInput) ui.workspaceInput = undefined; if (ui.composerHeight === composerHeight) ui.composerHeight = undefined; if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId) })
