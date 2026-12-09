@@ -605,6 +605,7 @@ export default defineTuiExtension({ activate(api) {
       `acme/esm-${from}-to-${to}`, "ts", { "main.ts": panelSource(`./lib.${from}`, "mk", "const row = mk()"), [`lib.${to}`]: typeSource },
     ]),
     ["acme/jsx-tsconfig-factory", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
+    ["acme/classic-jsx-in-js", "js", { "main.js": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
     ["acme/jsx-tsconfig-external-extends", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ extends: "/etc/passwd", compilerOptions: classicJsx }) }],
     ...[["plain", ""], ["attributed", ' with { type: "json" }']].map(([name, attributes]): [string, string, Record<string, string>] => [
       `acme/json-import-${name}`, "ts", {
@@ -625,9 +626,15 @@ export default defineTuiExtension({ activate(api) {
     }` }],
     ["acme/jsonc-tsconfig-no-jsx", "ts", {
       "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }',
-      "tsconfig.json": '{ /* Typechecking only. */ "compilerOptions": { "strict": true, }, }',
+      "tsconfig.json": `{
+        "compilerOptions": {
+          // Type checking and default emit behavior.
+          "strict": true, "paths": { "example": ["./example.ts"] },
+          "experimentalDecorators": false, "emitDecoratorMetadata": false, "useDefineForClassFields": true,
+        },
+      }`,
     }],
-    ["control/no-jsx", "ts", { "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
+    ["control/no-jsx", "js", { "main.js": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
   ]
   function panelSource(specifier: string, imports: string, init: string) {
     return `import { ${imports} } from "${specifier}"; ${init};

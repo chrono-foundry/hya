@@ -87,6 +87,22 @@ describe("extension VM isolation", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test.each([
+    ["experimentalDecorators", true],
+    ["emitDecoratorMetadata", true],
+    ["useDefineForClassFields", false],
+  ] as const)("rejects unsupported tsconfig option %s", async (option, value) => {
+    const dir = mkdtempSync(join(tmpdir(), "hya-sdk-tsconfig-"));
+    try {
+      const entry = join(dir, "main.ts");
+      writeFileSync(entry, "export default {};");
+      writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { [option]: value } }));
+      const build = bundleExtension(entry);
+      await expect(build).rejects.toBeInstanceOf(ExtensionBuildError);
+      await expect(build).rejects.toThrow(`${option}: ${value}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("rejects asset loader attributes and leaves external files out of the bundle", async () => {
     const parent = mkdtempSync(join(tmpdir(), "hya-sdk-asset-attrs-"));
     try {

@@ -33,7 +33,9 @@ tui:
 
 Use `@hya/tui-sdk` and relative JavaScript, TypeScript, or JSON imports inside your extension's materialized directory. Use literal paths for dynamic imports so Bun can bundle them. When a JavaScript specifier has no matching file, `.js` can resolve to `.ts` or `.tsx`, `.jsx` to `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`. Import `.json` files directly or add `with { type: "json" }`. The extension host rejects all other import attributes, external imports, absolute paths, and symlinks that leave the source directory. Bun's `node_modules` macro restriction applies even when the OS sandbox is disabled.
 
-For classic JSX in `.tsx` and `.jsx`, place `tsconfig.json` at the root of the materialized extension and include it in the bundle assets. The file accepts JSONC, including comments and trailing commas. Set `compilerOptions.jsx` to `"react"` and set `jsxFactory` and `jsxFragmentFactory` as needed. The extension host reads only these JSX settings from the file.
+For classic JSX in `.tsx`, `.jsx`, and `.js`, place `tsconfig.json` at the root of the materialized extension and include it in the bundle assets. The file accepts JSONC, including comments and trailing commas. Set `compilerOptions.jsx` to `"react"` and set `jsxFactory` and `jsxFragmentFactory` as needed.
+
+The extension host applies only these JSX settings and ignores options used for type checking. It raises a build error for `experimentalDecorators: true`, `emitDecoratorMetadata: true`, and `useDefineForClassFields: false` because the bundler does not honor those settings in extension modules.
 
 Import `defineTuiExtension` and `transcriptNode` from `@hya/tui-sdk` (bundled automatically by the extension host—no `npm install` needed at runtime):
 

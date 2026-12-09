@@ -10,7 +10,7 @@ export class ExtensionBuildError extends Error { override name = "ExtensionBuild
 const sdkImport = "@hya/tui-sdk";
 const sourceNamespace = "hya-source";
 const loaders: Readonly<Record<string, Bun.Loader>> = {
-  ".tsx": "tsx", ".ts": "ts", ".jsx": "jsx", ".js": "js", ".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".json": "json",
+  ".tsx": "tsx", ".ts": "ts", ".jsx": "jsx", ".js": "jsx", ".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".json": "json",
 };
 const tsExtensions: Readonly<Record<string, readonly string[]>> = {
   ".js": [".ts", ".tsx"], ".jsx": [".tsx"], ".mjs": [".mts"], ".cjs": [".cts"],
@@ -57,14 +57,20 @@ function classicJsx(root: string): Bun.BuildConfig["jsx"] {
   }
   if (!statSync(path).isFile()) throw new ExtensionBuildError(`${path}: expected a regular tsconfig.json file`);
   const source = readFileSync(path, "utf8");
-  let config: { compilerOptions?: { jsx?: unknown; jsxFactory?: unknown; jsxFragmentFactory?: unknown } } | null;
+  let config: { compilerOptions?: Record<string, unknown> } | null;
   try {
     config = Bun.JSONC.parse(source) as typeof config;
   } catch (cause) {
     throw new ExtensionBuildError(`${path}: invalid tsconfig.json`, { cause });
   }
   const options = config?.compilerOptions;
-  if (options?.jsx !== "react") return undefined;
+  if (!options || typeof options !== "object") return undefined;
+  const unsupported = [];
+  if (options.experimentalDecorators === true) unsupported.push("experimentalDecorators: true");
+  if (options.emitDecoratorMetadata === true) unsupported.push("emitDecoratorMetadata: true");
+  if (options.useDefineForClassFields === false) unsupported.push("useDefineForClassFields: false");
+  if (unsupported.length) throw new ExtensionBuildError(`${path}: unsupported compiler options: ${unsupported.join(", ")}`);
+  if (options.jsx !== "react") return undefined;
   return {
     runtime: "classic",
     ...(typeof options.jsxFactory === "string" ? { factory: options.jsxFactory } : {}),
