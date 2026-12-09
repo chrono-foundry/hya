@@ -125,17 +125,22 @@ const BUN_NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
 const BUN_NAMES: &[&str] = &["bun"];
 
 pub(crate) fn find_bun() -> Option<PathBuf> {
-    explicit_bun().or_else(|| find_bun_on_path(&std::env::var_os("PATH")?))
+    explicit_bun()
+        .ok()?
+        .or_else(|| find_bun_on_path(&std::env::var_os("PATH")?))
 }
 
-pub(crate) fn bun_program() -> PathBuf {
+pub(crate) fn bun_program() -> std::io::Result<PathBuf> {
     // Use native PATH lookup when spawning the child.
-    explicit_bun().unwrap_or_else(|| PathBuf::from("bun"))
+    Ok(explicit_bun()?.unwrap_or_else(|| PathBuf::from("bun")))
 }
 
-fn explicit_bun() -> Option<PathBuf> {
+fn explicit_bun() -> std::io::Result<Option<PathBuf>> {
     if let Some(bun) = env_path("BUN") {
-        return Some(bun);
+        if bun.is_relative() && bun.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+            return Ok(Some(std::env::current_dir()?.join(bun)));
+        }
+        return Ok(Some(bun));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(b) = std::iter::once(exe_lib_hya(&exe, &format!("bin/{}", BUN_NAMES[0])))
@@ -146,9 +151,9 @@ fn explicit_bun() -> Option<PathBuf> {
             )
             .find(|c| c.is_file())
     {
-        return Some(b);
+        return Ok(Some(b));
     }
-    None
+    Ok(None)
 }
 
 fn find_bun_on_path(path: &OsStr) -> Option<PathBuf> {

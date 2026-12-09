@@ -343,7 +343,11 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
         .ok_or_else(|| invalid("check.command is empty"))?;
     let shown = chk.command.join(" ");
     let prog = match program.as_str() {
-        "bun" => crate::app::plugins::bun_program(),
+        "bun" => crate::app::plugins::bun_program().map_err(|e| {
+            invalid(format!(
+                "run self-check `{shown}`: resolve BUN against the invoking directory: {e}"
+            ))
+        })?,
         p => PathBuf::from(p),
     };
     let mut child = tokio::process::Command::new(&prog)
@@ -875,8 +879,12 @@ mod tests {
             f.check(&[&path], Some(Path::new("")));
 
             script(&managed, FAILING_BUN, 0o755);
-            script(&f.path().join("bundle/override"), WORKING_BUN, 0o755);
-            f.check(&[&path], Some(Path::new("./override")));
+            let override_bun = f.path().join("tools/bun");
+            script(&override_bun, WORKING_BUN, 0o755);
+            script(&path.join("bun-alt"), WORKING_BUN, 0o755);
+            f.check(&[&path], Some(&override_bun));
+            f.check(&[&path], Some(Path::new("bun-alt")));
+            f.check(&[&path], Some(Path::new("./tools/bun")));
         }
     }
 
