@@ -1461,11 +1461,10 @@ pub(super) fn with_oauth_provider<R>(
         .map_err(|e| config_error(e.into()))?;
     let (created, provider) =
         oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
+    // Validate existing entries too: runtime resolution would reject them after login.
+    let body = validate_models_document(&doc).map_err(|e| config_error(e.into()))?;
     let pending = created
-        .then(|| {
-            let body = validate_models_document(&doc)?;
-            stage_doc(&path, &body)
-        })
+        .then(|| stage_doc(&path, &body))
         .transpose()
         .map_err(config_error)?;
     let provider_config = OAuthProviderConfig {

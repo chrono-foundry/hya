@@ -794,6 +794,44 @@ base_url = "https://configured.invalid/v1"
         assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
     }
 
+    #[tokio::test]
+    async fn existing_invalid_provider_rejects_login_without_saving_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_path = dir.path().join("models.toml");
+        let models_before = "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n";
+        std::fs::write(&models_path, models_before).unwrap();
+        let auth_path = crate::app::auth::auth_file_in(dir.path());
+        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+        let error = login(opts, &kinds).await.unwrap_err();
+
+        assert!(
+            matches!(&error, OAuthError::Config(m) if m.contains("base_url")),
+            "{error}"
+        );
+        assert!(!auth_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&models_path).unwrap(),
+            models_before
+        );
+
+        // Control: a valid existing entry still logs in and keeps its original text.
+        let models_before = "# keep\nschema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\nbase_url = \"https://configured.invalid/v1\"\n";
+        std::fs::write(&models_path, models_before).unwrap();
+        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+        login(opts, &kinds).await.unwrap();
+        assert_eq!(
+            JsonFileCredentialStore::new(auth_path)
+                .accounts("oauth-test")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&models_path).unwrap(),
+            models_before
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_models_publish_leaves_auth_unchanged() {
@@ -1064,7 +1102,7 @@ base_url = "https://configured.invalid/v1"
         // A missing provider entry publishes models.toml with the credentials; an existing one does not.
         for models in [
             "schema_version = 1\n",
-            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\n",
+            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"https://configured.invalid/v1\"\n",
         ] {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args([
