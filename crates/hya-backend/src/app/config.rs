@@ -12,7 +12,7 @@ use toml::Value as TV;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use crate::app::agent_model_config::{
-    AgentFileSettings, agent_configuration, atomic_replace, lock_for,
+    AgentFileSettings, agent_configuration, atomic_replace, lock_for, stage_replace,
 };
 use crate::app::bundle_config as bc;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
@@ -1291,13 +1291,19 @@ pub enum ConfigEditError {
 }
 
 fn save_doc(path: &Path, s: &str) -> Result<(), ConfigEditError> {
+    stage_doc(path, s)?
+        .persist(path)
+        .map_err(|e| anyhow::Error::from(e.error))?;
+    Ok(())
+}
+
+fn stage_doc(path: &Path, s: &str) -> anyhow::Result<tempfile::NamedTempFile> {
     let perms = match std::fs::metadata(path) {
         Ok(m) => Some(m.permissions()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(anyhow::Error::from(e).into()),
+        Err(e) => return Err(e.into()),
     };
-    atomic_replace(path, s, perms)?;
-    Ok(())
+    stage_replace(path, s.as_bytes(), perms)
 }
 
 pub(crate) fn parse_user_config_document(
@@ -1442,7 +1448,10 @@ pub(super) fn with_oauth_provider<R>(
     id: &str,
     kind: &str,
     url: &str,
-    save_credential: impl FnOnce(&OAuthProviderConfig) -> std::io::Result<R>,
+    save_credential: impl FnOnce(
+        &OAuthProviderConfig,
+        Option<tempfile::NamedTempFile>,
+    ) -> Result<R, OAuthError>,
 ) -> Result<(OAuthProviderConfig, R), OAuthError> {
     let config_error = |e: anyhow::Error| OAuthError::Config(e.to_string());
     let report = load_existing_layers(cfg, &[]).map_err(config_error)?;
@@ -1453,20 +1462,20 @@ pub(super) fn with_oauth_provider<R>(
     let (created, provider) =
         oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
     let pending = created
-        .then(|| validate_models_document(&doc))
+        .then(|| {
+            let body = validate_models_document(&doc)?;
+            stage_doc(&path, &body)
+        })
         .transpose()
-        .map_err(|e| config_error(e.into()))?;
+        .map_err(config_error)?;
     let provider_config = OAuthProviderConfig {
         path,
         kind: provider.effective_kind(id).map(str::to_owned),
         base_url: provider.effective_base_url(id).map(str::to_owned),
         headers: provider::expand_hdrs(&provider.headers, true).map_err(config_error)?,
     };
-    // The file lock covers validation and publication of the staged provider entry.
-    let saved = save_credential(&provider_config)?;
-    if let Some(pending) = pending {
-        save_doc(&provider_config.path, &pending).map_err(|e| config_error(e.into()))?;
-    }
+    // Keep the models lock through credential save and publication or rollback.
+    let saved = save_credential(&provider_config, pending)?;
     Ok((provider_config, saved))
 }
 

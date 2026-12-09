@@ -10,9 +10,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::app::agent_model_config::{atomic_replace, lock_for};
+use crate::app::agent_model_config::{atomic_replace, lock_for, stage_replace};
 use crate::app::oauth::id_token_email;
 pub(crate) use crate::provider::OAuthCredential;
+use crate::provider::OAuthError;
 
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
@@ -510,6 +511,24 @@ fn write_json(path: &Path, val: &impl Serialize) -> io::Result<()> {
     atomic_replace(path, &json, None).map_err(io::Error::other)
 }
 
+fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == EK::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    stage_replace(path, &bytes, Some(fs::metadata(path)?.permissions()))
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+fn restore_credential_file(path: &Path, backup: Option<tempfile::NamedTempFile>) -> io::Result<()> {
+    match backup {
+        Some(file) => file.persist(path).map(|_| ()).map_err(|e| e.error),
+        None => fs::remove_file(path),
+    }
+}
+
 pub struct JsonFileCredentialStore {
     path: PathBuf,
 }
@@ -615,7 +634,7 @@ impl JsonFileCredentialStore {
         mut raw_creds: BTreeMap<String, serde_json::Value>,
         old_regs: Regs,
         regs_first: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let mut regs = old_regs.clone();
         match updated {
             Some(mut a) => {
@@ -662,9 +681,10 @@ impl JsonFileCredentialStore {
                 regs.remove(p);
             }
         }
+        let regs_changed = regs != old_regs;
         let wc = || write_json(&self.path, &raw_creds);
         let wr = || {
-            if regs != old_regs {
+            if regs_changed {
                 write_json(&self.regs_path(), &regs)
             } else {
                 Ok(())
@@ -676,7 +696,7 @@ impl JsonFileCredentialStore {
             wc().and_then(|()| wr())
         };
         self.invalidate_cache();
-        res
+        res.map(|()| regs_changed)
     }
 
     fn invalidate_cache(&self) {
@@ -908,35 +928,84 @@ impl JsonFileCredentialStore {
     }
 
     pub fn save_account(&self, p: &str, cred: &AC, opts: SaveAccountOptions) -> io::Result<u32> {
-        self.save_account_with_endpoint(p, cred, opts, None, None)
-            .map(|saved| saved.id)
+        let stored = Self::prepare_account(cred, &opts)?;
+        self.edit(p, false, |cur| {
+            let saved = Self::save_account_into(cur, p, cred, stored, &opts, None, None)?;
+            Ok((true, saved.id))
+        })
     }
 
-    pub(crate) fn save_account_with_endpoint(
+    fn prepare_account(cred: &AC, opts: &SaveAccountOptions) -> io::Result<StoredAccount> {
+        if let Some(ref lbl) = opts.label {
+            validate_account_label(lbl)?;
+        }
+        let base_url = opts
+            .base_url
+            .as_deref()
+            .map(Self::normalize_endpoint)
+            .transpose()?;
+        let stored =
+            StoredAccount::from_cred_with_meta(cred, opts.label.clone(), base_url, &opts.headers);
+        stored.to_parts()?;
+        Ok(stored)
+    }
+
+    fn normalize_endpoint(url: &str) -> io::Result<String> {
+        crate::app::config::validate_base_url(url).map_err(|m| io_err(EK::InvalidInput, m))?;
+        Ok(url.trim_end_matches('/').to_owned())
+    }
+
+    pub(super) fn save_login(
         &self,
         p: &str,
         cred: &AC,
         opts: SaveAccountOptions,
         account: Option<u32>,
         fallback_base_url: Option<&str>,
-    ) -> io::Result<SavedAccount> {
-        if let Some(ref lbl) = opts.label {
-            validate_account_label(lbl)?;
-        }
-        let normalize = |u: &str| {
-            crate::app::config::validate_base_url(u).map_err(|m| io_err(EK::InvalidInput, m))?;
-            Ok::<_, io::Error>(u.trim_end_matches('/').to_owned())
+        models: Option<(&Path, tempfile::NamedTempFile)>,
+    ) -> Result<SavedAccount, OAuthError> {
+        let stored = Self::prepare_account(cred, &opts)?;
+        let fallback = fallback_base_url
+            .map(Self::normalize_endpoint)
+            .transpose()?;
+        validate_provider_id(p)?;
+        // OAuth login takes the models lock first, then keeps this lock through rollback.
+        let _lock = self.lock()?;
+        let (raw_creds, regs) = self.read_raw()?;
+        let mut cur = self.parse_provider(p, &raw_creds, &regs)?;
+        let saved = Self::save_account_into(
+            &mut cur,
+            p,
+            cred,
+            stored,
+            &opts,
+            account,
+            fallback.as_deref(),
+        )?;
+        let Some((models_path, models)) = models else {
+            self.write_provider(p, cur, raw_creds, regs, false)?;
+            return Ok(saved);
         };
-        let base_url = opts.base_url.as_deref().map(normalize).transpose()?;
-        let fallback = fallback_base_url.map(normalize).transpose()?;
-        let stored =
-            StoredAccount::from_cred_with_meta(cred, opts.label.clone(), base_url, &opts.headers);
-        stored.to_parts()?;
-        self.edit(p, false, |cur| {
-            let saved =
-                Self::save_account_into(cur, p, cred, stored, &opts, account, fallback.as_deref())?;
-            Ok((true, saved))
-        })
+        let auth_backup = stage_credential_backup(&self.path)?;
+        let regs_path = self.regs_path();
+        let regs_backup = if regs.contains_key(p) {
+            stage_credential_backup(&regs_path)?
+        } else {
+            None
+        };
+        let regs_changed = self.write_provider(p, cur, raw_creds, regs, false)?;
+        if let Err(error) = models.persist(models_path) {
+            let mut message = format!("publish {}: {}", models_path.display(), error.error);
+            if let Err(e) = restore_credential_file(&self.path, auth_backup) {
+                message.push_str(&format!("; restore {}: {e}", self.path.display()));
+            }
+            if regs_changed && let Err(e) = restore_credential_file(&regs_path, regs_backup) {
+                message.push_str(&format!("; restore {}: {e}", regs_path.display()));
+            }
+            self.invalidate_cache();
+            return Err(OAuthError::Config(message));
+        }
+        Ok(saved)
     }
 
     pub(crate) fn save_if(
@@ -1934,7 +2003,7 @@ mod tests {
             .clone();
 
         store
-            .save_account_with_endpoint(
+            .save_login(
                 "anthropic",
                 &AC::OAuth(old_oauth.clone()),
                 SaveAccountOptions {
@@ -1943,6 +2012,7 @@ mod tests {
                     ..Default::default()
                 },
                 Some(1),
+                None,
                 None,
             )
             .unwrap();

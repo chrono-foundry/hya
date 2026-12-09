@@ -215,13 +215,13 @@ pub(crate) async fn login(
         .config_path
         .unwrap_or_else(config::expected_config_path);
     let (provider_config, saved) =
-        config::with_oauth_provider(&config_path, p, &kind, &base_url, |provider| {
+        config::with_oauth_provider(&config_path, p, &kind, &base_url, |provider, pending| {
             let normalized = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
             let login_url = normalized(&base_url);
             let needs_fallback = opts.base_url.is_none()
                 && (login_url.is_none()
                     || provider.base_url.as_deref().and_then(normalized) != login_url);
-            store.save_account_with_endpoint(
+            store.save_login(
                 p,
                 &auth_cred,
                 SaveAccountOptions {
@@ -236,6 +236,7 @@ pub(crate) async fn login(
                 },
                 opts.account,
                 needs_fallback.then_some(&base_url),
+                pending.map(|file| (provider.path.as_path(), file)),
             )
         })?;
     if let Some(k) = provider_config.kind.filter(|k| *k != kind) {
@@ -791,6 +792,91 @@ base_url = "https://configured.invalid/v1"
         assert!(matches!(error, OAuthError::Config(_)));
         assert!(!auth_path.exists());
         assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_models_publish_leaves_auth_unchanged() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let config = tempfile::tempdir().unwrap();
+        let auth = tempfile::tempdir().unwrap();
+        let models_path = config.path().join("models.toml");
+        let models_before = "schema_version = 1\n";
+        fs::write(&models_path, models_before).unwrap();
+        fs::File::create(config.path().join(".models.toml.lock")).unwrap();
+        fs::set_permissions(config.path(), Permissions::from_mode(0o500)).unwrap();
+        let (kinds, mut opts) = login_fixture(config.path(), "oauth-test");
+        opts.auth_dir = Some(auth.path().into());
+        let result = login(opts, &kinds).await;
+        fs::set_permissions(config.path(), Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            matches!(&result, Err(OAuthError::Config(e)) if e.contains("Permission denied")),
+            "expected config permission error, got {result:?}"
+        );
+        assert_eq!(fs::read_to_string(models_path).unwrap(), models_before);
+        let auth_path = crate::app::auth::auth_file_in(auth.path());
+        assert!(!auth_path.exists(), "failed login created auth.json");
+    }
+
+    #[test]
+    fn models_rename_failure_rolls_back_credentials() {
+        use std::fs;
+
+        for existing in [false, true] {
+            let config = tempfile::tempdir().unwrap();
+            let auth = tempfile::tempdir().unwrap();
+            let models_path = config.path().join("models.toml");
+            let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
+            let pending_path = pending.path().to_owned();
+            // Block just the final rename, after the file has been staged.
+            fs::create_dir(&models_path).unwrap();
+            let auth_path = crate::app::auth::auth_file_in(auth.path());
+            let regs_path = auth.path().join("auth-registrations.json");
+            let store = JsonFileCredentialStore::new(auth_path.clone());
+            let mut credential = DummyFlow.credential("other-account");
+            credential.client_id = Some("client".into());
+            let credential = AuthCredential::OAuth(credential);
+            let account = existing.then(|| {
+                let id = store.save("oauth-test", &credential).unwrap();
+                store
+                    .begin_logout("oauth-test", id)
+                    .unwrap()
+                    .unwrap()
+                    .finish(false)
+                    .unwrap();
+                id
+            });
+            let before =
+                existing.then(|| (fs::read(&auth_path).unwrap(), fs::read(&regs_path).unwrap()));
+
+            let error = store
+                .save_login(
+                    "oauth-test",
+                    &credential,
+                    SaveAccountOptions::default(),
+                    account,
+                    None,
+                    Some((&models_path, pending)),
+                )
+                .unwrap_err();
+
+            assert!(
+                matches!(&error, OAuthError::Config(message) if message.starts_with("publish ")),
+                "{error}"
+            );
+            if let Some((auth_before, regs_before)) = before {
+                assert_eq!(fs::read(&auth_path).unwrap(), auth_before);
+                assert_eq!(fs::read(&regs_path).unwrap(), regs_before);
+            } else {
+                assert!(!auth_path.exists());
+                assert!(!regs_path.exists());
+            }
+            assert!(models_path.is_dir());
+            assert!(!pending_path.exists());
+        }
     }
 
     #[tokio::test]
