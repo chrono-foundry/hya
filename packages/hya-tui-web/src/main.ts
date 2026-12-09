@@ -109,6 +109,29 @@ export const maxFlushSliceBytes = 64 * 1024
 export const wsBackpressureBytes = 4 * 1024 * 1024
 export const maxPendingOutputBytes = 4 * 1024 * 1024
 
+function wireFrameBytes(payloadBytes: number): number {
+  return payloadBytes + (payloadBytes > 65535 ? 10 : payloadBytes > 125 ? 4 : 2)
+}
+
+const outputEnvelopeBytes = encodeServerFrame({ output: new Uint8Array() }).length
+const outputFrameBytes = (rawBytes: number): number => wireFrameBytes(outputEnvelopeBytes + 4 * Math.ceil(rawBytes / 3))
+// Reserve space for the longest signed 32-bit exit status.
+const exitFrameBytes = wireFrameBytes(encodeServerFrame({ exit: -2147483648 }).length)
+
+function outputLimits(pending = maxPendingOutputBytes, slice = maxFlushSliceBytes, backpressure = wsBackpressureBytes) {
+  const maxPendingBytes = Math.max(1, pending)
+  const maxSliceBytes = Math.max(1, Math.min(maxPendingBytes, slice))
+  const backpressureBytes = Math.max(0, backpressure)
+  const fullSliceBytes = outputFrameBytes(maxSliceBytes)
+  const tail = maxPendingBytes % maxSliceBytes
+  // Normal flushing can overshoot the threshold by one frame. takeSlice
+  // coalesces PTY chunks, so only the last pending slice can be short.
+  const forcedFlushBytes = backpressureBytes
+    + (1 + Math.floor(maxPendingBytes / maxSliceBytes)) * fullSliceBytes
+    + (tail ? outputFrameBytes(tail) : 0)
+  return { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes }
+}
+
 export class PtyOutputQueue {
   private chunks: Uint8Array[] = []
   private head = 0
@@ -119,6 +142,7 @@ export class PtyOutputQueue {
   private readonly maxPendingBytes: number
   private readonly maxSliceBytes: number
   private readonly backpressureBytes: number
+  private readonly forcedFlushBytes: number
   private readonly batchMs: number
   private readonly onOverflow: () => void
 
@@ -126,9 +150,12 @@ export class PtyOutputQueue {
     private readonly ws: OutputSocket,
     opts: { maxPendingBytes?: number; maxSliceBytes?: number; backpressureBytes?: number; batchMs?: number; onOverflow?: () => void } = {},
   ) {
-    this.maxPendingBytes = Math.max(1, opts.maxPendingBytes ?? maxPendingOutputBytes)
-    this.maxSliceBytes = Math.max(1, Math.min(this.maxPendingBytes, opts.maxSliceBytes ?? maxFlushSliceBytes))
-    this.backpressureBytes = Math.max(0, opts.backpressureBytes ?? wsBackpressureBytes)
+    const { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes } =
+      outputLimits(opts.maxPendingBytes, opts.maxSliceBytes, opts.backpressureBytes)
+    this.maxPendingBytes = maxPendingBytes
+    this.maxSliceBytes = maxSliceBytes
+    this.backpressureBytes = backpressureBytes
+    this.forcedFlushBytes = forcedFlushBytes
     this.batchMs = Math.max(0, opts.batchMs ?? ptyBatchMs)
     this.onOverflow = opts.onOverflow ?? (() => {})
   }
@@ -171,7 +198,7 @@ export class PtyOutputQueue {
         this.timer = setTimeout(() => this.flush(false), 16)
         return
       }
-      if (force && buffered > this.backpressureBytes + this.maxPendingBytes) {
+      if (force && buffered + outputFrameBytes(Math.min(this.pending, this.maxSliceBytes)) > this.forcedFlushBytes) {
         this.failSlowClient()
         return
       }
@@ -245,9 +272,8 @@ export function startHost(options: HostOptions): Host {
   const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
   const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
-  const maxPendingBytes = options.maxPendingOutputBytes ?? maxPendingOutputBytes
-  const backpressureBytes = options.wsBackpressureBytes ?? wsBackpressureBytes
-  const maxSliceBytes = options.maxFlushSliceBytes ?? maxFlushSliceBytes
+  const { maxPendingBytes, maxSliceBytes, backpressureBytes, forcedFlushBytes } =
+    outputLimits(options.maxPendingOutputBytes, options.maxFlushSliceBytes, options.wsBackpressureBytes)
   const stopGraceMs = options.stopGraceMs ?? 3000
   let ids = 0
   const killGroup = (p: Subprocess) => { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
@@ -287,9 +313,7 @@ export function startHost(options: HostOptions): Host {
     },
     websocket: {
       maxPayloadLength: maxFrameBytes,
-      // Bun drops a send when buffered > limit. The forced exit flush sends while buffered <= backpressure + pending,
-      // so its last output frame can leave one encoded slice more before the exit frame.
-      backpressureLimit: backpressureBytes + maxPendingBytes + Math.ceil(maxSliceBytes / 3) * 4 + 64,
+      backpressureLimit: forcedFlushBytes + exitFrameBytes,
       close,
       drain(ws) { ws.data.queue?.drain() },
       open(ws) {

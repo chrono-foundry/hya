@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { createConnection } from "node:net"
@@ -6,14 +6,19 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
-  startHost, UploadStore, type Host, type OutputSocket,
+  maxFlushSliceBytes, maxPendingOutputBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
+  startHost, UploadStore, wsBackpressureBytes, type Host, type OutputSocket,
 } from "../src/main"
 import {
   createNotificationDeduper, decodeClientFrame, maxUploadBytes, decodeServerFrame, encodeClientFrame,
   encodeServerFrame, notificationTag, osc777Notification, osc9Notification, pageTitle,
   pastedPathsText, shouldShowNotification, type ServerFrame,
 } from "../src/protocol"
+
+const textFrameWireBytes = (text: string) => {
+  const bytes = Buffer.byteLength(text)
+  return bytes + (bytes > 65535 ? 10 : bytes > 125 ? 4 : 2)
+}
 
 const pkgRoot = fileURLToPath(new URL("..", import.meta.url))
 let host: Host | undefined
@@ -435,6 +440,107 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(overflows).toBe(1)
     expect(closedWith?.code).toBe(1008)
     expect(q.enqueue(new Uint8Array(16))).toBe(false)
+  })
+
+  test.each([3.5, 4])("PtyOutputQueue forced exit flush delivers %p MiB of pending output at peak normal backpressure", (mib) => {
+    const input = Buffer.alloc(maxFlushSliceBytes + mib * 1024 * 1024)
+    for (let i = 0; i < input.length; i++) input[i] = i % 251
+    const delivered: Buffer[] = []
+    let buffered = wsBackpressureBytes
+    let closeCode: number | undefined
+    const socket: OutputSocket = {
+      get readyState() { return closeCode === undefined ? WebSocket.OPEN : WebSocket.CLOSED },
+      getBufferedAmount: () => buffered,
+      send(frame) {
+        const text = String(frame)
+        delivered.push(Buffer.from(JSON.parse(text).output, "base64"))
+        buffered += textFrameWireBytes(text)
+        return -1
+      },
+      close(code) { closeCode = code },
+    }
+    const q = new PtyOutputQueue(socket)
+    try {
+      // The first full slice is sent at the normal threshold, overshooting by one frame.
+      q.enqueue(input.subarray(0, maxFlushSliceBytes))
+      // Misalign PTY chunks with the send slices so the flush must coalesce them.
+      for (let off = maxFlushSliceBytes; off < input.length; off += 48 * 1024) {
+        expect(q.enqueue(input.subarray(off, off + 48 * 1024))).toBe(true)
+      }
+      expect(q.pendingBytes).toBe(input.length - maxFlushSliceBytes)
+      q.flush(true)
+      const output = Buffer.concat(delivered)
+      expect({ bytes: output.length, closeCode }).toEqual({ bytes: input.length, closeCode: undefined })
+      expect(output.equals(input)).toBe(true)
+      expect(q.pendingBytes).toBe(0)
+    } finally { q.close() }
+  })
+
+  test("PtyOutputQueue forced flush rejects an over-budget socket with 1008", () => {
+    // A 3-byte slice is 19 wire bytes. The budget fits one overshoot plus three
+    // frames for the 7 pending bytes, on top of the 16-byte normal threshold.
+    const forcedFlushLimit = 16 + 4 * 19
+    let closeCode: number | undefined
+    const q = new PtyOutputQueue({
+      readyState: WebSocket.OPEN,
+      getBufferedAmount: () => forcedFlushLimit + 1,
+      send() { throw new Error("must not send above the forced flush limit") },
+      close(code) { closeCode = code },
+    }, { backpressureBytes: 16, maxPendingBytes: 7, maxSliceBytes: 3 })
+    try {
+      expect(q.enqueue(Uint8Array.of(1))).toBe(true)
+      q.flush(true)
+      expect(closeCode).toBe(1008)
+      expect(q.pendingBytes).toBe(0)
+    } finally { q.close() }
+  })
+
+  test("host sends a full pending queue and the exit frame before closing with 1000", async () => {
+    const serve = Bun.serve
+    const withBackpressure: typeof Bun.serve = (options) => {
+      const handler = options.websocket!
+      const open = handler.open!
+      handler.open = (ws) => {
+        // Keep I/O real while controlling buffer accounting independently of TCP timing.
+        const fullSlice = encodeServerFrame({ output: new Uint8Array(maxFlushSliceBytes) })
+        let buffered = wsBackpressureBytes + textFrameWireBytes(fullSlice)
+        const send = ws.send.bind(ws)
+        ws.getBufferedAmount = () => buffered
+        ws.send = (frame, compress) => {
+          if (buffered > handler.backpressureLimit!) return 0
+          if (typeof frame !== "string") throw new Error("expected a text WebSocket frame")
+          buffered += textFrameWireBytes(frame)
+          return send(frame, compress)
+        }
+        open(ws)
+      }
+      return serve(options)
+    }
+    const serveSpy = spyOn(Bun, "serve").mockImplementationOnce(withBackpressure)
+    const server = (() => {
+      try { return startHost({ command: ["head", "-c", String(maxPendingOutputBytes), "/dev/zero"], port: 0 }) }
+      finally { serveSpy.mockRestore() }
+    })()
+    const ws = ptySocket(server, "")
+    try {
+      let bytes = 0
+      let exit: number | undefined
+      let bytesAtExit: number | undefined
+      ws.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data))
+        if ("output" in frame) bytes += Buffer.from(frame.output, "base64").length
+        if ("exit" in frame) {
+          exit = frame.exit
+          bytesAtExit = bytes
+        }
+      })
+      const closeCode = await new Promise<number>((done) => ws.addEventListener("close", (event) => done(event.code), { once: true }))
+      expect({ bytes, bytesAtExit, exit, closeCode })
+        .toEqual({ bytes: maxPendingOutputBytes, bytesAtExit: maxPendingOutputBytes, exit: 0, closeCode: 1000 })
+    } finally {
+      ws.close()
+      await server.stop()
+    }
   })
 
   test("PtyOutputQueue forced flush closes the socket with 1011 when the transport drops a send, and sends everything when it only reports backpressure", () => {
