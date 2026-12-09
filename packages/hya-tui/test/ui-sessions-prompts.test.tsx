@@ -16,6 +16,15 @@ async function runCmd(rendered: RenderedApp, text: string) {
 }
 
 describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () => {
+  const promptSession = { id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }
+  const multiQuestionAsk = {
+    id: "q-2", session: "s1", type: "INTERACTION_TYPE_QUESTION" as const, title: "Which target?", detail: "Target", options: ["Staging", "Production"],
+    payload: { questions: [
+      { question: "Which target?", header: "Target", options: [{ label: "Staging", description: "" }, { label: "Production", description: "" }] },
+      { question: "Release note?", header: "Note", options: [], custom: true },
+    ] },
+  }
+
   test("creates new & temporary sessions, renames, and switches via /open", async () => {
     app = await renderApp({
       seed: {
@@ -99,13 +108,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
   })
 
   test("asks every question of a multi-question ask and sends the answers together", async () => {
-    const questions = [{ question: "Which target?", header: "Target", options: [{ label: "Staging", description: "" }, { label: "Production", description: "" }] }, { question: "Release note?", header: "Note", options: [], custom: true }]
-    app = await renderApp({
-      seed: {
-        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
-        interactions: [{ id: "q-2", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which target?", detail: "Target", options: ["Staging", "Production"], payload: { questions } }],
-      },
-    })
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: [multiQuestionAsk] } })
     await app.waitForText("Question 1/2")
     await Bun.sleep(promptArmMs)
     await app.press("2")
@@ -116,6 +119,36 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.press("RETURN")
     await app.waitForGone("Release note?")
     expect(app.backend.calls.find((c) => c.path.includes("/respond"))?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
+  })
+
+  test.each(["a permission approval after resync", "/answer"] as const)("keeps earlier answers to a multi-question ask after %s", async (route) => {
+    const other = { id: "q-9", session: "s1", type: "INTERACTION_TYPE_QUESTION" as const, title: "Proceed?", options: ["yes", "no"] }
+    const permission = { id: "perm-1", session: "s1", type: "INTERACTION_TYPE_PERMISSION" as const, title: "Run bash command?", detail: "git status" }
+    app = await renderApp({ seed: { sessions: [promptSession], interactions: route === "/answer" ? [multiQuestionAsk, other] : [multiQuestionAsk] } })
+    await app.waitForText("Question 1/2")
+    await Bun.sleep(promptArmMs)
+    await app.press("2")
+    await app.waitForText("Question 2/2")
+
+    if (route === "/answer") {
+      await app.submit("/answer q-9 yes")
+      await app.waitFor(() => app!.backend.calls.some((c) => c.path === "/v2/interactions/q-9/respond"), "other question answered")
+    } else {
+      // The live event appends the permission, but the server lists it first on resync.
+      app.backend.interactions = [permission, ...app.backend.interactions]
+      app.backend.emitSession("s1", { permissionRequested: { interaction: permission } })
+      await app.waitForText("Question 2/2 · 1 of 2")
+      app.backend.emitSessionFrame("s1", { resync: { lastSeq: "0" } })
+      await app.waitForText("Permission · 1 of 2")
+      await Bun.sleep(promptArmMs)
+      await app.press("1")
+      await app.waitFor(() => app!.backend.calls.some((c) => c.path === "/v2/interactions/perm-1/respond"), "permission answered")
+    }
+
+    await app.waitForText("Question 2/2")
+    await app.submit("ship it")
+    await app.waitForGone("Release note?")
+    expect(app.backend.calls.find((c) => c.path === "/v2/interactions/q-2/respond")?.body).toEqual({ question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } })
   })
 
   test("renders grouped permission prompt and handles group approval", async () => {

@@ -740,7 +740,9 @@ export async function answerPrompt({ store, client }: { store: AppStore; client:
   const t = interaction.title, decided = choice.kind === "group" ? (choice.response.decision === "PERMISSION_GROUP_DECISION_DENY_GROUP" ? `Denied group · ${t}` : choice.response.decision === "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" ? `Reviewing individually · ${t}` : `Allowed · ${choice.response.scope.slice(15).toLowerCase()} · ${t}`) : choice.kind === "allowOnce" ? `Allowed once · ${t}` : choice.kind === "allowAlways" ? `Always allowed · ${t}` : choice.kind === "deny" ? `Denied · ${t}` : choice.kind === "answer" ? `Answered · ${choice.answer}` : choice.kind === "reject" ? "Rejected the question" : "Type the answer in the input · Enter sends it"
   const kept = store.state.questionAnswers, prior = choice.kind === "answer" && kept?.id === interaction.id ? kept.answers : [], count = questionsOf(interaction).length
   if (choice.kind === "answer" && prior.length + 1 < count) { batch(() => { store.set("questionAnswers", { id: interaction.id, answers: [...prior, choice.answer] }); store.set("promptSelection", undefined); store.set("status", `Answered ${prior.length + 1} of ${count} · ${choice.answer}`) }); return }
-  const body = respondBody(choice, prior); if (!body) { store.set("status", decided); return }; store.set("questionAnswers", undefined); store.resolveInteraction(interaction.id)
+  const body = respondBody(choice, prior); if (!body) { store.set("status", decided); return }
+  if (kept?.id === interaction.id) store.set("questionAnswers", undefined)
+  store.resolveInteraction(interaction.id)
   try { const r = await client.respondInteraction(interaction.id, body); store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided) }
   catch (e) { store.unresolveInteraction(interaction.id); store.set("status", `Answer failed: ${String(e)}`); await client.listInteractions().then((r) => store.setInteractions(r)).catch(() => undefined) }
 }
