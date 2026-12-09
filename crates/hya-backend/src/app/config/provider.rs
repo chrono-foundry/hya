@@ -1512,9 +1512,17 @@ async fn discover(
         .as_ref()
         .and_then(|e| e.base_url())
         .unwrap_or(&p.base_url);
-    let mut headers = p.headers.clone();
+    let mut headers: BTreeMap<_, _> = p
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
     if let Some(e) = &entry {
-        headers.extend(e.headers().clone());
+        headers.extend(
+            e.headers()
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone())),
+        );
     }
     let subscription_auth = kinds
         .process_provider(pr.kind())
@@ -2756,18 +2764,22 @@ assets:
 
     /// Serves one fixed response per connection and records each request head.
     async fn models_server(response: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 65536];
-                let n = s.read(&mut buf).await.unwrap();
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let mut reader = BufReader::new(&mut s);
+                let mut head = String::new();
+                loop {
+                    let n = reader.read_line(&mut head).await.unwrap();
+                    if n == 0 || head.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(head.to_ascii_lowercase());
                 s.write_all(response.as_bytes()).await.unwrap();
                 s.shutdown().await.unwrap();
             }
@@ -2776,7 +2788,7 @@ assets:
     }
 
     #[tokio::test]
-    async fn discovery_uses_active_account_base_url_and_headers() {
+    async fn discovery_uses_active_account_endpoint_and_overrides_headers_case_insensitively() {
         let (default_url, default_seen) = models_server(
             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into(),
         )
@@ -2800,7 +2812,7 @@ assets:
                     mode: crate::app::auth::SaveAccountMode::InsertNew,
                     label: Some("relay".into()),
                     base_url: Some(relay_url),
-                    headers: BTreeMap::from([("x-relay".into(), "on".into())]),
+                    headers: BTreeMap::from([("X-Relay".into(), "on".into())]),
                 },
             )
             .unwrap();
@@ -2809,6 +2821,10 @@ assets:
             id: "openai".into(),
             kind: "openai".into(),
             base_url: default_url,
+            headers: BTreeMap::from([
+                ("x-relay".into(), "off".into()),
+                ("X-Provider-Default".into(), "keep".into()),
+            ]),
             ..Default::default()
         };
         let cred = ProviderCred {
@@ -2822,7 +2838,16 @@ assets:
         let relay = relay_seen.lock().unwrap();
         assert_eq!(relay.len(), 1);
         assert!(relay[0].contains("authorization: bearer sk-relay-only"));
-        assert!(relay[0].contains("x-relay: on"));
+        let routing: Vec<_> = relay[0]
+            .lines()
+            .filter(|line| line.starts_with("x-relay:"))
+            .collect();
+        assert_eq!(routing, ["x-relay: on"]);
+        assert!(
+            relay[0]
+                .lines()
+                .any(|line| line == "x-provider-default: keep")
+        );
         assert_eq!(r.result, PCR::Models, "{:?}", r.error);
         assert_eq!(r.rows.unwrap()[0].id, "relay-model");
     }
