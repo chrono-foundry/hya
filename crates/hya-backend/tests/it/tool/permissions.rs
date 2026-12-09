@@ -1139,3 +1139,104 @@ fn bash_scanner_heredoc_expansion_follows_delimiter_quoting() {
         );
     }
 }
+
+#[test]
+fn bash_scanner_checks_commands_inside_process_arithmetic_and_case() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "process substitution",
+            &[
+                "cat <((hidden))",
+                "true >((hidden))",
+                "git diff ${x:-<((hidden))}",
+                "git diff ${x:->((hidden))}",
+            ],
+        ),
+        (
+            "arithmetic",
+            &[
+                r#"true "$(( 0 ? '$(hidden)' : 1 ))""#,
+                "true $(( ' + $(hidden) + ' ))",
+                "(( ' + $(hidden) + ' ))",
+                "cat <<EOF\n$(( ' + $(hidden) + ' ))\nEOF",
+                "true $(( ' + `hidden` + ' ))",
+                "true $(( ' + ${x:-$(hidden)} + ' ))",
+            ],
+        ),
+        (
+            "case",
+            &[
+                r#"git diff "$(case a in a) hidden ;; esac)""#,
+                r#"git diff "$(case a in a|b) hidden ;; esac)""#,
+                "cat <<EOF\n$(case a in a) hidden ;; esac)\nEOF",
+                r#"git diff "${x:-"$(case a in a) hidden ;; esac)"}""#,
+                "git diff $(( $(case a in a) hidden ;; esac) ))",
+                "git diff <(case a in a) hidden ;; esac)",
+                "git diff >(case a in a) hidden ;; esac)",
+                "(case a in a) hidden ;; esac)",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        let rules = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode,
+            allow: vec!["Bash(git diff *)".into()],
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for (finding, commands) in cases {
+            for &cmd in *commands {
+                let actual =
+                    rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None);
+                if actual != Mode::Deny {
+                    failures.push(format!(
+                        "{finding}: {default_mode:?} returned {actual:?} for {cmd:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bash_scanner_accepts_benign_case_commands() {
+    for (default_mode, expected) in [
+        (PermissionModel::Default, Mode::Ask),
+        (PermissionModel::Bypass, Mode::Allow),
+    ] {
+        let rules = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode,
+            allow: vec!["Bash(git diff *)".into()],
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for cmd in [
+            r#"git diff "$(case a in a) echo ok ;; esac)""#,
+            r#"git diff "$(case b in (a) echo a ;& (b|c) echo b ;;& (*) echo rest; esac)""#,
+            r#"git diff "$(echo case)""#,
+            r#"git diff "$(case ')' in (')') { echo ok; } esac)""#,
+            "git diff \"$(ca\\\nse a i\\\nn a) case a in (a) echo ok ;; esac ;; esac)\"",
+        ] {
+            assert_eq!(
+                rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+                expected,
+                "{default_mode:?}: {cmd:?}",
+            );
+        }
+        for cmd in [
+            r#"git diff "$(case a a) echo ok ;; esac)""#,
+            r#"git diff "$(case a in a) echo ok)""#,
+            r#"git diff "$(case a in a | ) echo ok ;; esac)""#,
+        ] {
+            assert_eq!(
+                rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+                Mode::Deny,
+                "{default_mode:?}: {cmd:?}",
+            );
+        }
+    }
+}

@@ -595,8 +595,13 @@ fn step_substitution<'a>(
             let (body, end) = find_backtick(full, *i + 1, in_double_quotes)?;
             ((body, ShellScope::Subcommand), end)
         }
-        (b'$', Some(b'(')) | (b'<' | b'>', Some(b'(')) if bytes[*i] == b'$' || process => {
+        (b'$', Some(b'(')) => {
             let (body, end, scope) = find_parens(full, next + 1, depth + 1)?;
+            ((Cow::Borrowed(body), scope), end)
+        }
+        (b'<' | b'>', Some(b'(')) if process => {
+            let scope = ShellScope::Subcommand;
+            let (body, end) = find_delim(full, next + 1, b')', depth + 1, scope)?;
             ((Cow::Borrowed(body), scope), end)
         }
         _ => return Ok(None),
@@ -631,12 +636,14 @@ fn step_shell_common<'a>(
     i: &mut usize,
     quote: &mut Option<u8>,
     depth: usize,
+    scope: ShellScope,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<Option<ShellStep>, ShellScanError> {
     let bytes = full.as_bytes();
     let b = bytes[*i];
     let raw_next = bytes.get(*i + 1).copied();
-    let in_double_quotes = *quote == Some(b'"');
+    let arithmetic = scope == ShellScope::Arithmetic;
+    let double_expansions = arithmetic || *quote == Some(b'"');
     if b == b'\\' {
         let escapes = match *quote {
             Some(b'\'') => false,
@@ -660,18 +667,23 @@ fn step_shell_common<'a>(
                 return Ok(Some(ShellStep::Word));
             }
             if bytes.get(next) == Some(&b'{') {
-                return step_parameter(full, next + 1, i, depth, in_double_quotes, on_fragment)
+                return step_parameter(full, next + 1, i, depth, double_expansions, on_fragment)
                     .map(Some);
             }
-            if quote.is_none() && bytes.get(next) == Some(&b'\'') {
+            if !arithmetic && quote.is_none() && bytes.get(next) == Some(&b'\'') {
                 *quote = Some(b'$');
                 *i = next + 1;
                 return Ok(Some(ShellStep::Explicit));
             }
         }
-        if let Some(fragment) =
-            step_substitution(full, i, next, depth, in_double_quotes, quote.is_none())?
-        {
+        if let Some(fragment) = step_substitution(
+            full,
+            i,
+            next,
+            depth,
+            double_expansions,
+            !arithmetic && quote.is_none(),
+        )? {
             on_fragment(fragment);
             return Ok(Some(ShellStep::Word));
         }
@@ -680,7 +692,7 @@ fn step_shell_common<'a>(
         if b == if q == b'$' { b'\'' } else { q } {
             *quote = None;
         }
-    } else if matches!(b, b'\'' | b'"') {
+    } else if b == b'"' || (!arithmetic && b == b'\'') {
         *quote = Some(b);
     } else {
         return Ok(None);
@@ -842,7 +854,8 @@ fn parse_shell(
         return Ok(());
     }
     let (bytes, mut start, mut i, mut quote, mut ws) = (full.as_bytes(), 0, 0, None, true);
-    let mut command_start = true;
+    let (mut command_start, mut after_compound) = (true, false);
+    let mut cases = CaseScan::default();
     let (mut fragments, mut heredocs, mut continuations) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(&b) = bytes.get(i) {
         let at = i;
@@ -850,7 +863,9 @@ fn parse_shell(
             step_heredoc(full, &mut i, depth, &mut |f| fragments.push(f))?;
             Some(ShellStep::Word)
         } else {
-            step_shell_common(full, &mut i, &mut quote, depth, &mut |f| fragments.push(f))?
+            step_shell_common(full, &mut i, &mut quote, depth, scope, &mut |f| {
+                fragments.push(f)
+            })?
         };
         if let Some(step) = step {
             for (fragment, scope) in fragments.drain(..) {
@@ -864,8 +879,10 @@ fn parse_shell(
                 }
                 _ => {
                     scan.requires_explicit_allow |= matches!(step, ShellStep::Explicit);
+                    cases.word(ws)?;
                     ws = false;
                     command_start = false;
+                    after_compound = false;
                 }
             }
             continue;
@@ -875,10 +892,49 @@ fn parse_shell(
             continue;
         }
 
+        let case_syntax = cases.in_syntax();
+        if scope != ShellScope::Parameter
+            && let Some(step) = cases.step(bytes, &mut i, ws, command_start, after_compound)?
+        {
+            scan.requires_explicit_allow = true;
+            if !matches!(step, CaseStep::Syntax) {
+                if !case_syntax {
+                    record_unit(full, start..at, &mut continuations, scan, top)?;
+                }
+                continuations.clear();
+                start = i;
+            }
+            if let CaseStep::End(case_start) = step {
+                scan.inner.push(full[case_start..i].into());
+            }
+            (ws, command_start, after_compound) = step.position(b);
+            continue;
+        }
+        if !case_syntax && command_start {
+            if let Some(end) = command_prefix(bytes, i) {
+                i = end;
+                ws = false;
+                continue;
+            }
+            if let Some(end) =
+                shell_keyword(bytes, i, b"fi").or_else(|| shell_keyword(bytes, i, b"done"))
+            {
+                i = end;
+                command_start = false;
+                after_compound = true;
+                ws = false;
+                continue;
+            }
+        }
+
         match b {
             b'#' if ws && scope != ShellScope::Parameter => {
                 scan.requires_explicit_allow = true;
-                record_unit(full, start..i, &mut continuations, scan, top)?;
+                if case_syntax {
+                    continuations.clear();
+                } else {
+                    record_unit(full, start..i, &mut continuations, scan, top)?;
+                }
                 i = next_newline(bytes, i);
                 start = i;
             }
@@ -889,6 +945,7 @@ fn parse_shell(
                 i = end;
                 ws = true;
                 command_start = false;
+                after_compound = true;
             }
             b'{' if command_start && brace_word_ends(bytes, i) => {
                 scan.requires_explicit_allow = true;
@@ -897,21 +954,28 @@ fn parse_shell(
                 i = end;
                 ws = false;
                 command_start = false;
+                after_compound = true;
             }
             b'&' if bytes.get(after_continuations(bytes, i + 1)) == Some(&b'>') => {
                 scan.requires_explicit_allow = true;
                 i = after_continuations(bytes, i + 1) + 1;
                 ws = true;
                 command_start = false;
+                after_compound = false;
             }
             b'>' | b'<' | b')' => {
                 scan.requires_explicit_allow = true;
                 i = redirect(bytes, i, &mut heredocs)?;
                 ws = true;
                 command_start = false;
+                after_compound = false;
             }
             b'&' | b'|' | b';' | b'\n' => {
-                record_unit(full, start..i, &mut continuations, scan, top)?;
+                if case_syntax {
+                    continuations.clear();
+                } else {
+                    record_unit(full, start..i, &mut continuations, scan, top)?;
+                }
                 i += 1;
                 if b == b'\n' {
                     for doc in heredocs.drain(..) {
@@ -925,15 +989,17 @@ fn parse_shell(
                 start = i;
                 ws = true;
                 command_start = true;
+                after_compound = false;
             }
             _ => {
                 ws = matches!(b, b' ' | b'\t');
                 command_start &= ws;
+                after_compound &= ws;
                 i += 1;
             }
         }
     }
-    if !heredocs.is_empty() {
+    if !heredocs.is_empty() || cases.is_open() {
         return Err(ShellScanError::Unclosed);
     }
     if !matches!(scope, ShellScope::Arithmetic | ShellScope::Heredoc) {
@@ -963,17 +1029,230 @@ fn find_parens(
     }
 }
 
-fn compound_terminator(bytes: &[u8], i: usize) -> bool {
-    [b"fi".as_slice(), b"done", b"esac"].iter().any(|word| {
-        let mut at = i;
-        for &b in *word {
-            if bytes.get(at) != Some(&b) {
-                return false;
-            }
-            at = after_continuations(bytes, at + 1);
+fn shell_keyword(bytes: &[u8], mut i: usize, word: &[u8]) -> Option<usize> {
+    for &b in word {
+        if bytes.get(i) != Some(&b) {
+            return None;
         }
-        bytes.get(at).is_none_or(|&b| shell_word_end(b))
-    })
+        i = after_continuations(bytes, i + 1);
+    }
+    bytes.get(i).is_none_or(|&b| shell_word_end(b)).then_some(i)
+}
+
+fn command_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    [
+        b"if".as_slice(),
+        b"then",
+        b"elif",
+        b"else",
+        b"while",
+        b"until",
+        b"do",
+        b"!",
+    ]
+    .iter()
+    .find_map(|word| shell_keyword(bytes, i, word))
+}
+
+fn follows_pattern_operator(bytes: &[u8], mut i: usize) -> bool {
+    while i >= 2 && bytes.get(i - 2..i) == Some(b"\\\n") {
+        i -= 2;
+    }
+    i > 0 && matches!(bytes[i - 1], b'?' | b'*' | b'+' | b'@' | b'!')
+}
+
+enum CasePhase {
+    Subject {
+        word: bool,
+    },
+    In,
+    Pattern {
+        started: bool,
+        word: bool,
+        nested: usize,
+    },
+    Body,
+}
+
+impl CasePhase {
+    fn pattern() -> Self {
+        Self::Pattern {
+            started: false,
+            word: false,
+            nested: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaseScan(Vec<(usize, CasePhase)>);
+
+#[derive(Clone, Copy)]
+enum CaseStep {
+    Syntax,
+    Arm,
+    Terminator,
+    End(usize),
+}
+
+impl CaseStep {
+    fn position(self, first: u8) -> (bool, bool, bool) {
+        match self {
+            Self::Syntax => (shell_word_end(first), false, false),
+            Self::Arm => (true, true, false),
+            Self::Terminator => (true, false, false),
+            Self::End(_) => (false, false, true),
+        }
+    }
+}
+
+impl CaseScan {
+    fn is_open(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    fn in_syntax(&self) -> bool {
+        matches!(
+            self.0.last(),
+            Some((
+                _,
+                CasePhase::Subject { .. } | CasePhase::In | CasePhase::Pattern { .. }
+            ))
+        )
+    }
+
+    fn word(&mut self, ws: bool) -> Result<(), ShellScanError> {
+        match self.0.last_mut().map(|(_, phase)| phase) {
+            Some(CasePhase::Subject { word }) => *word = true,
+            Some(CasePhase::Pattern {
+                started,
+                word,
+                nested,
+            }) => {
+                if ws && *word && *nested == 0 {
+                    return Err(ShellScanError::AmbiguousExpansion);
+                }
+                *started = true;
+                *word = true;
+            }
+            Some(CasePhase::In) => return Err(ShellScanError::AmbiguousExpansion),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        bytes: &[u8],
+        i: &mut usize,
+        ws: bool,
+        command_start: bool,
+        after_compound: bool,
+    ) -> Result<Option<CaseStep>, ShellScanError> {
+        let b = bytes[*i];
+        if b == b'#' && ws {
+            return Ok(None);
+        }
+        let frame = self.0.last_mut();
+        if frame
+            .as_ref()
+            .is_none_or(|(_, phase)| matches!(phase, CasePhase::Body))
+            && command_start
+            && let Some(end) = shell_keyword(bytes, *i, b"case")
+        {
+            self.0.push((*i, CasePhase::Subject { word: false }));
+            *i = end;
+            return Ok(Some(CaseStep::Syntax));
+        }
+        let Some((start, phase)) = frame else {
+            return Ok(None);
+        };
+        match phase {
+            CasePhase::Subject { word } => {
+                if matches!(b, b' ' | b'\t' | b'\n') {
+                    if *word {
+                        *phase = CasePhase::In;
+                    } else if b == b'\n' {
+                        return Err(ShellScanError::AmbiguousExpansion);
+                    }
+                    return Ok(None);
+                }
+                if shell_word_end(b) {
+                    return Err(ShellScanError::AmbiguousExpansion);
+                }
+                *word = true;
+            }
+            CasePhase::In => {
+                if matches!(b, b' ' | b'\t' | b'\n') {
+                    return Ok(None);
+                }
+                *i = shell_keyword(bytes, *i, b"in").ok_or(ShellScanError::AmbiguousExpansion)?;
+                *phase = CasePhase::pattern();
+                return Ok(Some(CaseStep::Syntax));
+            }
+            CasePhase::Pattern {
+                started,
+                word,
+                nested,
+            } => match b {
+                b' ' | b'\t' | b'\n' => return Ok(None),
+                b'e' if !*started && let Some(end) = shell_keyword(bytes, *i, b"esac") => {
+                    let start = *start;
+                    self.0.pop();
+                    *i = end;
+                    return Ok(Some(CaseStep::End(start)));
+                }
+                b'(' if !*started => *started = true,
+                b'(' if *word && !ws && follows_pattern_operator(bytes, *i) => *nested += 1,
+                b')' if *nested > 0 => *nested -= 1,
+                b')' if *word => {
+                    *phase = CasePhase::Body;
+                    *i += 1;
+                    return Ok(Some(CaseStep::Arm));
+                }
+                b'|' if *nested > 0 => {}
+                b'|' if *word => *word = false,
+                b if shell_word_end(b) => return Err(ShellScanError::AmbiguousExpansion),
+                _ => self.word(ws)?,
+            },
+            CasePhase::Body => {
+                if (command_start || after_compound)
+                    && let Some(end) = shell_keyword(bytes, *i, b"esac")
+                {
+                    let start = *start;
+                    self.0.pop();
+                    *i = end;
+                    return Ok(Some(CaseStep::End(start)));
+                }
+                if b == b')' {
+                    return Err(ShellScanError::Unclosed);
+                }
+                if b == b';' {
+                    let next = after_continuations(bytes, *i + 1);
+                    let end = match bytes.get(next) {
+                        Some(b'&') => Some(next + 1),
+                        Some(b';') => {
+                            let after = after_continuations(bytes, next + 1);
+                            Some(if bytes.get(after) == Some(&b'&') {
+                                after + 1
+                            } else {
+                                next + 1
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(end) = end {
+                        *phase = CasePhase::pattern();
+                        *i = end;
+                        return Ok(Some(CaseStep::Terminator));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        *i += 1;
+        Ok(Some(CaseStep::Syntax))
+    }
 }
 
 fn find_delim(
@@ -987,20 +1266,37 @@ fn find_delim(
     let (bytes, mut i, mut quote, mut ws, mut command_start) =
         (full.as_bytes(), start, None, true, true);
     let (mut nest, mut after_compound, mut heredocs) = (0, false, Vec::new());
+    let mut cases = CaseScan::default();
     while let Some(&b) = bytes.get(i) {
-        if let Some(step) = step_shell_common(full, &mut i, &mut quote, depth, &mut |_| {})? {
+        if let Some(step) = step_shell_common(full, &mut i, &mut quote, depth, scope, &mut |_| {})?
+        {
             if !matches!(step, ShellStep::Continuation) {
+                cases.word(ws)?;
                 ws = false;
                 command_start = false;
                 after_compound = false;
             }
             continue;
         }
+        if scope == ShellScope::Subcommand {
+            if let Some(step) = cases.step(bytes, &mut i, ws, command_start, after_compound)? {
+                (ws, command_start, after_compound) = step.position(b);
+                continue;
+            }
+            if !cases.in_syntax()
+                && command_start
+                && let Some(end) = command_prefix(bytes, i)
+            {
+                i = end;
+                ws = false;
+                continue;
+            }
+        }
         if b == close
             && (close == b')' || ((command_start || after_compound) && brace_word_ends(bytes, i)))
         {
             if nest == 0 {
-                if !heredocs.is_empty() {
+                if !heredocs.is_empty() || cases.is_open() {
                     return Err(ShellScanError::Unclosed);
                 }
                 return Ok((&full[start..i], i + 1));
@@ -1049,7 +1345,9 @@ fn find_delim(
                 _ => {
                     // A brace group can close immediately after a compound command.
                     if ws {
-                        after_compound = command_start && compound_terminator(bytes, i);
+                        after_compound = command_start
+                            && (shell_keyword(bytes, i, b"fi").is_some()
+                                || shell_keyword(bytes, i, b"done").is_some());
                     }
                     ws = shell_word_end(b);
                     command_start = matches!(b, b';' | b'&' | b'|');
@@ -1291,7 +1589,14 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
         };
         let mut quote = None;
         while let Some(&b) = bytes.get(i) {
-            if let Some(step) = step_shell_common(unit, &mut i, &mut quote, 0, &mut |_| {})? {
+            if let Some(step) = step_shell_common(
+                unit,
+                &mut i,
+                &mut quote,
+                0,
+                ShellScope::Subcommand,
+                &mut |_| {},
+            )? {
                 if let ShellStep::Parameter(Some(boundary)) = step {
                     // Keep both the actual suffix and the possible command inside the word.
                     inner.push(unit[boundary..].trim_start().into());
