@@ -176,6 +176,226 @@ async fn host_guard_enforces_allowlist_over_http_and_grpc() {
     assert!(grpc_health("http://localhost:1").await.is_ok());
 }
 
+async fn loopback_refuses_browser_requests_and_browser_pty_ws() {
+    let server = build(
+        base_state()
+            .await
+            .with_allowed_hosts(HostPolicy::loopback())
+            .build(),
+    );
+    let (addr, _t) = serve_server(&server, std::future::pending()).await;
+    // Node's built-in fetch sends Sec-Fetch-Mode without Origin or Sec-Fetch-Site.
+    let (status, body) = raw_http(
+        addr,
+        "GET /v2/health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Mode: cors\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200, "Node fetch headers: {body}");
+    let dir = support::tempdir("loopback-browser");
+    let cwd = dir.to_string_lossy().into_owned();
+    let (mut api, conn) = hyper::client::conn::http1::handshake(TokioIo::new(
+        tokio::net::TcpStream::connect(addr).await.unwrap(),
+    ))
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+
+    // Browser Origin and Sec-Fetch-Site are each sufficient to refuse a request.
+    let mut preflight = req("OPTIONS", "/v2/pty", None);
+    preflight
+        .headers_mut()
+        .insert("access-control-request-method", "POST".parse().unwrap());
+    let pty_body = || Some(json!({"shell": "/bin/sh", "cwd": cwd}));
+    for (mut r, name, val) in [
+        (preflight, "origin", "https://evil.example"),
+        (
+            req("POST", "/v2/pty", pty_body()),
+            "origin",
+            "https://evil.example",
+        ),
+        (req("POST", "/v2/pty", pty_body()), "origin", "null"),
+        (
+            req("GET", "/v2/health", None),
+            "sec-fetch-site",
+            "cross-site",
+        ),
+    ] {
+        r.headers_mut().insert(name, val.parse().unwrap());
+        api.ready().await.unwrap();
+        let resp = api.send_request(r).await.unwrap();
+        assert_eq!(resp.status(), 403, "{name}: {val}");
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], json!("permission_denied"));
+    }
+
+    // The same calls without browser headers succeed; a PTY upgrade with Origin does not.
+    let id = id_str(&ok_h1(&mut api, "POST", "/v2/pty", pty_body()).await["id"]);
+    let path = id_str(
+        &ok_h1(
+            &mut api,
+            "POST",
+            &format!("/v2/pty/{id}/connect-token"),
+            Some(json!({})),
+        )
+        .await["url"],
+    );
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let url = format!("ws://{addr}{path}");
+    let mut upgrade = url.as_str().into_client_request().unwrap();
+    upgrade
+        .headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    match tokio_tungstenite::client_async(upgrade, tcp).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 403),
+        other => panic!("expected 403 WS refusal, got {other:?}"),
+    }
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (_socket, resp) = tokio_tungstenite::client_async(url, tcp).await.unwrap();
+    assert_eq!(resp.status(), 101);
+
+    // gRPC carrying browser metadata is refused on loopback too.
+    let ch = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut browser = tonic::Request::new(pb::GetHealthRequest::default());
+    browser
+        .metadata_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    let err = pb::process_client::ProcessClient::new(ch)
+        .get_health(browser)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        err.metadata()
+            .get("x-hya-error-code")
+            .map(|value| value.to_str().unwrap()),
+        Some("permission_denied")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn loopback_grpc_streams_refuse_browser_metadata() {
+    use pb::{events_client::EventsClient, pty_client::PtyClient, session_client::SessionClient};
+    use tonic::{Code, Request, Status};
+
+    fn with_metadata<T>(message: T, name: &'static str, value: &str) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(name, value.parse().unwrap());
+        request
+    }
+
+    let server = build(
+        base_state()
+            .await
+            .with_allowed_hosts(HostPolicy::loopback())
+            .build(),
+    );
+    let (addr, _task) = serve_server(&server, std::future::pending()).await;
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .timeout(WAIT)
+        .connect()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let session = SessionClient::new(ch.clone())
+        .create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(cwd.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap()
+        .id;
+    let mut pty_client = PtyClient::new(ch.clone());
+    let pty = pty_client
+        .create_pty(pb::CreatePtyRequest {
+            directory: cwd,
+            shell: "/bin/sh".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+
+    let mut events = EventsClient::new(ch);
+    // Mode alone is valid on loopback. Origin and site each trigger the guard.
+    for (name, value, expected) in [
+        ("sec-fetch-mode", "cors", Code::Ok),
+        ("origin", "https://evil.example", Code::PermissionDenied),
+        ("sec-fetch-site", "cross-site", Code::PermissionDenied),
+    ] {
+        let global = events
+            .stream_global_events(with_metadata(
+                pb::StreamGlobalEventsRequest::default(),
+                name,
+                value,
+            ))
+            .await;
+        let session = events
+            .stream_session_events(with_metadata(
+                pb::StreamSessionEventsRequest {
+                    session: session.clone(),
+                    ..Default::default()
+                },
+                name,
+                value,
+            ))
+            .await;
+        let attach = pb::PtyClientFrame {
+            frame: Some(pb::pty_client_frame::Frame::Attach(pb::PtyAttach {
+                id: pty.clone(),
+                token: String::new(),
+            })),
+        };
+        let pty = pty_client
+            .stream_pty(with_metadata(
+                futures::stream::once(async { attach }),
+                name,
+                value,
+            ))
+            .await;
+        for (rpc, status) in [
+            ("StreamGlobalEvents", global.err()),
+            ("StreamSessionEvents", session.err()),
+            ("StreamPty", pty.err()),
+        ] {
+            assert_eq!(
+                status.as_ref().map_or(Code::Ok, Status::code),
+                expected,
+                "{rpc} with {name}: {value}"
+            );
+            if let Some(status) = status {
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get("x-hya-error-code")
+                        .map(|value| value.to_str().unwrap()),
+                    Some("permission_denied"),
+                    "{rpc} with {name}: {value}"
+                );
+            }
+        }
+    }
+    pty_client
+        .delete_pty(pb::DeletePtyRequest { id: pty })
+        .await
+        .unwrap();
+}
+
 // ---- Relay Proxy & Backend Fixtures ----
 
 struct Relay {
@@ -851,6 +1071,7 @@ async fn relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots() 
 #[tokio::test]
 async fn v2_relay_and_host_guard_suite_1() {
     host_guard_enforces_allowlist_over_http_and_grpc().await;
+    loopback_refuses_browser_requests_and_browser_pty_ws().await;
     relay_tunnel_serves_rest_sse_and_pty_websocket().await;
     relay_refuses_control_rpcs_browser_headers_foreign_hosts_and_browser_ws().await;
     relay_tunnel_grpc_keeps_relay_origin_and_refuses_control_and_browser().await;

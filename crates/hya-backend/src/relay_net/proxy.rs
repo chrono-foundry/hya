@@ -621,8 +621,10 @@ async fn run_open_inner(
                 Some(Ok(Chunk { frame })) => match frame {
                     Some(CF::Data(b)) if b.len() > inner.limits.max_chunk_data => return Err(Some(err(E::ResourceExhausted, "oversized chunk"))),
                     Some(CF::Data(b)) => {
-                        eb.fetch_add(b.len(), Ordering::SeqCst);
-                        inner.early_data.fetch_add(b.len(), Ordering::SeqCst);
+                        // Charge the buffered frame too, so empty frames stay bounded.
+                        let cost = b.len() + size_of::<Chunk>();
+                        eb.fetch_add(cost, Ordering::SeqCst);
+                        inner.early_data.fetch_add(cost, Ordering::SeqCst);
                         early.push(mk_c(CF::Data(b)));
                     }
                     Some(CF::Close(_)) => { opener_closed = true; early.push(mk_c(CF::Close(Close {}))); }

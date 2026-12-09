@@ -51,6 +51,7 @@ struct Observer {
     changed: tokio::sync::Notify,
     governor_granted: AtomicBool,
     service_calls: Mutex<HashMap<u64, (u64, u64)>>,
+    fail_next_start: AtomicBool,
     hang_service_stop: AtomicBool,
     service_stop_entered: tokio::sync::Notify,
 }
@@ -141,6 +142,15 @@ pub unsafe extern "C" fn hya_v3_entry(
     host: *const HostTable,
     bundle: *mut BundleTable,
 ) -> StatusCode {
+    // Tests fail one load by running it on a thread with this OS name (this library has its
+    // own std, so `std::thread::current().name()` does not see the name).
+    let mut name = [0; 16];
+    if unsafe {
+        libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) == 0
+            && std::ffi::CStr::from_ptr(name.as_ptr()).to_bytes() == b"fail-v3-entry"
+    } {
+        return STATUS_UNAVAILABLE;
+    }
     let observer = Arc::new(Observer::default());
     let dispatch_observer = observer.clone();
     let status = unsafe {
@@ -444,6 +454,9 @@ async fn serve(
                 .entry(request.message.handle)
                 .or_default()
                 .0 += 1;
+            if observer.fail_next_start.swap(false, Ordering::Relaxed) {
+                return Response::status(STATUS_FAILED_PRECONDITION);
+            }
             if !observer.governor_granted.load(Ordering::Relaxed) {
                 return Response::ok(Vec::new());
             }
@@ -559,10 +572,14 @@ async fn serve(
             .into()
         }
         (703, 16) => {
-            observer.hang_service_stop.store(true, Ordering::Relaxed);
+            observer.fail_next_start.store(true, Ordering::Relaxed);
             Response::ok(Vec::new())
         }
         (703, 17) => {
+            observer.hang_service_stop.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 18) => {
             observer.service_stop_entered.notified().await;
             Response::ok(Vec::new())
         }

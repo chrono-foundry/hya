@@ -313,12 +313,12 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
     let loaded = native.loaded.get_if_loaded().unwrap();
     let report = loaded.shutdown_result();
     let peer = loaded.client();
-    let _: Packet<w::Empty, _> = relay(&peer, 703, 16, Packet::new(w::Empty {}))
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 17, Packet::new(w::Empty {}))
         .await
         .unwrap();
 
     let shutdown = tokio::spawn(async move { runtime.shutdown_sources().await });
-    let _: Packet<w::Empty, _> = relay(&peer, 703, 17, Packet::new(w::Empty {}))
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 18, Packet::new(w::Empty {}))
         .await
         .unwrap();
     // Advance the host teardown timer only after the fixture has entered Stop.
@@ -574,6 +574,114 @@ async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
     assert_eq!(service_calls(&peer).await, (0, 0));
     drop(retired_native);
     loaded.shutdown().await;
+}
+
+#[tokio::test]
+async fn deferred_start_failure_replaces_the_published_generation() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    let runtime = f.engine.runtime_registry();
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+    let (failed, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    let peer = failed.loaded.get_or_load_async().await.unwrap().client();
+    relay::<_, b::ExportRef>(&peer, 703, 16, Packet::new(b::ExportRef { handle: 47 }))
+        .await
+        .unwrap();
+    failed.start_services().await.unwrap_err();
+
+    assert!(refresh.refresh_after_failed_start(&runtime).await.unwrap());
+    let bundle = &prepared().bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+    let key = (
+        ID.to_owned(),
+        fingerprint(bundle, &config, false).unwrap(),
+        false,
+    );
+    let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    assert!(!Arc::ptr_eq(&cached, &failed));
+    let peer = cached.loaded.get_if_loaded().unwrap().client();
+    assert_eq!(service_calls(&peer).await, (1, 0));
+}
+
+#[tokio::test]
+async fn failed_lazy_load_is_retried_on_next_use() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    assert!(native.loaded.get_if_loaded().is_none());
+    let reducer = native.reducer.clone().unwrap();
+
+    let (lazy, r, root) = (Arc::clone(&native.loaded), Arc::clone(&reducer), f.root);
+    std::thread::Builder::new()
+        .name("fail-v3-entry".into())
+        .spawn(move || {
+            assert!(lazy.get_or_load_sync().is_err());
+            assert!(r.create_initial(root).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    native.loaded.get_or_load_async().await.unwrap();
+    reducer.create_initial_async(f.root).await.unwrap();
+}
+
+// Current-thread runtime: a load started in the background cannot finish before `send` returns.
+#[tokio::test(flavor = "current_thread")]
+async fn observation_for_unloaded_library_loads_it_in_the_background() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone())
+        .with_defer_cached_services(true);
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    assert!(native.loaded.get_if_loaded().is_none());
+
+    let sink = hooks::observe::ObservationSink::lazy(Arc::clone(&native.loaded), "hooks".into());
+    sink.send(1, 1, "event", None, &json!({}));
+    assert!(native.loaded.get_if_loaded().is_none());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while native.loaded.get_if_loaded().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

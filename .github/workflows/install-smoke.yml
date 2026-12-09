@@ -1,11 +1,15 @@
 name: install-smoke
 
 # Runs the public one-line installer, exactly as users do, against a published
-# release on every supported target. Assets are uploaded before the release is
-# published, so `published` sees the complete release.
+# release on every supported target. release.yml calls it after publishing: a
+# release published with GITHUB_TOKEN fires no `release` event.
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag to install"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       version:
@@ -31,7 +35,7 @@ jobs:
           - target: aarch64-apple-darwin
             runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.version }}
+      TAG: ${{ inputs.version }}
       INSTALL_URL: https://hya.ed-aisys.com/install.sh
     steps:
       - name: Install with the one-line installer
@@ -54,7 +58,10 @@ jobs:
             test -e "$prefix/lib/hya/$name"
           done
           grep -F "\"$version\"" "$prefix/lib/hya/tui/frontend-version.ts"
-          ls "$prefix"/bundles/hya-*.hyabundle
+          # Release archives ship no bundles; the installer adds the default
+          # profile to the user bundle registry.
+          test ! -d "$prefix/bundles"
+          "$prefix/bin/hya" bundle list --scope user | grep -E '^hya/[^ ]+ .* user$'
           if ls -d "$prefix"/.hya-install.* 2>/dev/null; then
             echo "installer left a staging directory behind" >&2
             exit 1

@@ -1,6 +1,6 @@
 # hya.v2 Protocol & Client SDK
 
-Every Hya client—the built-in terminal UI (`packages/hya-tui`), the browser WebUI, editor integrations via [`hya acp`](../guide/editor-integration.md), CLI commands talking to the daemon, and your own custom scripts or services—uses one unified contract: **`hya.v2`** (defined in `proto/hya/v2`).
+Every Hya client—the built-in terminal UI (`packages/hya-tui`, which the browser WebUI runs server-side), editor integrations via [`hya acp`](../guide/editor-integration.md), CLI commands talking to the daemon, and your own custom scripts or services—uses one unified contract: **`hya.v2`** (defined in `proto/hya/v2`).
 
 - **[Full `hya.v2` API Reference](../protocol/api-reference.md)** — Generated service, RPC, route, and message documentation.
 - **[OpenAPI 3.1 Schema](../protocol/openapi.json)** — Machine-readable HTTP/JSON specification for codegen and API explorers.
@@ -24,7 +24,8 @@ All HTTP/JSON bodies follow canonical **ProtoJSON**:
 
 ### Host allowlist & directory scoping
 
-- **DNS-rebinding guard (`Host` / `:authority`):** Requests must target `localhost`, `127.0.0.1`, `[::1]`, an explicit `--bind` IP, or a name passed via `--allow-host <name>`. Other `Host` headers fail immediately with `403 permission_denied`. When connecting through a local [encrypted relay bridge](../advanced/daemon-and-relay.md) (`hya relay bridge --json`), attach `x-hya-bridge-token: <token>` on every request from a native/Node/Bun client (browser `Origin`/`Sec-Fetch-*` headers are rejected over the relay).
+- **DNS-rebinding guard (`Host` / `:authority`):** Requests must target `localhost`, `127.0.0.1`, `[::1]`, an explicit `--bind` IP, or a name passed via `--allow-host <name>`. Other `Host` headers fail immediately with `403 permission_denied`. When connecting through a local [encrypted relay bridge](../advanced/daemon-and-relay.md) (`hya relay bridge --json`), attach `x-hya-bridge-token: <token>` on every request from a native/Node/Bun client.
+- **No browser access.** The API serves no CORS. Requests with `Origin` or `Sec-Fetch-Site` fail with `403 permission_denied`, including CORS preflights and browser WebSocket upgrades. Relayed requests also fail if they carry `Sec-Fetch-Mode` or `Sec-Fetch-Dest`. Use a native, Node, or Bun client for direct calls. Direct connections accept the `Sec-Fetch-Mode: cors` header sent by Node's built-in `fetch`.
 - **Zero server `cwd` (`directory`):** The daemon has no working directory of its own. Pass an absolute `directory` path on workspace-scoped calls (`?directory=/abs/path` on `GET`/`DELETE`, `"directory": "/abs/path"` in JSON mutation bodies). Session-bound calls (`CreateTurn`, `ForkSession`, `InvokeSessionBundleApi`) inherit the session's recorded `workdir` automatically. *(Do not send the retired `x-hya-directory` header; the server rejects it with `400 invalid_argument`.)*
 
 ### Live `seq = 0` deltas vs. durable `seq > 0` events

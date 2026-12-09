@@ -1809,14 +1809,6 @@ pub(crate) async fn load_base(
 
 /// Fold `session`'s log onto `base`, or the whole log when `base` is absent,
 /// empty, or no longer anchored in the log.
-pub(crate) async fn fold(
-    conn: &mut SqliteConnection,
-    session: SessionId,
-    base: Option<Arc<Projection>>,
-) -> Result<PreparedFold, StoreError> {
-    fold_with_states(conn, session, base, None, true, None).await
-}
-
 pub(crate) async fn fold_with_states(
     conn: &mut SqliteConnection,
     session: SessionId,

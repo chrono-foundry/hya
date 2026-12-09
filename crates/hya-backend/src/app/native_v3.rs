@@ -180,7 +180,9 @@ pub(crate) struct LazyLoaded {
     granted_interfaces: Vec<u32>,
     oauth: Arc<model_provider::Flows>,
     runtime: Arc<OnceLock<HostRpc>>,
-    loaded: OnceLock<Result<Arc<LoadedV3>, String>>,
+    loaded: OnceLock<Arc<LoadedV3>>,
+    // Serialises loads; a failed load is not cached, so the next use retries it.
+    load_gate: Mutex<()>,
     services_ready: OnceLock<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -196,7 +198,7 @@ impl LazyLoaded {
     ) -> Self {
         let loaded = OnceLock::new();
         if let Some(raw) = eager {
-            let _ = loaded.set(Ok(raw));
+            let _ = loaded.set(raw);
         }
         Self {
             description,
@@ -206,6 +208,7 @@ impl LazyLoaded {
             oauth,
             runtime,
             loaded,
+            load_gate: Mutex::new(()),
             services_ready: OnceLock::new(),
         }
     }
@@ -223,22 +226,22 @@ impl LazyLoaded {
     }
 
     pub(crate) fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
-        self.loaded.get().and_then(|r| r.as_ref().ok())
+        self.loaded.get()
     }
 
     pub(crate) fn get_or_load_sync(&self) -> Result<Arc<LoadedV3>, String> {
-        self.loaded
-            .get_or_init(|| {
-                load_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
+        let _gate = lock(&self.load_gate);
+        if let Some(l) = self.loaded.get() {
+            return Ok(Arc::clone(l));
+        }
+        let raw = load_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
     }
 
     pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
-        if let Some(r) = self.loaded.get() {
-            return r.clone();
+        if let Some(l) = self.loaded.get() {
+            return Ok(Arc::clone(l));
         }
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || this.get_or_load_sync())
@@ -1762,9 +1765,10 @@ pub(crate) mod governor {
             bundles: &crate::bundle::BundleCatalog,
         ) -> Result<(), CoreError> {
             let mut s = lock(&self.state);
+            // A retired owner's limits end with it; a successor that configured applies its own.
             if s.owner
                 .as_ref()
-                .is_some_and(|o| !bundles.is_official(&o.id))
+                .is_some_and(|o| !bundles.is_official(&o.id) || o.retired.load(Ordering::Acquire))
                 && let Some(o) = s.owner.take()
             {
                 o.retire();
@@ -1809,7 +1813,10 @@ pub(crate) mod governor {
                 .candidate
                 .upgrade()
                 .filter(|p| !p.retired.load(Ordering::Acquire));
-            let owner = s.owner.as_ref().filter(|_| !s.releasing_owner);
+            let owner = s
+                .owner
+                .as_ref()
+                .filter(|o| !s.releasing_owner && !o.retired.load(Ordering::Acquire));
             if let Some(cur) = pending.as_ref().or(owner.filter(|o| o.id != inst.id)) {
                 return Err(CallError {
                     code: STATUS_ALREADY_EXISTS,
@@ -1893,6 +1900,51 @@ pub(crate) mod governor {
                 STATUS_FAILED_PRECONDITION
             );
             control.configure(&other, req).unwrap();
+        }
+
+        #[test]
+        fn retired_owner_neither_blocks_others_nor_stays_owner() {
+            let control = Control::new(StreamGovernorPolicy::default(), false);
+            let req = h::ConfigureRequest {
+                tiers: (0..3)
+                    .map(|d| h::StreamTier {
+                        min_depth: d,
+                        max_depth: (d < 2).then_some(d),
+                        capacity: 1,
+                        reserved: 1,
+                    })
+                    .collect(),
+                total_capacity: 3,
+            };
+            let inst = |id: &str| {
+                Arc::new(Instance {
+                    id: id.into(),
+                    policy: OnceLock::new(),
+                    retired: AtomicBool::new(false),
+                    published: AtomicBool::new(false),
+                })
+            };
+            let x_v1 = inst("official/x");
+            control.configure(&x_v1, req.clone()).unwrap();
+            control.publish(&x_v1).unwrap();
+            // An upgrade publishes X v2, which does not configure, and retires v1.
+            control.publish(&inst("official/x")).unwrap();
+            x_v1.retire();
+            control.configure(&inst("official/y"), req).unwrap();
+
+            let mut x = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+                "x",
+                vec![crate::bundle::SourceFile::new(
+                    "bundle.yaml",
+                    b"kind: Bundle\nschema_version: 2\nidentity: { id: official/x, version: 1.0.0, publisher: official }\n".as_slice(),
+                )],
+            ))
+            .unwrap();
+            x.set_verified_trust(crate::bundle::TrustTier::Official);
+            let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[&x]).unwrap();
+            assert!(catalog.is_official("official/x"));
+            control.retain_owner(&catalog).unwrap();
+            assert!(lock(&control.state).owner.is_none());
         }
     }
 }

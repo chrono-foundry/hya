@@ -54,7 +54,8 @@ env:
 #   and 3 extra VM hops.
 # - When `rust=false` (frontend-only PRs), `build-bin` checks the hash-keyed
 #   `ci-bins` cache before checkout; on a hit it finishes in ~3s and standalone
-#   `tui` restores the exact prebuilt binaries directly from cache.
+#   `tui` restores the exact prebuilt binaries directly from cache. `frontend`
+#   still runs the xtask boundary and repo_rules tests, which scan `packages/`.
 # - `ci-gate` is the single required status check for `main`, validating that
 #   every `changes` boolean output is explicit and consistent and that every
 #   downstream job matches its exact expected outcome (including `build-bin`'s
@@ -303,10 +304,11 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: cargo nextest run --locked --profile ci -p xtask --all-features --bin xtask
-      - name: generated v2 API drift check
+      - name: generated v2 API and relay drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
           "${RUNNER_TEMP}/ci-bins/xtask" gen-api
+          "${RUNNER_TEMP}/ci-bins/xtask" gen-relay
           git add --intent-to-add .
           git diff HEAD --exit-code
       # Fails if matrix.toml and the real tests disagree in either direction, or
@@ -439,6 +441,15 @@ jobs:
           rc=0
           for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
           exit "$rc"
+      # The xtask boundary and repo_rules tests scan `packages/`; `build-bin`
+      # runs them only when `rust=true`.
+      - if: ${{ needs.changes.outputs.rust == 'false' }}
+        uses: ./.github/actions/setup-rust
+        with:
+          rustc-wrapper: ${{ vars.CI_RUSTC_WRAPPER }}
+      - name: xtask boundary and repo_rules
+        if: ${{ !cancelled() && needs.changes.outputs.rust == 'false' }}
+        run: cargo test --locked -p xtask --bin xtask -- repo_rules boundary
 
   # Standalone TUI PTY gate for frontend-only changes (`rust=false`).
   # When `rust=true`, the identical PTY suite runs in-place inside `build-bin`.

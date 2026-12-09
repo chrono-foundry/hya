@@ -364,15 +364,11 @@ fn authority_host(auth: &str) -> Option<String> {
     normalize_host(&host).ok()
 }
 
-pub(crate) fn is_browser(h: &HeaderMap) -> bool {
-    [
-        "origin",
-        "sec-fetch-site",
-        "sec-fetch-mode",
-        "sec-fetch-dest",
-    ]
-    .iter()
-    .any(|k| h.contains_key(*k))
+fn is_browser(h: &HeaderMap, relay: bool) -> bool {
+    // Browsers send Sec-Fetch-Site with Sec-Fetch-Mode. Node fetch sends mode alone.
+    h.contains_key(header::ORIGIN)
+        || h.contains_key("sec-fetch-site")
+        || (relay && (h.contains_key("sec-fetch-mode") || h.contains_key("sec-fetch-dest")))
 }
 
 fn check_host(
@@ -383,8 +379,9 @@ fn check_host(
     grpc: bool,
 ) -> Result<Option<String>, String> {
     let relay = Origin::of(ext) == Origin::Relay;
-    if !grpc && relay && is_browser(h) {
-        return Err("browser requests are not accepted over the relay".into());
+    // No browser may drive the daemon (no CORS, no token): any web page can reach loopback.
+    if !grpc && is_browser(h, relay) {
+        return Err("request refused: browser requests are not accepted".into());
     }
     let mut names = h
         .get_all(header::HOST)
@@ -404,8 +401,13 @@ fn check_host(
             Ok(None)
         };
     }
-    if grpc && relay && is_browser(h) {
-        return Err("browser requests are not accepted over the relay".into());
+    // Reject browser metadata before dispatching any gRPC handler, including streams.
+    if grpc && is_browser(h, relay) {
+        return Err(if relay {
+            "browser requests are not accepted over the relay".into()
+        } else {
+            "request refused: browser requests are not accepted".into()
+        });
     }
     if let Some(bad) = names.iter().find(|n| !policy.allows(n)) {
         let shown: String = bad.chars().filter(|c| !c.is_control()).take(64).collect();
@@ -490,24 +492,10 @@ where
             req.extensions(),
             true,
         )
-        .map_err(|m| ("7", m))
-        .and_then(|f| {
-            v2::removed_directory_header(req.headers())
-                .map(|()| f)
-                .map_err(|_| ("3", v2::REMOVED_DIRECTORY_HEADER_MESSAGE.to_owned()))
-        });
+        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
+        .and_then(|first| v2::removed_directory_header(req.headers()).map(|()| first));
         match res {
-            Err((st, msg)) => {
-                let mut resp = axum::http::Response::new(RB::default());
-                let h = resp.headers_mut();
-                h.insert("content-type", HeaderValue::from_static("application/grpc"));
-                h.insert("grpc-status", HeaderValue::from_static(st));
-                let enc = percent_encode(&msg, |b| (0x20..0x7f).contains(&b) && b != b'%');
-                if let Ok(v) = HeaderValue::from_str(&enc) {
-                    h.insert("grpc-message", v);
-                }
-                Box::pin(async move { Ok(resp) })
-            }
+            Err(err) => Box::pin(async move { Ok(err.grpc_status().into_http()) }),
             Ok(first) => {
                 if let Some(v) = first.and_then(|n| HeaderValue::from_str(&n).ok()) {
                     req.extensions_mut().insert(GrpcAuthority(v));
@@ -698,8 +686,13 @@ async fn reap(st: &ServerState, c: Check) {
             st.watchers.schedule(c.session, Wait::Unwatched);
             return;
         };
-        let Ok(p) = st.store().read_projection_core(c.session).await else {
-            return;
+        let p = match st.store().read_projection_core(c.session).await {
+            Ok(p) => p,
+            Err(error) => {
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a read failure");
+                st.watchers.schedule(c.session, Wait::Unwatched);
+                return;
+            }
         };
         if !p.session.ephemeral {
             return;
@@ -723,7 +716,11 @@ async fn reap(st: &ServerState, c: Check) {
                 drop(r);
                 st.watchers.schedule(c.session, Wait::Unwatched);
             }
-            Err(_) => {}
+            Err(error) => {
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a delete failure");
+                drop(r);
+                st.watchers.schedule(c.session, Wait::Unwatched);
+            }
         }
     } else {
         st.watchers.forget(&c);

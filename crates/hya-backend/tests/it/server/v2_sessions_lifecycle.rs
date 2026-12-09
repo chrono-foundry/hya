@@ -1704,6 +1704,52 @@ async fn v2_sessions_lifecycle_suite_1() {
 }
 
 #[tokio::test]
+async fn ephemeral_reap_retries_after_transient_store_error() {
+    use sqlx::Connection as _;
+    let dir = support::tempdir("ephemeral-reap-retry");
+    let db = dir.join("sessions.db").to_string_lossy().into_owned();
+    let grace = EphemeralGrace {
+        unwatched: Duration::from_millis(50),
+        unclaimed: Duration::from_secs(60),
+        startup: Duration::from_secs(60),
+    };
+    let app = router(ephemeral_state(SessionStore::connect(&db).await.unwrap(), grace).build());
+    let wd = std::env::temp_dir().to_string_lossy().into_owned();
+    let session = create_session_id(&app, json!({"workdir": wd, "ephemeral": true})).await;
+    let watch = watch_session(&app, &session).await;
+    // Inject a transient store failure: every event_log delete aborts.
+    let mut raw = sqlx::SqliteConnection::connect(&format!("sqlite://{db}"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_event_log_delete BEFORE DELETE ON event_log \
+         BEGIN SELECT RAISE(ABORT, 'injected transient failure'); END",
+    )
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    drop(watch);
+    // Let the reaper fire (50 ms grace) and hit the injected error.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        session_exists(&app, &session).await,
+        "delete must have failed while the trigger was present"
+    );
+    // The store recovers; a retried reap would now succeed.
+    sqlx::query("DROP TRIGGER fail_event_log_delete")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    let reaped = gone_within(&app, &session, Duration::from_secs(3)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        reaped,
+        "unwatched ephemeral session {session} was never reaped after the transient store error (no reschedule)"
+    );
+}
+
+#[tokio::test]
 async fn v2_sessions_lifecycle_suite_2() {
     refresh_context_invalidates_agents_md_and_checks_unknown_session().await;
     delete_session_finishes_when_the_stored_parent_points_to_itself().await;
