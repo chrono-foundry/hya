@@ -917,6 +917,20 @@ impl UpdateEnv {
             .output()
             .unwrap()
     }
+    fn offline_official_update(&self) -> Command {
+        let mut cmd = self.hya(Path::new(&hya_bin()));
+        // Port zero cannot be a listening endpoint. Force the official HTTPS request to fail locally.
+        cmd.env_remove("HYA_RELEASES_URL")
+            .env_remove("HYA_REPO")
+            .env_remove("HYA_VERSION")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("https_proxy", "http://127.0.0.1:0")
+            .args(["update", "--prefix"])
+            .arg(&self.prefix);
+        cmd
+    }
     /// Seed `test/first` built for another target and publish its ABI v3 replacement.
     async fn seed_first(&self) -> BundleRegistry {
         let path = self.root.join("data/hya/bundles/registry.sqlite3");
@@ -982,8 +996,60 @@ async fn first_abi(registry: &BundleRegistry) -> String {
     format!("{}/abi{}", artifact.target, artifact.abi_version)
 }
 
-#[tokio::test]
-async fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
+fn assert_official_fetch_failed(output: Output, checksums_path: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "Error: fetch https://github.com/chrono-foundry/hya/releases/{checksums_path}/SHA256SUMS"
+    );
+    assert!(!output.status.success());
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
+}
+
+fn assert_update_selects_release(flags: &[&str], checksums_path: &str, version: &str) {
+    let env = UpdateEnv::new();
+    assert_official_fetch_failed(
+        env.offline_official_update()
+            .env("HYA_VERSION", "v9.9.1")
+            .args(flags)
+            .output()
+            .unwrap(),
+        checksums_path,
+    );
+
+    // Exercise the same selection through the installer using the local release mirror.
+    for version in ["9.9.1", "9.9.2"] {
+        release(&env.releases, version, false, ReleaseFormat::TarGzWithBun);
+    }
+    write(
+        &env.releases.join("latest/download/SHA256SUMS"),
+        fs::read(env.releases.join("download/v9.9.2/SHA256SUMS")).unwrap(),
+    );
+    succeeded(
+        env.hya(Path::new(&hya_bin()))
+            .env("HYA_VERSION", "v9.9.1")
+            .args(["update", "--prefix"])
+            .arg(&env.prefix)
+            .args(flags)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        version
+    );
+}
+
+#[test]
+fn update_uses_hya_version_for_official_checksums_and_installation() {
+    assert_update_selects_release(&[], "download/v9.9.1", "9.9.1");
+}
+
+#[test]
+fn update_empty_cli_version_selects_latest_over_hya_version() {
+    assert_update_selects_release(&["--version", ""], "latest/download", "9.9.2");
+}
+
+fn interrupted_update() -> (UpdateEnv, Vec<u8>) {
     let env = UpdateEnv::new();
     release(&env.releases, "9.9.1", false, ReleaseFormat::TarGzWithBun);
     succeeded(env.update("9.9.1"));
@@ -997,7 +1063,12 @@ async fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
     fs::create_dir_all(stage.join("previous/bin")).unwrap();
     fs::rename(&bin, stage.join("previous/bin/hya")).unwrap();
     executable(&bin, "#!/bin/sh\nexit 1\n");
+    (env, original)
+}
 
+#[test]
+fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
+    let (env, original) = interrupted_update();
     let out = env.update("9.9.1");
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("already installed"),
@@ -1005,7 +1076,22 @@ async fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
         String::from_utf8_lossy(&out.stdout)
     );
     succeeded(out);
-    assert_eq!(fs::read(&bin).unwrap(), original);
+    assert_eq!(fs::read(env.prefix.join("bin/hya")).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "9.9.1"
+    );
+    assert!(env.stage_dirs().is_empty());
+}
+
+#[test]
+fn update_recovers_an_interrupted_swap_when_official_fetch_fails() {
+    let (env, original) = interrupted_update();
+    assert_official_fetch_failed(
+        env.offline_official_update().output().unwrap(),
+        "latest/download",
+    );
+    assert_eq!(fs::read(env.prefix.join("bin/hya")).unwrap(), original);
     assert_eq!(
         fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
         "9.9.1"

@@ -1,4 +1,5 @@
 //! `hya update` & `hya update-preflight`: release staging, atomic swap/rollback, and ABI preflight.
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -268,7 +269,7 @@ fn opentui_lib_rel(target: &str) -> Option<&'static str> {
 /// The requested release's SHA256SUMS from the official origin, verified against the keyless
 /// Sigstore bundle that release.yml publishes beside it. A mirror (`HYA_RELEASES_URL`, `HYA_REPO`)
 /// gets `None` and stays checksum-only.
-async fn official_sums(version: Option<&str>) -> Result<Option<NamedTempFile>> {
+async fn official_sums(version: &OsStr) -> Result<Option<NamedTempFile>> {
     let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
     // The installer's origin: HYA_RELEASES_URL, else the releases of HYA_REPO.
     let releases = var("HYA_RELEASES_URL").unwrap_or_else(|| {
@@ -281,7 +282,11 @@ async fn official_sums(version: Option<&str>) -> Result<Option<NamedTempFile>> {
     if releases.trim_end_matches('/') != format!("{REPO}/releases") {
         return Ok(None);
     }
-    let version = version.map(|v| v.strip_prefix('v').unwrap_or(v));
+    let version = version
+        .to_str()
+        .context("HYA_VERSION must be valid UTF-8 for official releases")?;
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let version = (!version.is_empty()).then_some(version);
     let url = match version {
         Some(v) => format!("{REPO}/releases/download/v{v}/SHA256SUMS"),
         None => format!("{REPO}/releases/latest/download/SHA256SUMS"),
@@ -333,9 +338,9 @@ fn verify_sums(
     Ok(())
 }
 
-fn stage_release(args: &ReleaseInstallArgs, sums: Option<&Path>) -> Result<Option<ReleaseSwap>> {
-    let (prefix, inferred) = match &args.prefix {
-        Some(p) => (p.clone(), None),
+fn prepare_release(prefix: Option<&Path>) -> Result<(PathBuf, File)> {
+    let (prefix, inferred) = match prefix {
+        Some(p) => (p.to_path_buf(), None),
         None => {
             let exe = std::env::current_exe()?.canonicalize()?;
             let prefix = resolve_install_prefix(&exe)?;
@@ -381,6 +386,16 @@ fn stage_release(args: &ReleaseInstallArgs, sums: Option<&Path>) -> Result<Optio
             .with_context(|| format!("retry update with restored hya at {}", exe.display()));
         }
     }
+    Ok((prefix, lock))
+}
+
+fn stage_release(
+    prefix: PathBuf,
+    lock: File,
+    version: &OsStr,
+    force: bool,
+    sums: Option<&Path>,
+) -> Result<Option<ReleaseSwap>> {
     let dir = prefix.join(format!("{STAGE_PREFIX}{}", std::process::id()));
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -398,10 +413,13 @@ fn stage_release(args: &ReleaseInstallArgs, sums: Option<&Path>) -> Result<Optio
         clean_up: true,
     };
     let mut cmd = StdCommand::new("sh");
-    cmd.env("HYA_INSTALL_SKIP_PROFILE", "1")
+    cmd.env_remove("HYA_VERSION")
+        .env("HYA_INSTALL_SKIP_PROFILE", "1")
         .env("HYA_INSTALL_CURRENT_PREFIX", &staged.prefix)
         .args(["-s", "--", "--prefix"])
-        .arg(&staged.dir);
+        .arg(&staged.dir)
+        .arg("--version")
+        .arg(version);
     if let Some(p) = sums {
         cmd.env("HYA_SHA256SUMS_FILE", p);
     }
@@ -433,10 +451,7 @@ fn stage_release(args: &ReleaseInstallArgs, sums: Option<&Path>) -> Result<Optio
             }
         }
     }
-    if let Some(v) = &args.version {
-        cmd.args(["--version", v]);
-    }
-    if args.force {
+    if force {
         cmd.arg("--force");
     }
     let mut ch = cmd.stdin(Stdio::piped()).spawn().context("cannot run sh")?;
@@ -565,8 +580,22 @@ async fn restart(exe: &Path, servers: &[Running]) -> Result<()> {
 }
 
 pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<()> {
-    let sums = official_sums(args.version.as_deref()).await?;
-    let Some(mut act) = stage_release(args, sums.as_ref().map(NamedTempFile::path))? else {
+    let (prefix, lock) = prepare_release(args.prefix.as_deref())?;
+    let version = args
+        .version
+        .as_ref()
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("HYA_VERSION"))
+        .unwrap_or_default();
+    let sums = official_sums(&version).await?;
+    let Some(mut act) = stage_release(
+        prefix,
+        lock,
+        &version,
+        args.force,
+        sums.as_ref().map(NamedTempFile::path),
+    )?
+    else {
         // The release is installed, but an interrupted update may have left the registry behind.
         // Only this binary's ABI is known to match it, hence not with `--prefix`.
         if args.prefix.is_none()
