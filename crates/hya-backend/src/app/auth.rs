@@ -94,6 +94,18 @@ enum StoredAccount {
     SignedOut(SignedOutAccount),
 }
 
+pub(crate) fn merge_account_headers<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::<String, String>::new();
+    // Keep the last spelling and value, matching HeaderMap insertion order.
+    for (name, value) in entries {
+        headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+        headers.insert(name.clone(), value.clone());
+    }
+    headers
+}
+
 impl StoredAccount {
     fn from_cred_with_meta<'a>(
         cred: &AC,
@@ -101,12 +113,7 @@ impl StoredAccount {
         base_url: Option<String>,
         header_entries: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Self {
-        let mut headers = BTreeMap::<String, String>::new();
-        // Keep the last spelling and value, matching HeaderMap insertion order.
-        for (name, value) in header_entries {
-            headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
-            headers.insert(name.clone(), value.clone());
-        }
+        let headers = merge_account_headers(header_entries);
         match cred {
             AC::Api { token } => Self::SignedIn(StoredCred::Api {
                 token: token.clone(),
@@ -167,6 +174,18 @@ impl StoredAccount {
                 Ok((cred, label, None, BTreeMap::new()))
             }
         }
+    }
+
+    fn to_saved_account(&self, id: u32, active: u32) -> io::Result<SavedAccount> {
+        let (credential, label, base_url, headers) = self.to_parts()?;
+        Ok(SavedAccount {
+            id,
+            active: id == active && credential.signed_in(),
+            credential,
+            label,
+            base_url,
+            headers,
+        })
     }
 
     fn to_cred(&self) -> io::Result<AC> {
@@ -775,84 +794,106 @@ impl JsonFileCredentialStore {
         cred: &AC,
         stored: StoredAccount,
         opts: &SaveAccountOptions,
-    ) -> io::Result<u32> {
-        let id = match cur.as_mut() {
-            Some(s) => {
-                let id = match opts.mode {
-                    SaveAccountMode::InsertNew => {
-                        if let Some(ref lbl) = opts.label
-                            && s.find_by_label(lbl).is_some()
-                        {
-                            return Err(io_err(
-                                EK::AlreadyExists,
-                                format!("provider `{p}` already has an account labeled `{lbl}`"),
-                            ));
-                        }
-                        s.next_id(p)?
-                    }
-                    SaveAccountMode::ReplaceOrInsert => {
-                        if let Some(ref lbl) = opts.label {
-                            if let Some(existing) = s.find_by_label(lbl) {
-                                existing
-                            } else if matches!(cred, AC::OAuth(_)) {
-                                s.map
-                                    .iter()
-                                    .rfind(|(_, v)| {
-                                        v.label().is_none()
-                                            && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                    })
-                                    .map(|(&i, _)| i)
-                                    .map_or_else(|| s.next_id(p), Ok)?
-                            } else {
-                                s.next_id(p)?
-                            }
-                        } else {
-                            let matched = match cred {
-                                AC::Api { .. } => s
-                                    .map
-                                    .iter()
-                                    .rfind(|(_, v)| {
-                                        v.label().is_none()
-                                            && v.to_cred().is_ok_and(|o| same_account(&o, cred))
-                                    })
-                                    .map(|(&i, _)| i),
-                                _ => s.find_id(|o| same_account(o, cred)),
-                            };
-                            match matched {
-                                Some(id) => id,
-                                None => s.next_id(p)?,
-                            }
-                        }
-                    }
-                };
-                // A replaced account keeps the metadata this call does not set.
-                let stored = match s.map.get(&id) {
-                    Some(old) => {
-                        let headers = old
-                            .headers()
-                            .into_iter()
-                            .flatten()
-                            .chain(stored.headers().into_iter().flatten());
-                        StoredAccount::from_cred_with_meta(
-                            cred,
-                            stored.label().or(old.label()).map(str::to_owned),
-                            stored.base_url().or(old.base_url()).map(str::to_owned),
-                            headers,
-                        )
-                    }
-                    None => stored,
-                };
-                s.map.insert(id, stored);
-                s.active = id;
-                id
+        account: Option<u32>,
+        fallback_base_url: Option<&str>,
+    ) -> io::Result<SavedAccount> {
+        let s = cur.get_or_insert_with(|| Accts {
+            active: 1,
+            map: BTreeMap::new(),
+        });
+        let id = if let Some(id) = account {
+            if !s.map.contains_key(&id) {
+                return Err(io_err(
+                    EK::NotFound,
+                    format!("account {id} of `{p}` was removed during login; nothing was saved"),
+                ));
             }
-            None => {
-                let map = BTreeMap::from([(1, stored)]);
-                *cur = Some(Accts { active: 1, map });
-                1
+            if let Some(ref label) = opts.label
+                && s.find_by_label(label).is_some_and(|other| other != id)
+            {
+                return Err(io_err(
+                    EK::AlreadyExists,
+                    format!("provider `{p}` already has an account labeled `{label}`"),
+                ));
+            }
+            id
+        } else {
+            match opts.mode {
+                SaveAccountMode::InsertNew => {
+                    if let Some(ref lbl) = opts.label
+                        && s.find_by_label(lbl).is_some()
+                    {
+                        return Err(io_err(
+                            EK::AlreadyExists,
+                            format!("provider `{p}` already has an account labeled `{lbl}`"),
+                        ));
+                    }
+                    s.next_id(p)?
+                }
+                SaveAccountMode::ReplaceOrInsert => {
+                    if let Some(ref lbl) = opts.label {
+                        if let Some(existing) = s.find_by_label(lbl) {
+                            existing
+                        } else if matches!(cred, AC::OAuth(_)) {
+                            s.map
+                                .iter()
+                                .rfind(|(_, v)| {
+                                    v.label().is_none()
+                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
+                                })
+                                .map(|(&i, _)| i)
+                                .map_or_else(|| s.next_id(p), Ok)?
+                        } else {
+                            s.next_id(p)?
+                        }
+                    } else {
+                        let matched = match cred {
+                            AC::Api { .. } => s
+                                .map
+                                .iter()
+                                .rfind(|(_, v)| {
+                                    v.label().is_none()
+                                        && v.to_cred().is_ok_and(|o| same_account(&o, cred))
+                                })
+                                .map(|(&i, _)| i),
+                            _ => s.find_id(|o| same_account(o, cred)),
+                        };
+                        match matched {
+                            Some(id) => id,
+                            None => s.next_id(p)?,
+                        }
+                    }
+                }
             }
         };
-        Ok(id)
+        let old = s.map.get(&id);
+        let stored = if old.is_some() || fallback_base_url.is_some() {
+            let headers = old
+                .and_then(StoredAccount::headers)
+                .into_iter()
+                .flatten()
+                .chain(stored.headers().into_iter().flatten());
+            StoredAccount::from_cred_with_meta(
+                cred,
+                stored
+                    .label()
+                    .or_else(|| old.and_then(StoredAccount::label))
+                    .map(str::to_owned),
+                // A login fallback applies only to an account without its own endpoint.
+                stored
+                    .base_url()
+                    .or_else(|| old.and_then(StoredAccount::base_url))
+                    .or(fallback_base_url)
+                    .map(str::to_owned),
+                headers,
+            )
+        } else {
+            stored
+        };
+        let saved = stored.to_saved_account(id, id)?;
+        s.map.insert(id, stored);
+        s.active = id;
+        Ok(saved)
     }
 
     pub fn save(&self, p: &str, cred: &AC) -> io::Result<u32> {
@@ -860,23 +901,34 @@ impl JsonFileCredentialStore {
     }
 
     pub fn save_account(&self, p: &str, cred: &AC, opts: SaveAccountOptions) -> io::Result<u32> {
+        self.save_account_with_endpoint(p, cred, opts, None, None)
+            .map(|saved| saved.id)
+    }
+
+    pub(crate) fn save_account_with_endpoint(
+        &self,
+        p: &str,
+        cred: &AC,
+        opts: SaveAccountOptions,
+        account: Option<u32>,
+        fallback_base_url: Option<&str>,
+    ) -> io::Result<SavedAccount> {
         if let Some(ref lbl) = opts.label {
             validate_account_label(lbl)?;
         }
-        let base_url = match opts.base_url {
-            Some(ref u) => {
-                crate::app::config::validate_base_url(u)
-                    .map_err(|m| io_err(EK::InvalidInput, m))?;
-                Some(u.trim_end_matches('/').to_owned())
-            }
-            None => None,
+        let normalize = |u: &str| {
+            crate::app::config::validate_base_url(u).map_err(|m| io_err(EK::InvalidInput, m))?;
+            Ok::<_, io::Error>(u.trim_end_matches('/').to_owned())
         };
+        let base_url = opts.base_url.as_deref().map(normalize).transpose()?;
+        let fallback = fallback_base_url.map(normalize).transpose()?;
         let stored =
             StoredAccount::from_cred_with_meta(cred, opts.label.clone(), base_url, &opts.headers);
-        // Validate credential payload before mutating disk state.
         stored.to_parts()?;
         self.edit(p, false, |cur| {
-            Ok((true, Self::save_account_into(cur, p, cred, stored, &opts)?))
+            let saved =
+                Self::save_account_into(cur, p, cred, stored, &opts, account, fallback.as_deref())?;
+            Ok((true, saved))
         })
     }
 
@@ -897,8 +949,8 @@ impl JsonFileCredentialStore {
             if !accept(existing.as_ref()) {
                 return Ok((false, None));
             }
-            let id = Self::save_account_into(cur, p, cred, stored, &opts)?;
-            Ok((true, Some(id)))
+            let saved = Self::save_account_into(cur, p, cred, stored, &opts, None, None)?;
+            Ok((true, Some(saved.id)))
         })
     }
 
@@ -935,17 +987,7 @@ impl JsonFileCredentialStore {
             let Some(s) = s else { return Ok(Vec::new()) };
             s.map
                 .into_iter()
-                .map(|(id, r)| {
-                    let (credential, label, base_url, headers) = r.to_parts()?;
-                    Ok(SavedAccount {
-                        id,
-                        active: id == s.active && credential.signed_in(),
-                        credential,
-                        label,
-                        base_url,
-                        headers,
-                    })
-                })
+                .map(|(id, r)| r.to_saved_account(id, s.active))
                 .collect()
         })
     }
@@ -1030,61 +1072,6 @@ impl JsonFileCredentialStore {
                 credential: r.to_cred()?,
                 _lock: lock,
             }))
-        })
-    }
-
-    pub(crate) fn replace_account_with_meta(
-        &self,
-        p: &str,
-        id: u32,
-        cred: &AC,
-        label_override: Option<String>,
-        base_url_override: Option<String>,
-    ) -> io::Result<bool> {
-        if let Some(ref lbl) = label_override {
-            validate_account_label(lbl)?;
-        }
-        let base_url_override = match base_url_override {
-            Some(u) => {
-                crate::app::config::validate_base_url(&u)
-                    .map_err(|m| io_err(EK::InvalidInput, m))?;
-                Some(u.trim_end_matches('/').to_owned())
-            }
-            None => None,
-        };
-        self.edit(p, false, |cur| {
-            let Some(s) = cur.as_mut().filter(|s| s.map.contains_key(&id)) else {
-                return Ok((false, false));
-            };
-            if let Some(ref lbl) = label_override
-                && s.find_by_label(lbl).is_some_and(|other| other != id)
-            {
-                return Err(io_err(
-                    EK::AlreadyExists,
-                    format!("provider `{p}` already has an account labeled `{lbl}`"),
-                ));
-            }
-            let (old_label, old_base_url, old_headers) = s
-                .map
-                .get(&id)
-                .map(|existing| {
-                    (
-                        existing.label().map(str::to_owned),
-                        existing.base_url().map(str::to_owned),
-                        existing.headers(),
-                    )
-                })
-                .unwrap_or_default();
-            let stored = StoredAccount::from_cred_with_meta(
-                cred,
-                label_override.or(old_label),
-                base_url_override.or(old_base_url),
-                old_headers.into_iter().flatten(),
-            );
-            stored.to_parts()?;
-            s.map.insert(id, stored);
-            s.active = id;
-            Ok((true, true))
         })
     }
 
@@ -1368,6 +1355,11 @@ pub(crate) fn cached_auth(dir: &Path) -> Arc<CachedAuth> {
 }
 
 impl CachedAuth {
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.changes.generation()
+    }
+
     pub(crate) fn store(&self) -> &JsonFileCredentialStore {
         &self.store
     }
@@ -1934,18 +1926,19 @@ mod tests {
             .unwrap()
             .clone();
 
-        // Attach label and base_url via replace_account_with_meta, then refresh OAuth token.
-        assert!(
-            store
-                .replace_account_with_meta(
-                    "anthropic",
-                    1,
-                    &AC::OAuth(old_oauth.clone()),
-                    Some("pro-acct".into()),
-                    Some("https://custom.anthropic.example/v1".into()),
-                )
-                .unwrap()
-        );
+        store
+            .save_account_with_endpoint(
+                "anthropic",
+                &AC::OAuth(old_oauth.clone()),
+                SaveAccountOptions {
+                    label: Some("pro-acct".into()),
+                    base_url: Some("https://custom.anthropic.example/v1".into()),
+                    ..Default::default()
+                },
+                Some(1),
+                None,
+            )
+            .unwrap();
         let mut next_oauth = old_oauth.clone();
         next_oauth.access_token = "new-access".into();
         next_oauth.expires_at = "2099-01-01T00:00:00Z".into();

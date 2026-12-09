@@ -1403,18 +1403,51 @@ pub fn ensure_oauth_provider(
     kind: &str,
     url: &str,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let provider = ensure_oauth_provider_config(cfg, id, kind, url)?;
+    Ok((provider.kind, provider.base_url))
+}
+
+fn ensure_oauth_provider_config(
+    cfg: &Path,
+    id: &str,
+    kind: &str,
+    url: &str,
+) -> anyhow::Result<provider::ProviderConfig> {
     Ok(edit_models(cfg, |doc| {
         let ps = table_at(doc.as_table_mut(), "providers")?;
-        if let Some(p) = ps.get(id).and_then(Item::as_table_like) {
-            let field = |k| p.get(k).and_then(Item::as_str).map(str::to_owned);
-            return Ok((false, (field("kind"), field("base_url"))));
+        let created = !ps.get(id).is_some_and(|p| p.as_table_like().is_some());
+        if created {
+            let p = table_at(ps, id)?;
+            set_value(p, "kind", kind);
+            set_value(p, "base_url", url);
+            p.insert("models", value(Array::new()));
         }
-        let p = table_at(ps, id)?;
-        set_value(p, "kind", kind);
-        set_value(p, "base_url", url);
-        p.insert("models", value(Array::new()));
-        Ok((true, (Some(kind.to_owned()), Some(url.to_owned()))))
+        let provider = provider::parse_models(&doc.to_string())?
+            .providers
+            .remove(id)
+            .with_context(|| format!("read provider {id}"))?;
+        Ok((created, provider))
     })?)
+}
+
+pub(super) struct OAuthProviderConfig {
+    pub kind: Option<String>,
+    pub base_url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
+pub(super) fn prepare_oauth_provider(
+    cfg: &Path,
+    id: &str,
+    kind: &str,
+    url: &str,
+) -> anyhow::Result<OAuthProviderConfig> {
+    let provider = ensure_oauth_provider_config(cfg, id, kind, url)?;
+    Ok(OAuthProviderConfig {
+        kind: provider.effective_kind(id).map(str::to_owned),
+        base_url: provider.effective_base_url(id).map(str::to_owned),
+        headers: provider::expand_hdrs(&provider.headers, true)?,
+    })
 }
 
 pub fn upsert_provider_entry(

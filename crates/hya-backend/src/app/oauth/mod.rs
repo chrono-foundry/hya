@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::app::auth::{AccountLogout, AuthCredential, CachedAuth, JsonFileCredentialStore};
+use crate::app::auth::{
+    AccountLogout, AuthCredential, CachedAuth, JsonFileCredentialStore, SaveAccountMode,
+    SaveAccountOptions, merge_account_headers,
+};
 use crate::app::config::{self};
 use crate::app::provider_kinds::ProviderKinds;
 pub(crate) use crate::provider::OAuthError;
@@ -211,61 +214,43 @@ pub(crate) async fn login(
         .config_path
         .unwrap_or_else(config::expected_config_path);
     // Runs before the credential is saved so a models.toml error saves nothing.
-    let (cfg_kind, cfg_base_url) = config::ensure_oauth_provider(&config_path, p, &kind, &base_url)
+    let provider_config = config::prepare_oauth_provider(&config_path, p, &kind, &base_url)
         .map_err(|e| OAuthError::Config(e.to_string()))?;
-    if let Some(k) = cfg_kind.filter(|k| *k != kind) {
+    if let Some(k) = provider_config.kind.filter(|k| *k != kind) {
         eprintln!(
             "hya: provider `{p}` in models.toml has kind `{k}`; OAuth login uses `{kind}`. The provider entry was left unchanged"
         );
     }
-    let account = match selected {
-        Some(a) => {
-            if !store.replace_account_with_meta(
-                p,
-                a.id,
-                &auth_cred,
-                opts.label.clone(),
-                opts.base_url.clone(),
-            )? {
-                return Err(OAuthError::Protocol(format!(
-                    "account {} of `{p}` was removed during login; nothing was saved",
-                    a.id
-                )));
-            }
-            a.id
-        }
-        None => store.save_account(
-            p,
-            &auth_cred,
-            crate::app::auth::SaveAccountOptions {
-                mode: if opts.new_account {
-                    crate::app::auth::SaveAccountMode::InsertNew
-                } else {
-                    crate::app::auth::SaveAccountMode::ReplaceOrInsert
-                },
-                label: opts.label.clone(),
-                base_url: opts.base_url.clone(),
-                headers: Default::default(),
+    let provider_base_url = provider_config.base_url.as_deref();
+    let normalized = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
+    let login_url = normalized(&base_url);
+    let needs_fallback = opts.base_url.is_none()
+        && (login_url.is_none() || provider_base_url.and_then(normalized) != login_url);
+    let saved = store.save_account_with_endpoint(
+        p,
+        &auth_cred,
+        SaveAccountOptions {
+            mode: if opts.new_account {
+                SaveAccountMode::InsertNew
+            } else {
+                SaveAccountMode::ReplaceOrInsert
             },
-        )?,
-    };
-    // An account without its own endpoint uses the provider's; point it at the
-    // OAuth endpoint when the provider entry points elsewhere.
-    if cfg_base_url.as_deref() != Some(base_url.as_str())
-        && store
-            .accounts(p)?
-            .iter()
-            .any(|a| a.id == account && a.base_url.is_none())
-        && !store.replace_account_with_meta(p, account, &auth_cred, None, Some(base_url.clone()))?
-    {
-        return Err(OAuthError::Protocol(format!(
-            "account {account} of `{p}` was removed during login"
-        )));
-    }
+            label: opts.label,
+            base_url: opts.base_url,
+            headers: Default::default(),
+        },
+        opts.account,
+        needs_fallback.then_some(&base_url),
+    )?;
+    let base_url = saved
+        .base_url
+        .or(provider_config.base_url)
+        .unwrap_or(base_url);
+    let headers = merge_account_headers(provider_config.headers.iter().chain(&saved.headers));
     let preferred = opts.model.unwrap_or_else(|| flow.default_model().into());
     let rc = Some(
-        crate::provider::RouteCredential::new(cred.access_token.clone(), cred.account_id.clone())
-            .with_oauth_type(Some(cred.oauth_type.clone())),
+        crate::provider::RouteCredential::new(cred.access_token, cred.account_id)
+            .with_oauth_type(Some(cred.oauth_type)),
     );
     let (models, models_from_catalog) = match config::discover_raw(
         kinds,
@@ -274,7 +259,7 @@ pub(crate) async fn login(
         Arc::clone(protocol),
         &base_url,
         rc,
-        &Default::default(),
+        &headers,
     )
     .await
     {
@@ -294,7 +279,7 @@ pub(crate) async fn login(
         oauth_type: flow.oauth_type().into(),
         kind,
         auth_path,
-        account,
+        account: saved.id,
         config_path,
         base_url,
         model,
@@ -533,6 +518,7 @@ pub(crate) fn oauth_status_in(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::app::auth::cached_auth_file;
     use crate::provider::{
         CompletionRequest, Decoder, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort,
     };
@@ -577,7 +563,7 @@ mod tests {
             "flow"
         }
         fn default_base_url(&self) -> &'static str {
-            "https://example.invalid"
+            "https://api.openai.com/v1"
         }
         fn default_model(&self) -> &'static str {
             "model"
@@ -607,6 +593,13 @@ mod tests {
             "Test OAuth provider"
         }
 
+        fn models_url(&self, base: &str) -> Result<String, crate::provider::CatalogFailure> {
+            if !base.starts_with("http://127.0.0.1:") {
+                return Err(crate::provider::CatalogFailure::InvalidUrl);
+            }
+            Ok(format!("{base}/models"))
+        }
+
         fn encode(&self, _: &CompletionRequest) -> Result<serde_json::Value, ProviderError> {
             unreachable!("OAuth test does not run inference")
         }
@@ -618,6 +611,138 @@ mod tests {
             _: Option<ReasoningEffort>,
         ) -> Box<dyn Decoder> {
             unreachable!("OAuth test does not run inference")
+        }
+    }
+
+    fn login_fixture(dir: &Path, provider: &str) -> (ProviderKinds, OAuthLoginOptions) {
+        let mut kinds = ProviderKinds::core();
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(DummyFlow),
+                    auth_flow: Some(Arc::new(DummyFlow)),
+                },
+            )
+            .unwrap();
+        let opts = OAuthLoginOptions {
+            provider: provider.into(),
+            oauth_type: DummyFlow.oauth_type().into(),
+            account: None,
+            new_account: false,
+            label: None,
+            loopback: false,
+            browser: Some(false),
+            model: None,
+            base_url: None,
+            auth_dir: Some(dir.into()),
+            config_path: Some(dir.join("config.toml")),
+            timeout: Duration::from_secs(1),
+        };
+        (kinds, opts)
+    }
+
+    #[tokio::test]
+    async fn review_342_login_preview_uses_saved_account_endpoint_and_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-access");
+                assert_eq!(headers.get_all("x-tenant").iter().count(), 1);
+                assert_eq!(headers["x-tenant"], "account");
+                assert_eq!(headers["x-provider"], "keep");
+                axum::Json(serde_json::json!({"data": [{"id": "relay-model"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("models.toml"),
+            r#"schema_version = 1
+[providers.openai]
+kind = "test-oauth"
+headers = { x-tenant = "default", x-provider = "keep" }
+"#,
+        )
+        .unwrap();
+        let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
+        let account = store
+            .save_account(
+                "openai",
+                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                SaveAccountOptions {
+                    base_url: Some(relay.clone()),
+                    headers: [("X-Tenant".into(), "account".into())].into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (kinds, mut opts) = login_fixture(dir.path(), "openai");
+        opts.account = Some(account);
+        let result = login(opts, &kinds).await.unwrap();
+        server.abort();
+
+        assert_eq!(result.base_url, relay);
+        assert!(result.models_from_catalog);
+        assert_eq!(result.models, ["relay-model"]);
+    }
+
+    #[tokio::test]
+    async fn review_342_login_persists_fallback_in_one_auth_write() {
+        for explicit_account in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("models.toml"),
+                r#"schema_version = 1
+[providers.openai]
+kind = "test-oauth"
+base_url = "https://configured.invalid/v1"
+"#,
+            )
+            .unwrap();
+            let cache = cached_auth_file(crate::app::auth::auth_file_in(dir.path()));
+            let id = cache
+                .store()
+                .save(
+                    "openai",
+                    &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                )
+                .unwrap();
+            // Without any registered file watches, only auth writes invalidate this cache.
+            let before = cache.generation().unwrap();
+            let (kinds, mut opts) = login_fixture(dir.path(), "openai");
+            opts.account = explicit_account.then_some(id);
+            let result = login(opts, &kinds).await.unwrap();
+            assert_eq!(result.account, id);
+            let saved = cache.store().accounts("openai").unwrap().remove(0);
+            assert_eq!(
+                saved.base_url.as_deref(),
+                Some(DummyFlow.default_base_url())
+            );
+            assert_eq!(cache.generation(), Some(before + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn review_342_login_keeps_equivalent_provider_endpoint_inherited() {
+        for base_url in ["", "base_url = \"https://API.openai.com:443/v1/\"\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("models.toml"),
+                format!(
+                    "schema_version = 1\n[providers.openai]\nkind = \"test-oauth\"\n{base_url}"
+                ),
+            )
+            .unwrap();
+            let (kinds, opts) = login_fixture(dir.path(), "openai");
+            let result = login(opts, &kinds).await.unwrap();
+            let saved = JsonFileCredentialStore::new(result.auth_path)
+                .accounts("openai")
+                .unwrap()
+                .remove(0);
+            assert_eq!(saved.base_url, None);
         }
     }
 
@@ -637,36 +762,9 @@ mod tests {
             )
             .unwrap();
         let auth_before = std::fs::read(&auth_path).unwrap();
-        let mut kinds = ProviderKinds::core();
-        kinds
-            .register(
-                "test",
-                ProviderKindEntry {
-                    protocol: Arc::new(DummyFlow),
-                    auth_flow: Some(Arc::new(DummyFlow)),
-                },
-            )
-            .unwrap();
-
-        let error = login(
-            OAuthLoginOptions {
-                provider: "oauth-test".into(),
-                oauth_type: DummyFlow.oauth_type().into(),
-                account: Some(account),
-                new_account: false,
-                label: None,
-                loopback: false,
-                browser: Some(false),
-                model: None,
-                base_url: None,
-                auth_dir: Some(dir.path().into()),
-                config_path: Some(dir.path().join("config.toml")),
-                timeout: Duration::from_secs(1),
-            },
-            &kinds,
-        )
-        .await
-        .unwrap_err();
+        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.account = Some(account);
+        let error = login(opts, &kinds).await.unwrap_err();
 
         assert!(
             matches!(error, OAuthError::Protocol(message) if message.contains(

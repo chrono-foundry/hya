@@ -16,7 +16,7 @@ use super::{
 use crate::app::{
     auth::{
         AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, SignedOutCredential,
-        cached_auth_file,
+        cached_auth_file, merge_account_headers,
     },
     model_cache::{self as mc, CachedModel},
     provider_kinds::ProviderKinds,
@@ -312,19 +312,25 @@ pub(crate) fn preset(id: &str) -> Option<(&'static str, &'static str, &'static [
 }
 
 impl ProviderConfig {
-    pub(super) fn endpoint(&self, id: &str) -> anyhow::Result<(&str, &str)> {
-        let pr = preset(id);
-        let kind = self
-            .kind
+    pub(super) fn effective_kind(&self, id: &str) -> Option<&str> {
+        self.kind
             .as_deref()
-            .or_else(|| pr.map(|p| p.0))
+            .or_else(|| preset(id).map(|p| p.0))
+            .map(str::trim)
+    }
+
+    pub(super) fn effective_base_url(&self, id: &str) -> Option<&str> {
+        self.base_url.as_deref().or_else(|| preset(id).map(|p| p.1))
+    }
+
+    pub(super) fn endpoint(&self, id: &str) -> anyhow::Result<(&str, &str)> {
+        let kind = self
+            .effective_kind(id)
             .with_context(|| format!("provider {id} requires kind"))?;
         let url = self
-            .base_url
-            .as_deref()
-            .or_else(|| pr.map(|p| p.1))
+            .effective_base_url(id)
             .with_context(|| format!("provider {id} requires base_url"))?;
-        Ok((kind.trim(), url))
+        Ok((kind, url))
     }
 }
 
@@ -479,7 +485,7 @@ impl ProviderCred {
     }
 }
 
-fn expand_hdrs(
+pub(super) fn expand_hdrs(
     h: &BTreeMap<String, String>,
     exp: bool,
 ) -> anyhow::Result<BTreeMap<String, String>> {
@@ -1464,12 +1470,10 @@ async fn discover(
         rows,
         error,
     };
-    let cur = if let Some(path) = &cred.saved {
+    let (entry, cur) = if let Some(path) = &cred.saved {
         let auth = cached_auth_file(path.clone());
         let route = match auth.credential_for(&p.id, None, false) {
-            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry)
-                .await
-                .map(|(_, route)| route),
+            Ok(Some(entry)) => resolve_saved_route(kinds, &auth, &p.id, entry).await,
             Ok(None) => {
                 return mk(
                     PAS::AuthRequired,
@@ -1481,7 +1485,7 @@ async fn discover(
             Err(e) => Err(e.into()),
         };
         match route {
-            Ok(route) => route,
+            Ok((entry, route)) => (Some(entry), route),
             Err(e) => {
                 let auth = match &e {
                     OAuthError::NeedsLogin { .. } => PAS::AuthRequired,
@@ -1501,22 +1505,27 @@ async fn discover(
             }
         }
     } else {
-        cred.route()
+        (None, cred.route())
     };
     let subscription_auth = kinds
         .process_provider(pr.kind())
         .is_some_and(|pk| pk.supports_subscription_auth());
-    let (ts, fut) = (
-        mc::now_ms(),
-        discover_raw(
-            kinds,
-            &p.id,
-            Some(&p.kind),
-            pr,
-            &p.base_url,
-            cur,
-            &p.headers,
-        ),
+    let base_url = entry
+        .as_deref()
+        .and_then(CachedCredential::base_url)
+        .unwrap_or(&p.base_url);
+    let headers = entry
+        .as_ref()
+        .map(|entry| merge_account_headers(p.headers.iter().chain(entry.headers())));
+    let ts = mc::now_ms();
+    let fut = discover_raw(
+        kinds,
+        &p.id,
+        Some(&p.kind),
+        pr,
+        base_url,
+        cur,
+        headers.as_ref().unwrap_or(&p.headers),
     );
     let outcome = if is_local(&p.id) {
         match tokio::time::timeout(Duration::from_millis(200), fut).await {
@@ -2488,6 +2497,14 @@ for line in sys.stdin:
         assert cred.get("token") == "sk-ant-oat01-refreshed"
         assert cred.get("oauth_type") == "mock-claude-plan"
         assert cred.get("account_id") == "acct-42"
+        if params["provider_id"] == "catalog-relay":
+            assert params["base_url"] == "https://relay.invalid/v1"
+            headers = params["headers"]
+            assert len(headers) == 2
+            assert {{name.lower(): value for name, value in headers.items()}} == {{
+                "x-tenant": "account",
+                "x-provider": "keep"
+            }}
         reply(rid, {{
             "auth": "credentialed",
             "models": [{{"id": "claude-sonnet-4-6"}}],
@@ -2580,6 +2597,51 @@ assets:
             .await
             .unwrap_err();
         assert!(matches!(err, OAuthError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn review_342_discovery_uses_oauth_account_endpoint_and_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kinds = mock_oauth_kinds(&tmp.path().join("redirect.txt")).await;
+        let path = tmp.path().join("auth.json");
+        let provider = ParsedProvider {
+            id: "catalog-relay".into(),
+            kind: "mock-oauth-anthropic".into(),
+            base_url: "https://provider.invalid/v1".into(),
+            headers: [
+                ("x-tenant".into(), "default".into()),
+                ("x-provider".into(), "keep".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        JsonFileCredentialStore::new(path.clone())
+            .save_account(
+                &provider.id,
+                &AuthCredential::OAuth(crate::provider::OAuthCredential {
+                    oauth_type: "mock-claude-plan".into(),
+                    client_id: Some("cid-1".into()),
+                    access_token: "sk-ant-oat01-refreshed".into(),
+                    refresh_token: "sk-ant-ort01-rotated".into(),
+                    expires_at: "2099-01-02T00:00:00Z".into(),
+                    account_id: Some("acct-42".into()),
+                    id_token: None,
+                }),
+                crate::app::auth::SaveAccountOptions {
+                    base_url: Some("https://relay.invalid/v1".into()),
+                    headers: [("X-Tenant".into(), "account".into())].into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cred = ProviderCred {
+            saved: Some(path),
+            ..Default::default()
+        };
+        let protocol = kinds.protocol(&provider.kind).unwrap().clone();
+        let result = discover(&kinds, &provider, &cred, protocol).await;
+        assert_eq!(result.result, PCR::Models, "{:?}", result.error);
+        assert_eq!(result.rows.unwrap()[0].id, "claude-sonnet-4-6");
     }
 
     #[tokio::test]
