@@ -288,6 +288,57 @@ async fn service_calls(peer: &V3Client) -> (u64, u64) {
 }
 
 #[tokio::test]
+async fn shutdown_sources_bounds_hanging_native_service_stop() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = InstalledBundleRefresh::new(path)
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+
+    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+    let bundle = &prepared().bundles()[0];
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+    let key = (
+        ID.to_owned(),
+        fingerprint(bundle, &config, false).unwrap(),
+        false,
+    );
+    let native = refresh.source_cache().get(&key).unwrap().native.unwrap();
+    let loaded = native.loaded.get_if_loaded().unwrap();
+    let report = loaded.shutdown_result();
+    let peer = loaded.client();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 16, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+
+    let shutdown = tokio::spawn(async move { runtime.shutdown_sources().await });
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 17, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    // Advance the host teardown timer only after the fixture has entered Stop.
+    tokio::time::pause();
+    tokio::time::advance(crate::tool_loader::TEARDOWN_DEADLINE).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("hung Service.Stop blocked runtime shutdown past the teardown deadline")
+        })
+        .unwrap();
+
+    let report = report.borrow();
+    let report = report.as_ref().unwrap();
+    assert_eq!(report.finish_status, Some(STATUS_OK));
+    assert!(report.service_errors.is_empty());
+}
+
+#[tokio::test]
 async fn append_batch_creates_child_session_with_parent_extension() {
     let f = Fixture::build(Vec::new(), false).await;
     let child = SessionId::new();

@@ -27,9 +27,9 @@ use super::rpc::{
 };
 use super::{LoadedV3, V3Failure, control, ffi};
 
-/// How long teardown waits for calls to honour cancellation, and for `finish`,
-/// before it leaks the generation. Longer than the 5 s turn-drain deadline.
-const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
+/// Time budget for each teardown phase: application service stop, loader drain,
+/// and `finish`. Longer than the 5 s turn-drain deadline.
+pub(crate) const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(super) fn executor() -> Result<&'static Runtime, V3Failure> {
     hya_abi_v3_conformance::executor().map_err(V3Failure::Library)

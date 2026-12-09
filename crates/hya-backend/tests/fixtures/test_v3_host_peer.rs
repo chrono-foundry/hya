@@ -51,6 +51,8 @@ struct Observer {
     changed: tokio::sync::Notify,
     governor_granted: AtomicBool,
     service_calls: Mutex<HashMap<u64, (u64, u64)>>,
+    hang_service_stop: AtomicBool,
+    service_stop_entered: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -471,6 +473,11 @@ async fn serve(
                 .take_packet()
                 .decode::<b::StopRequest>(encoding)
                 .unwrap();
+            if observer.hang_service_stop.swap(false, Ordering::Relaxed) {
+                observer.service_stop_entered.notify_one();
+                req.cancelled().await;
+                return Response::status(STATUS_CANCELLED);
+            }
             let mut calls = observer.service_calls.lock().unwrap();
             let (starts, stops) = calls.entry(request.message.handle).or_default();
             *stops += 1;
@@ -550,6 +557,14 @@ async fn serve(
             })
             .encode(encoding)
             .into()
+        }
+        (703, 16) => {
+            observer.hang_service_stop.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 17) => {
+            observer.service_stop_entered.notified().await;
+            Response::ok(Vec::new())
         }
         (703, method) => {
             let session = req

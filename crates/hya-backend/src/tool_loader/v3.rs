@@ -38,6 +38,8 @@ pub use exports::{
     NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy, wire_actor_claim,
 };
 #[cfg(unix)]
+pub(crate) use generation::TEARDOWN_DEADLINE;
+#[cfg(unix)]
 pub use generation::{ShutdownReport, V3Client};
 #[cfg(unix)]
 pub use host_services::decode_v3_message;

@@ -1185,21 +1185,29 @@ impl Service {
         *started = true;
         Ok(())
     }
-    pub(crate) async fn stop(&self, cause: FinishCause) -> Result<(), HostError> {
-        let mut started = self.lifecycle.lock().await;
+    pub(crate) async fn stop(
+        &self,
+        cause: FinishCause,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), HostError> {
+        let mut started = tokio::time::timeout_at(deadline, self.lifecycle.lock())
+            .await
+            .map_err(|e| HostError::Unavailable(e.to_string()))?;
         if !*started {
             return Ok(());
         }
-        let reply = self
-            .peer
-            .call_lifecycle(
+        let reply = tokio::time::timeout_at(
+            deadline,
+            self.peer.call_lifecycle(
                 service::STOP,
                 Packet::new(b::StopRequest {
                     handle: self.handle,
                     cause: Some(wire_finish_cause(cause)),
                 }),
-            )
-            .await;
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| Err(HostError::Unavailable(e.to_string())));
         if let Some(l) = self.leases.upgrade() {
             l.retire(self.handle);
         }

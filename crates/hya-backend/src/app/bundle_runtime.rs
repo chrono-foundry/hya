@@ -164,14 +164,16 @@ impl NativeGeneration {
 
     pub(crate) async fn stop_services(&self) {
         self.retire();
-        for s in &self.services {
+        let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
+        futures::future::join_all(self.services.iter().map(|s| async move {
             if let Err(e) = s
-                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+                .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
                 .await
             {
                 tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
             }
-        }
+        }))
+        .await;
     }
 }
 
