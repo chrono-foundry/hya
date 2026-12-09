@@ -125,7 +125,7 @@ const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" 
 export const isQuestion = (i: Interaction) => i.type?.includes("QUESTION") ?? false
 export const questionsOf = (i: Interaction): unknown[] => { const qs = i.payload?.questions; return Array.isArray(qs) ? qs : [] }
 const optionLabels = (v: unknown) => (Array.isArray(v) ? v : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x))
-export const requiredQuestionOptions = (question: unknown) => { const q = rec(question); return q.custom === false ? optionLabels(q.options) : [] }
+export const requiredQuestionOptions = (question: unknown) => { const q = rec(question); return q.custom === true ? [] : optionLabels(q.options) }
 const clipBody = (lines: ToolLine[], max = promptBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail, hidden = lines.slice(head, lines.length - tail).reduce((n, l) => { const m = l.tone === "muted" ? /^… (\d+) lines hidden$/.exec(l.text) : null; return n + (m ? Number(m[1]) : 1) }, 0); return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
 const partChildIdsCache = new WeakMap<MessagePart, { raw: string; ids: readonly string[] }>()
 const emptyIds: readonly string[] = []
@@ -830,15 +830,26 @@ export function createAppStore() {
     mergedTranscript: { enumerable: true, get: mergedTranscript },
   })
   let queueIds = 0, noticedMode = defaultMode, noticeIds = 0
+  // A snapshot can only replace interaction state if no newer snapshot or live update has applied.
+  let interactionRevision = 0, appliedInteractionRevision = 0
+  const beginInteractionSnapshot = () => ++interactionRevision
   const liveAsks = new Map<string, Interaction>(), answered = new Set<string>(), responding = new Map<string, number>()
   const mapRow = (sid: string, fn: (r: SessionInfo) => SessionInfo) => { if (!state.sessions.some((r) => r.id === sid)) return false; set("sessions", state.sessions.map((r) => r.id === sid ? fn(r) : r)); return true }
-  const upsertAsk = (i: Interaction) => { if (!i.id || answered.has(i.id)) return; liveAsks.set(i.id, i); const rs = state.interactions, at = rs.findIndex((r) => r.id === i.id); set("interactions", at < 0 ? [...rs, i] : rs.map((r, idx) => idx === at ? { ...r, ...i } : r)) }
+  const upsertAsk = (i: Interaction) => { if (!i.id || answered.has(i.id)) return; appliedInteractionRevision = ++interactionRevision; liveAsks.set(i.id, i); const rs = state.interactions, at = rs.findIndex((r) => r.id === i.id); set("interactions", at < 0 ? [...rs, i] : rs.map((r, idx) => idx === at ? { ...r, ...i } : r)) }
   const hideAsk = (id: string) => { if (state.interactions.some((r) => r.id === id)) set("interactions", state.interactions.filter((r) => r.id !== id)) }
-  const dropAsk = (id: string) => batch(() => {
-    liveAsks.delete(id); responding.delete(id); hideAsk(id)
+  const clearQuestionDraft = (id: string) => {
     if (state.questionAnswers[id]) { const drafts = { ...state.questionAnswers }; delete drafts[id]; set("questionAnswers", drafts) }
+  }
+  const dropAsk = (id: string) => batch(() => {
+    liveAsks.delete(id); responding.delete(id); hideAsk(id); clearQuestionDraft(id)
   })
-  const setInteractions = (rows: Interaction[]) => batch(() => {
+  const resolveInteraction = (id: string) => {
+    appliedInteractionRevision = ++interactionRevision
+    dropAsk(id)
+  }
+  const setInteractions = (rows: Interaction[], revision = beginInteractionSnapshot()) => batch(() => {
+    if (revision < appliedInteractionRevision) return
+    appliedInteractionRevision = revision
     set("interactions", mergeInteractions(rows, liveAsks, answered))
     const drafts = Object.keys(state.questionAnswers)
     if (!drafts.length) return
@@ -872,7 +883,7 @@ export function createAppStore() {
     const asked = e.permissionRequested?.interaction ?? e.questionRequested?.interaction, asking = asked?.session || e.session
     if (opts?.descendantOf && state.selected?.id === opts.descendantOf && asking && asking !== opts.descendantOf && !state.descendantIds.includes(asking)) set("descendantIds", [...state.descendantIds, asking])
     if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : e.session ? { session: e.session } : {}), type: asked.type || (e.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
-    if (e.interactionResolved?.request) dropAsk(e.interactionResolved.request)
+    if (e.interactionResolved?.request) resolveInteraction(e.interactionResolved.request)
   }
   const resetSession = (session: SessionInfo | undefined) => {
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
@@ -886,8 +897,8 @@ export function createAppStore() {
   return {
     state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
-    applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? []); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
-    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
+    applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
+    applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
     setSessionBusy: (id: string, busy: boolean) => batch(() => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })); const sel = state.selected; if (sel?.id === id && sel.busy !== busy) set("selected", { ...sel, busy }) }),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
@@ -927,20 +938,29 @@ export function createAppStore() {
     enqueue: (text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt => { const item: QueuedPrompt = { id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued" }; set("queued", [...state.queued, item]); return item },
     setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
     dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),
-    setInteractions,
+    setInteractions, beginInteractionSnapshot,
+    refreshInteractions: async (list: () => Promise<Interaction[]>) => {
+      const revision = beginInteractionSnapshot()
+      setInteractions(await list(), revision)
+    },
     beginInteractionResponse: (id: string) => {
       const index = state.interactions.findIndex((r) => r.id === id)
       if (index < 0) return false
       responding.set(id, index); answered.add(id); hideAsk(id)
       return true
     },
-    resolveInteraction: dropAsk,
-    unresolveInteraction: (interaction: Interaction) => {
+    resolveInteraction,
+    unresolveInteraction: (interaction: Interaction, restartQuestion: boolean) => batch(() => {
       const id = interaction.id, index = responding.get(id)
       if (index === undefined) return
+      appliedInteractionRevision = ++interactionRevision
       responding.delete(id); answered.delete(id)
+      if (restartQuestion) {
+        clearQuestionDraft(id)
+        if (state.promptSelection?.id === id) set("promptSelection", undefined)
+      }
       const rows = [...state.interactions]; rows.splice(index, 0, interaction); set("interactions", rows)
-    },
+    }),
     promptIndex: (id: string) => state.promptSelection?.id === id ? state.promptSelection.index : 0,
     setPaneLayout: (l: PaneLayout) => set("paneLayout", normalizePaneFocus(l)), addTranscriptNotice: (text: string) => addNotice(text, `notice-${++noticeIds}`),
     toggleSidebar: () => set("sidebar", toggledSidebar(state.sidebar, state.columns)), toggleProjectsSidebar: () => set("projectsSidebar", toggledProjectsSidebar(state.projectsSidebar, state.columns)),

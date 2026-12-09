@@ -335,7 +335,12 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
     start: () => { starting = startOnce().finally(() => { starting = undefined }); return starting }, connectRemote, disconnectRemote, reconnectNow, viaBridge,
     onStopping: (ev?: StreamEvent) => !ev?.serverStopping ? false : (viaBridge() ? status(`Remote backend stopping (${ev.serverStopping.reason || "no reason"}) · the TUI reconnects when it is back`) : reconnector?.stopping(client.baseUrl, ev.serverStopping.reason ?? ""), true),
     serverLost: () => { if (!viaBridge()) void reconnector?.lost() },
-    refreshStaleCatalog: () => !catalogStale ? undefined : (catalogStale = false, bootstrapGlobal().then(async (b) => { store.applyBootstrap(b); await refresh(); projectOpeningBlocked = false }).catch(() => { catalogStale = true })),
+    refreshStaleCatalog: () => {
+      if (!catalogStale) return
+      catalogStale = false
+      const interactionSnapshot = store.beginInteractionSnapshot()
+      return bootstrapGlobal().then(async (b) => { store.applyBootstrap(b, interactionSnapshot); await refresh(); projectOpeningBlocked = false }).catch(() => { catalogStale = true })
+    },
     stopBridge: async () => { const c = remoteBridge; remoteBridge = undefined; await c?.stop(500).catch(() => undefined) },
     get projectOpeningBlocked() { return projectOpeningBlocked }, get starting() { return starting }, get remote() { return remote }, get bridgeDown() { return bridgeDown },
     reconnectBusy: () => reconnector?.busy(), reconnectSwitching: () => !viaBridge() && reconnector?.switching() === true, reconnectStopped: () => reconnector?.stopped(),
@@ -394,7 +399,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     })()
     return sessionsListInFlight
   }
-  const refreshInteractions = async () => { store.setInteractions(await client.listInteractions()) }
+  const refreshInteractions = () => store.refreshInteractions(client.listInteractions)
   const readProjection = () => { quietRefreshDue = false; quietRefresh.cancel(); const ses = sessionDue; sessionDue = false; void Promise.all([refreshMessages(), ses ? refreshSession() : undefined]).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)) }
   const refreshLater = createDebounce(readProjection, dbOpts), quietRefresh = createDebounce(() => { refreshLater.cancel(); readProjection() }, { wait: 120 }), projectsRefreshLater = createDebounce(() => { void refreshProjects().catch(() => undefined) }, dbOpts)
   const catalogRefreshLater = createDebounce(() => { void Promise.all([client.listModels(), client.listProviders(), refreshSession()]).then(([m, p]) => store.setProviderCatalog(p, m)).catch(() => undefined); void refreshExtensions() }, dbOpts)
@@ -611,7 +616,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
   async function apply(mode: string) {
     const sel = store.state.selected; if (!sel) { store.set("pendingMode", mode); store.set("status", `Permission mode → ${mode} · applies when the session is created`); return }
     // applyPermissionMode posts the change as a transcript notice; the status adds only a failure to save the default.
-    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); store.setInteractions(await client.listInteractions()) }
+    try { const info = await client.updateSession(sel.id, { permissionMode: mode }); if (store.state.selected?.id !== sel.id) return; const applied = info.permissionMode || mode; store.applyPermissionMode(applied); const err = remember(applied); if (err) store.set("status", `Permission mode → ${label(applied)} · default could not be saved: ${err}`); await store.refreshInteractions(client.listInteractions) }
     catch (e) { store.set("status", `Permission mode failed: ${String(e)}`) }
   }
   function request(mode: string, opts: { confirmed?: boolean } = {}): Promise<void> {
@@ -762,9 +767,10 @@ export async function answerPrompt({ store, client }: { store: AppStore; client:
     store.resolveInteraction(id)
     store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
   } catch (e) {
-    store.unresolveInteraction(interaction)
-    store.set("status", `Answer failed: ${String(e)}`)
-    await client.listInteractions().then((r) => store.setInteractions(r)).catch(() => undefined)
+    const restartQuestion = choice.kind === "answer" && prior.length > 0 && e instanceof HttpError && e.status === 400
+    store.unresolveInteraction(interaction, restartQuestion)
+    store.set("status", `Answer failed: ${String(e)}${restartQuestion ? " · Start again at question 1" : ""}`)
+    await store.refreshInteractions(client.listInteractions).catch(() => undefined)
   }
 }
 export async function pagePromptMembers({ store, client }: { store: AppStore; client: HyaClient }, id: string, action: "toggle" | "next") {
@@ -814,10 +820,10 @@ export function createController({ client, store, directory, remote: startedRemo
   async function readCommands(): Promise<CommandSummary[]> { const sid = store.state.selected?.id, l = client.listCommandCatalog ? await client.listCommandCatalog(sid) : { commands: await client.listCommands(), diagnostics: [] }; if (store.state.selected?.id === sid) { store.set("backendCommands", l.commands); store.set("commandDiagnostics", l.diagnostics) }; return l.commands }
   async function readSkills(): Promise<SkillListing> { const sid = store.state.selected?.id, [l] = await Promise.all([client.listSkills(sid), readCommands()]); if (store.state.selected?.id === sid) store.setSkills(l); return l }
   async function refresh() {
-    const sid = store.state.selected?.id
+    const sid = store.state.selected?.id, interactionSnapshot = store.beginInteractionSnapshot()
     const [sessions, interactions, models, agents, providers, commands, permissionModes, projects, skills] = await Promise.all([client.listSessions(), client.listInteractions(), client.listModels(), client.listAgents(), client.listProviders(), client.listCommandCatalog ? client.listCommandCatalog(sid).then((l) => { if (store.state.selected?.id === sid) store.set("commandDiagnostics", l.diagnostics); return l.commands }) : client.listCommands(), client.listPermissionModes().catch(() => undefined), client.listProjects().catch(() => undefined), (client.listSkills?.(sid) ?? Promise.resolve(undefined)).catch(() => undefined)])
     const same = store.state.selected?.id === sid
-    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }); if (skills && same) store.setSkills(skills)
+    store.applyCatalog({ sessions, interactions, models, agents, providers, commands: same ? commands : store.state.backendCommands, ...(permissionModes ? { permissionModes } : {}), ...(projects ? { projects } : {}) }, interactionSnapshot); if (skills && same) store.setSkills(skills)
   }
   async function refreshProjects() { try { store.setProjects(await client.listProjects()) } catch (e) { store.set("projectsError", errorLine(e)); throw e } }
   const refreshTodos = async () => { if (store.state.selected) store.set("todos", await client.getSessionTodo(store.state.selected.id).catch(() => store.state.todos)) }

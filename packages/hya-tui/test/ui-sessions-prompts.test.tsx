@@ -3,7 +3,7 @@ import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout } from "../src/state/panes"
 import { promptArmMs, statusLineShown } from "../src/state/store"
 import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
-import { errorResponse } from "./support/mockBackend"
+import { errorResponse, jsonResponse } from "./support/mockBackend"
 
 let app: RenderedApp | undefined
 afterEach(async () => { await app?.dispose(); app = undefined })
@@ -203,9 +203,9 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForText("Question 2/2")
   })
 
-  test("rejects custom text before advancing an option-only question", async () => {
+  test.each([["explicit false", false], ["omitted", undefined]] as const)("rejects custom text before advancing an option-only question with custom %s", async (_setting, custom) => {
     const optionOnly = { ...multiQuestionAsk, payload: { questions: [
-      { ...multiQuestionAsk.payload.questions[0]!, custom: false },
+      { ...multiQuestionAsk.payload.questions[0]!, custom },
       multiQuestionAsk.payload.questions[1]!,
     ] } }
     app = await renderApp({ seed: { sessions: [promptSession], interactions: [optionOnly] } })
@@ -223,15 +223,14 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForText("Question 2/2")
   })
 
-  test.each(["a transport error", "an HTTP 400"] as const)("retries the last question with earlier answers after %s", async (failure) => {
+  test("retries the last question with earlier answers after a transport error", async () => {
     let attempts = 0
     app = await renderApp({ seed: {
       sessions: [promptSession], interactions: [multiQuestionAsk],
       onRequest: (method, path) => {
-        if (failure === "a transport error" && attempts === 1 && method === "GET" && path === "/v2/interactions") throw new TypeError("fetch failed")
+        if (attempts === 1 && method === "GET" && path.split("?")[0] === "/v2/interactions") throw new TypeError("fetch failed")
         if (method !== "POST" || path !== "/v2/interactions/q-2/respond" || ++attempts !== 1) return undefined
-        if (failure === "a transport error") throw new TypeError("fetch failed")
-        return errorResponse(400, "invalid_argument", "answer rejected")
+        throw new TypeError("fetch failed")
       },
     } })
     await app.waitForText("Question 1/2")
@@ -246,6 +245,84 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitForGone("Release note?")
     const body = { question: { answers: [{ labels: ["Production"] }, { labels: ["ship it"] }] } }
     expect(app.backend.calls.filter((c) => c.path === "/v2/interactions/q-2/respond").map((c) => c.body)).toEqual([body, body])
+  })
+
+  test("restarts a batch after the server rejects an earlier answer", async () => {
+    app = await renderApp({ seed: {
+      sessions: [promptSession], interactions: [multiQuestionAsk],
+      onRequest: (method, path, body) => {
+        if (method === "POST" && path === "/v2/interactions/q-2/respond" && JSON.stringify(body).includes("Production")) {
+          return errorResponse(400, "invalid_argument", "the first answer was rejected")
+        }
+      },
+    } })
+    await app.controller.submit("/answer q-2 Production")
+    await app.waitForText("Question 2/2")
+    await app.controller.submit("/answer q-2 ship it")
+    expect(app.store.state.status).toContain("the first answer was rejected")
+    await app.render()
+    expect(app.frame()).toContain("Question 1/2")
+
+    await app.controller.submit("/answer q-2 Staging")
+    await app.controller.submit("/answer q-2 ship it")
+    await app.waitForGone("Release note?")
+    expect(app.backend.calls.filter((c) => c.path.endsWith("/respond")).at(-1)?.body).toEqual({
+      question: { answers: [{ labels: ["Staging"] }, { labels: ["ship it"] }] },
+    })
+  })
+
+  test("keeps a live question draft across a stale catalog response and a fresh refresh", async () => {
+    const asked = { ...multiQuestionAsk, payload: { questions: [
+      { ...multiQuestionAsk.payload.questions[0]!, options: [{ label: "blue", description: "" }] },
+      multiQuestionAsk.payload.questions[1]!,
+    ] } }
+    let captured = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let holdNextList = false
+    app = await renderApp({ seed: {
+      sessions: [promptSession],
+      onRequest: async (method, path, _body, backend) => {
+        if (holdNextList && method === "GET" && path.split("?")[0] === "/v2/interactions") {
+          holdNextList = false
+          const stale = jsonResponse({ interactions: backend.interactions })
+          captured.resolve()
+          await release.promise
+          return stale
+        }
+      },
+    } })
+    holdNextList = true
+    const refresh = app.controller.refresh()
+    try {
+      await captured.promise
+      app.backend.interactions = [asked]
+      app.backend.emitSession("s1", { questionRequested: { interaction: asked } })
+      await app.waitForText("Question 1/2")
+      await app.controller.submit("/answer q-2 blue")
+      await app.waitForText("Question 2/2")
+    } finally {
+      release.resolve()
+      await refresh
+    }
+    expect(app.store.state.questionAnswers["q-2"]).toEqual(["blue"])
+    await app.controller.refresh()
+    expect(app.store.state.questionAnswers["q-2"]).toEqual(["blue"])
+    await app.waitForText("Question 2/2")
+
+    captured = Promise.withResolvers<void>()
+    release = Promise.withResolvers<void>()
+    holdNextList = true
+    const stalePending = app.controller.refresh()
+    try {
+      await captured.promise
+      app.backend.interactions = []
+      app.backend.emitSession("s1", { interactionResolved: { request: asked.id } })
+      await app.waitForGone("Question 2/2")
+    } finally {
+      release.resolve()
+      await stalePending
+    }
+    expect(app.store.state.interactions).toEqual([])
+    expect(app.store.state.questionAnswers).toEqual({})
   })
 
   test("renders grouped permission prompt and handles group approval", async () => {
