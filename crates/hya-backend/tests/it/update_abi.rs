@@ -1013,6 +1013,50 @@ async fn update_rolls_back_a_swap_that_a_killed_update_left_half_done() {
     assert!(env.stage_dirs().is_empty());
 }
 
+#[test]
+fn installed_hya_recovers_an_interrupted_runtime_swap() {
+    let env = UpdateEnv::new();
+    let (version, target) = (env!("CARGO_PKG_VERSION"), hya_backend::version::TARGET);
+    let bin = env.prefix.join("bin/hya");
+    let stage = env.prefix.join(".hya-update-stage.1");
+    let previous = stage.join("previous");
+    // The new binary is live, but the old runtime was moved aside before its replacement.
+    write(&stage.join("swap.list"), "bin/hya\nlib/hya\n");
+    write(&stage.join("lib/hya/tui-web/build"), "incoming");
+    write(&previous.join("lib/hya/tui-web/build"), "original");
+    fs::create_dir_all(stage.join("bin")).unwrap();
+    fs::create_dir_all(env.prefix.join("lib")).unwrap();
+    let old_bin = previous.join("bin/hya");
+    fs::create_dir_all(old_bin.parent().unwrap()).unwrap();
+    fs::hard_link(hya_bin(), &old_bin).unwrap();
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(&old_bin, &bin).unwrap();
+    let old_inode = fs::metadata(&old_bin).unwrap().ino();
+    // A retry sees the restored release as already installed and needs no archive.
+    write(
+        &env.releases.join(format!("download/v{version}/SHA256SUMS")),
+        format!("{}  hya-{version}-{target}.tar.gz\n", "0".repeat(64)),
+    );
+
+    let out = env
+        .hya(&bin)
+        .args(["update", "--version", version])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already installed"));
+    assert_eq!(fs::metadata(&bin).unwrap().ino(), old_inode);
+    assert_eq!(
+        fs::read_to_string(env.prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "original"
+    );
+    assert!(env.stage_dirs().is_empty());
+}
+
 #[tokio::test]
 async fn self_update_of_the_installed_release_replaces_old_abi_native_bundles() {
     let env = UpdateEnv::new();
