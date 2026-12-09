@@ -1126,7 +1126,7 @@ fn chat_null_usage_on_permissive_frames_is_not_a_usage_sample() {
 }
 
 #[test]
-fn chat_tool_calls_split_on_a_new_id_under_a_reused_index() {
+fn chat_tool_calls_route_by_id_under_a_reused_index() {
     fn call(index: &str, id: &str, function: &str) -> String {
         format!(
             r#"{{"choices":[{{"delta":{{"tool_calls":[{{{index}{id}"type":"function","function":{function}}}]}}}}]}}"#
@@ -1183,11 +1183,11 @@ fn chat_tool_calls_split_on_a_new_id_under_a_reused_index() {
             "index {index:?}"
         );
     }
-    // Fragments repeating the same id stay one call.
+    // A late ID names the call that already started at this index.
     let frames = [
         call(
             r#""index":0,"#,
-            r#""id":"a","#,
+            "",
             r#"{"name":"read","arguments":"{\"path\":"}"#,
         ),
         call(r#""index":0,"#, r#""id":"a","#, r#"{"arguments":"\"x\"}"}"#),
@@ -1204,5 +1204,19 @@ fn chat_tool_calls_split_on_a_new_id_under_a_reused_index() {
         ),
         call(r#""index":0,"#, "", r#"{"arguments":"\"y\"}"}"#),
     ];
-    assert_eq!(calls(&frames), [two.clone(), two]);
+    assert_eq!(calls(&frames), [two.clone(), two.clone()]);
+
+    // A repeated ID resumes its earlier call and retargets subsequent ID-less fragments.
+    let index = r#""index":0,"#;
+    let frames = [
+        call(
+            index,
+            r#""id":"a","#,
+            r#"{"name":"read","arguments":"{\"path\":"}"#,
+        ),
+        call(index, r#""id":"b","#, grep),
+        call(index, r#""id":"a","#, r#"{"arguments":"\"x\""}"#),
+        call(index, "", r#"{"arguments":"}"}"#),
+    ];
+    assert_eq!(calls(&frames), [two.clone(), two], "interleaved IDs");
 }

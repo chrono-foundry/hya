@@ -2535,6 +2535,7 @@ pub mod openai {
         tools: BTreeMap<usize, ToolAsm>,
         /// Wire `index` to the `tools` key of the call it currently names.
         tool_slots: BTreeMap<usize, usize>,
+        tool_ids: BTreeMap<String, usize>,
         finish: Option<FinishReason>,
         usage: TokenUsage,
         finished: bool,
@@ -2550,6 +2551,7 @@ pub mod openai {
                 text_part: None,
                 tools: BTreeMap::new(),
                 tool_slots: BTreeMap::new(),
+                tool_ids: BTreeMap::new(),
                 finish: None,
                 usage: TokenUsage::default(),
                 finished: false,
@@ -2577,29 +2579,32 @@ pub mod openai {
             }
         }
 
-        /// Some servers reuse or omit `index` for parallel calls: a new call id
-        /// under a known index starts a new call instead of extending the old one.
+        /// Explicit IDs survive index collisions. An index-only fragment follows
+        /// the most recently seen call at that index.
         fn slot(&mut self, index: usize, id: Option<&str>) -> &mut ToolAsm {
-            let next = self.tools.last_key_value().map_or(0, |(k, _)| k + 1);
-            let key = match self.tool_slots.get(&index) {
-                Some(&k)
-                    if id.is_none_or(|id| {
-                        self.tools[&k]
-                            .provider_data
-                            .as_ref()
-                            .and_then(|d| d.get("call_id"))
-                            .and_then(Value::as_str)
-                            .is_none_or(|c| c == id)
-                    }) =>
-                {
-                    k
-                }
-                _ => {
-                    self.tool_slots.insert(index, next);
-                    next
-                }
-            };
-            self.tools.entry(key).or_insert_with(ToolAsm::new)
+            let known = id.and_then(|id| self.tool_ids.get(id).copied());
+            let key = known
+                .or_else(|| {
+                    self.tool_slots.get(&index).copied().filter(|key| {
+                        // A new ID can still name a call that began without one.
+                        id.is_none()
+                            || self.tools[key]
+                                .provider_data
+                                .as_ref()
+                                .and_then(|data| data.get("call_id"))
+                                .is_none()
+                    })
+                })
+                .unwrap_or_else(|| self.tools.last_key_value().map_or(0, |(k, _)| k + 1));
+            self.tool_slots.insert(index, key);
+            let entry = self.tools.entry(key).or_insert_with(ToolAsm::new);
+            if let Some(id) = id
+                && known.is_none()
+            {
+                self.tool_ids.insert(id.into(), key);
+                entry.set_provider_field("call_id", Value::String(id.into()));
+            }
+            entry
         }
 
         fn close(&mut self) -> Vec<Event> {
@@ -2610,6 +2615,8 @@ pub mod openai {
             let (session, message, mut out) = (self.session, self.message, Vec::new());
             self.end_r(&mut out);
             self.end_t(&mut out);
+            self.tool_slots.clear();
+            self.tool_ids.clear();
             for (_, e) in std::mem::take(&mut self.tools) {
                 let input = e.input(self.finish == Some(FinishReason::Length));
                 out.push(Event::ToolCallRequested {
@@ -2920,9 +2927,6 @@ pub mod openai {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
                         let entry = self.slot(idx, id);
-                        if let Some(id) = id {
-                            entry.set_provider_field("call_id", Value::String(id.into()));
-                        }
                         if let Some(sig) = t
                             .pointer("/extra_content/google/thought_signature")
                             .and_then(Value::as_str)
@@ -3078,9 +3082,6 @@ pub mod openai {
                         let idx = t.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
                         let id = t.id.filter(|s| !s.is_empty());
                         let entry = self.slot(idx, id.as_deref());
-                        if let Some(id) = id {
-                            entry.set_provider_field("call_id", Value::String(id.into_owned()));
-                        }
                         if let Some(sig) = t
                             .extra_content
                             .and_then(|e| e.0.google)
