@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test"
-import { createTurnRunner } from "../src/app/controller"
+import { createRevertController, createTurnRunner } from "../src/app/controller"
 import { HttpError, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
 import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
@@ -219,6 +219,21 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
 })
 
 describe("projected busy flag", () => {
+  test.each(["syncSession", "setSessions"] as const)("an idle projection clears busy after losing the live idle event via %s", (refresh) => {
+    const store = createAppStore()
+    const idle = { id: "s1", agent: "hya-main", workdir: "/workspace", lastSeq: "2" }
+    const busy = { ...idle, lastSeq: "1", busy: true }
+    store.setSessions([busy])
+    store.openSession(busy)
+
+    if (refresh === "syncSession") store.syncSession(idle)
+    else store.setSessions([idle])
+
+    expect(store.state.selected?.lastSeq).toBe("2")
+    expect(turnActive(store.state)).toBe(false)
+    expect(store.state.sessions[0]?.busy).not.toBe(true)
+  })
+
   test("a reopened busy session can be cancelled and follows the projection's busy flag", async () => {
     const store = createAppStore(), s = { id: "reattached", agent: "hya-main", workdir: "/workspace", busy: true }
     store.setSessions([s]); store.openSession(s)
@@ -227,9 +242,40 @@ describe("projected busy flag", () => {
     expect(turnActive(store.state)).toBe(true)
     await runner.cancel()
     expect(cancelTurn).toHaveBeenCalledWith("reattached", "current")
+    store.patchSessionRows(new Map([["reattached", { title: "Renamed" }]]))
+    expect(turnActive(store.state)).toBe(true)
     store.patchSessionRows(new Map([["reattached", { busy: false }]]))
     expect(store.state.selected?.busy).toBe(false)
     expect(turnActive(store.state)).toBe(false)
+  })
+
+  test("a rejected redo clears the revert marker without clearing live busy", async () => {
+    const store = createAppStore()
+    const session = { id: "s1", agent: "hya-main", workdir: "/workspace", lastSeq: "2", revert: { messageId: "m1" } }
+    store.setSessions([session])
+    store.openSession(session)
+    const controller = createRevertController({
+      store,
+      client: {
+        revertSession: async () => {
+          store.patchSessionRows(new Map([[session.id, { busy: true }]]))
+          throw new HttpError(400, "POST", "/v2/sessions/s1/revert", "nothing to redo")
+        },
+        forkSession: mock(),
+        listMessages: mock(),
+      },
+      composer: () => undefined,
+      openSession: mock(),
+      refresh: mock(),
+      openPicker: mock(),
+    })
+
+    await controller.redo()
+
+    expect(store.state.selected?.revert).toBeUndefined()
+    expect(store.state.sessions[0]?.revert).toBeUndefined()
+    expect(turnActive(store.state)).toBe(true)
+    expect(store.state.sessions[0]?.busy).toBe(true)
   })
 })
 
@@ -237,9 +283,10 @@ describe("selected session sync", () => {
   test("a stale catalog row does not overwrite the newer selected session", () => {
     const store = createAppStore(), a = { id: "a", agent: "hya-main", workdir: "/workspace", title: "Original", lastSeq: "1" }
     store.openSession(a)
-    store.syncSession({ ...a, lastSeq: "2", permissionMode: "bypass" })
+    store.syncSession({ ...a, lastSeq: "2", permissionMode: "bypass", busy: true })
     store.applyCatalog({ sessions: [a], interactions: [], models: [], providers: [], commands: [] })
     expect({ lastSeq: store.state.selected?.lastSeq, mode: store.state.selected?.permissionMode }).toEqual({ lastSeq: "2", mode: "bypass" })
+    expect(turnActive(store.state)).toBe(true)
   })
 })
 
