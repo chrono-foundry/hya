@@ -511,20 +511,36 @@ fn stage_json(path: &Path, val: &impl Serialize) -> io::Result<tempfile::NamedTe
     stage_replace(path, json.as_bytes(), None).map_err(io::Error::other)
 }
 
-fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+/// Stages a sibling that rollback renames over `path`: a copy of a regular file or, on Unix, a
+/// symlink to the same target. `None` means `path` did not exist.
+fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::TempPath>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == EK::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    stage_replace(path, &bytes, Some(fs::metadata(path)?.permissions()))
-        .map(Some)
-        .map_err(io::Error::other)
+    if meta.is_file() {
+        return stage_replace(path, &fs::read(path)?, Some(meta.permissions()))
+            .map(|file| Some(file.into_temp_path()))
+            .map_err(io::Error::other);
+    }
+    #[cfg(unix)]
+    if meta.is_symlink() {
+        let target = fs::read_link(path)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        return tempfile::Builder::new()
+            .make_in(dir, |link| std::os::unix::fs::symlink(&target, link))
+            .map(|link| Some(link.into_temp_path()));
+    }
+    Err(io_err(
+        EK::InvalidInput,
+        format!("{} is not a regular file or symlink", path.display()),
+    ))
 }
 
-fn restore_credential_file(path: &Path, backup: Option<tempfile::NamedTempFile>) -> io::Result<()> {
+fn restore_credential_file(path: &Path, backup: Option<tempfile::TempPath>) -> io::Result<()> {
     match backup {
-        Some(file) => file.persist(path).map(|_| ()).map_err(|e| e.error),
+        Some(file) => file.persist(path).map_err(|e| e.error),
         None => fs::remove_file(path),
     }
 }

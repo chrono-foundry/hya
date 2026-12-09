@@ -898,6 +898,63 @@ base_url = "https://configured.invalid/v1"
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn models_rename_failure_restores_credential_symlinks() {
+        use std::fs;
+
+        let mut failures = Vec::new();
+        for name in ["auth.json", "auth-registrations.json"] {
+            let config = tempfile::tempdir().unwrap();
+            let auth = tempfile::tempdir().unwrap();
+            let models_path = config.path().join("models.toml");
+            fs::create_dir(&models_path).unwrap();
+            let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
+            let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(auth.path()));
+            let mut credential = DummyFlow.credential("account");
+            credential.client_id = Some("client".into());
+            let credential = AuthCredential::OAuth(credential);
+            // A signed-out account makes the re-login rewrite both credential files.
+            let id = store.save("oauth-test", &credential).unwrap();
+            store
+                .begin_logout("oauth-test", id)
+                .unwrap()
+                .unwrap()
+                .finish(false)
+                .unwrap();
+            let link = auth.path().join(name);
+            let source = auth.path().join("managed.json");
+            fs::rename(&link, &source).unwrap();
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+
+            let error = store
+                .save_login(
+                    "oauth-test",
+                    &credential,
+                    SaveAccountOptions::default(),
+                    Some(id),
+                    None,
+                    Some((&models_path, pending)),
+                )
+                .unwrap_err();
+
+            assert!(
+                matches!(&error, OAuthError::Config(message) if message.starts_with("publish ")),
+                "{error}"
+            );
+            let update = r#"{"updated":true}"#;
+            fs::write(&source, update).unwrap();
+            let is_symlink = link.is_symlink();
+            let follows_update = fs::read_to_string(&link).unwrap() == update;
+            if !(is_symlink && follows_update && fs::read_link(&link).unwrap() == source) {
+                failures.push(format!(
+                    "{name}: is_symlink={is_symlink}, follows_update={follows_update}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// Child half of `registration_write_failure_rolls_back_login`, which runs it
     /// under `RLIMIT_FSIZE=2048`.
     #[tokio::test]
