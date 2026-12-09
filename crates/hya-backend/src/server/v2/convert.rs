@@ -655,10 +655,10 @@ pub(crate) struct FrameHub {
 }
 impl FrameHub {
     pub(crate) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
-        if rlock(&self.parents).get(&s) == Some(&p) {
+        if rlock(&self.parents).contains_key(&s) {
             return;
         }
-        wlock(&self.parents).insert(s, p);
+        wlock(&self.parents).entry(s).or_insert(p);
     }
     pub(crate) fn forget_session(&self, s: SessionId) {
         wlock(&self.parents).remove(&s);

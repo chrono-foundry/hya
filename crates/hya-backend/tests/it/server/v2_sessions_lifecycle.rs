@@ -45,6 +45,50 @@ use crate::server::harness::{
 };
 use crate::server::support;
 
+#[tokio::test]
+async fn duplicate_session_created_keeps_child_in_parent_listing() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let dir = std::env::temp_dir();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let app = router(state_of(engine.clone(), &dir).build());
+    let root = create_session(&app, &dir).await;
+    let child = create_session_id(
+        &app,
+        json!({"parent": root, "workdir": dir.to_string_lossy()}),
+    )
+    .await;
+    let child_listing = format!("/v2/sessions?parent={root}");
+    let child_uri = format!("/v2/sessions/{child}");
+    assert_eq!(
+        ok_get(&app, &child_listing).await["sessions"][0]["id"],
+        json!(child)
+    );
+
+    let child_id = child.parse().unwrap();
+    let envelopes = store
+        .append_events(
+            child_id,
+            vec![Event::SessionCreated {
+                session: child_id,
+                parent: None,
+                agent: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                workdir: "/other".into(),
+                project: None,
+                kind: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+    engine.publish_envelopes(envelopes);
+
+    assert_eq!(id_str(&ok_get(&app, &child_uri).await["parent"]), root);
+    assert_eq!(
+        ok_get(&app, &child_listing).await["sessions"][0]["id"],
+        json!(child)
+    );
+}
+
 // ---- Archive ----
 
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {

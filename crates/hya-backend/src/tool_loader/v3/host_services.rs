@@ -114,7 +114,8 @@ pub fn decode_v3_event<M>(
         // Kernel-owned session state. Job events have no typed wire form and
         // travel only as AttachedEvent, which is rejected above.
         Some(
-            E::SessionPermissionModeSet(_)
+            E::SessionCreated(_)
+            | E::SessionPermissionModeSet(_)
             | E::SessionArchived(_)
             | E::SessionUnarchived(_)
             | E::TurnBindingRecorded(_),
@@ -1899,6 +1900,8 @@ mod tests {
 
     #[tokio::test]
     async fn append_events_denies_kernel_owned_events_and_accepts_extensions() {
+        use w::event::Payload;
+
         let appended = Arc::new(AtomicUsize::new(0));
         let host: Arc<dyn abi::HostRuntime> = Arc::new(CountingHost {
             appended: Arc::clone(&appended),
@@ -1906,14 +1909,14 @@ mod tests {
         let rpc = runtime_host_rpc("third-party/bundle", host, None);
         let dispatch = rpc.dispatch.expect("dispatch installed");
         let sess = SessionId::new();
-        let append = |payload: Option<w::event::Payload>| {
+        let append = |payload: Option<Payload>| {
             let mut pkt = Packet::<_, Attachment>::new(h::AppendEventsRequest {
                 session: sess.to_string(),
                 fence: None,
                 events: vec![],
             });
             let payload = payload.unwrap_or_else(|| {
-                w::event::Payload::Extension(w::EventExtension {
+                Payload::Extension(w::EventExtension {
                     bundle: "third-party/bundle".into(),
                     kind: "note".into(),
                     payload: Some(
@@ -1938,14 +1941,26 @@ mod tests {
             });
             dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
         };
-        let denied = append(Some(w::event::Payload::SessionPermissionModeSet(
-            w::SessionPermissionModeSet {
+        for payload in [
+            Payload::SessionPermissionModeSet(w::SessionPermissionModeSet {
                 mode: "yolo".into(),
-            },
-        )))
-        .await;
-        assert_eq!(denied.code, STATUS_PERMISSION_DENIED);
-        assert_eq!(appended.load(Ordering::SeqCst), 0);
+            }),
+            Payload::SessionCreated(w::SessionCreated {
+                agent: "build".into(),
+                model: Some(w::ModelRef {
+                    provider: "fake".into(),
+                    model: "fake".into(),
+                    ..Default::default()
+                }),
+                workdir: b"/other".to_vec(),
+                kind: w::SessionKind::Project as i32,
+                ..Default::default()
+            }),
+        ] {
+            let denied = append(Some(payload)).await;
+            assert_eq!(denied.code, STATUS_PERMISSION_DENIED, "{}", denied.message);
+            assert_eq!(appended.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(append(None).await.code, STATUS_OK);
         assert_eq!(appended.load(Ordering::SeqCst), 1);
     }
