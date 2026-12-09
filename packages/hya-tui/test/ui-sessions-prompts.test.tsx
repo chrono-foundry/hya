@@ -230,11 +230,15 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     }
   })
 
-  test.each(["terminal refocus", "resize from 80×11 to 80×24"] as const)("a question re-arms after %s", async (reveal) => {
-    const resize = reveal !== "terminal refocus"
+  test.each([
+    ["terminal refocus", 24],
+    ["resize from 80×11 to 80×24", 11],
+    ["resize from 80×12 to 80×24", 12],
+  ] as const)("a question re-arms after %s", async (_reveal, height) => {
+    const resize = height < 24
     app = await renderApp({
       width: 80,
-      height: resize ? 11 : 24,
+      height,
       preset: "workspace",
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
     })
@@ -255,8 +259,18 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
       const turns = () => app!.backend.calls.filter((c) => c.method === "POST" && c.path.endsWith("/turns"))
       app.store.setInteractions([{ id: "q1", session: "s1", type: "INTERACTION_TYPE_QUESTION", title: "Which color?", options: ["Blue", "Green"] }])
       await app.render()
-      if (resize) expect(app.frame()).not.toMatch(/Question|Which color\?|Blue|Green|q1/)
-      now += promptArmMs + 1
+      if (height === 11) expect(app.frame()).not.toMatch(/Question|Which color\?|Blue|Green|q1/)
+      now += 650
+      if (height === 12) {
+        await app.press("RETURN")
+        expect(answers()).toEqual([])
+        expect(turns()).toEqual([])
+        expect(app.controller.ui.composerInput?.text).toBe(draft)
+        const frame = app.frame()
+        expect(frame).not.toMatch(/Question|Which color\?|Blue|Green/)
+        expect(frame).not.toContain("Enter sends the input as the answer")
+        expect(frame).toContain("Resize taller to view and answer · q1")
+      }
 
       if (resize) await app.resize(80, 24)
       else {
@@ -265,6 +279,7 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
         await app.render()
       }
       expect(app.frame()).toContain("Which color?")
+      expect(app.frame()).toContain("Enter sends the input as the answer · q1")
       await app.press("RETURN")
       expect(answers()).toEqual([])
       expect(turns()).toEqual([])
