@@ -146,19 +146,18 @@ unsafe impl Send for RawSqliteHandle {}
 /// hold the connection's pool slot.
 struct BoundedReader {
     conn: sqlx::pool::PoolConnection<sqlx::Sqlite>,
-    handle: RawSqliteHandle,
-    interrupt_on_drop: bool,
+    interrupt_on_drop: Option<(RawSqliteHandle, Arc<AtomicBool>)>,
 }
 
 impl Drop for BoundedReader {
     fn drop(&mut self) {
-        if self.interrupt_on_drop {
+        if let Some((handle, abandoned)) = &self.interrupt_on_drop {
+            // SQLite clears interrupts issued before a statement starts.
+            abandoned.store(true, Ordering::Release);
             // Abort a runaway VM step so its WAL read mark is released.
             // SAFETY: `conn` keeps the connection open, and SQLite allows
             // `sqlite3_interrupt` from any thread.
-            unsafe { libsqlite3_sys::sqlite3_interrupt(self.handle.0.as_ptr()) };
-            // The interrupt stays in effect while any statement of this
-            // connection is still active, so no other read may reuse it.
+            unsafe { libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr()) };
             self.conn.close_on_drop();
         }
     }
@@ -858,14 +857,21 @@ impl SessionStore {
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
             let mut conn = pool.acquire().await?;
-            let handle = RawSqliteHandle(conn.lock_handle().await?.as_raw_handle());
+            let mut locked = conn.lock_handle().await?;
+            let interrupt_on_drop = interrupt.then(|| {
+                let abandoned = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&abandoned);
+                locked.set_progress_handler(1_000, move || !flag.load(Ordering::Acquire));
+                (RawSqliteHandle(locked.as_raw_handle()), abandoned)
+            });
+            drop(locked);
             let mut reader = BoundedReader {
                 conn,
-                handle,
-                interrupt_on_drop: interrupt,
+                interrupt_on_drop,
             };
             let value = read(&mut reader.conn).await;
-            reader.interrupt_on_drop = false;
+            // The returned connection retains an inert handler until replacement or close.
+            reader.interrupt_on_drop = None;
             value
         })
         .await;
