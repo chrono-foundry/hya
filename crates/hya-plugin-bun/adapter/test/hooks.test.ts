@@ -140,6 +140,26 @@ test("chat.params handles lineage, legacy headers/wrapped requests, frozen share
   expect(reply).toEqual({ outcome: "continue", patch: { system: "first, original" } })
 })
 
+test("chat.params rejects a legacy top_p reply without applying its temperature edit", async () => {
+  const params = { session: "s", message: "m", request: { model: "m", temperature: 0.2 } }
+  const spy = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    const reply = await runChatParamsHooks([
+      { "chat.params": () => ({ outcome: "continue", request: { top_p: 0.25, temperature: 0.5 } }) },
+    ], params)
+    expect(reply).toEqual({ outcome: "continue", patch: {} })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(spy.mock.calls[0]?.[0]).toContain("chat.params: invalid return")
+  } finally { spy.mockRestore() }
+})
+
+test("chat.params accepts a legacy null top_p placeholder", async () => {
+  const reply = await runChatParamsHooks([
+    { "chat.params": () => ({ outcome: "continue", request: { top_p: null, temperature: 0.5 } }) },
+  ], { session: "s", message: "m", request: { model: "m", temperature: 0.2 } })
+  expect(reply).toEqual({ outcome: "continue", patch: { temperature: 0.5 } })
+})
+
 test("chat.params full_history negotiates a 2.41 MB rewrite over adapter stdio", async () => {
   const ext = await writeExt("history", `export default { id: "h", server: async () => ({
     "chat.params.scope": "full_history",

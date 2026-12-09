@@ -715,6 +715,11 @@ impl<'de> Deserialize<'de> for ChatParamsOutcomeWire {
         let patch = match (patch, request) {
             (Some(p), None) => p,
             (None, Some(mut r)) => {
+                if r.remove("top_p").is_some_and(|v| !v.is_null()) {
+                    return Err(serde::de::Error::custom(
+                        "chat.params field top_p is unsupported",
+                    ));
+                }
                 if let Some(v) = r.remove("reasoning")
                     && !v.is_null()
                 {

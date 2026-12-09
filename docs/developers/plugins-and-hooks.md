@@ -250,3 +250,5 @@ By default, `chat.params` sends `scope: "params_only"` so system-prompt and samp
 | `full_history` | Above + full `messages` array and `tools` schemas | 16 MiB |
 
 In managed Bun, set `"chat.params.scope": "last_message"` alongside `"chat.params"` and return the changed fields directly (e.g. `{ system: "Be concise.\n" + (request.system ?? "") }`). In a JSON-RPC process, reply with `{ "outcome": "continue", "patch": { ... } }` (omitted keys stay unchanged; `null` clears optional scalars). Hya does not pass `top_p` to providers, so a patch that sets `top_p` is rejected.
+
+For legacy replies that wrap fields in `request`, Hya ignores an old `"top_p": null` placeholder. A non-null `top_p` in `request` invalidates the entire reply.

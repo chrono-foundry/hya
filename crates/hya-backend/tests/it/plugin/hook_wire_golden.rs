@@ -79,7 +79,7 @@ fn legacy_chat_params_request_normalizes_to_current_patch() {
         "request": {
             "model": "routed/echo", "system": "rewritten", "temperature": 0.5,
             "reasoning": "low", "headers": {"x-test": "live"},
-            "reasoning_effort": "medium", "extra": {}, "old_extension": true,
+            "reasoning_effort": "medium", "extra": {}, "old_extension": true, "top_p": null,
             "messages": [], "tools": []
         }
     });
@@ -101,4 +101,14 @@ fn hook_wire_golden_declared_and_legacy_chat_params() {
     every_hook_keeps_its_wire_shape();
     bundle_declared_hook_points_are_registered_by_name();
     legacy_chat_params_request_normalizes_to_current_patch();
+}
+
+#[test]
+fn legacy_chat_params_rejects_top_p_with_temperature() {
+    let reply = serde_json::json!({
+        "outcome": "continue",
+        "request": { "top_p": 0.25, "temperature": 0.5 }
+    });
+    let err = serde_json::from_value::<ChatParamsOutcomeWire>(reply).unwrap_err();
+    assert!(err.to_string().contains("top_p"), "{err}");
 }

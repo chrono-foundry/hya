@@ -87,7 +87,11 @@ export async function runChatParamsHooks(hooks: readonly ExtensionHooks[], param
     let ret: W.ChatParamsPatch | undefined
     if (isRecord(raw)) {
       const { request, outcome, ...outer } = raw
-      if ((request === undefined || isRecord(request)) && (outcome === undefined || (request !== undefined && outcome === "continue"))) {
+      if (
+        (request === undefined || isRecord(request)) &&
+        (outcome === undefined || (request !== undefined && outcome === "continue")) &&
+        (request === undefined || !Object.hasOwn(request, "top_p") || request.top_p === null)
+      ) {
         const leg = !isRecord(request) ? {} : Object.fromEntries(Object.entries(canon(request)).filter(([k]) => PATCH_FIELDS.has(k)))
         if (scope === "params_only") delete leg.messages; if (scope !== "full_history") delete leg.tools
         const p = { ...leg, ...canon(outer) }
