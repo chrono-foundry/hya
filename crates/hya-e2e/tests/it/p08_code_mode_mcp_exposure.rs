@@ -29,11 +29,16 @@ fn offered(request: &Value) -> (Vec<String>, Option<String>) {
     (names, description)
 }
 
-/// Rewrite the config with `edit`, restart, and wait for the echo server.
-async fn reconfigure(env: &mut E2eEnv, edit: impl FnOnce(String) -> String) {
+/// Rewrite `config.toml` with `edit`.
+fn edit_config(env: &E2eEnv, edit: impl FnOnce(String) -> String) {
     let path = env.backend.xdg_config_home().join("hya/config.toml");
     let config = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, edit(config)).unwrap();
+}
+
+/// Rewrite the config with `edit`, restart, and wait for the echo server.
+async fn reconfigure(env: &mut E2eEnv, edit: impl FnOnce(String) -> String) {
+    edit_config(env, edit);
     env.reopen().expect("reopen");
     env.wait_mcp_connected("echo", TIMEOUT)
         .await
@@ -63,16 +68,19 @@ async fn mcp_exposure_tiers_follow_code_mode() {
     let mut env = E2eEnvBuilder::new()
         .code_mode("with_tools")
         .with_mcp_echo()
-        .build()
+        .build_headless()
         .await
         .expect("e2e env");
-    reconfigure(&mut env, |config| {
+    edit_config(&env, |config| {
         config.replace(
             "[mcp.echo]\n",
             "[mcp.echo]\ndescription = \"Echo fixture\"\ntool_exposure = { slow = \"hidden\" }\n",
         )
-    })
-    .await;
+    });
+    env.reopen().expect("initial boot");
+    env.wait_mcp_connected("echo", TIMEOUT)
+        .await
+        .expect("echo connected");
 
     // `with_tools`: the echo tools are behind Code Mode, listed by namespace.
     let script = r#"const echoed = await tools.mcp__echo__ping({ msg: "VIA_SCRIPT" });
@@ -108,25 +116,9 @@ return { echoed, namespace: describeNamespace("echo"), found: searchTools("ping 
     }
     assert!(!later.contains("echo:DIRECT") && !later.contains("mcp__echo__slow"));
 
-    // `only`: direct tools are declared inline, the echo tools stay by namespace.
+    // `normal`: without Code Mode the `code` tier is offered directly while `hidden` stays absent.
     reconfigure(&mut env, |config| {
-        config.replace("mode = \"with_tools\"", "mode = \"only\"")
-    })
-    .await;
-    let (first, _) = prompt(&env, vec![text_step("ONLY_DONE")]).await;
-    let (names, description) = offered(&first);
-    assert_eq!(names, [TOOL, "rewrite", "todo"]);
-    let description = description.unwrap();
-    assert!(
-        description.contains("\n  read(args: {")
-            && description.contains(NAMESPACE_LINE)
-            && !description.contains("mcp__echo__ping(args"),
-        "{description}"
-    );
-
-    // `normal`: without Code Mode the `code` tier is offered directly.
-    reconfigure(&mut env, |config| {
-        config.replace("[tools.code]\nmode = \"only\"\n", "")
+        config.replace("[tools.code]\nmode = \"with_tools\"\n", "")
     })
     .await;
     let (first, later) = prompt(

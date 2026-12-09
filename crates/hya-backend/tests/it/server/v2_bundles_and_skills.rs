@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::provider_test_support::FakeProvider;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use futures::future::BoxFuture;
@@ -21,7 +22,6 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, V2Grpc, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 use tower::ServiceExt;

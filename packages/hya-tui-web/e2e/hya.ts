@@ -207,6 +207,8 @@ export const launchTest = withOptions.extend<{ workspace: Workspace }>({
         HYA_BIN: hyaBin,
         HYA_TUI_RECONNECT_GAP_MS: "50",
         HYA_TUI_RECONNECT_POLL_MS: "50",
+        HYA_TUI_PROMPT_ARM_MS: "20",
+        HYA_EPHEMERAL_UNWATCHED_GRACE_MS: "150",
         ...(fakeModel ? { HYA_MODEL: fakeModelRef } : {}),
       },
     }
@@ -264,6 +266,7 @@ export const test = withOptions.extend<Fixtures>({
       HYA_TUI_CONFIG: join(dirname(backend.dir), "config", "hya", "tui.json"),
       HYA_DISABLE_LOCAL_DISCOVERY: "1",
       HYA_DISABLE_MODELS_FETCH: "1",
+      HYA_TUI_PROMPT_ARM_MS: "20",
     }
     try {
       await use(async (command, options = {}) => {
@@ -325,11 +328,11 @@ async function statusRows(term: Tui): Promise<string[] | undefined> {
   return lines.slice(Math.max(0, at - 1)).map((line) => line.slice(left).replace(/│.*$/, "").replace(/(?:^|\s{2,})█\s*$/, "").trimEnd())
 }
 
-/** Mirrors `promptArmMs` in packages/hya-tui/src/state/store.ts: a prompt ignores digits and Enter for its first 400 ms on screen. */
-const promptArmMs = 400
+/** Matches `HYA_TUI_PROMPT_ARM_MS="20"` above plus render slack (`promptArmMs` in packages/hya-tui/src/state/store.ts). */
+const promptArmWaitMs = 35
 /** Answer the permission or question prompt already on screen with `key`, once the TUI accepts prompt keys. */
 export async function answerPrompt(term: Tui, key: string): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, promptArmMs))
+  await new Promise((resolve) => setTimeout(resolve, promptArmWaitMs))
   await term.press(key)
 }
 

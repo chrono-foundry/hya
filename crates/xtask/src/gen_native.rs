@@ -507,8 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn check_native_and_version_metadata() {
-        run_check(Vec::new()).unwrap();
+    fn version_metadata_matches_abi() {
         let manifest: toml::Value = toml::from_str(
             &fs::read_to_string(crate::root().join("crates/hya-native-v3-wire/Cargo.toml"))
                 .unwrap(),
@@ -522,55 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_breaking_lock_vs_prior_baseline() {
-        let t = fixture();
-        let r = t.path();
-        let baseline = r.join("prior.lock");
-        fs::copy(r.join(LOCK), &baseline).unwrap();
-        let host = r.join(SOURCE).join("host.proto");
-        let orig = fs::read_to_string(&host).unwrap();
-        fs::write(
-            &host,
-            orig.replace("bool exists = 1;", "string exists = 1;"),
-        )
-        .unwrap();
-        fs::write(r.join(LOCK), compile_descriptor(r, r).unwrap()).unwrap();
-        assert!(
-            format!(
-                "{:#}",
-                check(r, &["--baseline".into(), baseline.display().to_string()]).unwrap_err()
-            )
-            .contains("changed or removed field hya.native.v3.host.SessionExistsResponse.exists")
-        );
-    }
-
-    #[test]
-    fn compatibility_enum_addition_rejected() {
-        let t = fixture();
-        let contract = t.path().join(SOURCE).join("contract.proto");
-        fs::write(
-            &contract,
-            fs::read_to_string(&contract).unwrap().replace(
-                "ENCODING_PROTOJSON = 2;",
-                "ENCODING_PROTOJSON = 2;\n  ENCODING_EXTRA = 3;",
-            ),
-        )
-        .unwrap();
-        assert!(
-            generate(t.path(), false, None)
-                .unwrap_err()
-                .to_string()
-                .contains("changed enum values for hya.native.v3.Encoding")
-        );
-    }
-
-    #[test]
-    fn compatibility_append_only_staleness_and_mutations() {
-        // Append-only method/field accepted, staleness and mutations rejected
+    fn compatibility_append_only_staleness_and_baseline() {
+        // Append-only method/field accepted, staleness and --baseline regressions rejected.
+        // Breaking field/enum/method/interface mutations are covered exhaustively in abi_v3::tests.
         let t = fixture();
         let d = t.path();
+        let orig_lock = d.join("orig.lock");
+        fs::copy(d.join(LOCK), &orig_lock).unwrap();
+
         let host = d.join(SOURCE).join("host.proto");
-        let with_m = fs::read_to_string(&host).unwrap()
+        let orig_host = fs::read_to_string(&host).unwrap();
+        let with_m = orig_host
             .replace("  rpc AllowedWorkspaceRoots", "  rpc AddedMethod(Empty) returns (Empty) {\n    option (hya.native.v3.method_id) = 14;\n    option (hya.native.v3.introduced_in) = 2;\n  }\n\n  rpc AllowedWorkspaceRoots")
             .replace("option (hya.native.v3.interface_id) = 1;", "option (hya.native.v3.interface_id) = 1;\n  option (hya.native.v3.interface_revision) = 2;");
         let additive = with_m.replace(
@@ -581,6 +542,26 @@ mod tests {
         generate(d, false, None).unwrap();
         generate(d, true, None).unwrap();
         assert!(fs::read_to_string(d.join(GENERATED).join("dispatch.rs")).unwrap().contains("ADDED_METHOD: added_method(crate::wire::Empty) -> crate::wire::Empty = (14, 2);"));
+
+        // Checking the original (smaller) schema against the updated additive baseline fails.
+        let additive_lock = d.join("additive.lock");
+        fs::copy(d.join(LOCK), &additive_lock).unwrap();
+        fs::write(&host, &orig_host).unwrap();
+        fs::copy(&orig_lock, d.join(LOCK)).unwrap();
+        generate(d, false, None).unwrap();
+        let err = format!(
+            "{:#}",
+            check(
+                d,
+                &["--baseline".into(), additive_lock.display().to_string()]
+            )
+            .unwrap_err()
+        );
+        assert!(
+            err.contains("differs incompatibly from baseline"),
+            "unexpected baseline error: {err}"
+        );
+
         fs::write(d.join(GENERATED).join(EMBEDDED), b"stale").unwrap();
         assert!(
             generate(d, true, None)
@@ -588,45 +569,5 @@ mod tests {
                 .to_string()
                 .contains("descriptor.bin is stale")
         );
-        // Snapshot the updated additive lockfile so each mutation check runs in parallel.
-        let additive_lock = fs::read(d.join(LOCK)).unwrap();
-        let mutations = [
-            (with_m, "changed or removed field"),
-            (
-                additive.replace("bool exists = 1", "string exists = 1"),
-                "changed or removed field",
-            ),
-            (
-                additive.replace("method_id) = 14", "method_id) = 15"),
-                "changed or removed",
-            ),
-            (
-                additive.replace("interface_id) = 1;", "interface_id) = 99;"),
-                "removed interface",
-            ),
-        ];
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = mutations
-                .into_iter()
-                .map(|(changed, diag)| {
-                    let lock_bytes = additive_lock.as_slice();
-                    scope.spawn(move || {
-                        let case = fixture();
-                        let root = case.path();
-                        fs::write(root.join(LOCK), lock_bytes).unwrap();
-                        fs::write(root.join(SOURCE).join("host.proto"), changed).unwrap();
-                        assert!(
-                            generate(root, false, None)
-                                .unwrap_err()
-                                .to_string()
-                                .contains(diag)
-                        );
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle.join().unwrap();
-            }
-        });
     }
 }

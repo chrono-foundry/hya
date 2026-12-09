@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
@@ -25,7 +26,6 @@ use hya_backend::tool::permission::{
     Action, AskRequest, Decision, GrantScope, Invocation, Mode, RememberScope, Resource,
 };
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, PermissionRuleSpec};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,

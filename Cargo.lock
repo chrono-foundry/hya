@@ -1557,16 +1557,11 @@ dependencies = [
 name = "hya-api"
 version = "0.0.0"
 dependencies = [
- "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
  "eventsource-stream",
  "futures",
- "http-body-util",
- "hya-backend",
- "hya-e2e",
- "hya-native-v3-wire",
  "prost",
  "reqwest",
  "serde",
@@ -1575,7 +1570,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
- "tower",
 ]
 
 [[package]]
@@ -1606,7 +1600,6 @@ dependencies = [
  "hya-abi-v3-conformance",
  "hya-api",
  "hya-cli-driver-example",
- "hya-e2e",
  "hya-native-v3-wire",
  "hyper",
  "hyper-util",

@@ -98,6 +98,10 @@ pub(crate) fn files_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let bytes = bytes.as_ref();
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
@@ -168,7 +172,12 @@ pub(crate) fn write_tgz(
 ) -> Result<PathBuf> {
     fs::create_dir_all(out)?;
     let tmp = tempfile::NamedTempFile::new_in(out)?;
-    let mut tar = tar::Builder::new(GzBuilder::new().write(tmp.reopen()?, Compression::best()));
+    let level = if cfg!(test) {
+        Compression::fast()
+    } else {
+        Compression::best()
+    };
+    let mut tar = tar::Builder::new(GzBuilder::new().write(tmp.reopen()?, level));
     f(&mut tar)?;
     tar.into_inner()?.finish()?;
     let path = out.join(name);

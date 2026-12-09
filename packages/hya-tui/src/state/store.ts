@@ -235,7 +235,8 @@ export function promptView(interaction: Interaction, ctx: PromptContext, positio
   return { ...base, kind: "permission", title, headline: tool && card?.summary ? `${tool}  ${card.summary}` : title, ...(card?.summary ? { summary: card.summary } : {}), ...(tool ? { tool } : {}), body: clipBody(body), options: [{ label: "Allow once", choice: { kind: "allowOnce" } }, ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []), { label: "Deny", choice: { kind: "deny" } }] }
 }
 /** How long a prompt is on screen before a digit or Enter answers it, so a key meant for the composer does not. */
-export const promptArmMs = 400
+const promptArmEnv = Number(process.env.HYA_TUI_PROMPT_ARM_MS)
+export const promptArmMs = Number.isFinite(promptArmEnv) && promptArmEnv > 0 ? Math.floor(promptArmEnv) : 400
 export function promptKey(view: PromptView, { index, draft, armed }: { index: number; draft: string; armed: boolean }, key: KeyLike): { type: "none" } | { type: "blocked" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
   if (key.ctrl || key.meta || key.shift) return { type: "none" }
   const text = draft.trim(), enter = isEnter(key)

@@ -2,27 +2,27 @@ import { afterEach, expect, test } from "bun:test"
 import { readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { cleanupTempDirs, initializeRequest, makeTempDir, runAdapterProcess, shutdownRequest } from "./helpers"
+import { cleanupTempDirs, initializeRequest, makeTempDir, runAdapterInProcess, runAdapterProcess, shutdownRequest } from "./helpers"
 
 afterEach(cleanupTempDirs)
 const writeExt = async (root: string, name: string, body: string) => { const f = path.join(root, name); await writeFile(f, body); return f }
 const exampleRuntime = path.join(import.meta.dir, "fixtures", "example_runtime.js")
 
 test("initialize returns identity, validates activation metadata, and rejects unknown methods", async () => {
-  const base = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "missing", params: {} }, shutdownRequest(3)])
+  const base = await runAdapterInProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "missing", params: {} }, shutdownRequest(3)])
   expect(base[0]?.result).toEqual({ protocol_version: 1, plugin: { id: "bun", version: "1.0.0", kind: "bun" }, hooks: [], tools: [], skills: [], workspaceAdapters: [] })
   expect(base[1]?.error?.code).toBe(-32601)
   expect(base[2]?.result).toEqual({})
 
-  const named = await runAdapterProcess([initializeRequest(4, { activation_id: "act", lifecycle: "resident" }), shutdownRequest(5)], { argv: ["--plugin-id", "bundle/example"] })
+  const named = await runAdapterInProcess([initializeRequest(4, { activation_id: "act", lifecycle: "resident" }), shutdownRequest(5)], { argv: ["--plugin-id", "bundle/example"] })
   expect(named[0]?.result).toMatchObject({ plugin: { id: "bundle/example", version: "1.0.0", kind: "bun" } })
 
-  const bad = await runAdapterProcess([initializeRequest(6, { activation_id: "lonely" }), shutdownRequest(7)])
+  const bad = await runAdapterInProcess([initializeRequest(6, { activation_id: "lonely" }), shutdownRequest(7)])
   expect(bad[0]?.error?.code).toBe(-32602)
   expect(bad[0]?.error?.message).toContain("activation_id and lifecycle must be supplied together")
 })
 
-test("loads extensions via --bundle-extension, --extension, and file:// URL with frozen empty context", async () => {
+test("loads extensions via path and file:// URL with frozen empty context", async () => {
   const root = await makeTempDir()
   const ext = await writeExt(root, "ctx.ts", `export default { id: "ctx", server: async (c) => {
     if (!c || Object.keys(c).length !== 0 || !Object.isFrozen(c)) throw new Error("bad context")
@@ -33,7 +33,7 @@ test("loads extensions via --bundle-extension, --extension, and file:// URL with
     ["--plugin-id", "shared-plugin", "--extension", ext],
     ["--bundle-extension", pathToFileURL(ext).href],
   ]) {
-    const res = await runAdapterProcess([
+    const res = await runAdapterInProcess([
       initializeRequest(1, argv.includes("--plugin-id") ? {} : { activation_id: "a", lifecycle: "transient" }),
       { jsonrpc: "2.0", id: 2, method: "tool/call", params: { tool: "ping", session: "s", call: "c", input: {} } },
       shutdownRequest(3),
@@ -44,7 +44,7 @@ test("loads extensions via --bundle-extension, --extension, and file:// URL with
 })
 
 test("loads documented example shapes and executes JSON-Schema tools with metadata", async () => {
-  const ex = await runAdapterProcess([
+  const ex = await runAdapterInProcess([
     initializeRequest(1, { activation_id: "a", lifecycle: "transient" }),
     { jsonrpc: "2.0", id: 2, method: "tool/call", params: { tool: "echo", session: "s", call: "c", input: { value: [1, 2, 3] } } },
     shutdownRequest(3),
@@ -58,7 +58,7 @@ test("loads documented example shapes and executes JSON-Schema tools with metada
       execute: async (args, ctx) => { ctx.metadata({ title: "Greeting", metadata: { via: "ctx" } }); return { output: "hi " + args.name, metadata: { direct: true } } } } },
     event: async () => {},
   }) }`)
-  const res = await runAdapterProcess([
+  const res = await runAdapterInProcess([
     initializeRequest(4),
     { jsonrpc: "2.0", id: 5, method: "tool/call", params: { tool: "greet", session: "s", call: "c", input: { name: "Ada" } } },
     shutdownRequest(6),
@@ -107,36 +107,36 @@ export default { id: "noisy", server: async () => ({
 test("publishes Skill contributions and rejects digest mismatches", async () => {
   const root = await makeTempDir()
   const okExt = await writeExt(root, "ok.ts", `export default { id: "s", server: async () => ({ skills: [{ id: "reviewer", content: "test", digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }] }) }`)
-  const ok = await runAdapterProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", okExt] })
+  const ok = await runAdapterInProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", okExt] })
   expect(ok[0]?.result).toMatchObject({ skills: [{ id: "reviewer", content: "test", digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }] })
 
   const badExt = await writeExt(root, "bad.ts", `export default { id: "b", server: async () => ({ skills: [{ id: "reviewer", content: "test", digest: "${"0".repeat(64)}" }] }) }`)
-  const bad = await runAdapterProcess([initializeRequest(3), shutdownRequest(4)], { argv: ["--bundle-extension", badExt] })
+  const bad = await runAdapterInProcess([initializeRequest(3), shutdownRequest(4)], { argv: ["--bundle-extension", badExt] })
   expect(bad[0]?.error?.code).toBe(-32603); expect(bad[0]?.error?.message).toContain("digest does not match")
 })
 
 test("publishes workspaceAdapters and rejects malformed declarations", async () => {
   const root = await makeTempDir()
   const okExt = await writeExt(root, "ok.ts", `export default { id: "w", server: async () => ({ workspaceAdapters: [{ type: "example", name: "Example", description: "Desc" }] }) }`)
-  const ok = await runAdapterProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", okExt] })
+  const ok = await runAdapterInProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", okExt] })
   expect(ok[0]?.result).toMatchObject({ workspaceAdapters: [{ type: "example", name: "Example", description: "Desc" }] })
 
   const badExt = await writeExt(root, "bad.ts", `export default { id: "bw", server: async () => ({ workspaceAdapters: [{ type: "", name: "Nope", description: "x" }] }) }`)
-  const bad = await runAdapterProcess([initializeRequest(3), shutdownRequest(4)], { argv: ["--bundle-extension", badExt] })
+  const bad = await runAdapterInProcess([initializeRequest(3), shutdownRequest(4)], { argv: ["--bundle-extension", badExt] })
   expect(bad[0]?.error?.code).toBe(-32603); expect(bad[0]?.error?.message).toContain("workspaceAdapters")
 })
 
 test("rejects extension import load failures", async () => {
   const root = await makeTempDir()
   const broken = await writeExt(root, "broken.ts", "throw new Error('broken on import')")
-  const res = await runAdapterProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", broken] })
+  const res = await runAdapterInProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", broken] })
   expect(res[0]?.error?.code).toBe(-32603); expect(res[0]?.error?.message).toContain("broken on import")
 })
 
 test("shutdown runs extension dispose hooks", async () => {
   const root = await makeTempDir(), marker = path.join(root, "disposed.txt")
-  const ext = await writeExt(root, "dispose.ts", `import { writeFile } from "node:fs/promises"\nexport default { id: "d", server: async () => ({ dispose: async () => { await writeFile(process.env.HYA_DISPOSE_MARKER!, "disposed") } }) }`)
-  const res = await runAdapterProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", ext], env: { HYA_DISPOSE_MARKER: marker } })
+  const ext = await writeExt(root, "dispose.ts", `import { writeFile } from "node:fs/promises"\nexport default { id: "d", server: async () => ({ dispose: async () => { await writeFile(${JSON.stringify(marker)}, "disposed") } }) }`)
+  const res = await runAdapterInProcess([initializeRequest(1), shutdownRequest(2)], { argv: ["--bundle-extension", ext] })
   expect(res[1]?.result).toEqual({})
   await expect(readFile(marker, "utf8")).resolves.toBe("disposed")
 })

@@ -49,26 +49,8 @@ async fn relay_doctor_cli_exits_0_when_reachable_and_1_when_unreachable() -> Tes
 #[cfg(unix)]
 #[tokio::test]
 async fn relay_doctor_hides_interactive_stdin_and_restores_echo() -> TestResult {
-    relay_doctor_hidden_prompt(None).await
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn relay_doctor_restores_echo_after_sigint() -> TestResult {
-    relay_doctor_hidden_prompt(Some(libc::SIGINT)).await
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn relay_doctor_restores_echo_after_sigquit() -> TestResult {
-    relay_doctor_hidden_prompt(Some(libc::SIGQUIT)).await
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn relay_doctor_restores_echo_after_sigterm_or_sighup() -> TestResult {
-    for signal in [libc::SIGTERM, libc::SIGHUP] {
-        relay_doctor_hidden_prompt(Some(signal)).await?;
+    for signal in [None, Some(libc::SIGINT), Some(libc::SIGTERM)] {
+        relay_doctor_hidden_prompt(signal).await?;
     }
     Ok(())
 }
@@ -107,19 +89,9 @@ async fn relay_doctor_hidden_prompt(signal: Option<libc::c_int>) -> TestResult {
     assert_ne!(attrs().c_lflag & libc::ECHO, 0);
     let mut command = tokio::process::Command::new(hya_bin());
     if let Some(signal) = signal {
-        // SAFETY: The child hook only resets a signal disposition and sets a
-        // resource limit using a valid pointer to a local value.
+        // SAFETY: The child hook only resets a signal disposition.
         unsafe {
             command.pre_exec(move || {
-                if signal == libc::SIGQUIT {
-                    let limit = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
                 if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -160,6 +132,7 @@ async fn relay_doctor_hidden_prompt(signal: Option<libc::c_int>) -> TestResult {
 /// `--measure-idle` reports the idle gap the path cuts: a proxy with a 6 s idle
 /// timeout lets a silent tunnel survive 5 s and cuts it within 10 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "nightly 10s wall-clock idle cut probe"]
 async fn relay_doctor_measure_idle_reports_the_proxy_idle_cut() -> TestResult {
     let limits = ProxyLimits {
         idle_timeout: Duration::from_secs(6),

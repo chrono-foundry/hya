@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
@@ -19,7 +20,6 @@ use hya_backend::provider::{
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::PermissionPlane;
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };

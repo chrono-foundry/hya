@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream;
@@ -59,7 +60,6 @@ use hya_backend::tool::{
     AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,

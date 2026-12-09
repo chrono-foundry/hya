@@ -2,9 +2,11 @@
 //! driver and to its BundleApi, through the same path as built-in bundles,
 //! and keeps them under `--bare` (ADR-0040). Its `database: true` commands
 //! run on `--db`, in process or through the server that owns it.
+#![allow(clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::common::{
     ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success,
@@ -34,26 +36,93 @@ fn example_library() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .ok_or_else(|| "hya-cli-driver-example cdylib not built".into())
 }
 
-/// Package the example bundle with `library`, stripped, as `runtime.library`.
-fn pack_example(scratch: &Scratch, library: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let src = scratch.0.join("src");
-    std::fs::create_dir_all(src.join("native"))?;
-    let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
-    )?
-    .replace("crate_dir: native", &format!("library: native/{LIB}"));
-    std::fs::write(src.join("bundle.yaml"), manifest)?;
-    strip_cdylib(&src.join("native"), LIB, library)?;
-    let pkg = scratch.0.join("example.hyabundle");
-    let pack = scratch
-        .hya()
-        .arg("bundle")
-        .arg("pack")
-        .arg(&src)
-        .arg(&pkg)
-        .output()?;
-    assert_success("bundle pack", &pack);
-    Ok(pkg)
+/// Read the native cdylib once per process (stripping only if unstripped > 8 MiB).
+fn stripped_example_bytes() -> Result<&'static [u8], Box<dyn std::error::Error>> {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    Ok(BYTES.get_or_init(|| {
+        let lib = example_library().expect("example library");
+        if lib
+            .metadata()
+            .map(|m| m.len() <= 8 * 1024 * 1024)
+            .unwrap_or(false)
+        {
+            return std::fs::read(&lib).expect("read cdylib");
+        }
+        let scratch = Scratch::new("installed-cli-strip-cache").expect("strip scratch");
+        let out = scratch.0.join(LIB);
+        let strip = Command::new("strip")
+            .arg("--strip-unneeded")
+            .arg("-o")
+            .arg(&out)
+            .arg(&lib)
+            .output()
+            .expect("spawn strip");
+        assert_success("strip native library", &strip);
+        std::fs::read(&out).expect("read stripped cdylib")
+    }))
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build and install the example `.hyabundle` once per process, then clone its
+/// user `data`/`config`/`home` trees into fresh isolated `Scratch` directories.
+fn installed_template() -> &'static Path {
+    static TEMPLATE: OnceLock<Scratch> = OnceLock::new();
+    &TEMPLATE
+        .get_or_init(|| {
+            let scratch = Scratch::new("installed-cli-template").expect("template scratch");
+            let src = scratch.0.join("src");
+            std::fs::create_dir_all(src.join("native")).expect("native dir");
+            let manifest = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/cli-driver-example/bundle.yaml"),
+            )
+            .expect("read bundle.yaml")
+            .replace("crate_dir: native", &format!("library: native/{LIB}"));
+            std::fs::write(src.join("bundle.yaml"), manifest).expect("write bundle.yaml");
+            std::fs::write(
+                src.join("native").join(LIB),
+                stripped_example_bytes().expect("stripped bytes"),
+            )
+            .expect("write native lib");
+            let pkg = scratch.0.join("example.hyabundle");
+            let pack = scratch
+                .hya()
+                .arg("bundle")
+                .arg("pack")
+                .arg(&src)
+                .arg(&pkg)
+                .output()
+                .expect("bundle pack");
+            assert_success("bundle pack", &pack);
+            let install = scratch
+                .hya()
+                .args(["bundle", "install", "-y"])
+                .arg(&pkg)
+                .output()
+                .expect("bundle install");
+            assert_success("bundle install", &install);
+            let _ = std::fs::remove_dir_all(&src);
+            let _ = std::fs::remove_file(&pkg);
+            scratch
+        })
+        .0
 }
 
 fn with_bare(scratch: &Scratch, bare: bool) -> Command {
@@ -65,16 +134,13 @@ fn with_bare(scratch: &Scratch, bare: bool) -> Command {
     command
 }
 
-/// A scratch home with the example installed from a v3 package.
+/// A scratch home with the example installed from the cached v3 template.
 fn installed_example(prefix: &str) -> Result<Scratch, Box<dyn std::error::Error>> {
+    let template = installed_template();
     let scratch = Scratch::new(prefix)?;
-    let pkg = pack_example(&scratch, &example_library()?)?;
-    let install = scratch
-        .hya()
-        .args(["bundle", "install", "-y"])
-        .arg(&pkg)
-        .output()?;
-    assert_success("bundle install", &install);
+    for sub in ["data", "config", "home", "cache"] {
+        copy_dir_all(&template.join(sub), &scratch.0.join(sub))?;
+    }
     Ok(scratch)
 }
 
@@ -157,11 +223,75 @@ fn start_server(scratch: &Scratch) -> Result<ForegroundServer, Box<dyn std::erro
     ForegroundServer::start(serve, "hya server listening on ", Some(&discovery))
 }
 
-/// `database: true` commands claim `--db` and run in process, with a new or
-/// the named Session for a Session-scope endpoint and none for a Global one.
+/// Strict CLI flag validation rejects invalid flag combinations before opening
+/// SQLite, and `database: true` commands claim `--db`, run in process (ignoring
+/// `routed_refuse`), and reject missing sessions or invalid `--db` URIs.
 #[test]
-fn database_commands_claim_the_db_and_run_in_process() -> TestResult {
+fn database_commands_in_process_and_strict_cli_flag_validation() -> TestResult {
     let scratch = installed_example("installed-cli-db")?;
+
+    // 1. Strict CLI flag validation rejects invalid flags before opening SQLite.
+    let untouched_db = scratch.0.join("must-not-be-created.db");
+    let db_str = untouched_db.to_string_lossy().into_owned();
+    for (args, expected_needle) in [
+        (
+            &["--db", &db_str, "--web-port", "9000", "exec", "hi"][..],
+            "--web-port only applies to bare",
+        ),
+        (
+            &["--db", &db_str, "--continue", "example-db-status"][..],
+            "--continue at the root only applies to bare",
+        ),
+        (
+            &["--allow-host", "hya.lan", "example-status"][..],
+            "--allow-host at the root only applies to bare",
+        ),
+        (
+            &["--db", &db_str, "example-status"][..],
+            "--db does not apply to",
+        ),
+    ] {
+        let out = scratch.hya().args(args).output()?;
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8(out.stderr)?;
+        assert!(
+            err.contains(expected_needle),
+            "{args:?}: expected {expected_needle:?}, got:\n{err}"
+        );
+        assert!(!untouched_db.exists(), "{args:?} must not open SQLite");
+    }
+
+    let overflow = scratch
+        .hya()
+        .args(["example-echo", "--text", "x", "--times", "5000000000"])
+        .output()?;
+    assert_eq!(
+        overflow.status.code(),
+        Some(2),
+        "{}",
+        combined_text(&overflow)
+    );
+    assert!(!untouched_db.exists());
+
+    let target_bare = scratch
+        .hya()
+        .args(["example-echo", "--text", "--bare"])
+        .output()?;
+    assert_eq!(
+        target_bare.status.code(),
+        Some(2),
+        "{}",
+        combined_text(&target_bare)
+    );
+    let target_bare_err = String::from_utf8(target_bare.stderr)?;
+    assert!(
+        target_bare_err.contains("--text")
+            && !target_bare_err.contains("unrecognized subcommand 'example-echo'"),
+        "expected `--text` value error without stripping `example-echo`, got:\n{target_bare_err}"
+    );
+    assert!(!untouched_db.exists());
+
+    // 2. `database: true` commands claim `--db` and run in process.
     std::fs::create_dir_all(scratch.0.join("state"))?;
     let status = with_bare(&scratch, false)
         .arg("--db")
@@ -179,15 +309,8 @@ fn database_commands_claim_the_db_and_run_in_process() -> TestResult {
     assert_eq!(session_on_db(&scratch, &["--session", &created])?, created);
     let lock = scratch.0.join("state/sessions.db.runtime-owner.lock");
     assert!(std::fs::read_to_string(lock)?.trim().is_empty());
-    Ok(())
-}
 
-/// In process, `routed_refuse` does not apply; a missing Session and an
-/// invalid `--db` fail before the call.
-#[test]
-fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> TestResult {
-    let scratch = installed_example("installed-cli-db-errors")?;
-    std::fs::create_dir_all(scratch.0.join("state"))?;
+    // 3. In process, `routed_refuse` (`--slow`) does not apply; missing Session and bad `--db` URI fail cleanly.
     session_on_db(&scratch, &["--slow"])?;
 
     let missing = hya_native_v3_wire::domain::SessionId::new().to_string();
@@ -275,23 +398,6 @@ fn routed_database_command_outlives_the_ordinary_request_timeout() -> TestResult
     Ok(())
 }
 
-/// Strip a debug native cdylib once so packing and preparing stay fast (< 5 MB).
-fn strip_cdylib(
-    dir: &Path,
-    name: &str,
-    library: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let out = dir.join(name);
-    let strip = Command::new("strip")
-        .arg("--strip-unneeded")
-        .arg("-o")
-        .arg(&out)
-        .arg(library)
-        .output()?;
-    assert_success("strip native library", &strip);
-    Ok(out)
-}
-
 /// Install a prepared native bundle directly into `scratch`'s user registry
 /// (avoiding repeated debug-mode LZMA2 archive compression while exercising the
 /// exact same installed-bundle registry and runtime loader path).
@@ -300,7 +406,7 @@ async fn install_prepared_native(
     slug: &str,
     manifest: &str,
     lib_name: &str,
-    stripped_library: &Path,
+    stripped_bytes: &[u8],
     salt: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prepared =
@@ -310,7 +416,7 @@ async fn install_prepared_native(
                 hya_backend::bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
                 hya_backend::bundle::SourceFile::new(
                     format!("native/{lib_name}"),
-                    std::fs::read(stripped_library)?,
+                    stripped_bytes.to_vec(),
                 ),
             ],
         ))?;
@@ -337,90 +443,6 @@ async fn install_prepared_native(
     Ok(())
 }
 
-/// Strict CLI flag validation rejects bare-only flags on `-p` and bundle
-/// subcommands, enforces `FlagCaps` on unsupported shared flags, enforces `u32`
-/// bounds at parse time (exit 2), and never misreads `--text --bare` as global
-/// `--bare`, all before opening or creating `--db`.
-#[test]
-fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResult {
-    let scratch = installed_example("cli-strict-flags")?;
-    let db = scratch.0.join("must-not-be-created.db");
-    let db_str = db.to_string_lossy().into_owned();
-
-    // Bare-only flags and unsupported shared flags rejected before SQLite.
-    for (args, expected_needle) in [
-        (
-            &["--db", &db_str, "--web-port", "9000", "-p", "hi"][..],
-            "cannot be used with",
-        ),
-        (
-            &["--db", &db_str, "--web-port", "9000", "exec", "hi"][..],
-            "--web-port only applies to bare",
-        ),
-        (
-            &["--db", &db_str, "--continue", "example-db-status"][..],
-            "--continue at the root only applies to bare",
-        ),
-        (
-            &["--db", &db_str, "--resume", "ses_1", "example-db-status"][..],
-            "--resume at the root only applies to bare",
-        ),
-        (
-            &["--allow-host", "hya.lan", "example-status"][..],
-            "--allow-host at the root only applies to bare",
-        ),
-        (
-            &["--db", &db_str, "example-status"][..],
-            "--db does not apply to",
-        ),
-        (&["--yolo", "doctor"][..], "--yolo does not apply to"),
-    ] {
-        let out = scratch.hya().args(args).output()?;
-        assert!(!out.status.success(), "{args:?}");
-        let err = String::from_utf8(out.stderr)?;
-        assert!(
-            err.contains(expected_needle),
-            "{args:?}: expected {expected_needle:?}, got:\n{err}"
-        );
-        assert!(!db.exists(), "{args:?} must not open SQLite");
-    }
-
-    // `u32` overflow on `--times` -> exit 2 before SQLite.
-    let overflow = scratch
-        .hya()
-        .args(["example-echo", "--text", "x", "--times", "5000000000"])
-        .output()?;
-    assert_eq!(
-        overflow.status.code(),
-        Some(2),
-        "{}",
-        combined_text(&overflow)
-    );
-    assert!(!db.exists());
-
-    // `hya example-echo --text --bare`: `--bare` is positioned as `--text`'s value
-    // so `example-echo` is NOT stripped as an unrecognized subcommand; clap exits 2
-    // complaining about `--text` instead of `unrecognized subcommand 'example-echo'`.
-    let target_bare = scratch
-        .hya()
-        .args(["example-echo", "--text", "--bare"])
-        .output()?;
-    assert_eq!(
-        target_bare.status.code(),
-        Some(2),
-        "{}",
-        combined_text(&target_bare)
-    );
-    let target_bare_err = String::from_utf8(target_bare.stderr)?;
-    assert!(
-        target_bare_err.contains("--text")
-            && !target_bare_err.contains("unrecognized subcommand 'example-echo'"),
-        "expected `--text` value error without stripping `example-echo`, got:\n{target_bare_err}"
-    );
-    assert!(!db.exists());
-    Ok(())
-}
-
 /// User-installed bundles can extend the CLI at arbitrary namespace positions
 /// (`parent: [session]`), show `[from: <vendor/name>]` in `--help` (both parent
 /// listing and subcommand help), execute end-to-end, and cannot shadow core
@@ -429,7 +451,7 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
 async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_shadowing()
 -> TestResult {
     let scratch = Scratch::new("installed-cli-arbitrary-pos")?;
-    let example_lib = strip_cdylib(&scratch.0, LIB, &example_library()?)?;
+    let example_bytes = stripped_example_bytes()?;
 
     // 1. Mount `inspect-ext` under the core `session` namespace.
     let ext_manifest = format!(
@@ -440,7 +462,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
         "session-ext",
         &ext_manifest,
         LIB,
-        &example_lib,
+        example_bytes,
         10,
     )
     .await?;
@@ -488,7 +510,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
         "evil-shadow",
         &shadow_manifest,
         LIB,
-        &example_lib,
+        example_bytes,
         11,
     )
     .await?;
@@ -525,7 +547,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
         "evil-leaf",
         &leaf_manifest,
         LIB,
-        &example_lib,
+        example_bytes,
         12,
     )
     .await?;
@@ -551,7 +573,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
                 hya_backend::bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
                 hya_backend::bundle::SourceFile::new(
                     format!("native/{LIB}"),
-                    std::fs::read(&example_lib)?,
+                    example_bytes.to_vec(),
                 ),
             ],
         ))

@@ -466,6 +466,8 @@ pub(super) struct Lifecycle {
     result: watch::Sender<Option<ShutdownReport>>,
     exports: Vec<u64>,
     encoding: wire::Encoding,
+    #[cfg(test)]
+    teardown_deadline: Mutex<Duration>,
 }
 
 impl Lifecycle {
@@ -502,6 +504,8 @@ impl Lifecycle {
             result: watch::channel(None).0,
             exports,
             encoding: neg.encoding(),
+            #[cfg(test)]
+            teardown_deadline: Mutex::new(TEARDOWN_DEADLINE),
         })
     }
 
@@ -525,11 +529,12 @@ impl Lifecycle {
 
     async fn drain(self: Arc<Self>, anchor: AnchorLease) {
         let mut report = ShutdownReport::default();
-        let drained = tokio::time::timeout(
-            TEARDOWN_DEADLINE,
-            self.quiesce(&anchor.get().conduits, &mut report),
-        )
-        .await;
+        #[cfg(test)]
+        let deadline = *lock(&self.teardown_deadline);
+        #[cfg(not(test))]
+        let deadline = TEARDOWN_DEADLINE;
+        let drained =
+            tokio::time::timeout(deadline, self.quiesce(&anchor.get().conduits, &mut report)).await;
         anchor.get().allocating.store(false, Ordering::Release);
         self.inbound.clear_dispatch();
         if drained.is_err() {
@@ -542,16 +547,16 @@ impl Lifecycle {
         } else if report.service_errors.is_empty() {
             self.client.outbound.release_for_teardown(&self.exports);
             let finish = self.client.outbound.finish(&self.runtime);
-            report.finish_status = tokio::time::timeout(TEARDOWN_DEADLINE, finish)
-                .await
-                .unwrap_or_else(|_| {
+            report.finish_status = tokio::time::timeout(deadline, finish).await.unwrap_or_else(
+                |_| {
                     let bundle_id = &anchor.get().bundle_id;
                     tracing::warn!(
                         bundle_id,
                         "bundle finish did not return by the drain deadline; leaking the generation"
                     );
                     None
-                });
+                },
+            );
         } else {
             self.client.outbound.disable();
         }
@@ -613,6 +618,11 @@ impl LoadedV3 {
     #[cfg(test)]
     pub(crate) fn shutdown_result(&self) -> watch::Receiver<Option<ShutdownReport>> {
         self.lifecycle.result.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_teardown_deadline(&self, deadline: Duration) {
+        *lock(&self.lifecycle.teardown_deadline) = deadline;
     }
 
     /// Obtain a client for this generation. Calls are refused after shutdown starts.

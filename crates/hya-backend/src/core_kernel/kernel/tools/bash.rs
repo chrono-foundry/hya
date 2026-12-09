@@ -43,6 +43,12 @@ static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
         .unwrap_or_else(|| PathBuf::from("sh"))
 });
 static NEXT_SPILL: AtomicU64 = AtomicU64::new(0);
+tokio::task_local! { static TEST_MAX_CAPTURE: u64; }
+
+#[doc(hidden)]
+pub async fn with_bash_max_capture<T, F: std::future::Future<Output = T>>(limit: u64, fut: F) -> T {
+    TEST_MAX_CAPTURE.scope(limit, fut).await
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,12 +140,13 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .stdin(Stdio::null());
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
+    let max_capture = TEST_MAX_CAPTURE.try_with(|&v| v).unwrap_or(MAX_CAPTURE);
     let (outcome, CaptureSummary { len, capped }) = BudgetGroup::run(
         proc,
         dl,
         &cancel,
         tokio::time::sleep(limit),
-        (file, MAX_CAPTURE),
+        (file, max_capture),
     )
     .await?;
     let (mut output, spilled) = tokio::task::spawn_blocking(move || {
@@ -172,7 +179,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     let capture_stopped = matches!(outcome, GroupOutcome::CaptureLimit);
     let status = capped.then(|| {
         let mut note = format!(
-            "The command wrote more than {MAX_CAPTURE} bytes of output. Only the first {MAX_CAPTURE} bytes were kept."
+            "The command wrote more than {max_capture} bytes of output. Only the first {max_capture} bytes were kept."
         );
         let prefix = if capture_stopped {
             note.push_str(" Bash stopped the process group and closed the capture pipe. Redirect large output to a file and search it with `grep`.");

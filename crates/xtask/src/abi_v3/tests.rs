@@ -72,11 +72,19 @@ impl Fixture {
             "expected {diag:?}, got {err:#}"
         );
     }
-}
-
-#[test]
-fn check_abi_v3() {
-    run(Vec::new()).unwrap();
+    fn rejects_with_descriptor(
+        &self,
+        baseline: &[u8],
+        desc: &[u8],
+        run_c_layout: bool,
+        diag: &str,
+    ) {
+        let err = check_with_descriptor(self.0.path(), baseline, desc, run_c_layout).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(diag),
+            "expected {diag:?}, got {err:#}"
+        );
+    }
 }
 
 #[test]
@@ -131,34 +139,47 @@ fn rejects_breaking_proto_and_c_edits() {
             "interface_revision) = 1;",
             "requires a revision beyond its interface",
         ),
-        (
-            HEADER,
-            "    hya_v3_call_fn call;\n    hya_v3_cancel_fn cancel;",
-            "    hya_v3_cancel_fn cancel;\n    hya_v3_call_fn call;",
-            "changed C ABI signature",
-        ),
-        (
-            HEADER,
-            "    uint32_t header_size;",
-            "    uint64_t header_size;",
-            "changed C ABI signature",
-        ),
-        (
-            HEADER,
-            "typedef uint64_t hya_v3_handle_t;",
-            "typedef int64_t hya_v3_handle_t;",
-            "changed C ABI signature",
-        ),
-        (
-            HEADER,
-            "#define HYA_V3_INTERFACE_SESSION_STORE 1",
-            "#define HYA_V3_INTERFACE_SESSION_STORE 2",
-            "C dispatch IDs differ",
-        ),
     ] {
         let f = Fixture::new();
         f.replace(file, old, new);
         f.rejects(BASELINE, diag);
+    }
+
+    static LIVE_DESC: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let live_desc = LIVE_DESC.get_or_init(|| {
+        let f = Fixture::new();
+        gen_native::compile_descriptor(f.0.path(), f.0.path()).unwrap()
+    });
+
+    for (old, new, run_c, diag) in [
+        (
+            "    hya_v3_call_fn call;\n    hya_v3_cancel_fn cancel;",
+            "    hya_v3_cancel_fn cancel;\n    hya_v3_call_fn call;",
+            true,
+            "changed C ABI signature",
+        ),
+        (
+            "    uint32_t header_size;",
+            "    uint64_t header_size;",
+            true,
+            "changed C ABI signature",
+        ),
+        (
+            "typedef uint64_t hya_v3_handle_t;",
+            "typedef int64_t hya_v3_handle_t;",
+            true,
+            "changed C ABI signature",
+        ),
+        (
+            "#define HYA_V3_INTERFACE_SESSION_STORE 1",
+            "#define HYA_V3_INTERFACE_SESSION_STORE 2",
+            false,
+            "C dispatch IDs differ",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.replace(HEADER, old, new);
+        f.rejects_with_descriptor(BASELINE, live_desc, run_c, diag);
     }
 }
 
@@ -177,28 +198,35 @@ fn compatible_additions_and_ledger_validation() {
     );
     f.replace(HOST, METHOD, &format!("{METHOD}\n  rpc AddedMethod(Empty) returns (Empty) {{\n    option (hya.native.v3.method_id) = 14;\n    option (hya.native.v3.introduced_in) = 2;\n  }}\n"));
     f.replace(PROVIDER, INTERFACE, &format!("{INTERFACE}\nservice AddedInterface {{\n  option (hya.native.v3.interface_id) = 204;\n  rpc AddedRpc(Empty) returns (Empty) {{ option (hya.native.v3.method_id) = 1; }}\n}}\n"));
-    f.sync_dispatch();
-    f.rejects(BASELINE, "ledger revision must be 2");
+    let added_desc = f.sync_dispatch();
+    f.rejects_with_descriptor(BASELINE, &added_desc, false, "ledger revision must be 2");
     f.ledger(|l| {
         let ifaces = l["interfaces"].as_array_mut().unwrap();
         ifaces[0]["revision"] = json!(2);
         ifaces[0]["methods"].as_array_mut().unwrap().push(json!({"name": "AddedMethod", "id": 14, "revision": 2, "introduced_in": "0.55.0"}));
         ifaces.push(json!({"name": "hya.native.v3.provider.AddedInterface", "id": 204, "revision": 1, "introduced_in": "0.55.0", "methods": [{"name": "AddedRpc", "id": 1, "revision": 1, "introduced_in": "0.55.0"}]}));
     });
-    assert_eq!(check(f.0.path(), BASELINE).unwrap(), (30, 125));
+    assert_eq!(
+        check_with_descriptor(f.0.path(), BASELINE, &added_desc, true).unwrap(),
+        (30, 125)
+    );
 
     // Misspelled ledger keys rejected & reserved field tags enforced
     let f2 = Fixture::new();
     f2.ledger(|l| l["interfaces"][0]["deprecatd_in"] = json!("0.55.0"));
-    f2.rejects(BASELINE, "unknown field `deprecatd_in`");
+    f2.rejects_with_descriptor(BASELINE, BASELINE, false, "unknown field `deprecatd_in`");
 
     let f3 = Fixture::new();
     f3.replace(HOST, "bool exists = 1;", "bool exists = 1;\n  reserved 7;");
     f3.ledger(|l| l["reserved_fields"]["hya.native.v3.host.SessionExistsResponse"] = json!([7]));
-    check(f3.0.path(), BASELINE).unwrap();
+    let reserved_desc = gen_native::compile_descriptor(f3.0.path(), f3.0.path()).unwrap();
+    check_with_descriptor(f3.0.path(), BASELINE, &reserved_desc, false).unwrap();
     f3.replace(HOST, "reserved 7;", "optional string reused = 7;");
-    f3.rejects(
+    let reused_desc = gen_native::compile_descriptor(f3.0.path(), f3.0.path()).unwrap();
+    f3.rejects_with_descriptor(
         BASELINE,
+        &reused_desc,
+        false,
         "field tag 7 in hya.native.v3.host.SessionExistsResponse must remain reserved",
     );
 }
@@ -220,7 +248,7 @@ fn retirement_window_and_id_reservation() {
     for (file, decl, iid) in [(HOST, METHOD, 1), (PROVIDER, INTERFACE, 203)] {
         let f = Fixture::new();
         f.replace(file, decl, "");
-        f.sync_dispatch();
+        let desc = f.sync_dispatch();
         let retire = |rem: &str| {
             f.ledger(|l| {
                 let iface = l["interfaces"]
@@ -241,13 +269,23 @@ fn retirement_window_and_id_reservation() {
         };
         retire("0.59.0");
         f.host_release(59);
-        f.rejects(BASELINE, "at least three host minor releases");
+        f.rejects_with_descriptor(BASELINE, &desc, false, "at least three host minor releases");
         retire("0.60.0");
-        f.rejects(BASELINE, "retirement requires a host release after 0.60.0");
+        f.rejects_with_descriptor(
+            BASELINE,
+            &desc,
+            false,
+            "retirement requires a host release after 0.60.0",
+        );
         f.host_release(60);
-        f.rejects(BASELINE, "retirement requires a host release after 0.60.0");
+        f.rejects_with_descriptor(
+            BASELINE,
+            &desc,
+            false,
+            "retirement requires a host release after 0.60.0",
+        );
         f.host_release(61);
-        check(f.0.path(), BASELINE).unwrap();
+        check_with_descriptor(f.0.path(), BASELINE, &desc, false).unwrap();
     }
 
     // Retired ID cannot be reused after baseline refresh
@@ -266,7 +304,7 @@ fn retirement_window_and_id_reservation() {
         row["remove_after"] = json!("0.58.0");
         row["retired"] = json!(true);
     });
-    check(f.0.path(), &refreshed).unwrap();
+    check_with_descriptor(f.0.path(), &refreshed, &refreshed, false).unwrap();
     let orig = fs::read_to_string(f.path(PROVIDER)).unwrap();
     fs::write(
         f.path(PROVIDER),
@@ -276,6 +314,11 @@ fn retirement_window_and_id_reservation() {
         ),
     )
     .unwrap();
-    f.sync_dispatch();
-    f.rejects(&refreshed, "reused retired interface ID 203");
+    let reassigned = f.sync_dispatch();
+    f.rejects_with_descriptor(
+        &refreshed,
+        &reassigned,
+        false,
+        "reused retired interface ID 203",
+    );
 }

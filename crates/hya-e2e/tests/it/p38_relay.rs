@@ -884,8 +884,60 @@ async fn golden_path(binding: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_golden_path_grpc_ws_and_tls() {
     golden_path("grpc").await;
-    golden_path("ws").await;
+    t2_36_relay_over_ws().await;
     t2_37_relay_over_tls_with_a_private_ca().await;
+}
+
+async fn t2_36_relay_over_ws() {
+    let proxy = Proxy::start(None).await;
+    let capture = Capture::start(proxy.addr).await;
+    let relay_url = format!("http://127.0.0.1:{}", capture.addr.port());
+
+    let mut env = E2eEnvBuilder::new()
+        .scripts(vec![text_step(FINAL_MARKER)])
+        .serve_arg("--relay")
+        .serve_arg(relay_url)
+        .serve_arg("--relay-transport")
+        .serve_arg("ws")
+        .build()
+        .await
+        .expect("e2e env");
+    let link = link_of(&env);
+    assert!(
+        link.starts_with(&format!(
+            "hya+insecure://127.0.0.1:{}/",
+            capture.addr.port()
+        )),
+        "ws relay → hya+insecure:// link"
+    );
+    assert!(link.contains("t=ws"), "pinned ws binding");
+    wait_relay_connected(&env).await;
+    let status = relay_cli(&env, &["status", "--json"]);
+    assert_eq!(status["binding"], json!("ws"), "{status}");
+
+    let bridge = Bridge::start(&link, None).await;
+    route_through(&mut env, &bridge);
+
+    let health = env.get_json("/v2/health").await.expect("health over ws");
+    assert_eq!(health["ok"], json!(true));
+    let session = env.create_session().await.expect("session over ws");
+    env.prompt(session, format!("hello over ws {PROMPT_MARKER}"))
+        .await
+        .expect("prompt over ws");
+    let messages = env
+        .get_json(&format!("/v2/sessions/{session}/messages"))
+        .await
+        .expect("messages over ws")
+        .to_string();
+    assert!(messages.contains(FINAL_MARKER) && messages.contains(PROMPT_MARKER));
+
+    let mut secrets = vec![
+        ("the prompt".to_owned(), PROMPT_MARKER.as_bytes().to_vec()),
+        ("the answer".to_owned(), FINAL_MARKER.as_bytes().to_vec()),
+    ];
+    secrets.extend(link_secrets(&link));
+    capture.assert_blind(Some(&bridge.room), &secrets);
+    drop(bridge);
 }
 
 async fn t2_37_relay_over_tls_with_a_private_ca() {

@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
+use crate::provider_test_support::stub_protocol;
 use futures::future::BoxFuture;
 use hya_backend::provider::{
     OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow, ProviderKindEntry,
     ProviderKinds,
 };
-use hya_e2e::provider_test_support::stub_protocol;
 
 struct Flow(&'static str);
 

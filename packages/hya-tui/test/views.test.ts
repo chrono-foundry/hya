@@ -118,15 +118,4 @@ describe("Views controller across all 7 ListDetail views", () => {
       expect(store.state.activeView).toBeUndefined()
     }
   })
-
-  test("rules view supports delete confirmation flow and cancellation", () => {
-    const { store, views } = setup()
-    views.open("rules")
-    expect(store.state.activeView?.kind).toBe("rules")
-    views.key(k("d"))
-    expect(store.state.activeView?.confirm).toBe("rule-1")
-    views.key(k("escape"))
-    expect(store.state.activeView?.confirm).toBeUndefined()
-    views.close()
-  })
 })

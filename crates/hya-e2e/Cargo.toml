@@ -10,6 +10,9 @@ publish = false
 [package.metadata.hya]
 version-reference = "hya"
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
@@ -18,7 +21,6 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
 hya-api = { path = "../hya-api", features = ["client"] }
-hya-backend = { workspace = true }
 hya-native-v3-wire = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }
@@ -27,6 +29,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+hya-backend = { workspace = true }
 # p43 hostile-storage E2E: external SQLite lock setup and read-only disk replay
 sqlx = { workspace = true }
 # p38 relay golden path: PTY WebSocket over the bridge, link secret decoding,

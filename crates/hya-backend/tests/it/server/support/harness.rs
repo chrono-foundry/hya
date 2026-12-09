@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::provider_test_support::FakeProvider;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
@@ -23,7 +24,6 @@ use hya_backend::server::{AppState, AppStateBuilder, Server, build};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::permission::AskRequest;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
 };

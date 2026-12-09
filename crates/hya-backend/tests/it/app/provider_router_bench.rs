@@ -21,11 +21,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::provider_test_support as test_support;
 use futures::StreamExt as _;
 use hya_backend::provider::{
     HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential,
 };
-use hya_e2e::provider_test_support as test_support;
 use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;

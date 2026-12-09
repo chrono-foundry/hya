@@ -1,8 +1,5 @@
-//! Consolidated integration tests for `hya-sdk`.
+//! Consolidated contract, protojson, mirror, and HTTP SDK tests for `hya-api`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-#[path = "../../../../tests/fixtures/catalogs.rs"]
-mod fixture_catalogs;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,17 +8,12 @@ use axum::{
     Router,
     http::{StatusCode, Uri},
 };
-use futures::StreamExt;
+use hya_api::cursor::{decode_offset, encode_offset};
+use hya_api::error::Code;
+use hya_api::protobuf::{self, Struct, Timestamp, Value, value};
 use hya_api::sdk::{Client, ClientError, Sdk, SdkError, SessionMirror};
-use hya_api::v2 as pb;
-use hya_backend::bundle::BundleCatalog;
-use hya_backend::engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
-use hya_backend::provider::ProviderRouter;
-use hya_backend::server::{AppState, router};
-use hya_backend::store::SessionStore;
-use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
-use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
+use hya_api::v2::{self as pb, part_info::Kind as PK, stream_event::Payload as P};
+use prost::Message;
 
 async fn serve_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -30,42 +22,606 @@ async fn serve_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     (base, server)
 }
 
-async fn serve_backend() -> String {
-    let provider = FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("sdk v1 hello".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]);
-    let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-    let tools = Arc::new(ToolRegistry::default());
-    let core_agents = fixture_catalogs::catalog("hya/core-agents");
-    let catalog = BundleCatalog::from_prepared(core_agents.bundles()).unwrap();
-    let catalog = AgentCatalog::new(Arc::new(catalog)).unwrap();
-    let runtime = Arc::new(RuntimeRegistry::from_snapshot(
-        tools.snapshot(),
-        Arc::new(catalog),
+#[test]
+fn cursor_and_wire_error_codes_round_trip() {
+    assert_eq!(decode_offset("").ok(), Some(0));
+    for offset in [0u64, 1, 42, u32::MAX as u64, u64::MAX] {
+        assert_eq!(decode_offset(&encode_offset(offset)).ok(), Some(offset));
+    }
+    for bad in ["!!!", "AA", "aaaaaaaaaaaaaaa"] {
+        assert!(decode_offset(bad).is_err());
+    }
+
+    for (code, wire, http, grpc) in [
+        (
+            Code::InvalidArgument,
+            "invalid_argument",
+            400,
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            Code::SessionBusy,
+            "session_busy",
+            409,
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            Code::BundleApiFailed,
+            "bundle_api_failed",
+            502,
+            tonic::Code::Unavailable,
+        ),
+    ] {
+        assert_eq!(code.as_str(), wire);
+        assert_eq!(Code::from_wire(wire), Some(code));
+        assert_eq!(code.http_status(), http);
+        assert_eq!(code.grpc_code(), grpc);
+    }
+    assert_eq!(Code::from_wire("unknown"), None);
+}
+
+#[test]
+fn timestamp_and_value_protojson_mapping() {
+    let text = |seconds, nanos| serde_json::to_string(&Timestamp { seconds, nanos });
+    assert_eq!(text(0, 0).unwrap(), r#""1970-01-01T00:00:00+00:00""#);
+    assert_eq!(
+        text(1_700_000_000, 123_000_000).unwrap(),
+        r#""2023-11-14T22:13:20.123+00:00""#
+    );
+    assert!(text(5, -1).is_err());
+    assert_eq!(
+        serde_json::from_str::<Timestamp>(r#""2023-11-14T22:13:20.5+05:30""#).unwrap(),
+        Timestamp {
+            seconds: 1_700_000_000 - 19_800,
+            nanos: 500_000_000,
+        }
+    );
+    let val: Value = serde_json::from_str(r#"[1,null,{"a":[true,"x"]}]"#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&val).unwrap(),
+        r#"[1.0,null,{"a":[true,"x"]}]"#
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>("null").unwrap(),
+        Value { kind: None }
+    );
+    assert_eq!(
+        serde_json::to_string(&Value {
+            kind: Some(value::Kind::NullValue(0)),
+        })
+        .unwrap(),
+        "null"
+    );
+    assert!(serde_json::from_str::<Value>("9007199254740991").is_ok());
+    assert!(serde_json::from_str::<Value>("9007199254740992").is_err());
+    assert!(
+        serde_json::to_string(&Value {
+            kind: Some(value::Kind::NumberValue(f64::NAN)),
+        })
+        .is_err()
+    );
+    assert!(serde_json::from_str::<Struct>("[]").is_err());
+}
+
+#[test]
+fn question_batch_is_not_a_legacy_question_on_the_wire() {
+    use pb::respond_interaction_request::Response;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyRequest {
+        #[prost(string, tag = "1")]
+        request: String,
+        #[prost(message, optional, tag = "3")]
+        question: Option<LegacyQuestion>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyQuestion {
+        #[prost(string, tag = "1")]
+        answer: String,
+        #[prost(bool, tag = "2")]
+        rejected: bool,
+    }
+
+    let single = pb::RespondInteractionRequest {
+        request: "ask".into(),
+        response: Some(Response::Question(pb::QuestionResponse {
+            answer: "blue".into(),
+            rejected: false,
+        })),
+    };
+    let legacy = LegacyRequest::decode(single.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(legacy.question.as_ref().unwrap().answer, "blue");
+    assert_eq!(
+        pb::RespondInteractionRequest::decode(legacy.encode_to_vec().as_slice()).unwrap(),
+        single
+    );
+
+    let batch = pb::RespondInteractionRequest {
+        request: "ask".into(),
+        response: Some(Response::QuestionBatch(pb::QuestionBatchResponse {
+            answers: vec![
+                pb::QuestionAnswer {
+                    labels: vec!["blue".into()],
+                },
+                pb::QuestionAnswer {
+                    labels: vec!["ship it".into()],
+                },
+            ],
+        })),
+    };
+    let wire = batch.encode_to_vec();
+    assert_eq!(
+        pb::RespondInteractionRequest::decode(wire.as_slice()).unwrap(),
+        batch
+    );
+    let legacy = LegacyRequest::decode(wire.as_slice()).unwrap();
+    assert_eq!(legacy.request, "ask");
+    assert_eq!(
+        legacy.question, None,
+        "legacy server must see a missing response"
+    );
+}
+
+#[test]
+fn v2_protojson_round_trips_and_pbjson_edge_cases() {
+    let ev = pb::StreamEvent {
+        seq: 9_007_199_254_740_993,
+        session: "s1".into(),
+        time_recorded: Some(protobuf::Timestamp {
+            seconds: 0,
+            nanos: 0,
+        }),
+        payload: Some(pb::stream_event::Payload::SessionDeleted(
+            pb::SessionDeleted {},
+        )),
+    };
+    let json = serde_json::to_value(&ev).unwrap();
+    assert_eq!(json["seq"], "9007199254740993");
+    assert_eq!(json["timeRecorded"], "1970-01-01T00:00:00+00:00");
+    assert_eq!(json["sessionDeleted"], serde_json::json!({}));
+    assert_eq!(serde_json::from_value::<pb::StreamEvent>(json).unwrap(), ev);
+
+    let pty = pb::PtyServerFrame {
+        frame: Some(pb::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+    };
+    let pty_json = serde_json::to_value(&pty).unwrap();
+    assert_eq!(pty_json, serde_json::json!({"output": "/wA="}));
+    assert_eq!(
+        serde_json::from_value::<pb::PtyServerFrame>(pty_json).unwrap(),
+        pty
+    );
+    assert!(serde_json::from_str::<pb::SessionInfo>(r#"{"unknownField": 1}"#).is_err());
+
+    let req = pb::CreateSessionRequest {
+        kind: pb::SessionKind::Temporary as i32,
+        ..Default::default()
+    };
+    let req_json = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        req_json,
+        serde_json::json!({"kind": "SESSION_KIND_TEMPORARY"})
+    );
+    assert_eq!(
+        serde_json::from_value::<pb::CreateSessionRequest>(req_json).unwrap(),
+        req
+    );
+    assert_eq!(
+        serde_json::from_str::<pb::CreateSessionRequest>(r#"{"kind": 2}"#).unwrap(),
+        req
+    );
+
+    assert!(serde_json::from_str::<pb::StreamEvent>(r#"{"seq": 9007199254740993.0}"#).is_err());
+    assert!(serde_json::from_str::<pb::StreamEvent>(r#"{"seq": 1.0}"#).is_err());
+    assert!(serde_json::from_str::<pb::CreateSessionRequest>("[]").is_err());
+    assert!(serde_json::from_str::<pb::CreateSessionRequest>(r#"{"agent": null}"#).is_err());
+    assert!(serde_json::from_str::<pb::ListSessionsResponse>(r#"{"sessions": null}"#).is_err());
+    let req =
+        serde_json::from_str::<pb::CreateSessionRequest>(r#"{"workdir": null, "workdir": "/tmp"}"#)
+            .unwrap();
+    assert_eq!(req.workdir.as_deref(), Some("/tmp"));
+    assert!(
+        serde_json::from_str::<pb::CreateSessionRequest>(r#"{"workdir": "/tmp", "workdir": null}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<pb::PtyServerFrame>(r#"{"exit": 0, "output": null}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<pb::PtyServerFrame>(r#"{"output": null, "exit": 0}"#).unwrap(),
+        pb::PtyServerFrame {
+            frame: Some(pb::pty_server_frame::Frame::Exit(0)),
+        }
+    );
+
+    let decoded = serde_json::from_str::<pb::PtyServerFrame>(r#"{"output": "Zg="}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::json!({"output": "Zg=="})
+    );
+    let url_decoded = serde_json::from_str::<pb::PtyServerFrame>(r#"{"output": "_wA"}"#).unwrap();
+    assert_eq!(
+        url_decoded,
+        pb::PtyServerFrame {
+            frame: Some(pb::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+        }
+    );
+
+    let unknown_err = serde_json::from_str::<pb::CreateSessionRequest>(r#"{"agnt": "build"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unknown_err.contains("agnt") && unknown_err.contains("agent"),
+        "{unknown_err}"
+    );
+    let oneof_unknown = serde_json::from_str::<pb::PtyServerFrame>(r#"{"bogus": 1}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(oneof_unknown.contains("output") && oneof_unknown.contains("uploadFailed"));
+    for raw in [
+        r#"{"kind": "TEMPORARY"}"#,
+        r#"{"kind": 99}"#,
+        r#"{"kind": -1}"#,
+    ] {
+        let bad_enum = serde_json::from_str::<pb::CreateSessionRequest>(raw)
+            .unwrap_err()
+            .to_string();
+        assert!(bad_enum.contains("SESSION_KIND_TEMPORARY"), "{bad_enum}");
+    }
+}
+
+fn frame_at(seq: u64, secs: Option<i64>, p: P) -> pb::StreamFrame {
+    let time_recorded = secs.map(|s| {
+        let mut ts = pb::StreamEvent::default().time_recorded.unwrap_or_default();
+        ts.seconds = s;
+        ts
+    });
+    pb::StreamFrame {
+        frame: Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
+            seq,
+            session: "s".into(),
+            time_recorded,
+            payload: Some(p),
+        })),
+    }
+}
+fn frame(seq: u64, p: P) -> pb::StreamFrame {
+    frame_at(seq, None, p)
+}
+fn started(part: &str) -> P {
+    P::PartStarted(pb::PartStarted {
+        message: "m".into(),
+        part: part.into(),
+        kind: "text".into(),
+        ..Default::default()
+    })
+}
+fn appended(part: &str, d: &str) -> P {
+    P::PartAppended(pb::PartAppended {
+        message: "m".into(),
+        part: part.into(),
+        text_delta: d.into(),
+    })
+}
+fn text_of(m: &SessionMirror) -> Vec<(String, String)> {
+    m.messages()[0]
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                match &p.kind {
+                    Some(PK::Text(t)) => t.text.clone(),
+                    _ => String::new(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
+    let mut m = SessionMirror::default();
+    m.apply(&frame_at(
+        1,
+        Some(10),
+        P::MessageStarted(pb::MessageStarted {
+            message: "m".into(),
+            role: pb::Role::Assistant as i32,
+            agent: "hya-plan".into(),
+            model: "fake/beta".into(),
+        }),
     ));
-    let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
-    let engine = SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
-        providers,
-        runtime,
-        perm,
-        EventBus::default(),
+    m.apply(&frame(0, started("p")));
+    m.apply(&frame(0, appended("p", "Hel")));
+    m.apply(&frame(0, appended("p", "lo")));
+    m.apply(&frame(2, started("p")));
+    assert_eq!(text_of(&m), vec![("p".into(), "Hello".into())]);
+    m.apply(&frame(
+        3,
+        P::PartReplaced(pb::PartReplaced {
+            message: "m".into(),
+            part: "p".into(),
+            text: "Hello, world".into(),
+        }),
+    ));
+    m.apply(&frame(0, appended("p", " stale")));
+    m.apply(&frame(3, appended("p", "!!")));
+    assert_eq!(text_of(&m), vec![("p".into(), "Hello, world".into())]);
+    let att = pb::PartInfo {
+        id: "a".into(),
+        kind: Some(PK::Attachment(pb::AttachmentPart {
+            name: "pixel.png".into(),
+            mime: "image/png".into(),
+            size: 4,
+            ..Default::default()
+        })),
+    };
+    m.apply(&frame(
+        4,
+        P::PartsAdded(pb::PartsAdded {
+            message: "m".into(),
+            parts: vec![att.clone(), att],
+        }),
+    ));
+    m.apply(&frame(5, started("cut")));
+    m.apply(&frame(
+        6,
+        P::PartDeleted(pb::PartDeleted {
+            message: "m".into(),
+            part: "cut".into(),
+        }),
+    ));
+    m.apply(&frame(0, appended("cut", "stale")));
+    m.apply(&frame(
+        7,
+        P::ErrorReported(pb::ErrorReported {
+            message: "m".into(),
+            code: "provider_error".into(),
+            error_message: "bad".into(),
+        }),
+    ));
+    m.apply(&frame_at(
+        8,
+        Some(12),
+        P::MessageFinished(pb::MessageFinished {
+            message: "m".into(),
+            finish: pb::FinishReason::Error as i32,
+            usage: None,
+            cause: pb::FinishCause::ProviderError as i32,
+        }),
+    ));
+    let msg = m.message("m").unwrap();
+    assert_eq!(
+        (
+            msg.agent.as_str(),
+            msg.model.as_str(),
+            msg.parts.len(),
+            m.last_seq
+        ),
+        ("hya-plan", "fake/beta", 2, 8)
     );
-    let app = router(
-        AppState::builder(
-            Arc::new(engine),
-            Arc::new(AgentSpec {
-                name: AgentName::new("hya-main"),
-                model: ModelRef::new("fake"),
-                system_prompt: "x".into(),
-                workdir: std::env::temp_dir(),
-                reasoning: None,
+    assert_eq!(
+        (
+            msg.time_created.as_ref().unwrap().seconds,
+            msg.time_updated.as_ref().unwrap().seconds
+        ),
+        (10, 12)
+    );
+    assert_eq!(msg.error.as_ref().unwrap().message, "bad");
+    assert!(m.apply(&frame(
+        9,
+        P::SessionReverted(pb::SessionReverted {
+            message_id: "m".into(),
+            undone: false,
+            files: vec![],
+        })
+    )));
+    assert!(!m.apply(&frame(
+        9,
+        P::SessionReverted(pb::SessionReverted {
+            message_id: String::new(),
+            undone: true,
+            files: vec![],
+        })
+    )));
+
+    for cancel in [false, true] {
+        let mut m = SessionMirror::default();
+        m.apply(&frame(
+            1,
+            P::MessageStarted(pb::MessageStarted {
+                message: "m".into(),
+                role: pb::Role::Assistant as i32,
+                ..Default::default()
             }),
-        )
-        .build(),
+        ));
+        m.apply(&frame(
+            2,
+            P::PartStarted(pb::PartStarted {
+                message: "m".into(),
+                part: "t".into(),
+                kind: "tool_call".into(),
+                tool: "read".into(),
+                call_id: "c".into(),
+            }),
+        ));
+        m.apply(&frame(0, appended("t", r#"{"path":"pre"#)));
+        assert!(m.apply(&pb::StreamFrame {
+            frame: Some(pb::stream_frame::Frame::Resync(pb::ResyncFrame {
+                last_seq: 2,
+            })),
+        }));
+        m.apply(&frame(0, appended("t", r#"fix"}"#)));
+        let tool = |m: &SessionMirror| match &m.messages()[0].parts[0].kind {
+            Some(PK::ToolCall(t)) => t.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(tool(&m).input_json, "");
+        if cancel {
+            m.apply(&frame(
+                3,
+                P::ToolStateChanged(pb::ToolStateChanged {
+                    message: "m".into(),
+                    part: "t".into(),
+                    state: pb::ToolExecutionState::Error as i32,
+                    error_code: "cancelled".into(),
+                    ..Default::default()
+                }),
+            ));
+            assert_eq!(tool(&m).input_json, "");
+        } else {
+            m.apply(&frame(
+                3,
+                P::ToolStateChanged(pb::ToolStateChanged {
+                    message: "m".into(),
+                    part: "t".into(),
+                    state: pb::ToolExecutionState::Running as i32,
+                    input_json: r#"{"path":"ok"}"#.into(),
+                    ..Default::default()
+                }),
+            ));
+            m.apply(&frame(0, appended("t", "stale")));
+            m.apply(&frame(
+                4,
+                P::ToolStateChanged(pb::ToolStateChanged {
+                    message: "m".into(),
+                    part: "t".into(),
+                    state: pb::ToolExecutionState::Ok as i32,
+                    output_json: "\"done\"".into(),
+                    duration_ms: 12,
+                    ..Default::default()
+                }),
+            ));
+            let t = tool(&m);
+            assert_eq!(
+                (t.input_json.as_str(), t.output_json.as_str(), t.duration_ms),
+                (r#"{"path":"ok"}"#, "\"done\"", 12)
+            );
+        }
+    }
+    let mut seeded = SessionMirror::from_session(
+        &pb::SessionInfo {
+            last_seq: 9,
+            extensions: Some(
+                serde_json::from_value(serde_json::json!({"hya/wf": {"k": "v"}})).unwrap(),
+            ),
+            ..Default::default()
+        },
+        vec![pb::MessageInfo {
+            id: "m".into(),
+            parts: vec![pb::PartInfo {
+                id: "t".into(),
+                kind: Some(PK::ToolCall(pb::ToolCallPart {
+                    tool: "read".into(),
+                    call_id: "c".into(),
+                    state: pb::ToolExecutionState::Pending as i32,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }],
     );
-    serve_router(app).await.0
+    seeded.apply(&frame(0, appended("t", "suffix")));
+    seeded.apply(&frame(
+        10,
+        P::ExtensionEvent(pb::ExtensionEvent {
+            session_id: "s".into(),
+            bundle: "hya/a".into(),
+            kind: "ev".into(),
+            payload: None,
+        }),
+    ));
+    assert_eq!(
+        seeded.extension("hya/wf").unwrap()["k"],
+        serde_json::json!("v")
+    );
+    assert_eq!(seeded.extension_events().len(), 1);
+    assert!(
+        matches!(&seeded.messages()[0].parts[0].kind, Some(PK::ToolCall(t)) if t.input_json.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn daemon_timeouts_leave_turn_waits_and_streams_unbounded() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().fallback(move || {
+        let (rel, blk) = tokio::sync::oneshot::channel();
+        tx.send(rel).unwrap();
+        async move {
+            let _ = blk.await;
+            axum::Json(serde_json::json!({}))
+        }
+    });
+    let (base, server) = serve_router(app).await;
+    let sdk = Arc::new(Sdk::for_local_daemon(base, "").unwrap());
+
+    let ordinary = {
+        let sdk = sdk.clone();
+        tokio::spawn(async move { sdk.get_session("test").await })
+    };
+    let rel = rx.recv().await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(matches!(ordinary.await.unwrap(), Err(SdkError::Http(e)) if e.is_timeout()));
+    tokio::time::resume();
+    let _ = rel.send(());
+
+    let wait = {
+        let sdk = sdk.clone();
+        tokio::spawn(async move {
+            sdk.wait_turn("test", "turn", Duration::from_secs(120))
+                .await
+        })
+    };
+    let rel = rx.recv().await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(!wait.is_finished());
+    tokio::time::resume();
+    rel.send(()).unwrap();
+    wait.await.unwrap().unwrap();
+
+    for global in [false, true] {
+        let sdk = sdk.clone();
+        let call = tokio::spawn(async move {
+            if global {
+                sdk.invoke_global_bundle_api_unbounded(
+                    "a/b",
+                    reqwest::Method::POST,
+                    "/run",
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                sdk.invoke_session_bundle_api_unbounded(
+                    "test",
+                    "a/b",
+                    reqwest::Method::POST,
+                    "/run",
+                    None,
+                    None,
+                )
+                .await
+            }
+        });
+        let rel = rx.recv().await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(!call.is_finished());
+        tokio::time::resume();
+        rel.send(()).unwrap();
+        call.await.unwrap().unwrap();
+    }
+
+    let stream = tokio::spawn(async move { sdk.stream_session("test", 0).await });
+    let rel = rx.recv().await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(!stream.is_finished());
+    tokio::time::resume();
+    rel.send(()).unwrap();
+    let _ = stream.await.unwrap().unwrap();
+    server.abort();
 }
 
 #[tokio::test]
@@ -171,173 +727,4 @@ async fn transport_encoding_errors_and_prompt_validation() {
     assert_eq!(rx.try_recv().unwrap(), "/v2/sessions/t/turns");
     assert!(rx.try_recv().is_err());
     srv.abort();
-}
-
-#[tokio::test]
-async fn sdk_bootstrap_session_prompt_and_stream_mirror() {
-    let base = serve_backend().await;
-    let scope = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let sdk = Sdk::new(&base, &scope);
-    let bs = sdk.bootstrap().await.unwrap();
-    assert!(!bs.models.is_empty());
-    assert_eq!(bs.location.unwrap().directory, scope);
-    assert!(
-        Sdk::new(&base, "")
-            .bootstrap()
-            .await
-            .unwrap()
-            .location
-            .unwrap()
-            .directory
-            .is_empty()
-    );
-
-    let session = sdk
-        .create_session(pb::CreateSessionRequest {
-            agent: "hya-main".into(),
-            model: "fake".into(),
-            workdir: Some(scope),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let mut frames = sdk.stream_session(&session.id, 0).await.unwrap();
-    let done = sdk.prompt(&session.id, "say hello").await.unwrap();
-    assert_eq!(
-        (done.state, done.finish),
-        (
-            pb::TurnState::Finished as i32,
-            pb::FinishReason::Stop as i32
-        )
-    );
-
-    let mut mirror = SessionMirror::default();
-    for _ in 0..200 {
-        match tokio::time::timeout(Duration::from_millis(250), frames.next()).await {
-            Ok(Some(Ok(frame))) => {
-                if mirror.apply(&frame)
-                    && let Ok(replay) = sdk.list_events(&session.id, mirror.last_seq).await
-                {
-                    for ev in replay.events {
-                        mirror.apply(&pb::StreamFrame {
-                            frame: Some(pb::stream_frame::Frame::Event(ev)),
-                        });
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    let has_hello = mirror.messages().into_iter().flat_map(|m| &m.parts).any(|p| matches!(&p.kind, Some(pb::part_info::Kind::Text(t)) if t.text.contains("sdk v1 hello")));
-    assert!(has_hello);
-}
-
-#[tokio::test]
-async fn sdk_and_client_manage_projects_and_sessions() {
-    let base = serve_backend().await;
-    let (sdk, client) = (Sdk::new(&base, "/unused"), Client::new(&base));
-
-    let p1 = sdk
-        .create_project("app", vec!["/sdk/app".into(), "/sdk/docs".into()])
-        .await
-        .unwrap();
-    assert_eq!(sdk.get_project(&p1.id).await.unwrap().name, "app");
-    assert_eq!(
-        sdk.resolve_project("/sdk/docs/x y")
-            .await
-            .unwrap()
-            .map(|p| p.id),
-        Some(p1.id.clone())
-    );
-    assert!(sdk.resolve_project("/elsewhere").await.unwrap().is_none());
-    assert!(
-        !sdk.ensure_project_for_path("/sdk/app/src")
-            .await
-            .unwrap()
-            .created
-    );
-
-    let s1 = sdk
-        .create_session(pb::CreateSessionRequest {
-            agent: "hya-main".into(),
-            model: "fake".into(),
-            project_id: p1.id.clone(),
-            kind: pb::SessionKind::Project as i32,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        (s1.workdir.as_str(), s1.project_id.as_str()),
-        ("/sdk/app", p1.id.as_str())
-    );
-    assert_eq!(
-        sdk.list_project_sessions(&p1.id, None)
-            .await
-            .unwrap()
-            .sessions
-            .len(),
-        1
-    );
-    assert_eq!(
-        sdk.update_project(pb::UpdateProjectRequest {
-            project: p1.id.clone(),
-            name: Some("renamed".into()),
-            roots: vec![]
-        })
-        .await
-        .unwrap()
-        .name,
-        "renamed"
-    );
-    assert!(
-        matches!(sdk.delete_project(&p1.id).await.unwrap_err(), SdkError::Api { code, .. } if code == "failed_precondition")
-    );
-    assert!(
-        matches!(sdk.get_project("prj_missing").await.unwrap_err(), SdkError::Api { code, .. } if code == "invalid_argument")
-    );
-
-    let p2 = client
-        .ensure_project_for_path("/client/repo")
-        .await
-        .unwrap();
-    assert!(p2.created);
-    let p2 = p2.project.unwrap();
-    let p3 = client
-        .create_project(&pb::CreateProjectRequest {
-            name: "other".into(),
-            roots: vec!["/client/other".into()],
-        })
-        .await
-        .unwrap();
-    assert_eq!(client.list_projects().await.unwrap().projects.len(), 3);
-    assert_eq!(
-        client
-            .update_project(&pb::UpdateProjectRequest {
-                project: p3.id.clone(),
-                name: None,
-                roots: vec!["/client/a".into()]
-            })
-            .await
-            .unwrap()
-            .roots,
-        vec!["/client/a"]
-    );
-    client.delete_project(&p3.id).await.unwrap();
-    assert!(
-        matches!(client.get_project(&p3.id).await.unwrap_err(), ClientError::Api { code, .. } if code == "not_found")
-    );
-    assert_eq!(
-        client
-            .resolve_project("/client/repo/src")
-            .await
-            .unwrap()
-            .project
-            .map(|p| p.id),
-        Some(p2.id)
-    );
 }

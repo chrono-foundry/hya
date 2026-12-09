@@ -15,12 +15,12 @@ use std::{
 use crate::provider::helpers::{
     captured_request, catalog_headers, credential, fast_retry, json_ok, sse_ok, start_sse_server,
 };
+use crate::provider_test_support::{request as req, start_scripted_server};
 use futures::StreamExt as _;
 use hya_backend::provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
-use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
     ToolSchema,
@@ -351,16 +351,32 @@ async fn in_stream_error_frames_surface_once_without_replay() {
 }
 
 #[tokio::test]
-async fn http_200_sse_with_json_content_type_still_streams() {
-    let body = concat!(
+async fn http_200_json_content_type_streams_sse_and_classifies_bounded_json_errors() {
+    let sse_body = concat!(
         "\u{feff}\r\n: keepalive\r\n\r\n",
         "event: message\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
-    let provider = route("p", "openai", &url, None, ["gpt-5".into()]).unwrap();
-    let events: Vec<_> = provider
+    let err_body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let blank_line_err_body =
+        "{\"error\":\n\n{\"message\":\"quota exceeded\",\"type\":\"insufficient_quota\"}}";
+    let padding = " ".repeat(512 * 1024);
+    let oversized_err_body =
+        format!("{{\"error\":{padding}\n\n{padding}{{\"message\":\"quota exceeded\"}}}}");
+
+    let (url, _, _) = start_scripted_server(vec![
+        json_ok(sse_body),
+        json_ok(err_body),
+        json_ok(blank_line_err_body),
+        json_ok(&oversized_err_body),
+    ])
+    .await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+
+    let ok_events: Vec<_> = provider
         .stream(req("gpt-5"), SessionId::new(), MessageId::new())
         .await
         .unwrap()
@@ -371,7 +387,7 @@ async fn http_200_sse_with_json_content_type_still_streams() {
         .unwrap();
     assert!(
         matches!(
-            events.as_slice(),
+            ok_events.as_slice(),
             [
                 Event::TextStart { .. },
                 Event::TextDelta { delta, .. },
@@ -379,67 +395,40 @@ async fn http_200_sse_with_json_content_type_still_streams() {
                 Event::MessageFinished { finish: FinishReason::Stop, .. },
             ] if delta == "hello"
         ),
-        "{events:?}"
+        "{ok_events:?}"
     );
-}
 
-#[tokio::test]
-async fn http_200_json_error_body_surfaces_the_classified_error() {
-    let body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
-    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
-    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
-        .unwrap()
-        .with_retry(fast_retry(1));
-    let events: Vec<_> = provider
+    let err1: Vec<_> = provider
         .stream(req("gpt-5"), SessionId::new(), MessageId::new())
         .await
         .unwrap()
         .collect()
         .await;
     assert!(
-        matches!(events.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
-        "{events:?}"
+        matches!(err1.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
+        "{err1:?}"
     );
-}
 
-#[tokio::test]
-async fn http_200_json_error_body_with_blank_line_preserves_error() {
-    let body = r#"{"error":
-
-{"message":"quota exceeded","type":"insufficient_quota"}}"#;
-    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
-    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
-        .unwrap()
-        .with_retry(fast_retry(1));
-    let events: Vec<_> = provider
+    let err2: Vec<_> = provider
         .stream(req("gpt-5"), SessionId::new(), MessageId::new())
         .await
         .unwrap()
         .collect()
         .await;
     assert!(
-        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
-        "{events:?}"
+        matches!(err2.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
+        "{err2:?}"
     );
-}
 
-#[tokio::test]
-async fn http_200_json_error_body_limit_counts_across_blank_lines() {
-    let padding = " ".repeat(512 * 1024);
-    let body = format!("{{\"error\":{padding}\n\n{padding}{{\"message\":\"quota exceeded\"}}}}");
-    let (url, _, _) = start_scripted_server(vec![json_ok(&body)]).await;
-    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
-        .unwrap()
-        .with_retry(fast_retry(1));
-    let events: Vec<_> = provider
+    let err3: Vec<_> = provider
         .stream(req("gpt-5"), SessionId::new(), MessageId::new())
         .await
         .unwrap()
         .collect()
         .await;
     assert!(
-        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
-        "{events:?}"
+        matches!(err3.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
+        "{err3:?}"
     );
 }
 
@@ -911,10 +900,7 @@ async fn compact_responses_uses_protocol_compact_wire() {
         }
     ));
     assert_eq!(conns.load(Ordering::SeqCst), 2);
-}
 
-#[tokio::test]
-async fn compact_responses_bounds_the_body_read() {
     // A body that stalls after its headers ends at the idle timeout.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

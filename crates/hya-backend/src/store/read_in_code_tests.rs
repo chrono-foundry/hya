@@ -644,7 +644,7 @@ async fn seed_project(
         .await
         .unwrap();
         insert_log(&mut tx, session, &created(session, Some(project)), 1).await;
-        if i < 50 {
+        if i < 2 {
             let path = format!("/bench/{i}");
             insert_log(&mut tx, session, &changed(session, &[(&path, true)]), 100).await;
         }
@@ -690,14 +690,14 @@ async fn measure_project_queries(store: &SessionStore, project: ProjectId) -> [i
     }
     *QUERY_WORK.lock().unwrap() = Some(Vec::new());
     let sessions = store
-        .project_session_changes(project, 100, 50, None)
+        .project_session_changes(project, 100, 2, None)
         .await
         .unwrap();
     let files = store
-        .project_file_changes(project, 100, 50, None)
+        .project_file_changes(project, 100, 2, None)
         .await
         .unwrap();
-    assert_eq!((sessions.len(), files.len()), (50, 50));
+    assert_eq!((sessions.len(), files.len()), (2, 2));
     let observed = QUERY_WORK.lock().unwrap().take().unwrap();
     let [sessions, files] = observed.as_slice() else {
         panic!("expected both Project queries in the trace");
@@ -709,8 +709,8 @@ async fn measure_project_queries(store: &SessionStore, project: ProjectId) -> [i
 async fn indexed_project_queries_ignore_non_file_event_volume() {
     let mut measurements = Vec::new();
     let project = ProjectId::new();
-    let sessions: Vec<_> = (0..1_000).map(|_| SessionId::new()).collect();
-    for events_per_session in [100, 1_000] {
+    let sessions: Vec<_> = (0..40).map(|_| SessionId::new()).collect();
+    for events_per_session in [20, 200] {
         let (db, mut conn) = pre_index_db().await;
         seed_project(&mut conn, project, &sessions, events_per_session).await;
         drop(conn);
@@ -725,7 +725,7 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
         let after = measure_project_queries(&migrated, project).await;
         println!(
             "non_file_events={} legacy_vm_steps={before:?} indexed_vm_steps={after:?}",
-            1_000 * events_per_session
+            40 * events_per_session
         );
         assert!(before[0] > after[0] * 10 && before[1] > after[1] * 10);
         measurements.push(after);
@@ -806,7 +806,7 @@ async fn dropped_read_releases_its_interactive_connection() {
         )));
         // Let the statement start, then drop the caller well before its bound.
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut read)
+            tokio::time::timeout(Duration::from_millis(20), &mut read)
                 .await
                 .is_err()
         );

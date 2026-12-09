@@ -1031,228 +1031,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_compaction_round_usage_does_not_floor_later_pressure() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        let (_, a2) = seed_two_turns(session, &log);
-        let model = ModelRef::new("p/m");
-        log.push(Event::UsageRecorded {
-            session,
-            message: Some(a2),
-            step: None,
-            model: model.clone(),
-            purpose: UsagePurpose::Turn,
-            tokens: TokenUsage {
-                input: 8_500,
-                ..TokenUsage::default()
-            },
-        });
-        let transcript = MemTranscript(model.clone());
-        let summarizer = FakeSummarizer(Some("handoff".into()));
-        let proj = log.snap();
-        let window = ModelWindow {
-            max_context: 10_000,
-            usage_reporting: true,
-            reasoning_replay: ReasoningReplayPolicy::None,
-            sends_tool_images: false,
-        };
-        let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message: a2,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &proj,
-            pressure: None,
-            window: Some(window),
-            overhead_tokens: 0,
-            token_accounting: TokenAccountingMode::Auto,
-            hooks: None,
-            models: Some(&summarizer),
-            todo_offered: false,
-        };
-        assert!(
-            measure(&cx, &proj, false, None)
-                .await
-                .unwrap()
-                .unwrap()
-                .over()
-        );
-        assert!(rewrite_now(cx, &[]).await.unwrap());
-        let a3 = MessageId::new();
-        log.push(Event::MessageStarted {
-            session,
-            message: a3,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        });
-        let after = log.snap();
-        let cx = RewriteCtx {
-            message: a3,
-            projection: &after,
-            ..cx
-        };
-        let p = measure(&cx, &after, false, None).await.unwrap().unwrap();
-        assert!(
-            !p.over(),
-            "stale pre-compaction usage floors pressure: {p:?}"
-        );
-        assert!(recorded_pressure(&after, Some(10_000)).is_none());
-    }
-
-    #[tokio::test]
-    async fn fork_of_compacted_session_drops_stale_usage_and_preserves_fresh_usage() {
+    async fn fork_compaction_and_step_cut_preserve_only_valid_provider_usage() {
         use crate::engine::engine::read_in_code_tests::engine;
         use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
 
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        let model = ModelRef::new("p/m");
-        log.push_user(session, "old prompt".into());
-        let folded = log.snap().session.messages[0].id;
-        let reply = |input| {
-            let (message, part) = (MessageId::new(), PartId::new());
-            for event in [
-                Event::MessageStarted {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    agent: None,
-                    model: Some(model.clone()),
-                },
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
-                Event::TextDelta {
-                    session,
-                    message,
-                    part,
-                    delta: "short reply".into(),
-                },
-                Event::MessageFinished {
-                    session,
-                    message,
-                    role: Role::Assistant,
-                    finish: FinishReason::Stop,
-                    tokens: Some(TokenUsage {
-                        input,
-                        ..TokenUsage::default()
-                    }),
-                    cause: None,
-                },
-            ] {
+        let engine = engine().await;
+
+        // 1. Fork of compacted session drops stale pre-compaction usage and preserves fresh usage.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            let model = ModelRef::new("p/m");
+            log.push_user(session, "old prompt".into());
+            let folded = log.snap().session.messages[0].id;
+            let reply = |input| {
+                let (message, part) = (MessageId::new(), PartId::new());
+                for event in [
+                    Event::MessageStarted {
+                        session,
+                        message,
+                        role: Role::Assistant,
+                        agent: None,
+                        model: Some(model.clone()),
+                    },
+                    Event::TextStart {
+                        session,
+                        message,
+                        part,
+                    },
+                    Event::TextDelta {
+                        session,
+                        message,
+                        part,
+                        delta: "short reply".into(),
+                    },
+                    Event::MessageFinished {
+                        session,
+                        message,
+                        role: Role::Assistant,
+                        finish: FinishReason::Stop,
+                        tokens: Some(TokenUsage {
+                            input,
+                            ..TokenUsage::default()
+                        }),
+                        cause: None,
+                    },
+                ] {
+                    log.push(event);
+                }
+                message
+            };
+            let retained = reply(8_500);
+            let marker = MessageId::new();
+            for event in system_message_events(
+                session,
+                marker,
+                format!("{COMPACT_CONTEXT_MARKER}{}", "earlier work ".repeat(130)),
+            ) {
                 log.push(event);
             }
-            message
-        };
-        let retained = reply(8_500);
-        let marker = MessageId::new();
-        for event in system_message_events(
-            session,
-            marker,
-            format!("{COMPACT_CONTEXT_MARKER}{}", "earlier work ".repeat(130)),
-        ) {
-            log.push(event);
-        }
-        log.push(Event::ContextCompacted {
-            session,
-            message: marker,
-            strategy: CompactionStrategy::Rewrite,
-            from_message: folded,
-            to_message: folded,
-            folded_count: 1,
-            input_tokens_est: 8_500,
-            threshold: 8_000,
-            step_cut: None,
-        });
-        let fresh = reply(500);
-        let source = log.snap();
-        let engine = engine().await;
-        let transcript = MemTranscript(model.clone());
-        let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
-        let source_messages = transcript.messages(&source).await.unwrap();
-        let source_estimate = accounting.estimate(&source_messages[..2]);
-        assert!((200..350).contains(&source_estimate), "{source_estimate}");
-        assert_eq!(compacted_messages(&source)[1].id, retained);
+            log.push(Event::ContextCompacted {
+                session,
+                message: marker,
+                strategy: CompactionStrategy::Rewrite,
+                from_message: folded,
+                to_message: folded,
+                folded_count: 1,
+                input_tokens_est: 8_500,
+                threshold: 8_000,
+                step_cut: None,
+            });
+            let fresh = reply(500);
+            let source = log.snap();
+            let transcript = MemTranscript(model.clone());
+            let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+            let source_messages = transcript.messages(&source).await.unwrap();
+            let source_estimate = accounting.estimate(&source_messages[..2]);
+            assert!((200..350).contains(&source_estimate), "{source_estimate}");
+            assert_eq!(compacted_messages(&source)[1].id, retained);
 
-        for (before, expected, token_source) in [
-            (Some(fresh), source_estimate, TokenSource::Estimate),
-            (None, 500, TokenSource::Provider),
-        ] {
-            let fork = SessionId::new();
-            engine
-                .copy_messages_to_session(fork, &source, before)
-                .await
-                .unwrap();
-            let forked = engine.read_projection(fork).await.unwrap();
-            let cx = RewriteCtx {
-                log: &log,
-                transcript: &transcript,
-                session: fork,
-                message: retained,
-                model: &model,
-                workdir: Path::new("/w"),
-                projection: &forked,
-                pressure: None,
-                window: Some(ModelWindow {
-                    max_context: 10_000,
-                    usage_reporting: true,
-                    reasoning_replay: ReasoningReplayPolicy::None,
-                    sends_tool_images: false,
-                }),
-                overhead_tokens: 0,
-                token_accounting: TokenAccountingMode::Provider,
-                hooks: None,
-                models: None,
-                todo_offered: false,
-            };
-            let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
-            assert_eq!(pressure.used, expected as u64);
-            assert!(!pressure.over());
-            assert!(recorded_pressure(&forked, Some(10_000)).is_none());
-            let messages = transcript.messages(&forked).await.unwrap();
-            let usage = accounting.tokens_in_use(&messages, true);
-            assert_eq!((usage.tokens, usage.source), (expected, token_source));
+            for (before, expected, token_source) in [
+                (Some(fresh), source_estimate, TokenSource::Estimate),
+                (None, 500, TokenSource::Provider),
+            ] {
+                let fork = SessionId::new();
+                engine
+                    .copy_messages_to_session(fork, &source, before)
+                    .await
+                    .unwrap();
+                let forked = engine.read_projection(fork).await.unwrap();
+                let cx = RewriteCtx {
+                    log: &log,
+                    transcript: &transcript,
+                    session: fork,
+                    message: retained,
+                    model: &model,
+                    workdir: Path::new("/w"),
+                    projection: &forked,
+                    pressure: None,
+                    window: Some(ModelWindow {
+                        max_context: 10_000,
+                        usage_reporting: true,
+                        reasoning_replay: ReasoningReplayPolicy::None,
+                        sends_tool_images: false,
+                    }),
+                    overhead_tokens: 0,
+                    token_accounting: TokenAccountingMode::Provider,
+                    hooks: None,
+                    models: None,
+                    todo_offered: false,
+                };
+                let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
+                assert_eq!(pressure.used, expected as u64);
+                assert!(!pressure.over());
+                assert!(recorded_pressure(&forked, Some(10_000)).is_none());
+                let messages = transcript.messages(&forked).await.unwrap();
+                let usage = accounting.tokens_in_use(&messages, true);
+                assert_eq!((usage.tokens, usage.source), (expected, token_source));
 
-            let copied = compacted_messages(&forked);
-            assert!(copied[1].tokens.is_none());
-            if before.is_none() {
-                assert!(copied[2].context_seq > copied[0].context_seq);
+                let copied = compacted_messages(&forked);
+                assert!(copied[1].tokens.is_none());
+                if before.is_none() {
+                    assert!(copied[2].context_seq > copied[0].context_seq);
+                }
             }
         }
+
+        // 2. Mid-turn harness compaction cases (with/without round usage, and step-folded parts).
+        for (record_rounds, step_fold) in [(true, false), (false, false), (true, true)] {
+            assert_fork_usage_after_harness_compaction(&engine, record_rounds, step_fold).await;
+        }
+
+        // 3. Step-cut window drops later usage unless a full compaction resets the window.
+        for full_compaction in [false, true] {
+            assert_fork_usage_in_step_cut_window(&engine, full_compaction).await;
+        }
     }
 
-    #[tokio::test]
-    async fn fork_uses_latest_round_of_an_assistant_compacted_mid_turn() {
-        assert_fork_usage_after_harness_compaction(true, false).await;
-    }
-
-    #[tokio::test]
-    async fn fork_estimates_usage_when_compacted_mid_turn_without_round_usage() {
-        assert_fork_usage_after_harness_compaction(false, false).await;
-    }
-
-    #[tokio::test]
-    async fn fork_measures_resent_step_folded_parts() {
-        assert_fork_usage_after_harness_compaction(true, true).await;
-    }
-
-    #[tokio::test]
-    async fn fork_drops_later_usage_after_step_cut() {
-        assert_fork_usage_in_step_cut_window(false).await;
-    }
-
-    #[tokio::test]
-    async fn fork_preserves_usage_after_full_compaction_resets_step_cut_window() {
-        assert_fork_usage_in_step_cut_window(true).await;
-    }
-
-    async fn assert_fork_usage_in_step_cut_window(full_compaction: bool) {
-        use crate::engine::engine::read_in_code_tests::engine;
+    async fn assert_fork_usage_in_step_cut_window(
+        engine: &crate::engine::SessionEngine,
+        full_compaction: bool,
+    ) {
         use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
 
         let session = SessionId::new();
@@ -1348,7 +1267,6 @@ mod tests {
                 .any(|m| m.id == folded && m.folded_parts == 1)
         );
         assert_eq!(recorded_pressure(&source, Some(10_000)).unwrap().used, 600);
-        let engine = engine().await;
         let fork = SessionId::new();
         engine
             .copy_messages_to_session(fork, &source, None)
@@ -1408,8 +1326,11 @@ mod tests {
         }
     }
 
-    async fn assert_fork_usage_after_harness_compaction(record_rounds: bool, step_fold: bool) {
-        use crate::engine::engine::read_in_code_tests::engine;
+    async fn assert_fork_usage_after_harness_compaction(
+        engine: &crate::engine::SessionEngine,
+        record_rounds: bool,
+        step_fold: bool,
+    ) {
         use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
 
         let session = SessionId::new();
@@ -1504,7 +1425,6 @@ mod tests {
         });
 
         let source = log.snap();
-        let engine = engine().await;
         let fork = SessionId::new();
         engine
             .copy_messages_to_session(fork, &source, None)
@@ -1544,220 +1464,299 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_round_cannot_revive_pre_compaction_usage() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        let (_, message) = seed_two_turns(session, &log);
-        let model = ModelRef::new("p/m");
-        let stream_text = |part| {
-            log.push(Event::TextStart {
-                session,
-                message,
-                part,
-            });
-            log.push(Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: "short answer".into(),
-            });
-        };
-        let record_usage = |input| {
+    async fn compaction_clears_pre_compaction_usage_across_new_and_cancelled_rounds() {
+        // 1. rewrite_now clears pre-compaction round usage for a subsequent assistant message.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            let (_, a2) = seed_two_turns(session, &log);
+            let model = ModelRef::new("p/m");
             log.push(Event::UsageRecorded {
                 session,
-                message: Some(message),
+                message: Some(a2),
                 step: None,
                 model: model.clone(),
                 purpose: UsagePurpose::Turn,
                 tokens: TokenUsage {
-                    input,
+                    input: 8_500,
                     ..TokenUsage::default()
                 },
             });
-        };
-        stream_text(PartId::new());
-        record_usage(8_500);
-        let (events, _) = rewrite_events(&log.snap(), session, message, Initiator::Harness, None)
-            .unwrap()
-            .unwrap();
-        for event in events {
-            log.push(event);
-        }
-        let after = log.snap();
-        let transcript = MemTranscript(model.clone());
-        let cx = RewriteCtx {
-            log: &log,
-            transcript: &transcript,
-            session,
-            message,
-            model: &model,
-            workdir: Path::new("/w"),
-            projection: &after,
-            pressure: None,
-            window: Some(ModelWindow {
+            let transcript = MemTranscript(model.clone());
+            let summarizer = FakeSummarizer(Some("handoff".into()));
+            let proj = log.snap();
+            let window = ModelWindow {
                 max_context: 10_000,
                 usage_reporting: true,
                 reasoning_replay: ReasoningReplayPolicy::None,
                 sends_tool_images: false,
-            }),
-            overhead_tokens: 0,
-            token_accounting: TokenAccountingMode::Provider,
-            hooks: None,
-            models: None,
-            todo_offered: false,
-        };
-        assert!(recorded_pressure(&after, Some(10_000)).is_none());
-        let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();
-        assert!(
-            !pressure.over(),
-            "pre-compaction usage survived: {pressure:?}"
-        );
-
-        stream_text(PartId::from_uuid(uuid::Uuid::from_u128(u128::MAX)));
-        log.push(Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
-            tokens: None,
-            cause: None,
-        });
-        let cancelled = log.snap();
-        let pressure = measure(&cx, &cancelled, false, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (
-                recorded_pressure(&cancelled, Some(10_000)).map(|p| p.used),
-                pressure.over()
-            ),
-            (None, false),
-            "cancelled round revived stale usage: {pressure:?}"
-        );
-
-        record_usage(5_000);
-        let after = log.snap();
-        let recorded = recorded_pressure(&after, Some(10_000)).unwrap();
-        let measured = measure(&cx, &after, false, None).await.unwrap().unwrap();
-        assert_eq!(recorded.used, 5_000);
-        assert_eq!(measured.used, recorded.used);
-    }
-
-    #[test]
-    fn compaction_prompts_preserve_constraints_from_elided_user_messages() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        let constraint = "Keep the export offline.";
-        log.push_user(
-            session,
-            format!("{}{constraint}{}", "a".repeat(6_000), "z".repeat(6_000)),
-        );
-        let (_, message) = seed_two_turns(session, &log);
-        let proj = log.snap();
-        let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
-            .unwrap()
-            .unwrap();
-        let marker = render_marker(Initiator::Harness, &plan, None, None);
-        assert!(!marker.contains(constraint));
-        assert!(CHECKPOINT_NOTICE.contains("User messages may be shortened or omitted"));
-        assert!(CHECKPOINT_NOTICE.contains("important user constraints"));
-        let prompt = format_summarizer_prompt(&plan);
-        assert!(prompt.contains("User messages may be shortened or omitted"));
-        assert!(prompt.contains("Preserve important user constraints"));
-        assert!(prompt.contains(constraint));
-    }
-
-    #[test]
-    fn summarizer_keeps_tool_evidence_alongside_a_long_user_prompt() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        let (_, earlier_assistant) = seed_two_turns(session, &log);
-        let part = PartId::new();
-        log.push(Event::TextStart {
-            session,
-            message: earlier_assistant,
-            part,
-        });
-        log.push(Event::TextDelta {
-            session,
-            message: earlier_assistant,
-            part,
-            delta: "Decision: keep the existing export schema.".into(),
-        });
-        log.push_user(
-            session,
-            format!(
-                "Require offline export. {} Never overwrite the original.",
-                "λ".repeat(170_000)
-            ),
-        );
-        let (_, message) = seed_two_turns(session, &log);
-        // Count both tool results so a newer one cannot mask the loss of the earlier one.
-        let proj = log.snap();
-        let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
-            .unwrap()
-            .unwrap();
-        let prompt = format_summarizer_prompt(&plan);
-        let history = prompt
-            .split("</history>")
-            .next()
-            .unwrap()
-            .trim_start_matches("<history>\n")
-            .trim();
-        assert_eq!(history.matches("[Tool result: read]\nok").count(), 2);
-        assert!(history.contains("Decision: keep the existing export schema."));
-        assert!(history.contains("Require offline export."));
-        assert!(history.contains("Never overwrite the original."));
-        assert!(history.chars().count() <= 160_000);
-    }
-
-    #[test]
-    fn marker_budgets_headers_for_short_user_messages() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        for _ in 0..1_999 {
-            log.push_user(session, "x".into());
+            };
+            let cx = RewriteCtx {
+                log: &log,
+                transcript: &transcript,
+                session,
+                message: a2,
+                model: &model,
+                workdir: Path::new("/w"),
+                projection: &proj,
+                pressure: None,
+                window: Some(window),
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Auto,
+                hooks: None,
+                models: Some(&summarizer),
+                todo_offered: false,
+            };
+            assert!(
+                measure(&cx, &proj, false, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .over()
+            );
+            assert!(rewrite_now(cx, &[]).await.unwrap());
+            let a3 = MessageId::new();
+            log.push(Event::MessageStarted {
+                session,
+                message: a3,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            });
+            let after = log.snap();
+            let cx = RewriteCtx {
+                message: a3,
+                projection: &after,
+                ..cx
+            };
+            let p = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            assert!(
+                !p.over(),
+                "stale pre-compaction usage floors pressure: {p:?}"
+            );
+            assert!(recorded_pressure(&after, Some(10_000)).is_none());
         }
-        log.push_user(session, "λ".into());
-        let (_, a2) = seed_two_turns(session, &log);
-        let proj = log.snap();
-        let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
-            .unwrap()
-            .unwrap();
-        let marker = render_marker(Initiator::Harness, &plan, None, None);
-        let body = without_marker_criteria(&marker);
-        let section = &body[body.find("\n\nUser messages from").unwrap()..];
-        let chars = section.chars().count();
 
-        assert!(chars <= MARKER_USER_CHARS, "rendered {chars} characters");
-        assert!(section.contains("earlier user messages omitted"));
-        assert!(!section.contains("--- user message 1 ---"));
-        assert!(
-            section.contains(
+        // 2. A cancelled round on the same assistant message cannot revive pre-compaction usage.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            let (_, message) = seed_two_turns(session, &log);
+            let model = ModelRef::new("p/m");
+            let stream_text = |part| {
+                log.push(Event::TextStart {
+                    session,
+                    message,
+                    part,
+                });
+                log.push(Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "short answer".into(),
+                });
+            };
+            let record_usage = |input| {
+                log.push(Event::UsageRecorded {
+                    session,
+                    message: Some(message),
+                    step: None,
+                    model: model.clone(),
+                    purpose: UsagePurpose::Turn,
+                    tokens: TokenUsage {
+                        input,
+                        ..TokenUsage::default()
+                    },
+                });
+            };
+            stream_text(PartId::new());
+            record_usage(8_500);
+            let (events, _) =
+                rewrite_events(&log.snap(), session, message, Initiator::Harness, None)
+                    .unwrap()
+                    .unwrap();
+            for event in events {
+                log.push(event);
+            }
+            let after = log.snap();
+            let transcript = MemTranscript(model.clone());
+            let cx = RewriteCtx {
+                log: &log,
+                transcript: &transcript,
+                session,
+                message,
+                model: &model,
+                workdir: Path::new("/w"),
+                projection: &after,
+                pressure: None,
+                window: Some(ModelWindow {
+                    max_context: 10_000,
+                    usage_reporting: true,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Provider,
+                hooks: None,
+                models: None,
+                todo_offered: false,
+            };
+            assert!(recorded_pressure(&after, Some(10_000)).is_none());
+            let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            assert!(
+                !pressure.over(),
+                "pre-compaction usage survived: {pressure:?}"
+            );
+
+            stream_text(PartId::from_uuid(uuid::Uuid::from_u128(u128::MAX)));
+            log.push(Event::MessageFinished {
+                session,
+                message,
+                role: Role::Assistant,
+                finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
+                tokens: None,
+                cause: None,
+            });
+            let cancelled = log.snap();
+            let pressure = measure(&cx, &cancelled, false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (
+                    recorded_pressure(&cancelled, Some(10_000)).map(|p| p.used),
+                    pressure.over()
+                ),
+                (None, false),
+                "cancelled round revived stale usage: {pressure:?}"
+            );
+
+            record_usage(5_000);
+            let after = log.snap();
+            let recorded = recorded_pressure(&after, Some(10_000)).unwrap();
+            let measured = measure(&cx, &after, false, None).await.unwrap().unwrap();
+            assert_eq!(recorded.used, 5_000);
+            assert_eq!(measured.used, recorded.used);
+        }
+    }
+
+    #[test]
+    fn summarizer_preserves_elided_user_constraints_and_tool_evidence() {
+        // 1. Mid-message constraint elided from marker is preserved in summarizer prompt & notice.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            let constraint = "Keep the export offline.";
+            log.push_user(
+                session,
+                format!("{}{constraint}{}", "a".repeat(6_000), "z".repeat(6_000)),
+            );
+            let (_, message) = seed_two_turns(session, &log);
+            let proj = log.snap();
+            let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
+                .unwrap()
+                .unwrap();
+            let marker = render_marker(Initiator::Harness, &plan, None, None);
+            assert!(!marker.contains(constraint));
+            assert!(CHECKPOINT_NOTICE.contains("User messages may be shortened or omitted"));
+            assert!(CHECKPOINT_NOTICE.contains("important user constraints"));
+            let prompt = format_summarizer_prompt(&plan);
+            assert!(prompt.contains("User messages may be shortened or omitted"));
+            assert!(prompt.contains("Preserve important user constraints"));
+            assert!(prompt.contains(constraint));
+        }
+
+        // 2. Summarizer keeps tool evidence alongside a 170k-char user prompt.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            let (_, earlier_assistant) = seed_two_turns(session, &log);
+            let part = PartId::new();
+            log.push(Event::TextStart {
+                session,
+                message: earlier_assistant,
+                part,
+            });
+            log.push(Event::TextDelta {
+                session,
+                message: earlier_assistant,
+                part,
+                delta: "Decision: keep the existing export schema.".into(),
+            });
+            log.push_user(
+                session,
+                format!(
+                    "Require offline export. {} Never overwrite the original.",
+                    "λ".repeat(170_000)
+                ),
+            );
+            let (_, message) = seed_two_turns(session, &log);
+            let proj = log.snap();
+            let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
+                .unwrap()
+                .unwrap();
+            let prompt = format_summarizer_prompt(&plan);
+            let history = prompt
+                .split("</history>")
+                .next()
+                .unwrap()
+                .trim_start_matches("<history>\n")
+                .trim();
+            assert_eq!(history.matches("[Tool result: read]\nok").count(), 2);
+            assert!(history.contains("Decision: keep the existing export schema."));
+            assert!(history.contains("Require offline export."));
+            assert!(history.contains("Never overwrite the original."));
+            assert!(history.chars().count() <= 160_000);
+        }
+    }
+
+    #[test]
+    fn marker_budgets_headers_and_keeps_newest_user_messages() {
+        // 1. Header overhead is budgeted across many short user messages.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            for _ in 0..1_999 {
+                log.push_user(session, "x".into());
+            }
+            log.push_user(session, "λ".into());
+            let (_, a2) = seed_two_turns(session, &log);
+            let proj = log.snap();
+            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
+                .unwrap()
+                .unwrap();
+            let marker = render_marker(Initiator::Harness, &plan, None, None);
+            let body = without_marker_criteria(&marker);
+            let section = &body[body.find("\n\nUser messages from").unwrap()..];
+            let chars = section.chars().count();
+
+            assert!(chars <= MARKER_USER_CHARS, "rendered {chars} characters");
+            assert!(section.contains("earlier user messages omitted"));
+            assert!(!section.contains("--- user message 1 ---"));
+            assert!(section.contains(
                 "--- user message 2000 ---\nλ\n\n--- user message 2001 ---\nfirst request"
-            )
-        );
-    }
-
-    #[test]
-    fn marker_keeps_newest_user_messages_within_budget() {
-        let session = SessionId::new();
-        let log = MemLog(Mutex::new(Projection::default()));
-        log.push_user(session, format!("oldest {}", "x".repeat(50_000)));
-        for i in 0..200 {
-            log.push_user(session, format!("{i:03} {}", "y".repeat(1_996)));
+            ));
         }
-        let (_, a2) = seed_two_turns(session, &log);
-        let proj = log.snap();
-        let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
-            .unwrap()
-            .unwrap();
-        let marker = render_marker(Initiator::Harness, &plan, None, None);
-        let section = &marker[marker.find("User messages from").unwrap()..];
-        assert!(section.chars().count() < 49_000, "{}", section.len());
-        assert!(section.contains("first request") && section.contains("\n199 "));
-        assert!(!section.contains("oldest"));
-        assert!(section.contains("earlier user messages omitted"));
+
+        // 2. Newest user messages are kept while oldest oversized messages are omitted.
+        {
+            let session = SessionId::new();
+            let log = MemLog(Mutex::new(Projection::default()));
+            log.push_user(session, format!("oldest {}", "x".repeat(50_000)));
+            for i in 0..200 {
+                log.push_user(session, format!("{i:03} {}", "y".repeat(1_996)));
+            }
+            let (_, a2) = seed_two_turns(session, &log);
+            let proj = log.snap();
+            let plan = plan_rewrite(&proj, a2, Initiator::Harness, false)
+                .unwrap()
+                .unwrap();
+            let marker = render_marker(Initiator::Harness, &plan, None, None);
+            let section = &marker[marker.find("User messages from").unwrap()..];
+            assert!(section.chars().count() < 49_000, "{}", section.len());
+            assert!(section.contains("first request") && section.contains("\n199 "));
+            assert!(!section.contains("oldest"));
+            assert!(section.contains("earlier user messages omitted"));
+        }
     }
 }

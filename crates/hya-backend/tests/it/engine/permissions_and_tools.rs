@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{
@@ -37,7 +38,6 @@ use hya_backend::tool::{
     Action, AskRequest, Decision, InteractionPlane, PermissionModel, PermissionPlane,
     PermissionPolicy, Tool, ToolCtx, ToolError, ToolRegistry,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
     ToolPartState, ToolSchema,

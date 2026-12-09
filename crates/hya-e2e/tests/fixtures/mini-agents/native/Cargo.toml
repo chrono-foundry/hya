@@ -10,7 +10,9 @@ publish = false
 version-reference = "hya"
 
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["cdylib"]
+test = false
+doctest = false
 
 [lints]
 workspace = true
