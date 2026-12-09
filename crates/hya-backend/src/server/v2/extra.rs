@@ -29,8 +29,8 @@ use hya_native_v3_wire::domain::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::process::{ChildStdin, Command};
-use tokio::sync::{RwLock, broadcast};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{RwLock, broadcast, oneshot};
 
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
@@ -1050,13 +1050,32 @@ struct PtySession {
     command: String,
     cwd: String,
     running: bool,
-    pid: u64,
+    delete: oneshot::Sender<()>,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     buf: String,
     buf_cursor: u64,
     cursor: u64,
     output: broadcast::Sender<PtyEvent>,
 }
+
+struct PtyChild(Child);
+
+impl PtyChild {
+    fn signal_group(&self, signal: libc::c_int) {
+        // Only the wait task owns the child, and id() is None after it is reaped.
+        if let Some(pgid) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
+            // SAFETY: the unreaped child leads its own process group.
+            unsafe { libc::killpg(pgid, signal) };
+        }
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        self.signal_group(libc::SIGKILL);
+    }
+}
+
 impl PtySession {
     fn pb(&self) -> pb::PtySession {
         pb::PtySession {
@@ -1087,7 +1106,9 @@ impl PtyState {
             usize::try_from(from.saturating_sub(s.buf_cursor))
                 .ok()
                 .filter(|&o| o < s.buf.len())
-                .map_or_else(String::new, |o| s.buf[o..].to_owned())
+                .map_or_else(String::new, |o| {
+                    s.buf[s.buf.ceil_char_boundary(o)..].to_owned()
+                })
         };
         Some((replay, s.output.subscribe()))
     }
@@ -1103,7 +1124,7 @@ impl PtyState {
     }
 }
 fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
-    rt: Arc<RwLock<PtyRuntime>>,
+    rt: Weak<RwLock<PtyRuntime>>,
     id: String,
     mut r: R,
 ) {
@@ -1112,13 +1133,16 @@ fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
         while let Ok(n) = r.read(&mut buf).await
             && n > 0
         {
+            let Some(rt) = rt.upgrade() else {
+                break;
+            };
             let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
             let mut st = rt.write().await;
             if let Some(s) = st.sessions.get_mut(&id) {
                 s.cursor = s.cursor.saturating_add(chunk.len() as u64);
                 s.buf.push_str(&chunk);
                 if s.buf.len() > 2 * 1024 * 1024 {
-                    let ex = s.buf.len() - 2 * 1024 * 1024;
+                    let ex = s.buf.ceil_char_boundary(s.buf.len() - 2 * 1024 * 1024);
                     s.buf.drain(..ex);
                     s.buf_cursor = s.buf_cursor.saturating_add(ex as u64);
                 }
@@ -1172,22 +1196,27 @@ pub(super) async fn create_pty(
         req.shell
     };
     std::fs::create_dir_all(&cwd).map_err(|e| V2Error::internal(e.to_string()))?;
-    let mut child = Command::new(&command)
-        .current_dir(&cwd)
-        .env("TERM", "xterm-256color")
-        .env("HYA_TERMINAL", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| V2Error::internal(e.to_string()))?;
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let mut child = PtyChild(
+        Command::new(&command)
+            .current_dir(&cwd)
+            .env("TERM", "xterm-256color")
+            .env("HYA_TERMINAL", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| V2Error::internal(e.to_string()))?,
+    );
+    let (Some(stdin), Some(stdout), Some(stderr)) = (
+        child.0.stdin.take(),
+        child.0.stdout.take(),
+        child.0.stderr.take(),
+    ) else {
         return Err(V2Error::internal("pty pipes unavailable"));
     };
-    let pid = child.id().map(u64::from).unwrap_or(0);
+    let (delete, deleted) = oneshot::channel();
     let mut rt = st.pty.0.write().await;
     rt.next += 1;
     let id = format!("pty_{:x}", rt.next);
@@ -1196,7 +1225,7 @@ pub(super) async fn create_pty(
         command,
         cwd,
         running: true,
-        pid,
+        delete,
         stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
         buf: String::new(),
         buf_cursor: 0,
@@ -1206,16 +1235,39 @@ pub(super) async fn create_pty(
     let pb_sess = sess.pb();
     rt.sessions.insert(id.clone(), sess);
     drop(rt);
-    spawn_pty_reader(st.pty.0.clone(), id.clone(), stdout);
-    spawn_pty_reader(st.pty.0.clone(), id.clone(), stderr);
-    let rt_w = st.pty.0.clone();
+    let rt = Arc::downgrade(&st.pty.0);
+    spawn_pty_reader(rt.clone(), id.clone(), stdout);
+    spawn_pty_reader(rt.clone(), id.clone(), stderr);
+    let closed = st.streams.closed();
     tokio::spawn(async move {
-        let _ = child.wait().await;
-        let mut st = rt_w.write().await;
-        if let Some(s) = st.sessions.get_mut(&id) {
-            s.running = false;
-            let _ = s.output.send(PtyEvent::End);
+        let wait = async {
+            tokio::select! {
+                biased;
+                result = deleted => {
+                    // Explicit DELETE is graceful. Dropping the runtime must stop the group.
+                    child.signal_group(if result.is_ok() { libc::SIGTERM } else { libc::SIGKILL });
+                },
+                _ = child.0.wait() => return,
+            }
+            let _ = child.0.wait().await;
+        };
+        tokio::select! {
+            biased;
+            () = closed => {
+                child.signal_group(libc::SIGKILL);
+                let _ = child.0.wait().await;
+            }
+            () = wait => {}
         }
+        let Some(rt) = rt.upgrade() else {
+            return;
+        };
+        let mut st = rt.write().await;
+        let Some(s) = st.sessions.get_mut(&id) else {
+            return;
+        };
+        s.running = false;
+        let _ = s.output.send(PtyEvent::End);
         st.exited.push_back(id);
         while st.exited.len() > 25 {
             if let Some(old) = st.exited.pop_front() {
@@ -1247,9 +1299,7 @@ ep!(path delete_pty(st, id) -> pb::DeletePtyResponse {
     rt.exited.retain(|e| e != &id);
     let s = rt.sessions.remove(&id).ok_or_else(|| pty_nf(&id))?;
     let _ = s.output.send(PtyEvent::End);
-    if s.pid > 0 {
-        tokio::spawn(async move { let _ = Command::new("kill").args(["-TERM", &s.pid.to_string()]).status().await; });
-    }
+    let _ = s.delete.send(());
     pb::DeletePtyResponse {}
 });
 ep!(path pty_connect_token(st, id) -> pb::CreateConnectTokenResponse {

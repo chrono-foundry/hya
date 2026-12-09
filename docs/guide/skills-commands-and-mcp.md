@@ -71,6 +71,8 @@ url = "https://mcp.example.com/mcp"
 transport = "http"
 ```
 
+Hya starts stdio MCP servers and stdio plugins in their own sessions without a controlling terminal. They cannot prompt on `/dev/tty`. For SSH-backed servers, load your key into `ssh-agent`, configure host trust ahead of time, and pass `-o BatchMode=yes` to make SSH fail immediately if it needs input.
+
 Tools from an MCP server appear as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and go through your normal [permission modes and `permissions.toml` rules](projects-and-permissions.md) (such as `allow = ["mcp__github__*"]`). After editing `config.toml`, run `hya server restart` so the daemon picks up new server entries.
 
 ### Managing servers live with `/mcp`

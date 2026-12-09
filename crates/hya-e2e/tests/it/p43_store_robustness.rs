@@ -455,17 +455,14 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
         let sync_dir = IsolatedRunEnv::new("lock-sync", None);
         let ready1 = sync_dir.root.join("step1.ready");
         let go1 = sync_dir.root.join("step1.go");
-        let ready2 = sync_dir.root.join("step2.ready");
 
         let cmd1 = format!(
             "touch '{}' && i=0 && while [ ! -f '{}' ]; do i=$((i+1)); [ $i -lt 400 ] || exit 1; sleep 0.05; done && echo step1-synced",
             ready1.display(),
             go1.display()
         );
-        let cmd2 = format!("touch '{}' && echo step2-ran", ready2.display());
         let script = vec![
             tool_step("bash", json!({ "command": cmd1 })),
-            tool_step("bash", json!({ "command": cmd2 })),
             text_step("Done. LOCK_RECOVERED_OK"),
             text_step("Done. LOCK_RECOVERED_OK"),
         ];
@@ -481,9 +478,11 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
         wait_for_sync_file(&ready1, &mut child, &mode).await;
 
         // Acquire an external WAL EXCLUSIVE write lock and release step1.go.
-        // Wait for step2.ready while holding EXCLUSIVE: that causally proves
-        // an append after the lock degraded past WRITE_TIMEOUT (2s) and the
-        // run progressed into tool 2 without waiting for COMMIT.
+        // Wait for the next model request while holding EXCLUSIVE: that
+        // causally proves the tool result append degraded past WRITE_TIMEOUT
+        // (2s) and the run progressed without waiting for COMMIT. A second
+        // tool call would fail the turn: tool dispatch needs a durable
+        // commit, which the degraded store refuses.
         let opts = SqliteConnectOptions::new()
             .filename(&db)
             .create_if_missing(false)
@@ -497,7 +496,17 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
             .expect("BEGIN EXCLUSIVE");
         fs::write(&go1, b"go").expect("write go marker");
 
-        wait_for_sync_file(&ready2, &mut child, &mode).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fake.state.lock().unwrap().requests.len() < 2 {
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                panic!("{mode}: hya exited early with {status} under the external lock");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{mode}: timed out waiting for the model request after the tool result"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         sqlx::query("COMMIT")
             .execute(&mut external)
             .await

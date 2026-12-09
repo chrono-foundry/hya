@@ -217,7 +217,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 
-- **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches.
+- **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches. If the host has not loaded your library yet (it defers loading bundles whose descriptor is cached), the first observation starts the load in the background, and observations raised before the load finishes are dropped.
 - **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `2`) when the host needs a synchronous decision:
   - `permission.ask` / `permission.approve` / `tool.visibility` (with `CALL`, `TURN`, or `SESSION` decision caching)
   - `tool.execute.before` (rewrite arguments, veto, or issue a turn-scoped grant) and `tool.execute.after` (stage extension events with optional `CommitObserver` receipts)
@@ -263,7 +263,7 @@ Conversely, bundles can export:
   id = "acme-coder-1"
   ```
 - **Provider OAuth (`provider.OAuth` & `OAuthHost`):** Implement PKCE/device/loopback login, refresh, and token revocation (`Start`, `Advance`, `Revoke`, `Release`) without raw tokens leaking into logs—`OAuthHost.Post` talks only to declared `http_origins`, strips secret fields from public JSON, and persists credentials into `auth.json` via `OAuthHost.SaveCredential`.
-- **Context Rewriters & Post-Write Normalizers (`bundle.Rewriter`, `host.RewriteHost`, `bundle.PostWrite`):** Register a `Rewriter` (`BeforeRound` / `RewriteNow`) to inspect full-transcript token sizes (`Measure`), page messages (`ReadTranscript`), spill large tool outputs to `.hya/tool-output` (`Spill` → `artifact://`), and atomically append summary/eviction events (`Append` + `Complete`). Register `PostWrite.Normalize` to run formatters or linters on written files before the host releases the write reservation.
+- **Context Rewriters & Post-Write Normalizers (`bundle.Rewriter`, `host.RewriteHost`, `bundle.PostWrite`):** Register a `Rewriter` (`BeforeRound` / `RewriteNow`) to inspect full-transcript token sizes (`Measure`), page messages (`ReadTranscript`), spill large tool outputs to `.hya/tool-output` (`Spill` → `artifact://`), and atomically append summary/eviction events (`Append` + `Complete`). Register `PostWrite.Normalize` to run formatters or linters on written files before the host releases the write reservation. When the run deadline passes, the host cancels the call but keeps the write reservation until you reply, and still uses that reply, with a warning that the deadline passed.
 
 ---
 

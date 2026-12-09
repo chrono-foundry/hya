@@ -32,6 +32,28 @@ function collect(ws: WebSocket) {
   return state
 }
 
+const wsUpgrade = { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13" }
+
+// Raw request so the test controls the Host header; resolves with the response status code.
+function rawStatus(hostUrl: string, path: string, headers: Record<string, string>): Promise<number> {
+  const url = new URL(hostUrl)
+  return new Promise((resolveStatus, rejectStatus) => {
+    const sock = createConnection({ host: url.hostname, port: Number(url.port) })
+    let head = ""
+    sock.on("data", (chunk: Buffer) => {
+      head += chunk.toString("latin1")
+      const status = /^HTTP\/1\.1 (\d{3})/.exec(head)?.[1]
+      if (status) { sock.destroy(); resolveStatus(Number(status)) }
+    })
+    sock.once("error", rejectStatus)
+    sock.write(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`)
+  })
+}
+
+// Bun's client sends no Origin unless given one, and the DOM typing hides Bun's `headers` option.
+const ptySocket = (h: Host, query: string): WebSocket =>
+  new WebSocket(`${h.url.replace("http", "ws")}pty?${query}`, { headers: { origin: new URL(h.url).origin } } as Bun.WebSocketOptions as unknown as string[])
+
 async function until(check: () => boolean, ms = 5000) {
   const deadline = Date.now() + ms
   while (!check()) {
@@ -163,6 +185,17 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect((await fetch(`${host.url}pty`, {
       headers: { upgrade: "websocket", connection: "upgrade", origin: "https://evil.example", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" },
     })).status).toBe(403)
+    // Host allow-list and strict Origin: a DNS-rebound name (Origin == Host) and a missing Origin cannot open /pty.
+    const port = new URL(host.url).port
+    const rebound = `attacker.example:${port}`
+    expect(await rawStatus(host.url, "/pty", { Host: rebound, Origin: `http://${rebound}`, ...wsUpgrade })).toBe(403)
+    expect(await rawStatus(host.url, "/pty", { Host: `127.0.0.1:${port}`, ...wsUpgrade })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: rebound, Origin: `http://${rebound}` })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: `127.0.0.1:${port}`, Origin: "http://evil.example" })).toBe(403)
+    expect(await rawStatus(host.url, "/input-config", { Host: `localhost:${port}` })).toBe(200)
+    for (const name of ["127.0.0.1", "localhost", "[::1]"]) {
+      expect(await rawStatus(host.url, "/pty", { Host: `${name}:${port}`, Origin: `http://${name}:${port}`, ...wsUpgrade })).toBe(101)
+    }
     await host.stop()
 
     host = startHost({ command: ["sh", "-c", "true"], port: 0, shiftEnterLf: true })
@@ -197,6 +230,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       expect(cssRes.status).toBe(200)
       expect(cssRes.headers.get("content-type")).toContain("text/css")
       expect((await fetch(`${host.url}missing`)).status).toBe(404)
+      expect(await rawStatus(host.url, "/", { Host: `attacker.example:${new URL(host.url).port}` })).toBe(403)
     } finally {
       await host?.stop()
       host = undefined
@@ -206,7 +240,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
 
   test("host PTY lifecycle: sized real PTY, exit code, input, resize, and ping/pong", async () => {
     host = startHost({ command: ["sh", "-c", "test -t 0 && echo tty; stty size; read line; stty size; echo got:$line; exit 3"], port: 0 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=91&rows=17`)
+    const ws = ptySocket(host, "cols=91&rows=17")
     const state = collect(ws)
     await new Promise((r) => ws.addEventListener("open", r))
     ws.send(encodeClientFrame({ ping: true }))
@@ -222,7 +256,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
 
   test("host uploads: stores upload frame, replies with path, and clears on close", async () => {
     host = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const ws = ptySocket(host, "cols=80&rows=24")
     const state = collect(ws)
     await new Promise((r) => ws.addEventListener("open", r))
     ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
@@ -238,7 +272,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
 
   test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {
     host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
-    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const ws = ptySocket(host, "cols=80&rows=24")
     const state = collect(ws)
     await until(() => /pid:\d+/.test(state.text))
     const pid = Number(/pid:(\d+)/.exec(state.text)![1])
@@ -340,6 +374,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
         sock.write(
           `GET /pty?cols=80&rows=24 HTTP/1.1\r\n` +
           `Host: ${url.host}\r\n` +
+          `Origin: ${url.origin}\r\n` +
           `Upgrade: websocket\r\n` +
           `Connection: Upgrade\r\n` +
           `Sec-WebSocket-Key: ${key}\r\n` +
