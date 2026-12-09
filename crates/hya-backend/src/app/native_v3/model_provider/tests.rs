@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::app::provider_kinds::ProviderKinds;
 
-fn kinds() -> ProviderKinds {
+fn catalog() -> &'static PreparedCatalog {
     static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    let cat = CATALOG.get_or_init(|| {
+    CATALOG.get_or_init(|| {
         let path = std::env::current_exe()
             .unwrap()
             .ancestors()
@@ -53,8 +53,11 @@ runtime:
             ],
         ))
         .unwrap()
-    });
-    let bundle = &cat.bundles()[0];
+    })
+}
+
+fn kinds() -> ProviderKinds {
+    let bundle = &catalog().bundles()[0];
     ProviderKinds::from_bundles(BTreeMap::from([(
         bundle.identity().id.clone(),
         Arc::new(crate::app::provider_kinds::BundleKinds::load(bundle, false).unwrap()),
@@ -718,5 +721,39 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
     assert!(
         bare.contains("resource exhausted") && !bare.ends_with(": "),
         "unexpected bare status formatting: {bare}"
+    );
+}
+
+// The deadline passes while the bundle formats; its successful reply still counts.
+#[tokio::test(flavor = "current_thread")]
+async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
+    use crate::tool::post_write::PostWriteNormalizer;
+    let loaded = Arc::new(
+        crate::app::native_v3::load_raw(
+            &catalog().bundles()[0],
+            false,
+            &Arc::new(Flows::default()),
+            &Arc::new(OnceLock::new()),
+        )
+        .unwrap(),
+    );
+    let normalizer = crate::app::native_v3::rewrite::Normalizer {
+        peer: Peer::new(&loaded),
+        handle: 4,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.txt");
+    std::fs::write(&file, "raw").unwrap();
+    let _deadline = crate::tool::deadline::install_scoped(Duration::from_millis(200));
+    let out = normalizer.normalize(dir.path(), &file).await;
+    loaded.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "normalized");
+    assert!(out.modified);
+    assert_eq!(
+        out.warnings,
+        [
+            "late formatter",
+            "post-write normalizer exceeded its deadline"
+        ]
     );
 }

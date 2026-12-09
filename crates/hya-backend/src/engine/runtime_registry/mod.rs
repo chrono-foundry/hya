@@ -273,6 +273,7 @@ struct Place {
     known_bundle_tools: Arc<BTreeSet<String>>,
     selections: Mutex<BTreeMap<String, SelectedEntry>>,
     scope_pin: Option<ScopePin>,
+    skills_suppressed: bool,
 }
 pub(crate) struct CompiledResourceView {
     tools: BTreeMap<String, ResolvedTool>,
@@ -1077,7 +1078,7 @@ impl RuntimeRegistry {
         w: &Path,
         d: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> RefRes<TurnBinding> {
-        self.bind_inner(s, w, false, Some(d), self.pin_catalog_scope(s.key()))
+        self.bind_inner(s, w, false, true, Some(d), self.pin_catalog_scope(s.key()))
     }
     pub(crate) fn bind_for_engine(
         &self,
@@ -1091,7 +1092,8 @@ impl RuntimeRegistry {
             s,
             w,
             managed,
-            (!skills).then_some(Vec::new as fn() -> Vec<SkillCatalogEntry>),
+            skills,
+            None::<fn() -> Vec<SkillCatalogEntry>>,
             pin,
         )
     }
@@ -1349,10 +1351,11 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         w: &Path,
         managed: bool,
+        skills: bool,
         discover: Option<impl FnOnce() -> Vec<SkillCatalogEntry>>,
         pin: Option<ScopePin>,
     ) -> RefRes<TurnBinding> {
-        let supplied = if self.pure_skills {
+        let supplied = if skills && self.pure_skills {
             Some((self.builtin_skills)())
         } else {
             discover.map(|f| f())
@@ -1368,7 +1371,7 @@ impl RuntimeRegistry {
                     "catalog scope {key} has no active authorization overlay"
                 )));
             }
-            let disc = supplied.is_none().then(|| {
+            let disc = (skills && supplied.is_none()).then(|| {
                 let dir = (!w.as_os_str().is_empty()).then_some(w);
                 let (dir, rs) = match br {
                     Some(rs) => (
@@ -1390,7 +1393,7 @@ impl RuntimeRegistry {
                     "catalog scope {key} was invalidated during binding"
                 )));
             }
-            if supplied.is_some() || br == cr {
+            if !skills || supplied.is_some() || br == cr {
                 break (g, cur, supplied.or(disc).unwrap_or_default());
             }
         };
@@ -1400,7 +1403,8 @@ impl RuntimeRegistry {
             self.agent_model_configuration.borrow().clone(),
             Vec::new(),
         );
-        if base.skills.get(w).map_or(&[][..], |s| s.as_slice()) != discovered {
+        // A skill-less bind must not overwrite the shared workdir skill list.
+        if skills && base.skills.get(w).map_or(&[][..], |s| s.as_slice()) != discovered {
             let mut cand = RuntimeCandidate::from_snapshot(&base);
             cand.replace_skills(w, discovered);
             base = self.publish_candidate(&mut last_gen, &base, cand, &mut retired, || Ok(()))?;
@@ -1452,6 +1456,7 @@ impl RuntimeRegistry {
                 known_bundle_tools: Arc::clone(&rlock(&self.known_bundle_tools)),
                 selections: Mutex::default(),
                 scope_pin: pin,
+                skills_suppressed: !skills,
             }),
         })
     }
@@ -1819,6 +1824,9 @@ impl TurnBinding {
             .collect())
     }
     pub fn skills(&self) -> &[SkillCatalogEntry] {
+        if self.place.skills_suppressed {
+            return &[];
+        }
         self.snapshot
             .skills
             .get(&self.place.workdir)
@@ -3462,6 +3470,31 @@ mod tests {
         let reg = RuntimeRegistry::new(tools, cat);
         reg.set_known_bundle_tools(crate::engine::test_support::first_party_declared_tools());
         reg
+    }
+
+    #[test]
+    fn skillless_bind_keeps_the_workdir_skills_published() {
+        let r = registry();
+        let w = Path::new("/synthetic");
+        let s = CatalogScope::Directory(w.into());
+        let skill = SkillCatalogEntry {
+            name: "example".into(),
+            description: String::new(),
+            content: String::new(),
+            allowed_tools: vec![],
+            model: None,
+            path: w.join("SKILL.md"),
+            dir: w.into(),
+            origin: SkillCatalogOrigin::Filesystem,
+            disable_model_invocation: false,
+        };
+        let b = r.bind_scoped_with_skills(&s, w, || vec![skill]).unwrap();
+        assert_eq!(b.skills().len(), 1);
+        let before = (r.publication_generation(), r.binding_revision());
+        let metadata = r.bind_for_engine(&s, w, false, None, false).unwrap();
+        assert!(metadata.skills().is_empty());
+        assert_eq!(before, (r.publication_generation(), r.binding_revision()));
+        assert_eq!(r.active().skills.get(w).map(|s| s.len()), Some(1));
     }
 
     #[test]

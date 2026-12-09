@@ -38,9 +38,13 @@ jobs:
       - name: build hya binary
         id: build
         run: cargo build --locked -p hya-backend --bin hya
-      - name: hya-relay ignored soak tests
+      # Ignored tests that fit the nightly profile's 120 s limit; an empty
+      # selection fails.
+      - name: hya-backend relay soak and registry stall tests
         if: ${{ !cancelled() }}
-        run: cargo nextest run --profile nightly --run-ignored=only --no-tests=warn -p hya-relay
+        run: >-
+          cargo nextest run --profile nightly --run-ignored=only -p hya-backend
+          -E 'test(=relay::tunnel::five_mib_round_trip_with_small_records_both_directions) | test(=bundle_registry::slow_bundle_registry_open_survives_32s_stall)'
       - name: hya-e2e ignored OS fault and soak tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
