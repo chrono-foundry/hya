@@ -87,7 +87,9 @@ hya update --version v1.0.0
 hya update --force
 ```
 
-Before it downloads anything else, `hya update` checks the release's `SHA256SUMS` against its keyless Sigstore signature (`SHA256SUMS.sigstore.json`, made by hya's release workflow for that version's tag), then installs only an archive that matches those checksums. It refuses releases published without that signature; install one of those with the one-line installer and `--version`. A mirror set in `HYA_RELEASES_URL` is checked against its own `SHA256SUMS` only.
+For official releases, `hya update` verifies `SHA256SUMS` before downloading an archive. It requires the keyless Sigstore `messageSignature` (`SHA256SUMS.sigstore.json`) that hya's release workflow produces with `cosign sign-blob`. It rejects DSSE provenance attestations and releases published without the signature. To install an unsigned release, use the one-line installer with `--version`.
+
+With no version specified, `hya update` compares the verified release tag with the running Hya version using semantic version precedence. It refuses older releases and selects only an archive for the verified tag. To downgrade intentionally to a signed release, pass `--version <VERSION>`. Mirrors set through `HYA_RELEASES_URL` or `HYA_REPO` use their own `SHA256SUMS` and are checksum-only.
 
 ## Uninstall
 

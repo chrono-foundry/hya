@@ -10,7 +10,9 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use semver::Version;
 use sha2::{Digest as _, Sha256};
+use sigstore_types::{Bundle, SignatureContent};
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -266,10 +268,15 @@ fn opentui_lib_rel(target: &str) -> Option<&'static str> {
     }
 }
 
-/// The requested release's SHA256SUMS from the official origin, verified against the keyless
+struct VerifiedRelease {
+    version: String,
+    sums: NamedTempFile,
+}
+
+/// The requested release's SHA256SUMS and tag from the official origin, verified against the keyless
 /// Sigstore bundle that release.yml publishes beside it. A mirror (`HYA_RELEASES_URL`, `HYA_REPO`)
 /// gets `None` and stays checksum-only.
-async fn official_sums(version: &OsStr) -> Result<Option<NamedTempFile>> {
+async fn official_sums(version: &OsStr) -> Result<Option<VerifiedRelease>> {
     let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
     // The installer's origin: HYA_RELEASES_URL, else the releases of HYA_REPO.
     let releases = var("HYA_RELEASES_URL").unwrap_or_else(|| {
@@ -314,11 +321,11 @@ async fn official_sums(version: &OsStr) -> Result<Option<NamedTempFile>> {
     }
     let bundle = res.error_for_status()?.text().await?;
     let (verifier, _) = crate::app::bundle_registry::cached_bundle_verifier()?;
-    verify_sums(&verifier, Sha256::digest(&sums).into(), &bundle, version)
+    let version = verify_sums(&verifier, Sha256::digest(&sums).into(), &bundle, version)
         .with_context(|| format!("verify {url}"))?;
     let mut f = NamedTempFile::new()?;
     f.write_all(&sums)?;
-    Ok(Some(f))
+    Ok(Some(VerifiedRelease { version, sums: f }))
 }
 
 fn verify_sums(
@@ -326,16 +333,39 @@ fn verify_sums(
     sha: [u8; 32],
     bundle: &str,
     version: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
+    let bundle = Bundle::from_json(bundle).context("parse SHA256SUMS Sigstore bundle")?;
+    ensure!(
+        matches!(bundle.content, SignatureContent::MessageSignature(_)),
+        "SHA256SUMS requires a cosign sign-blob messageSignature; DSSE attestations are rejected"
+    );
     let policy = OfficialPolicy::new([REPO], format!("{REPO}/.github/workflows/release.yml"));
-    let signed = verifier.verify_artifact_bundle(sha, bundle, &policy)?;
-    // The policy accepts every release tag: pin the requested one so an older release cannot stand in.
+    let signed = verifier.verify_bundle(sha, &bundle, &policy)?;
+    let tag = signed
+        .extensions
+        .source_repository_ref
+        .as_deref()
+        .and_then(|r| r.strip_prefix("refs/tags/"))
+        .context("SHA256SUMS signature is missing a release tag")?;
     if let Some(v) = version {
-        let tag = format!("refs/tags/v{v}");
-        let got = signed.extensions.source_repository_ref.unwrap_or_default();
-        ensure!(got == tag, "SHA256SUMS is signed for {got}, not {tag}");
+        ensure!(
+            tag.strip_prefix('v') == Some(v),
+            "SHA256SUMS is signed for refs/tags/{tag}, not refs/tags/v{v}"
+        );
+    } else {
+        let version = tag
+            .strip_prefix('v')
+            .with_context(|| format!("invalid signed release tag {tag}: expected v<version>"))?;
+        let signed_version = Version::parse(version)
+            .with_context(|| format!("invalid semantic version in signed release tag {tag}"))?;
+        let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        ensure!(
+            !signed_version.cmp_precedence(&current).is_lt(),
+            "signed release {signed_version} is older than running hya {current}; \
+             pass --version {signed_version} to downgrade intentionally"
+        );
     }
-    Ok(())
+    Ok(tag.to_owned())
 }
 
 fn prepare_release(prefix: Option<&Path>) -> Result<(PathBuf, File)> {
@@ -392,9 +422,9 @@ fn prepare_release(prefix: Option<&Path>) -> Result<(PathBuf, File)> {
 fn stage_release(
     prefix: PathBuf,
     lock: File,
-    version: &OsStr,
+    requested: &OsStr,
     force: bool,
-    sums: Option<&Path>,
+    verified: Option<&VerifiedRelease>,
 ) -> Result<Option<ReleaseSwap>> {
     let dir = prefix.join(format!("{STAGE_PREFIX}{}", std::process::id()));
     let mut b = fs::DirBuilder::new();
@@ -413,6 +443,13 @@ fn stage_release(
         clean_up: true,
     };
     let mut cmd = StdCommand::new("sh");
+    let version = match verified {
+        Some(release) => {
+            cmd.env("HYA_SHA256SUMS_FILE", release.sums.path());
+            OsStr::new(&release.version)
+        }
+        None => requested,
+    };
     cmd.env_remove("HYA_VERSION")
         .env("HYA_INSTALL_SKIP_PROFILE", "1")
         .env("HYA_INSTALL_CURRENT_PREFIX", &staged.prefix)
@@ -420,9 +457,6 @@ fn stage_release(
         .arg(&staged.dir)
         .arg("--version")
         .arg(version);
-    if let Some(p) = sums {
-        cmd.env("HYA_SHA256SUMS_FILE", p);
-    }
     if std::env::var_os("HYA_REUSE_BUN_PATH")
         .filter(|v| !v.is_empty())
         .is_none()
@@ -587,14 +621,8 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: Option<&str>) -> Result<(
         .map(OsString::from)
         .or_else(|| std::env::var_os("HYA_VERSION"))
         .unwrap_or_default();
-    let sums = official_sums(&version).await?;
-    let Some(mut act) = stage_release(
-        prefix,
-        lock,
-        &version,
-        args.force,
-        sums.as_ref().map(NamedTempFile::path),
-    )?
+    let verified = official_sums(&version).await?;
+    let Some(mut act) = stage_release(prefix, lock, &version, args.force, verified.as_ref())?
     else {
         // The release is installed, but an interrupted update may have left the registry behind.
         // Only this binary's ABI is known to match it, hence not with `--prefix`.
@@ -798,6 +826,11 @@ async fn prepare_native(
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/sigstore.rs"]
+#[allow(clippy::unwrap_used)]
+mod sigstore_fixture;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -882,14 +915,142 @@ mod tests {
                 .try_into()
                 .unwrap();
         let (verifier, _) = crate::bundle_trust::cached_bundle_verifier(None).unwrap();
-        verify_sums(&verifier, signed, bundle, None).unwrap();
-        verify_sums(&verifier, signed, bundle, Some("0.61.1")).unwrap();
+        assert_eq!(
+            verify_sums(&verifier, signed, bundle, Some("0.61.1")).unwrap(),
+            "v0.61.1"
+        );
         let tampered = Sha256::digest(b"tampered SHA256SUMS").into();
         verify_sums(&verifier, tampered, bundle, Some("0.61.1")).unwrap_err();
         let older = verify_sums(&verifier, signed, bundle, Some("0.61.0")).unwrap_err();
         assert_eq!(
             older.to_string(),
             "SHA256SUMS is signed for refs/tags/v0.61.1, not refs/tags/v0.61.0"
+        );
+    }
+
+    fn release_signature(sums: &[u8], version: &str, dsse: bool) -> (BundleVerifier, String) {
+        let tag = format!("refs/tags/v{version}");
+        let signer = format!("{REPO}/.github/workflows/release.yml@{tag}");
+        let claims = [
+            (8, "https://token.actions.githubusercontent.com"),
+            (17, "338064108"),
+            (12, REPO),
+            (9, signer.as_str()),
+            (14, tag.as_str()),
+            (11, "github-hosted"),
+        ];
+        let (root, bundle) = sigstore_fixture::signed_fixture(sums, claims, dsse);
+        (BundleVerifier::new(&root).unwrap(), bundle)
+    }
+
+    #[test]
+    fn release_sums_reject_dsse_for_latest_and_explicit_version() {
+        let sums = b"synthetic SHA256SUMS";
+        let version = env!("CARGO_PKG_VERSION");
+        let (verifier, bundle) = release_signature(sums, version, true);
+        let digest = Sha256::digest(sums).into();
+        let policy = OfficialPolicy::new([REPO], format!("{REPO}/.github/workflows/release.yml"));
+        verifier
+            .verify_artifact_bundle(digest, &bundle, &policy)
+            .unwrap();
+        for requested in [None, Some(version)] {
+            let err = verify_sums(&verifier, digest, &bundle, requested).unwrap_err();
+            assert!(
+                err.to_string().contains("DSSE attestations are rejected"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_release_requires_semver_at_least_the_running_version() {
+        let sums = b"synthetic SHA256SUMS";
+        let digest = Sha256::digest(sums).into();
+        let older = "0.0.0-0";
+        let current = env!("CARGO_PKG_VERSION");
+        let (verifier, bundle) = release_signature(sums, older, false);
+        let err = verify_sums(&verifier, digest, &bundle, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "signed release {older} is older than running hya {current}; \
+                     pass --version {older} to downgrade intentionally"
+            )
+        );
+        assert_eq!(
+            verify_sums(&verifier, digest, &bundle, Some(older)).unwrap(),
+            format!("v{older}")
+        );
+
+        let newer = format!("{}.0.0", Version::parse(current).unwrap().major + 1);
+        for version in [current, &newer] {
+            let (verifier, bundle) = release_signature(sums, version, false);
+            assert_eq!(
+                verify_sums(&verifier, digest, &bundle, None).unwrap(),
+                format!("v{version}")
+            );
+        }
+        let (verifier, bundle) = release_signature(sums, "01.2.3", false);
+        let err = verify_sums(&verifier, digest, &bundle, None).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid semantic version"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn latest_release_pins_verified_tag_in_installer() {
+        const CHILD: &str = "HYA_TEST_VERIFIED_INSTALLER_CHILD";
+        let signed_version = env!("CARGO_PKG_VERSION");
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate installer environment without mutating it in the test harness.
+            let out = StdCommand::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::latest_release_pins_verified_tag_in_installer",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HYA_RELEASES_URL", "file:///nonexistent")
+                .env("HYA_TARGET", "fixture")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "{stderr}\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                stderr.contains(&format!(
+                    "hya release v{signed_version} has no archive for fixture"
+                )),
+                "{stderr}"
+            );
+            return;
+        }
+
+        // The validly signed list has an archive for the target, but only for a different version.
+        let sums = format!("{}  hya-0.0.0-fixture.tar.gz\n", "0".repeat(64));
+        let (verifier, bundle) = release_signature(sums.as_bytes(), signed_version, false);
+        let version = verify_sums(
+            &verifier,
+            Sha256::digest(sums.as_bytes()).into(),
+            &bundle,
+            None,
+        )
+        .unwrap();
+        let mut verified = VerifiedRelease {
+            version,
+            sums: NamedTempFile::new().unwrap(),
+        };
+        verified.sums.write_all(sums.as_bytes()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (prefix, lock) = prepare_release(Some(root.path())).unwrap();
+        let result = stage_release(prefix, lock, OsStr::new(""), false, Some(&verified));
+        assert!(
+            result.is_err(),
+            "the installer accepted a mismatched archive version"
         );
     }
 }
