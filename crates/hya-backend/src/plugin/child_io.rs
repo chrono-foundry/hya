@@ -588,7 +588,17 @@ pub(crate) struct GroupChild(Child);
 impl GroupChild {
     pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
         let mut groups = lock(&CHILD_GROUPS);
-        let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+        // SAFETY: the hook uses only async-signal-safe operations before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                // Start a new process group and detach from the controlling terminal.
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.kill_on_drop(true).spawn()?;
         let Some(pid) = child.id() else {
             unreachable!("a newly spawned child has a PID");
         };
@@ -994,6 +1004,106 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
     use tokio_util::sync::CancellationToken;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_child_detaches_from_controlling_terminal() {
+        use std::fs::File;
+        use std::io;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        use tokio::process::Command;
+        use tokio::time::timeout;
+
+        const MODE: &str = "HYA_TEST_GROUP_CHILD_PTY";
+        const TEST: &str =
+            "plugin::child_io::tests::group_child_detaches_from_controlling_terminal";
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", TEST, "--nocapture"])
+            .kill_on_drop(true);
+
+        match std::env::var(MODE).as_deref() {
+            Ok("probe") => {
+                assert_eq!(
+                    File::open("/dev/tty").unwrap_err().raw_os_error(),
+                    Some(libc::ENXIO)
+                );
+                println!("tty detached");
+                std::future::pending::<()>().await;
+            }
+            Ok("session") => {
+                assert!(File::open("/dev/tty").is_ok(), "PTY must be controlling");
+                cmd.env(MODE, "probe").stdout(Stdio::piped());
+                let mut child = super::GroupChild::spawn(&mut cmd).unwrap();
+                let pid = child.id().unwrap() as libc::pid_t;
+                // SAFETY: pid is the live child we just spawned.
+                assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+                let mut lines = BufReader::new(child.take_stdio().0.unwrap()).lines();
+                timeout(TIMEOUT, async {
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if line == "tty detached" {
+                            return;
+                        }
+                    }
+                    panic!("child did not confirm it had no controlling terminal");
+                })
+                .await
+                .unwrap();
+                child.kill_group().unwrap();
+                let status = timeout(TIMEOUT, child.wait()).await.unwrap().unwrap();
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+            }
+            _ => {
+                let (mut master, mut slave) = (-1, -1);
+                // SAFETY: both out pointers are valid and the optional arguments are null.
+                assert_eq!(
+                    unsafe {
+                        libc::openpty(
+                            &raw mut master,
+                            &raw mut slave,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        )
+                    },
+                    0
+                );
+                // SAFETY: openpty returned two fresh file descriptors.
+                let (master, slave) =
+                    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+                for fd in [&master, &slave] {
+                    // SAFETY: both file descriptors are open.
+                    assert_eq!(
+                        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+                        0
+                    );
+                }
+                cmd.env(MODE, "session").stdin(Stdio::from(slave));
+                // SAFETY: the hook uses only async-signal-safe operations before exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let mut session = cmd.spawn().unwrap();
+                assert!(
+                    timeout(3 * TIMEOUT, session.wait())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .success()
+                );
+                drop(master);
+            }
+        }
+    }
 
     struct FlushCount(Arc<AtomicUsize>);
     impl AsyncWrite for FlushCount {
