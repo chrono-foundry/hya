@@ -106,7 +106,7 @@ my-bundle/
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle to make the default primary agent. |
 | `tool_plane` | `internal_public` *(default)* or `full` (`full` requires verified `official` Sigstore provenance). |
 | `runtime` | `{ kind: static \| js \| native, ... }`. For `js`: `mode` (`managed` \| `process` \| `claude`), `entry` or `command`, `timeout_ms`, optional `capabilities: [providers]` (requires `mode: process`). For `native`: `abi_version: 3`, `encoding` (`protobuf` \| `protojson`), `library`, `crate_dir`, `capabilities`, `required_interfaces`, `optional_interfaces`. |
-| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` self-check run in an isolated `0o700` directory on `verify` and `install`. A `bun` program runs the Bun hya uses for JS bundles (`$BUN`, then `<prefix>/lib/hya/bin/bun`, then `PATH`). |
+| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` self-check run in an isolated `0o700` directory on `verify` and `install`. A `bun` program uses a non-empty `$BUN` override first, then `<prefix>/lib/hya/bin/bun` if present. Otherwise, the OS looks up `bun` on `PATH` when launching the self-check. |
 | `resources` | `{ tools, hooks, mcp, skills, commands }` entries (`{ id, path, aliases?, overrides? }`). |
 | `agents` | List of `{ path: "agents/<id>.md" }` files or inline agent definitions (`id`, `role`, `prompt`, `model_policy`, `resource_view`, `can_spawn`, `handoff`, `hook_refs`). |
 | `assets` | Runtime data files (`[{ id, path }]`): JSON schemas, TUI sources, `workflows/<id>.hya.md`, and `channels/<id>.yaml`. |

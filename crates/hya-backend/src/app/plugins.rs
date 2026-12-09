@@ -125,6 +125,15 @@ const BUN_NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
 const BUN_NAMES: &[&str] = &["bun"];
 
 pub(crate) fn find_bun() -> Option<PathBuf> {
+    explicit_bun().or_else(|| find_bun_on_path(&std::env::var_os("PATH")?))
+}
+
+pub(crate) fn bun_program() -> PathBuf {
+    // Use native PATH lookup when spawning the child.
+    explicit_bun().unwrap_or_else(|| PathBuf::from("bun"))
+}
+
+fn explicit_bun() -> Option<PathBuf> {
     if let Some(bun) = env_path("BUN") {
         return Some(bun);
     }
@@ -139,7 +148,7 @@ pub(crate) fn find_bun() -> Option<PathBuf> {
     {
         return Some(b);
     }
-    find_bun_on_path(&std::env::var_os("PATH")?)
+    None
 }
 
 fn find_bun_on_path(path: &OsStr) -> Option<PathBuf> {
