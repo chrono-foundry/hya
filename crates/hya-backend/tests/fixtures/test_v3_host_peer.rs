@@ -54,6 +54,9 @@ struct Observer {
     fail_next_start: AtomicBool,
     hang_service_stop: AtomicBool,
     service_stop_entered: tokio::sync::Notify,
+    hold_service_start: AtomicBool,
+    service_start_entered: tokio::sync::Notify,
+    release_service_start: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -454,6 +457,10 @@ async fn serve(
                 .entry(request.message.handle)
                 .or_default()
                 .0 += 1;
+            if observer.hold_service_start.swap(false, Ordering::Relaxed) {
+                observer.service_start_entered.notify_one();
+                observer.release_service_start.notified().await;
+            }
             if observer.fail_next_start.swap(false, Ordering::Relaxed) {
                 return Response::status(STATUS_FAILED_PRECONDITION);
             }
@@ -581,6 +588,18 @@ async fn serve(
         }
         (703, 18) => {
             observer.service_stop_entered.notified().await;
+            Response::ok(Vec::new())
+        }
+        (703, 19) => {
+            observer.hold_service_start.store(true, Ordering::Relaxed);
+            Response::ok(Vec::new())
+        }
+        (703, 20) => {
+            observer.service_start_entered.notified().await;
+            Response::ok(Vec::new())
+        }
+        (703, 21) => {
+            observer.release_service_start.notify_one();
             Response::ok(Vec::new())
         }
         (703, method) => {

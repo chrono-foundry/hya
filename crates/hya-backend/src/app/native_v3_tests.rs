@@ -577,6 +577,66 @@ async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
 }
 
 #[tokio::test]
+async fn start_finishing_after_retired_stop_gave_up_stops_the_service() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let refresh = Arc::new(
+        InstalledBundleRefresh::new(path)
+            .with_config_file(f._dir.path().join("config.toml"))
+            .with_host_runtime(f.host.clone())
+            .with_defer_cached_services(true),
+    );
+    install_host_peer(&registry, prepared(), 1).await;
+    assert!(
+        refresh
+            .refresh_if_changed(&f.engine.runtime_registry())
+            .await
+            .unwrap()
+    );
+    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+    let loaded = native.loaded.get_or_load_async().await.unwrap();
+    let report = loaded.shutdown_result();
+    let peer = loaded.client();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 19, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+
+    let start = {
+        let native = Arc::clone(&native);
+        tokio::spawn(async move { native.start_services().await })
+    };
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 20, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    // Retire while Start is in flight; the stop gives up waiting for the lifecycle lock.
+    native.retire();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    native.services[0]
+        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
+        .await
+        .unwrap_err();
+    let _: Packet<w::Empty, _> = relay(&peer, 703, 21, Packet::new(w::Empty {}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), start)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(service_calls(&peer).await, (1, 1));
+
+    drop(native);
+    loaded.shutdown().await;
+    let report = report.borrow();
+    let report = report.as_ref().unwrap();
+    assert_eq!(report.finish_status, Some(STATUS_OK));
+    assert!(report.service_errors.is_empty());
+}
+
+#[tokio::test]
 async fn deferred_start_failure_replaces_the_published_generation() {
     let f = Fixture::build(Vec::new(), false).await;
     let path = f._dir.path().join("registry.sqlite3");

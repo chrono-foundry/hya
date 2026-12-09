@@ -1186,6 +1186,12 @@ impl Service {
             c.record_service_running(self.handle, true);
         }
         *started = true;
+        // Retired while Start was in flight: `stop` may have given up on the lifecycle lock.
+        if retired.load(Ordering::Acquire) {
+            drop(started);
+            let deadline = tokio::time::Instant::now() + crate::tool_loader::TEARDOWN_DEADLINE;
+            return self.stop(FinishCause::Shutdown, deadline).await;
+        }
         Ok(())
     }
     pub(crate) async fn stop(
