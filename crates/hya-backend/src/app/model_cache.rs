@@ -114,7 +114,12 @@ impl CatalogScope {
         } else {
             add("anonymous");
         }
-        for (name, value) in headers {
+        let mut headers: Vec<(String, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+            .collect();
+        headers.sort_unstable();
+        for (name, value) in &headers {
             add(name);
             add(value);
         }
@@ -264,6 +269,31 @@ pub(crate) async fn read_cached_full_registry() -> Option<ModelRegistry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_scope_normalizes_header_names_only() {
+        let scope = |headers: &[(&str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            CatalogScope::new("openai", "https://example.test/v1", &headers, None)
+        };
+
+        assert_eq!(
+            scope(&[("Z-Header", "work"), ("a-header", "en")]),
+            scope(&[("z-header", "work"), ("A-Header", "en")])
+        );
+        assert_ne!(
+            scope(&[("X-Tenant", "work")]),
+            scope(&[("X-Tenant", "WORK")])
+        );
+
+        let collision = scope(&[("X-Tenant", "a"), ("x-tenant", "b")]);
+        assert_eq!(collision, scope(&[("X-Tenant", "b"), ("x-tenant", "a")]));
+        assert_ne!(collision, scope(&[("x-tenant", "a")]));
+        assert_ne!(collision, scope(&[("x-tenant", "b")]));
+    }
 
     #[test]
     fn review_342_cached_prices_drop_invalid_values() -> anyhow::Result<()> {

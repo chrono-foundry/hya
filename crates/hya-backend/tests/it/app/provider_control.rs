@@ -795,7 +795,7 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
     let env = env(
         "cache-offline-switch",
         Some(&format!(
-            "schema_version = 3\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://{address}/v1\"\nmodels = [\"shared\"]\n"
+            "schema_version = 3\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://{address}/v1\"\nmodels = [\"shared\"]\nheaders = {{ X-Tenant = 'work' }}\n"
         )),
     );
     let store = auth::JsonFileCredentialStore::new(env.auth.join("auth.json"));
@@ -815,19 +815,23 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
     }
     store.activate_by_ref("gateway", "work").unwrap();
     let kinds = full_kinds();
+    let refresh = |router, id| {
+        let kinds = Arc::clone(&kinds);
+        async move {
+            let (app, _) = app_with_kinds(router, kinds).await;
+            let (status, body) = send(
+                &app,
+                Method::POST,
+                "/v2/providers/gateway/refresh",
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(model(&body["provider"], id).is_some(), "{body}");
+        }
+    };
     let (offline, _) = hya_backend::app::offline_router(None);
-    {
-        let (app, _) = app_with_kinds(offline, Arc::clone(&kinds)).await;
-        let (status, body) = send(
-            &app,
-            Method::POST,
-            "/v2/providers/gateway/refresh",
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(model(&body["provider"], "a-only").is_some(), "{body}");
-    }
+    refresh(offline, "a-only").await;
     let startup = || config::resolve(config::parse().unwrap().unwrap(), &kinds);
     let has_model = |loaded: &config::ResolvedConfig, id| {
         loaded.catalog.models().iter().any(|m| m.model_id == id)
@@ -845,22 +849,30 @@ async fn offline_account_switch_uses_the_active_accounts_catalog_inner() {
     );
     assert_eq!(b.pending_discovery.len(), 1);
 
-    let (app, _) = app_with_kinds(b.router, Arc::clone(&kinds)).await;
-    let (status, body) = send(
-        &app,
-        Method::POST,
-        "/v2/providers/gateway/refresh",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(model(&body["provider"], "b-only").is_some(), "{body}");
+    refresh(b.router, "b-only").await;
     assert!(has_model(&startup().await.unwrap(), "b-only"));
     store.activate_by_ref("gateway", "work").unwrap();
     let a = startup().await.unwrap();
     assert!(!has_model(&a, "b-only"));
     assert_eq!(a.pending_discovery.len(), 1);
+
+    refresh(a.router, "a-only").await;
     server.abort();
+    let _ = server.await;
+    let before = startup().await.unwrap();
+    assert!(has_model(&before, "a-only"));
+    assert!(before.pending_discovery.is_empty());
+
+    let path = env.config.with_file_name("models.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace("X-Tenant", "x-tenant")).unwrap();
+    let after = startup().await.unwrap();
+    assert!(
+        has_model(&after, "a-only") && after.pending_discovery.is_empty(),
+        "after changing only header case: a-only={}, pending={}",
+        has_model(&after, "a-only"),
+        after.pending_discovery.len()
+    );
 }
 
 #[tokio::test]
