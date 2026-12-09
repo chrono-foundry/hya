@@ -24,13 +24,49 @@ export async function cleanupTempDirs(): Promise<void> {
   }
 }
 
+import { runAdapter, VERSION } from "../src/main"
+
 export type RunAdapterOptions = {
   readonly env?: Readonly<Record<string, string>>
   readonly argv?: readonly string[]
+  readonly extensions?: readonly string[]
+  readonly pluginId?: string
   readonly onStderr?: (stderr: string) => void
 }
 
-/** Spawn the adapter process, feed it NDJSON requests, and collect replies. */
+/** Run `runAdapter` in-process over in-memory streams without spawning a Bun OS subprocess. */
+export async function runAdapterInProcess(
+  requests: readonly unknown[],
+  options: RunAdapterOptions = {},
+): Promise<readonly AdapterResponse[]> {
+  const extensions = [...(options.extensions ?? [])]
+  let pluginId = options.pluginId
+  const argv = options.argv ?? []
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i], val = argv[i + 1]
+    if (flag === "--plugin-id" && val) pluginId = val
+    else if ((flag === "--bundle-extension" || flag === "--extension") && val) extensions.push(val)
+  }
+  const payload = new TextEncoder().encode(requests.map((r) => `${JSON.stringify(r)}\n`).join(""))
+  const input = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(payload); c.close() },
+  })
+  const responses: AdapterResponse[] = []
+  let stderr = ""
+  await runAdapter({
+    input,
+    stdout: { write: (line) => { for (const l of line.split("\n")) if (l.trim()) responses.push(JSON.parse(l) as AdapterResponse) } },
+    stderr: { write: (chunk) => { stderr += chunk } },
+    version: VERSION,
+    extensions,
+    pluginId,
+    env: { ...process.env, ...options.env },
+  })
+  options.onStderr?.(stderr)
+  return responses
+}
+
+/** Spawn the adapter OS process (used when testing real OS fd1/stderr redirection). */
 export async function runAdapterProcess(
   requests: readonly unknown[],
   options: RunAdapterOptions = {},

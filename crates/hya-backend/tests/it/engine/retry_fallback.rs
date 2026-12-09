@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::stream;
 use hya_backend::core_kernel::CoreError;
@@ -22,7 +23,6 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
     Projection, Role, SessionId, ToolCallId, ToolName,

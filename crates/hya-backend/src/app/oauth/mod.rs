@@ -646,54 +646,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_342_login_preview_uses_saved_account_endpoint_and_headers() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = format!("http://{}/v1", listener.local_addr().unwrap());
-        let app = axum::Router::new().route(
-            "/v1/models",
-            axum::routing::get(|headers: axum::http::HeaderMap| async move {
-                assert_eq!(headers["authorization"], "Bearer fixture-access");
-                assert_eq!(headers.get_all("x-tenant").iter().count(), 1);
-                assert_eq!(headers["x-tenant"], "account");
-                assert_eq!(headers["x-provider"], "keep");
-                axum::Json(serde_json::json!({"data": [{"id": "relay-model"}]}))
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("models.toml"),
-            r#"schema_version = 1
+    async fn login_endpoint_inheritance_fallback_preview_and_summary() {
+        // 1. Saved account endpoint & headers drive models preview.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay = format!("http://{}/v1", listener.local_addr().unwrap());
+            let app = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-access");
+                    assert_eq!(headers.get_all("x-tenant").iter().count(), 1);
+                    assert_eq!(headers["x-tenant"], "account");
+                    assert_eq!(headers["x-provider"], "keep");
+                    axum::Json(serde_json::json!({"data": [{"id": "relay-model"}]}))
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("models.toml"),
+                r#"schema_version = 1
 [providers.openai]
 kind = "test-oauth"
 headers = { x-tenant = "default", x-provider = "keep" }
 "#,
-        )
-        .unwrap();
-        let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
-        let account = store
-            .save_account(
-                "openai",
-                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
-                SaveAccountOptions {
-                    base_url: Some(relay.clone()),
-                    headers: [("X-Tenant".into(), "account".into())].into(),
-                    ..Default::default()
-                },
             )
             .unwrap();
-        let (kinds, mut opts) = login_fixture(dir.path(), "openai");
-        opts.account = Some(account);
-        let result = login(opts, &kinds).await.unwrap();
-        server.abort();
+            let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()));
+            let account = store
+                .save_account(
+                    "openai",
+                    &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                    SaveAccountOptions {
+                        base_url: Some(relay.clone()),
+                        headers: [("X-Tenant".into(), "account".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let (kinds, mut opts) = login_fixture(dir.path(), "openai");
+            opts.account = Some(account);
+            let result = login(opts, &kinds).await.unwrap();
+            server.abort();
 
-        assert_eq!(result.endpoint, relay);
-        assert!(result.models_from_catalog);
-        assert_eq!(result.models, ["relay-model"]);
-    }
+            assert_eq!(result.endpoint, relay);
+            assert!(result.models_from_catalog);
+            assert_eq!(result.models, ["relay-model"]);
+        }
 
-    #[tokio::test]
-    async fn review_342_login_persists_fallback_in_one_auth_write() {
+        // 2. Fallback endpoint persists in one auth write.
         for explicit_account in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -713,7 +714,6 @@ base_url = "https://configured.invalid/v1"
                     &AuthCredential::OAuth(DummyFlow.credential("other-account")),
                 )
                 .unwrap();
-            // Without any registered file watches, only auth writes invalidate this cache.
             let before = cache.generation().unwrap();
             let (kinds, mut opts) = login_fixture(dir.path(), "openai");
             opts.account = explicit_account.then_some(id);
@@ -726,10 +726,8 @@ base_url = "https://configured.invalid/v1"
             );
             assert_eq!(cache.generation(), Some(before + 1));
         }
-    }
 
-    #[tokio::test]
-    async fn review_342_login_keeps_equivalent_provider_endpoint_inherited() {
+        // 3. Equivalent provider endpoint stays inherited (`base_url == None`).
         for base_url in ["", "base_url = \"https://API.openai.com:443/v1/\"\n"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -747,108 +745,159 @@ base_url = "https://configured.invalid/v1"
                 .remove(0);
             assert_eq!(saved.base_url, None);
         }
+
+        // 4. Summary reports provider config URL and account endpoint separately.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let provider_url = "https://configured.invalid/v1";
+            let account_url = "https://account.invalid/v1";
+            let models = format!(
+                "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"{provider_url}\"\n"
+            );
+            let models_path = dir.path().join("models.toml");
+            std::fs::write(&models_path, &models).unwrap();
+            let id = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()))
+                .save_account(
+                    "oauth-test",
+                    &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                    SaveAccountOptions {
+                        base_url: Some(account_url.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+            opts.account = Some(id);
+            let result = login(opts, &kinds).await.unwrap();
+            assert_eq!(result.config_path, models_path);
+            let summary = crate::admin::oauth_login_summary(&result);
+            let config_line = summary
+                .lines()
+                .find(|line| line.contains("config:"))
+                .unwrap();
+            assert!(config_line.contains(provider_url), "{summary}");
+            assert!(!config_line.contains(account_url), "{summary}");
+            assert!(
+                summary.contains(&format!("endpoint: {account_url}")),
+                "{summary}"
+            );
+            assert_eq!(std::fs::read_to_string(models_path).unwrap(), models);
+        }
     }
 
     #[tokio::test]
-    async fn duplicate_login_label_leaves_models_and_auth_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let models_path = dir.path().join("models.toml");
-        let models_before = "# Keep this comment\nschema_version = 1\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        JsonFileCredentialStore::new(auth_path.clone())
-            .save_account(
-                "oauth-test",
-                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
-                SaveAccountOptions {
-                    label: Some("work".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let auth_before = std::fs::read(&auth_path).unwrap();
-        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
-        opts.new_account = true;
-        opts.label = Some("work".into());
-        let err = login(opts, &kinds).await.unwrap_err();
-        assert!(
-            matches!(err, OAuthError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists
-                && e.to_string().contains("already has an account labeled `work`"))
-        );
-        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
-        assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
-    }
+    async fn invalid_or_rejected_login_preflight_leaves_models_and_auth_unchanged() {
+        // 1. Duplicate label & mismatched selected account identity leave existing auth & models unchanged.
+        for duplicate_label in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let models_path = dir.path().join("models.toml");
+            let models_before = "# Keep this comment\nschema_version = 1\n";
+            std::fs::write(&models_path, models_before).unwrap();
+            let auth_path = crate::app::auth::auth_file_in(dir.path());
+            let store = JsonFileCredentialStore::new(auth_path.clone());
+            let account = store
+                .save_account(
+                    "oauth-test",
+                    &AuthCredential::OAuth(DummyFlow.credential(if duplicate_label {
+                        "other-account"
+                    } else {
+                        "selected-account"
+                    })),
+                    SaveAccountOptions {
+                        label: duplicate_label.then(|| "work".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let auth_before = std::fs::read(&auth_path).unwrap();
+            let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+            if duplicate_label {
+                opts.new_account = true;
+                opts.label = Some("work".into());
+            } else {
+                opts.account = Some(account);
+            }
+            let err = login(opts, &kinds).await.unwrap_err();
+            if duplicate_label {
+                assert!(
+                    matches!(err, OAuthError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && e.to_string().contains("already has an account labeled `work`"))
+                );
+            } else {
+                assert!(
+                    matches!(err, OAuthError::Protocol(message) if message.contains(
+                        &format!("signed in as `other-account`, but account {account} of `oauth-test` is `selected-account`; nothing was saved")
+                    ))
+                );
+            }
+            assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
+            assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
+        }
 
-    #[tokio::test]
-    async fn malformed_models_config_leaves_auth_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let models_path = dir.path().join("models.toml");
-        let models_before = "schema_version = 1\n[providers.oauth-test\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
-        let error = login(opts, &kinds).await.unwrap_err();
-
-        assert!(matches!(error, OAuthError::Config(_)));
-        assert!(!auth_path.exists());
-        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
-    }
-
-    #[tokio::test]
-    async fn existing_invalid_provider_rejects_login_without_saving_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let models_path = dir.path().join("models.toml");
-        let models_before = "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
-        let error = login(opts, &kinds).await.unwrap_err();
-
-        assert!(
-            matches!(&error, OAuthError::Config(m) if m.contains("base_url")),
-            "{error}"
-        );
-        assert!(!auth_path.exists());
-        assert_eq!(
-            std::fs::read_to_string(&models_path).unwrap(),
-            models_before
-        );
-
-        // Control: a valid existing entry still logs in and keeps its original text.
-        let models_before = "# keep\nschema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\nbase_url = \"https://configured.invalid/v1\"\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
-        login(opts, &kinds).await.unwrap();
-        assert_eq!(
-            JsonFileCredentialStore::new(auth_path)
-                .accounts("oauth-test")
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            std::fs::read_to_string(&models_path).unwrap(),
-            models_before
-        );
-    }
-
-    #[tokio::test]
-    async fn existing_provider_relogin_ignores_unrelated_invalid_provider() {
-        let dir = tempfile::tempdir().unwrap();
-        let models_path = dir.path().join("models.toml");
-        let models_before = "schema_version = 1\n[providers.openai]\nkind = 'test-oauth'\nbase_url = 'https://configured.invalid/v1'\n[providers.other]\nkind = 'test-oauth'\nbase_url = 'relative'\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        // First login, then re-login of the same account.
-        for _ in 0..2 {
-            let (kinds, opts) = login_fixture(dir.path(), "openai");
-            login(opts, &kinds).await.unwrap();
+        // 2. Malformed models.toml and existing invalid provider entry reject login before saving credentials.
+        for (models_before, expect_base_url) in [
+            ("schema_version = 1\n[providers.oauth-test\n", false),
+            (
+                "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let models_path = dir.path().join("models.toml");
+            std::fs::write(&models_path, models_before).unwrap();
+            let auth_path = crate::app::auth::auth_file_in(dir.path());
+            let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+            let error = login(opts, &kinds).await.unwrap_err();
+            if expect_base_url {
+                assert!(
+                    matches!(&error, OAuthError::Config(m) if m.contains("base_url")),
+                    "{error}"
+                );
+            } else {
+                assert!(matches!(error, OAuthError::Config(_)));
+            }
+            assert!(!auth_path.exists());
             assert_eq!(
-                JsonFileCredentialStore::new(auth_path.clone())
-                    .accounts("openai")
+                std::fs::read_to_string(&models_path).unwrap(),
+                models_before
+            );
+        }
+
+        // 3. Valid existing provider logs in & re-logs in while ignoring unrelated invalid provider;
+        //    creating a new provider entry rejects invalid document without saving credentials.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let models_path = dir.path().join("models.toml");
+            let models_before = "# keep\nschema_version = 1\n[providers.openai]\nkind = 'test-oauth'\nbase_url = 'https://configured.invalid/v1'\n[providers.other]\nkind = 'test-oauth'\nbase_url = 'relative'\n";
+            std::fs::write(&models_path, models_before).unwrap();
+            let auth_path = crate::app::auth::auth_file_in(dir.path());
+            for _ in 0..2 {
+                let (kinds, opts) = login_fixture(dir.path(), "openai");
+                login(opts, &kinds).await.unwrap();
+                assert_eq!(
+                    JsonFileCredentialStore::new(auth_path.clone())
+                        .accounts("openai")
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&models_path).unwrap(),
+                    models_before
+                );
+            }
+
+            let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+            let error = login(opts, &kinds).await.unwrap_err();
+            assert!(
+                matches!(&error, OAuthError::Config(m) if m.contains("provider other")),
+                "{error}"
+            );
+            assert!(
+                JsonFileCredentialStore::new(auth_path)
+                    .accounts("oauth-test")
                     .unwrap()
-                    .len(),
-                1
+                    .is_empty()
             );
             assert_eq!(
                 std::fs::read_to_string(&models_path).unwrap(),
@@ -856,54 +905,36 @@ base_url = "https://configured.invalid/v1"
             );
         }
 
-        // Creating a new entry publishes models.toml, so the whole document must be valid.
-        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
-        let error = login(opts, &kinds).await.unwrap_err();
-        assert!(
-            matches!(&error, OAuthError::Config(m) if m.contains("provider other")),
-            "{error}"
-        );
-        assert!(
-            JsonFileCredentialStore::new(auth_path)
-                .accounts("oauth-test")
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            std::fs::read_to_string(&models_path).unwrap(),
-            models_before
-        );
-    }
+        // 4. Read-only config directory fails models.toml publish without creating auth.json.
+        #[cfg(unix)]
+        {
+            use std::fs::{self, Permissions};
+            use std::os::unix::fs::PermissionsExt as _;
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_models_publish_leaves_auth_unchanged() {
-        use std::fs::{self, Permissions};
-        use std::os::unix::fs::PermissionsExt as _;
+            let config = tempfile::tempdir().unwrap();
+            let auth = tempfile::tempdir().unwrap();
+            let models_path = config.path().join("models.toml");
+            let models_before = "schema_version = 1\n";
+            fs::write(&models_path, models_before).unwrap();
+            fs::File::create(config.path().join(".models.toml.lock")).unwrap();
+            fs::set_permissions(config.path(), Permissions::from_mode(0o500)).unwrap();
+            let (kinds, mut opts) = login_fixture(config.path(), "oauth-test");
+            opts.auth_dir = Some(auth.path().into());
+            let result = login(opts, &kinds).await;
+            fs::set_permissions(config.path(), Permissions::from_mode(0o700)).unwrap();
 
-        let config = tempfile::tempdir().unwrap();
-        let auth = tempfile::tempdir().unwrap();
-        let models_path = config.path().join("models.toml");
-        let models_before = "schema_version = 1\n";
-        fs::write(&models_path, models_before).unwrap();
-        fs::File::create(config.path().join(".models.toml.lock")).unwrap();
-        fs::set_permissions(config.path(), Permissions::from_mode(0o500)).unwrap();
-        let (kinds, mut opts) = login_fixture(config.path(), "oauth-test");
-        opts.auth_dir = Some(auth.path().into());
-        let result = login(opts, &kinds).await;
-        fs::set_permissions(config.path(), Permissions::from_mode(0o700)).unwrap();
-
-        assert!(
-            matches!(&result, Err(OAuthError::Config(e)) if e.contains("Permission denied")),
-            "expected config permission error, got {result:?}"
-        );
-        assert_eq!(fs::read_to_string(models_path).unwrap(), models_before);
-        let auth_path = crate::app::auth::auth_file_in(auth.path());
-        assert!(!auth_path.exists(), "failed login created auth.json");
+            assert!(
+                matches!(&result, Err(OAuthError::Config(e)) if e.contains("Permission denied")),
+                "expected config permission error, got {result:?}"
+            );
+            assert_eq!(fs::read_to_string(models_path).unwrap(), models_before);
+            let auth_path = crate::app::auth::auth_file_in(auth.path());
+            assert!(!auth_path.exists(), "failed login created auth.json");
+        }
     }
 
     #[test]
-    fn models_rename_failure_rolls_back_credentials() {
+    fn models_rename_failure_rolls_back_credentials_symlinks_and_hard_links() {
         use std::fs;
 
         for (existing, other_provider) in
@@ -914,7 +945,6 @@ base_url = "https://configured.invalid/v1"
             let models_path = config.path().join("models.toml");
             let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
             let pending_path = pending.path().to_owned();
-            // Block just the final rename, after the file has been staged.
             fs::create_dir(&models_path).unwrap();
             let auth_path = crate::app::auth::auth_file_in(auth.path());
             let regs_path = auth.path().join("auth-registrations.json");
@@ -977,124 +1007,71 @@ base_url = "https://configured.invalid/v1"
             assert!(models_path.is_dir());
             assert!(!pending_path.exists());
         }
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn models_rename_failure_restores_credential_symlinks() {
-        use std::fs;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
 
-        let mut failures = Vec::new();
-        for name in ["auth.json", "auth-registrations.json"] {
-            let config = tempfile::tempdir().unwrap();
-            let auth = tempfile::tempdir().unwrap();
-            let models_path = config.path().join("models.toml");
-            fs::create_dir(&models_path).unwrap();
-            let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
-            let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(auth.path()));
-            let mut credential = DummyFlow.credential("account");
-            credential.client_id = Some("client".into());
-            let credential = AuthCredential::OAuth(credential);
-            // A signed-out account makes the re-login rewrite both credential files.
-            let id = store.save("oauth-test", &credential).unwrap();
-            store
-                .begin_logout("oauth-test", id)
-                .unwrap()
-                .unwrap()
-                .finish(false)
-                .unwrap();
-            let link = auth.path().join(name);
-            let source = auth.path().join("managed.json");
-            fs::rename(&link, &source).unwrap();
-            std::os::unix::fs::symlink(&source, &link).unwrap();
+            let ino = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
+            for (is_hard_link, name) in [
+                (false, "auth.json"),
+                (false, "auth-registrations.json"),
+                (true, "auth.json"),
+                (true, "auth-registrations.json"),
+            ] {
+                let config = tempfile::tempdir().unwrap();
+                let auth = tempfile::tempdir().unwrap();
+                let models_path = config.path().join("models.toml");
+                fs::create_dir(&models_path).unwrap();
+                let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
+                let store =
+                    JsonFileCredentialStore::new(crate::app::auth::auth_file_in(auth.path()));
+                let mut credential = DummyFlow.credential("account");
+                credential.client_id = Some("client".into());
+                let credential = AuthCredential::OAuth(credential);
+                let id = store.save("oauth-test", &credential).unwrap();
+                store
+                    .begin_logout("oauth-test", id)
+                    .unwrap()
+                    .unwrap()
+                    .finish(false)
+                    .unwrap();
+                let target = auth.path().join(name);
+                let managed = auth.path().join("managed.json");
+                if is_hard_link {
+                    fs::hard_link(&target, &managed).unwrap();
+                    assert_eq!(ino(&managed), ino(&target));
+                } else {
+                    fs::rename(&target, &managed).unwrap();
+                    std::os::unix::fs::symlink(&managed, &target).unwrap();
+                }
 
-            let error = store
-                .save_login(
-                    "oauth-test",
-                    &credential,
-                    SaveAccountOptions::default(),
-                    Some(id),
-                    None,
-                    Some((&models_path, pending)),
-                )
-                .unwrap_err();
-
-            assert!(
-                matches!(&error, OAuthError::Config(message) if message.starts_with("publish ")),
-                "{error}"
-            );
-            let update = r#"{"updated":true}"#;
-            fs::write(&source, update).unwrap();
-            let is_symlink = link.is_symlink();
-            let follows_update = fs::read_to_string(&link).unwrap() == update;
-            if !(is_symlink && follows_update && fs::read_link(&link).unwrap() == source) {
-                failures.push(format!(
-                    "{name}: is_symlink={is_symlink}, follows_update={follows_update}"
-                ));
+                let error = store
+                    .save_login(
+                        "oauth-test",
+                        &credential,
+                        SaveAccountOptions::default(),
+                        Some(id),
+                        None,
+                        Some((&models_path, pending)),
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, OAuthError::Config(message) if message.starts_with("publish ")),
+                    "{error}"
+                );
+                let update = r#"{"updated":true}"#;
+                fs::write(&managed, update).unwrap();
+                if is_hard_link {
+                    assert_eq!(ino(&managed), ino(&target));
+                    assert_eq!(fs::read_to_string(&target).unwrap(), update);
+                } else {
+                    assert!(target.is_symlink());
+                    assert_eq!(fs::read_link(&target).unwrap(), managed);
+                    assert_eq!(fs::read_to_string(&target).unwrap(), update);
+                }
             }
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn models_rename_failure_preserves_credential_hard_links() {
-        use std::fs;
-        use std::os::unix::fs::MetadataExt;
-
-        let ino = |path: &std::path::Path| fs::metadata(path).unwrap().ino();
-        let mut failures = Vec::new();
-        for name in ["auth.json", "auth-registrations.json"] {
-            let config = tempfile::tempdir().unwrap();
-            let auth = tempfile::tempdir().unwrap();
-            let models_path = config.path().join("models.toml");
-            fs::create_dir(&models_path).unwrap();
-            let pending = tempfile::NamedTempFile::new_in(config.path()).unwrap();
-            let store = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(auth.path()));
-            let mut credential = DummyFlow.credential("account");
-            credential.client_id = Some("client".into());
-            let credential = AuthCredential::OAuth(credential);
-            // A signed-out account makes the re-login rewrite both credential files.
-            let id = store.save("oauth-test", &credential).unwrap();
-            store
-                .begin_logout("oauth-test", id)
-                .unwrap()
-                .unwrap()
-                .finish(false)
-                .unwrap();
-            let target = auth.path().join(name);
-            let managed = auth.path().join("managed.json");
-            fs::hard_link(&target, &managed).unwrap();
-            assert_eq!(ino(&managed), ino(&target));
-
-            let error = store
-                .save_login(
-                    "oauth-test",
-                    &credential,
-                    SaveAccountOptions::default(),
-                    Some(id),
-                    None,
-                    Some((&models_path, pending)),
-                )
-                .unwrap_err();
-
-            assert!(
-                matches!(&error, OAuthError::Config(message) if message.starts_with("publish ")),
-                "{error}"
-            );
-            let same_inode = ino(&managed) == ino(&target);
-            let same_bytes = fs::read(&target).unwrap() == fs::read(&managed).unwrap();
-            let update = r#"{"updated":true}"#;
-            fs::write(&managed, update).unwrap();
-            let sees_update = fs::read_to_string(&target).unwrap() == update;
-            if !(same_inode && same_bytes && sees_update) {
-                failures.push(format!(
-                    "{name}: same_inode={same_inode}, same_bytes={same_bytes}, \
-                     sees_update={sees_update}"
-                ));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Child half of `registration_write_failure_rolls_back_login`, which runs it
@@ -1105,9 +1082,6 @@ base_url = "https://configured.invalid/v1"
         use serde_json::{Map, Value, json};
         use std::fs;
 
-        let models_before = std::env::var("HYA_TEST_MODELS").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        // 1629 bytes compact; the remaining registrations pretty-print to 2410.
         let other: Map<String, Value> = (1..=32)
             .map(|i| {
                 (
@@ -1120,21 +1094,29 @@ base_url = "https://configured.invalid/v1"
             "oauth_type":"flow","client_id":"client","account_id":"other-account"
         }}});
         let before = serde_json::to_vec(&regs).unwrap();
-        let registrations = dir.path().join("auth-registrations.json");
-        fs::write(&registrations, &before).unwrap();
-        let models = dir.path().join("models.toml");
-        fs::write(&models, &models_before).unwrap();
-        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
-        opts.account = Some(1);
-        let err = login(opts, &kinds).await.unwrap_err();
-        assert!(err.to_string().contains("File too large"), "{err}");
-        assert_eq!(fs::read(&registrations).unwrap(), before);
-        assert_eq!(fs::read_to_string(models).unwrap(), models_before);
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        assert!(!auth_path.exists(), "{err}");
-        let store = JsonFileCredentialStore::new(auth_path);
-        let active = store.load("oauth-test").unwrap().unwrap().signed_in();
-        assert!(!active, "{err}; signed_in={active}");
+
+        // A missing provider entry publishes models.toml with the credentials; an existing one does not.
+        for models_before in [
+            "schema_version = 1\n",
+            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"https://configured.invalid/v1\"\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let registrations = dir.path().join("auth-registrations.json");
+            fs::write(&registrations, &before).unwrap();
+            let models = dir.path().join("models.toml");
+            fs::write(&models, models_before).unwrap();
+            let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+            opts.account = Some(1);
+            let err = login(opts, &kinds).await.unwrap_err();
+            assert!(err.to_string().contains("File too large"), "{err}");
+            assert_eq!(fs::read(&registrations).unwrap(), before);
+            assert_eq!(fs::read_to_string(models).unwrap(), models_before);
+            let auth_path = crate::app::auth::auth_file_in(dir.path());
+            assert!(!auth_path.exists(), "{err}");
+            let store = JsonFileCredentialStore::new(auth_path);
+            let active = store.load("oauth-test").unwrap().unwrap().signed_in();
+            assert!(!active, "{err}; signed_in={active}");
+        }
     }
 
     #[cfg(unix)]
@@ -1142,111 +1124,34 @@ base_url = "https://configured.invalid/v1"
     fn registration_write_failure_rolls_back_login() {
         use std::os::unix::process::CommandExt as _;
 
-        // A missing provider entry publishes models.toml with the credentials; an existing one does not.
-        for models in [
-            "schema_version = 1\n",
-            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"https://configured.invalid/v1\"\n",
-        ] {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "--exact",
-                "app::oauth::tests::registration_write_failure_is_atomic",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env("HYA_TEST_MODELS", models);
-            // Limit only the child: the fixture fits, the rewritten registrations do not.
-            unsafe {
-                cmd.pre_exec(|| {
-                    let limit = libc::rlimit {
-                        rlim_cur: 2048,
-                        rlim_max: 2048,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
-            let out = cmd.output().unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("1 passed"),
-                "{models:?}\n{stdout}{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "app::oauth::tests::registration_write_failure_is_atomic",
+            "--ignored",
+            "--test-threads=1",
+        ]);
+        // Limit only the child: the fixture fits, the rewritten registrations do not.
+        unsafe {
+            cmd.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 2048,
+                    rlim_max: 2048,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                Ok(())
+            });
         }
-    }
-
-    #[tokio::test]
-    async fn login_reports_provider_url_and_account_endpoint_separately() {
-        let dir = tempfile::tempdir().unwrap();
-        let provider_url = "https://configured.invalid/v1";
-        let account_url = "https://account.invalid/v1";
-        let models = format!(
-            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\nbase_url = \"{provider_url}\"\n"
-        );
-        let models_path = dir.path().join("models.toml");
-        std::fs::write(&models_path, &models).unwrap();
-        let id = JsonFileCredentialStore::new(crate::app::auth::auth_file_in(dir.path()))
-            .save_account(
-                "oauth-test",
-                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
-                SaveAccountOptions {
-                    base_url: Some(account_url.into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
-        opts.account = Some(id);
-        let result = login(opts, &kinds).await.unwrap();
-        assert_eq!(result.config_path, models_path);
-        let summary = crate::admin::oauth_login_summary(&result);
-        let config_line = summary
-            .lines()
-            .find(|line| line.contains("config:"))
-            .unwrap();
-        assert!(config_line.contains(provider_url), "{summary}");
-        assert!(!config_line.contains(account_url), "{summary}");
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            summary.contains(&format!("endpoint: {account_url}")),
-            "{summary}"
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models);
-    }
-
-    #[tokio::test]
-    async fn rejected_login_leaves_provider_config_and_credentials_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let models_path = dir.path().join("models.toml");
-        let models_before = "schema_version = 1\n";
-        std::fs::write(&models_path, models_before).unwrap();
-        let auth_path = crate::app::auth::auth_file_in(dir.path());
-        let store = JsonFileCredentialStore::new(auth_path.clone());
-        let account = store
-            .save_account(
-                "oauth-test",
-                &AuthCredential::OAuth(DummyFlow.credential("selected-account")),
-                Default::default(),
-            )
-            .unwrap();
-        let auth_before = std::fs::read(&auth_path).unwrap();
-        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
-        opts.account = Some(account);
-        let error = login(opts, &kinds).await.unwrap_err();
-
-        assert!(
-            matches!(error, OAuthError::Protocol(message) if message.contains(
-                &format!("signed in as `other-account`, but account {account} of `oauth-test` is `selected-account`; nothing was saved")
-            ))
-        );
-        assert_eq!(
-            std::fs::read_to_string(&models_path).unwrap(),
-            models_before
-        );
-        assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
     }
 
     #[tokio::test]

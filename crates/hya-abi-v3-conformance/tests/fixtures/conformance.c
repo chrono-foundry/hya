@@ -18,7 +18,26 @@ enum fault {
     BLOCKING_INVOKE, BORROWED_OUTPUT, NO_HANDLE_RELEASE, NONEMPTY_TERMINAL, MISSING_CALL
 };
 #ifndef CONFORMANCE_FAULT
-#define CONFORMANCE_FAULT CLEAN
+static enum fault active_fault(void) {
+    const char *env = getenv("HYA_CONFORMANCE_FAULT");
+    if (!env || !*env || !strcmp(env, "CLEAN")) return CLEAN;
+    if (!strcmp(env, "DOUBLE_COMPLETE")) return DOUBLE_COMPLETE;
+    if (!strcmp(env, "LATE_FRAME")) return LATE_FRAME;
+    if (!strcmp(env, "OVER_CREDIT")) return OVER_CREDIT;
+    if (!strcmp(env, "DOUBLE_RELEASE")) return DOUBLE_RELEASE;
+    if (!strcmp(env, "INVALID_RELEASE")) return INVALID_RELEASE;
+    if (!strcmp(env, "UNDECLARED")) return UNDECLARED;
+    if (!strcmp(env, "UNGRANTED")) return UNGRANTED;
+    if (!strcmp(env, "FOREIGN_FREE")) return FOREIGN_FREE;
+    if (!strcmp(env, "MISSING_TERMINAL")) return MISSING_TERMINAL;
+    if (!strcmp(env, "BLOCKING_INVOKE")) return BLOCKING_INVOKE;
+    if (!strcmp(env, "BORROWED_OUTPUT")) return BORROWED_OUTPUT;
+    if (!strcmp(env, "NO_HANDLE_RELEASE")) return NO_HANDLE_RELEASE;
+    if (!strcmp(env, "NONEMPTY_TERMINAL")) return NONEMPTY_TERMINAL;
+    if (!strcmp(env, "MISSING_CALL")) return MISSING_CALL;
+    return CLEAN;
+}
+#define CONFORMANCE_FAULT (active_fault())
 #endif
 
 /* Bounded token reader for the fixture's ASCII keys and values. Unknown fields

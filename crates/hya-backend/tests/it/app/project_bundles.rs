@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
@@ -21,7 +22,6 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use sha2::{Digest, Sha256};
 use sqlx::Connection;

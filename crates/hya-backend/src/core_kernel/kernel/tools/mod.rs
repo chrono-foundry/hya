@@ -10,6 +10,7 @@ mod pty;
 mod read;
 
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
+pub use bash::with_bash_max_capture;
 pub use grep::with_grep_policy;
 pub use hya_native_v3_wire::domain::context::TODO_TOOL as TODO;
 

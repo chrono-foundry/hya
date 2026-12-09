@@ -3,5 +3,6 @@
 mod domain_and_wire;
 mod projection;
 mod projection_snapshot;
+mod protojson;
 mod revert_projection;
 mod session_lifecycle;

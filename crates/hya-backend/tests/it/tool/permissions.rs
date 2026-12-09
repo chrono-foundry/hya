@@ -39,7 +39,6 @@ fn spec_policy(spec: PermissionRuleSpec) -> PermissionPolicy {
 
 /// A session plane compiled the way the engine compiles one, so saved and
 /// scoped grants on `base` take part in decisions.
-#[test]
 fn session_snapshots_follow_the_plane_model_override() {
     for (policy, model, expected) in [
         (
@@ -104,7 +103,6 @@ async fn assert_external(
     }
 }
 
-#[tokio::test]
 async fn deny_wins_over_allow_and_ask_lifecycle() {
     let rules = policy(&["Read(/**)"], &["Read(/etc/*)"]);
     assert_eq!(
@@ -152,7 +150,6 @@ async fn deny_wins_over_allow_and_ask_lifecycle() {
     }
 }
 
-#[tokio::test]
 async fn each_builtin_mode_resolves_unmatched_actions() {
     for (model, bash) in [
         (PermissionModel::Default, Mode::Ask),
@@ -188,7 +185,6 @@ async fn each_builtin_mode_resolves_unmatched_actions() {
     }
 }
 
-#[tokio::test]
 async fn bypass_skips_prompts_and_honors_deny_unless_ignored() {
     for (ignore_deny, etc) in [(false, false), (true, true)] {
         let (plane, mut rx) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
@@ -260,7 +256,6 @@ impl PermissionInterceptor for StubInterceptor {
     }
 }
 
-#[test]
 fn permission_semantic_identity_tracks_policy_and_interceptors() {
     let build = |model, read_pat: &str| {
         PermissionPlane::new(spec_policy(PermissionRuleSpec {
@@ -329,7 +324,6 @@ impl PermissionInterceptor for RecordingApprover {
     }
 }
 
-#[tokio::test]
 async fn asks_report_project_session_or_unscoped_remember_scope() {
     let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
     let a = plane
@@ -386,7 +380,6 @@ async fn asks_report_project_session_or_unscoped_remember_scope() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
 async fn saved_and_scoped_external_directory_grants_match_exact_directories() {
     let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
 
@@ -467,7 +460,6 @@ async fn saved_and_scoped_external_directory_grants_match_exact_directories() {
     }
 }
 
-#[tokio::test]
 async fn external_directory_bypass_call_grant_and_approver() {
     let (plane, mut rx) = PermissionPlane::new(PermissionPolicy::default());
 
@@ -678,7 +670,6 @@ async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
     }
 }
 
-#[test]
 fn job_input_is_gated_like_a_shell_command() {
     use hya_backend::core_kernel::kernel::tools as kt;
     let registry = hya_backend::tool::ToolRegistry::default();
@@ -2512,4 +2503,21 @@ async fn terminal_input_check_keeps_prefix_rules_off_and_prompts_once() {
             "session_compiled={session_compiled}"
         );
     }
+}
+
+#[tokio::test]
+async fn permission_modes_rules_identity_and_job_gating_suite() {
+    session_snapshots_follow_the_plane_model_override();
+    deny_wins_over_allow_and_ask_lifecycle().await;
+    each_builtin_mode_resolves_unmatched_actions().await;
+    bypass_skips_prompts_and_honors_deny_unless_ignored().await;
+    permission_semantic_identity_tracks_policy_and_interceptors();
+    job_input_is_gated_like_a_shell_command();
+}
+
+#[tokio::test]
+async fn permission_remember_scopes_and_external_directory_grants_suite() {
+    asks_report_project_session_or_unscoped_remember_scope().await;
+    saved_and_scoped_external_directory_grants_match_exact_directories().await;
+    external_directory_bypass_call_grant_and_approver().await;
 }

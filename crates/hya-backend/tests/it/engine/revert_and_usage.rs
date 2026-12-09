@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::stream;
 use hya_backend::core_kernel::kernel::request::projection_to_messages;
@@ -24,7 +25,6 @@ use hya_backend::provider::{
 };
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId,
     Projection, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
@@ -319,6 +319,17 @@ async fn undo_and_redo_atomically_replace_file_contents_and_preserve_permissions
 }
 
 #[tokio::test]
+async fn redo_preserves_edits_and_survives_skipped_or_failed_second_undo() {
+    redo_detects_an_edit_after_undo_skips_an_oversized_preimage().await;
+    redo_survives_a_second_undo_skipping_an_oversized_preimage().await;
+    #[cfg(unix)]
+    for external_edit in [false, true] {
+        redo_after_failed_second_undo(external_edit).await;
+    }
+    redo_preserves_a_restorable_edit_between_two_undos().await;
+    redo_preserves_an_edit_skipped_by_a_second_undo().await;
+}
+
 async fn redo_detects_an_edit_after_undo_skips_an_oversized_preimage() {
     let dir = support::TestDir::new("revert-omitted-edit");
     let root = dir.path().canonicalize().unwrap();
@@ -349,7 +360,6 @@ async fn redo_detects_an_edit_after_undo_skips_an_oversized_preimage() {
     );
 }
 
-#[tokio::test]
 async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
     let dir = support::TestDir::new("revert-omitted-preimage");
     let root = dir.path().canonicalize().unwrap();
@@ -454,19 +464,6 @@ async fn redo_after_failed_second_undo(external_edit: bool) {
     }
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn redo_survives_a_second_undo_failing_to_stage_a_file() {
-    redo_after_failed_second_undo(false).await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn redo_checks_for_edits_after_a_second_undo_fails_to_stage_a_file() {
-    redo_after_failed_second_undo(true).await;
-}
-
-#[tokio::test]
 async fn redo_preserves_a_restorable_edit_between_two_undos() {
     for edit in [None, Some("user edit")] {
         let dir = support::TestDir::new("revert-edit-between-undos");
@@ -513,7 +510,6 @@ async fn redo_preserves_a_restorable_edit_between_two_undos() {
     }
 }
 
-#[tokio::test]
 async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let dir = support::TestDir::new("revert-skipped-redo");
     let root = dir.path().canonicalize().unwrap();

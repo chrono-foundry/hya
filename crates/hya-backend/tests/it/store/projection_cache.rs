@@ -109,14 +109,69 @@ async fn cached_reads_equal_full_replay_across_appends_and_restarts() {
                 );
             }
         }
+
+        // `with_projection` reads through the same cache without cloning.
+        let expected_usage = full_replay(&store, session).await.session.usage;
+        let usage = store
+            .with_projection(session, |projection| projection.session.usage.clone())
+            .await
+            .unwrap();
+        assert_eq!(usage, expected_usage);
+    }
+
+    // Unique cached values advance in place; retained shared snapshots stay immutable.
+    {
+        use std::sync::Arc;
+        let store = SessionStore::connect_memory().await.unwrap();
+        let session = SessionId::new();
+        store
+            .append_event(
+                session,
+                &Event::SessionTitled {
+                    session,
+                    title: "one".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let first = store.read_projection_shared(session).await.unwrap();
+        let address = Arc::as_ptr(&first);
+        drop(first);
+        store
+            .append_event(
+                session,
+                &Event::SessionTitled {
+                    session,
+                    title: "two".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let earlier = store.read_projection_shared(session).await.unwrap();
+        assert_eq!(Arc::as_ptr(&earlier), address);
+        store
+            .append_event(
+                session,
+                &Event::SessionTitled {
+                    session,
+                    title: "three".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let later = store.read_projection_shared(session).await.unwrap();
+        assert!(!Arc::ptr_eq(&earlier, &later));
+        assert_eq!(earlier.session.title.as_deref(), Some("two"));
+        assert_eq!(later.session.title.as_deref(), Some("three"));
+        assert_eq!(*later, full_replay(&store, session).await);
     }
 }
 
-/// The durable snapshot is what a fresh store starts from (so the tests above
-/// are not vacuous), and it is ignored when another reducer version wrote it
-/// or when its payload is not a snapshot.
+/// Durable snapshots are used only under the current reducer version with a
+/// valid payload and existing anchor event, and `delete_session` removes both
+/// in-memory and durable snapshots.
 #[tokio::test]
-async fn durable_snapshot_is_used_only_under_the_current_reducer_version() {
+async fn durable_snapshot_version_anchor_and_delete_invalidation() {
     let db = TempDb::new();
     let store = SessionStore::connect(&db.0)
         .await
@@ -128,7 +183,7 @@ async fn durable_snapshot_is_used_only_under_the_current_reducer_version() {
     }
     let truth = store.read_projection(session).await.unwrap();
 
-    // Poison the persisted snapshot: a fresh store must serve it verbatim.
+    // 1. Poisoned snapshot under current reducer version is served verbatim by a fresh store.
     let mut poisoned = truth.clone();
     poisoned.session.title = Some("from the snapshot".into());
     let pool = raw_pool(&db.0).await;
@@ -148,17 +203,23 @@ async fn durable_snapshot_is_used_only_under_the_current_reducer_version() {
         Some("from the snapshot".into())
     );
 
-    // Another reducer version: ignored, full replay wins.
+    // 2. Mismatched reducer version, corrupt payload, and missing anchor seq all fall back to full replay.
     sqlx::query("UPDATE projection_snapshot SET reducer_version = ? WHERE session_id = ?")
         .bind(i64::from(PROJECTION_REDUCER_VERSION) + 1)
         .bind(session.storage_key())
         .execute(&pool)
         .await
         .unwrap();
-    let fresh = SessionStore::connect(&db.0).await.unwrap();
-    assert_eq!(fresh.read_projection(session).await.unwrap(), truth);
+    assert_eq!(
+        SessionStore::connect(&db.0)
+            .await
+            .unwrap()
+            .read_projection(session)
+            .await
+            .unwrap(),
+        truth
+    );
 
-    // Current version but undecodable payload: ignored as well.
     sqlx::query(
         "UPDATE projection_snapshot SET reducer_version = ?, payload = ? WHERE session_id = ?",
     )
@@ -168,67 +229,19 @@ async fn durable_snapshot_is_used_only_under_the_current_reducer_version() {
     .execute(&pool)
     .await
     .unwrap();
-    let fresh = SessionStore::connect(&db.0).await.unwrap();
-    assert_eq!(fresh.read_projection(session).await.unwrap(), truth);
-    pool.close().await;
-}
-
-/// Deleting a session drops its cached and durable projection; the id reads
-/// empty afterwards and a new log under the same id folds from scratch.
-#[tokio::test]
-async fn delete_session_invalidates_cached_projection() {
-    let db = TempDb::new();
-    let store = SessionStore::connect(&db.0)
-        .await
-        .unwrap()
-        .with_projection_snapshot_interval(1);
-    let session = SessionId::new();
-    for event in event_script::script(3, session, None, 40) {
-        store.append_event(session, &event).await.unwrap();
-    }
-    assert_ne!(
-        store.read_projection(session).await.unwrap(),
-        Projection::default()
-    );
-
-    assert!(store.delete_session(session).await.unwrap());
     assert_eq!(
-        store.read_projection(session).await.unwrap(),
-        Projection::default()
+        SessionStore::connect(&db.0)
+            .await
+            .unwrap()
+            .read_projection(session)
+            .await
+            .unwrap(),
+        truth
     );
-    let pool = raw_pool(&db.0).await;
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_snapshot")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0, "delete removes the durable snapshot");
-    pool.close().await;
 
-    let reborn = event_script::script(4, session, None, 12);
-    for event in &reborn {
-        store.append_event(session, event).await.unwrap();
-    }
-    assert_eq!(
-        store.read_projection(session).await.unwrap(),
-        full_replay(&store, session).await
-    );
-}
-
-/// A snapshot whose anchor event is gone (a log deleted or rewritten behind
-/// this process, or a restored older database) is never trusted.
-#[tokio::test]
-async fn snapshot_without_its_anchor_event_is_ignored() {
-    let db = TempDb::new();
-    let store = SessionStore::connect(&db.0).await.unwrap();
-    let session = SessionId::new();
-    for event in event_script::script(5, session, None, 20) {
-        store.append_event(session, &event).await.unwrap();
-    }
-    let truth = full_replay(&store, session).await;
     let mut stale = truth.clone();
     stale.session.title = Some("stale".into());
     stale.last_seq += 1_000;
-    let pool = raw_pool(&db.0).await;
     sqlx::query(
         "INSERT OR REPLACE INTO projection_snapshot (session_id, reducer_version, last_seq, payload) \
          VALUES (?, ?, ?, ?)",
@@ -240,37 +253,39 @@ async fn snapshot_without_its_anchor_event_is_ignored() {
     .execute(&pool)
     .await
     .unwrap();
-    pool.close().await;
-    let fresh = SessionStore::connect(&db.0).await.unwrap();
-    assert_eq!(fresh.read_projection(session).await.unwrap(), truth);
-}
+    assert_eq!(
+        SessionStore::connect(&db.0)
+            .await
+            .unwrap()
+            .read_projection(session)
+            .await
+            .unwrap(),
+        truth
+    );
 
-/// `with_projection` reads through the same cache without cloning.
-#[tokio::test]
-async fn with_projection_sees_the_folded_projection() {
-    let store = SessionStore::connect_memory().await.unwrap();
-    let session = SessionId::new();
-    for event in event_script::script(9, session, None, 50) {
-        store.append_event(session, &event).await.unwrap();
-    }
-    let truth = full_replay(&store, session).await;
-    let usage = store
-        .with_projection(session, |projection| projection.session.usage.clone())
+    // 3. Deleting the session clears both cached and durable snapshots, and reborn logs fold cleanly.
+    assert!(store.delete_session(session).await.unwrap());
+    assert_eq!(
+        store.read_projection(session).await.unwrap(),
+        Projection::default()
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_snapshot")
+        .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(usage, truth.session.usage);
+    assert_eq!(rows, 0, "delete removes the durable snapshot");
+    pool.close().await;
+
+    for event in event_script::script(4, session, None, 12) {
+        store.append_event(session, &event).await.unwrap();
+    }
+    assert_eq!(
+        store.read_projection(session).await.unwrap(),
+        full_replay(&store, session).await
+    );
 }
 
 /// Bench + equivalence check on a real database (never modified: it is copied).
-///
-/// ```sh
-/// HYA_PROJECTION_CACHE_DB=/path/to/run.db \
-///   cargo test -p hya-store --test projection_cache -- --ignored --nocapture
-/// ```
-///
-/// For every session: a cold read (full fold, snapshot written), a read from a
-/// restarted store (durable snapshot + tail), and a warm read must all equal
-/// `Projection::from_events(replay)`; prints the time of each.
 #[tokio::test]
 #[ignore = "needs HYA_PROJECTION_CACHE_DB pointing at a real database"]
 async fn real_database_cached_reads_equal_full_replay() {
@@ -390,52 +405,4 @@ async fn legacy_envelopes_decode_and_replay_from_sqlite() {
             .collect::<Vec<_>>(),
         [user, markers[2], markers[1], markers[0], assistant]
     );
-}
-
-/// Unique cached values advance in place; retained shared snapshots stay immutable.
-#[tokio::test]
-async fn shared_snapshots_are_isolated_while_unique_cache_advances_in_place() {
-    use std::sync::Arc;
-    let store = SessionStore::connect_memory().await.unwrap();
-    let session = SessionId::new();
-    store
-        .append_event(
-            session,
-            &Event::SessionTitled {
-                session,
-                title: "one".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let first = store.read_projection_shared(session).await.unwrap();
-    let address = Arc::as_ptr(&first);
-    drop(first);
-    store
-        .append_event(
-            session,
-            &Event::SessionTitled {
-                session,
-                title: "two".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let earlier = store.read_projection_shared(session).await.unwrap();
-    assert_eq!(Arc::as_ptr(&earlier), address);
-    store
-        .append_event(
-            session,
-            &Event::SessionTitled {
-                session,
-                title: "three".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let later = store.read_projection_shared(session).await.unwrap();
-    assert!(!Arc::ptr_eq(&earlier, &later));
-    assert_eq!(earlier.session.title.as_deref(), Some("two"));
-    assert_eq!(later.session.title.as_deref(), Some("three"));
-    assert_eq!(*later, full_replay(&store, session).await);
 }

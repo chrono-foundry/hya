@@ -155,7 +155,7 @@ fn full_kinds() -> Arc<hya_backend::app::provider_kinds::ProviderKinds> {
         .register(
             "fixture/anthropic",
             hya_backend::provider::ProviderKindEntry {
-                protocol: hya_e2e::provider_test_support::stub_protocol("anthropic"),
+                protocol: crate::provider_test_support::stub_protocol("anthropic"),
                 auth_flow: None,
             },
         )
@@ -293,7 +293,7 @@ async fn provider_list_carries_registered_kinds_without_aliases_inner() {
             .register(
                 "test/bundle",
                 hya_backend::provider::ProviderKindEntry {
-                    protocol: hya_e2e::provider_test_support::stub_protocol(label),
+                    protocol: crate::provider_test_support::stub_protocol(label),
                     auth_flow,
                 },
             )

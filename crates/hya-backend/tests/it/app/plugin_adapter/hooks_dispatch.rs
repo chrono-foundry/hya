@@ -660,6 +660,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
+    use crate::provider_test_support::{FakeProvider, FakeStep};
     use futures::future::BoxFuture;
     use hya_backend::engine::hooks::{HookChain, HookEntry};
     use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
@@ -667,7 +668,6 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use hya_backend::tool::{
         PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
-    use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
     use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
     use serde_json::Value;
     use tokio::sync::Barrier;

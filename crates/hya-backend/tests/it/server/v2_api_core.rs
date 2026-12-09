@@ -9,10 +9,10 @@ use futures::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hya_backend::server::{AppStateBuilder, ShutdownReason, build, router};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;

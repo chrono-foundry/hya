@@ -2151,7 +2151,7 @@ mod stream_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sse_framing_coalescing_and_byte_budget() {
         let (mut f, mut got) = (Framing::default(), Vec::new());
         for chunk in [

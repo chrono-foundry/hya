@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use crate::provider_test_support::{CapturedRequest, request, start_scripted_server};
 use hya_backend::provider::{CompletionRequest, Protocol, RetryConfig, RouteCredential};
-use hya_e2e::provider_test_support::{CapturedRequest, request, start_scripted_server};
 use hya_native_v3_wire::domain::{
     AgentName, Event, Message, MessageId, ModelRef, Part, PartId, SessionId, TokenUsage,
     ToolCallId, ToolName, ToolPartState,

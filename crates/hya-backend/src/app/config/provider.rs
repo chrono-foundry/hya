@@ -2653,58 +2653,13 @@ assets:
                     id_token_hint: None,
                     loopback: false,
                     browser: Some(false),
-                    timeout: Duration::from_millis(500),
+                    timeout: Duration::from_millis(40),
                 },
                 Arc::new(ReqwestOAuthHttpClient::new().unwrap()),
             )
             .await
             .unwrap_err();
         assert!(matches!(err, OAuthError::Timeout(_)));
-    }
-
-    #[tokio::test]
-    async fn review_342_discovery_uses_oauth_account_endpoint_and_headers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let kinds = mock_oauth_kinds(&tmp.path().join("redirect.txt")).await;
-        let path = tmp.path().join("auth.json");
-        let provider = ParsedProvider {
-            id: "catalog-relay".into(),
-            kind: "mock-oauth-anthropic".into(),
-            base_url: "https://provider.invalid/v1".into(),
-            headers: [
-                ("x-tenant".into(), "default".into()),
-                ("x-provider".into(), "keep".into()),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        JsonFileCredentialStore::new(path.clone())
-            .save_account(
-                &provider.id,
-                &AuthCredential::OAuth(crate::provider::OAuthCredential {
-                    oauth_type: "mock-claude-plan".into(),
-                    client_id: Some("cid-1".into()),
-                    access_token: "sk-ant-oat01-refreshed".into(),
-                    refresh_token: "sk-ant-ort01-rotated".into(),
-                    expires_at: "2099-01-02T00:00:00Z".into(),
-                    account_id: Some("acct-42".into()),
-                    id_token: None,
-                }),
-                crate::app::auth::SaveAccountOptions {
-                    base_url: Some("https://relay.invalid/v1".into()),
-                    headers: [("X-Tenant".into(), "account".into())].into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let cred = ProviderCred {
-            saved: Some(path),
-            ..Default::default()
-        };
-        let protocol = kinds.protocol(&provider.kind).unwrap().clone();
-        let result = discover(&kinds, &provider, &cred, protocol).await;
-        assert_eq!(result.result, PCR::Models, "{:?}", result.error);
-        assert_eq!(result.rows.unwrap()[0].id, "claude-sonnet-4-6");
     }
 
     #[tokio::test]
@@ -2717,6 +2672,49 @@ assets:
         assert_eq!(oauth_kind.flow.oauth_type(), "mock-claude-plan");
         assert!(oauth_kind.flow.supports_loopback());
         assert!(!oauth_kind.flow.supports_revoke());
+
+        // Discovery honors OAuth account-level base_url and case-insensitive header overrides.
+        {
+            let relay_path = tmp.path().join("relay-auth.json");
+            let relay_provider = ParsedProvider {
+                id: "catalog-relay".into(),
+                kind: "mock-oauth-anthropic".into(),
+                base_url: "https://provider.invalid/v1".into(),
+                headers: [
+                    ("x-tenant".into(), "default".into()),
+                    ("x-provider".into(), "keep".into()),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            JsonFileCredentialStore::new(relay_path.clone())
+                .save_account(
+                    &relay_provider.id,
+                    &AuthCredential::OAuth(crate::provider::OAuthCredential {
+                        oauth_type: "mock-claude-plan".into(),
+                        client_id: Some("cid-1".into()),
+                        access_token: "sk-ant-oat01-refreshed".into(),
+                        refresh_token: "sk-ant-ort01-rotated".into(),
+                        expires_at: "2099-01-02T00:00:00Z".into(),
+                        account_id: Some("acct-42".into()),
+                        id_token: None,
+                    }),
+                    crate::app::auth::SaveAccountOptions {
+                        base_url: Some("https://relay.invalid/v1".into()),
+                        headers: [("X-Tenant".into(), "account".into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let relay_cred = ProviderCred {
+                saved: Some(relay_path),
+                ..Default::default()
+            };
+            let protocol = kinds.protocol(&relay_provider.kind).unwrap().clone();
+            let result = discover(&kinds, &relay_provider, &relay_cred, protocol).await;
+            assert_eq!(result.result, PCR::Models, "{:?}", result.error);
+            assert_eq!(result.rows.unwrap()[0].id, "claude-sonnet-4-6");
+        }
 
         let redirect_file_bg = redirect_file.clone();
         let callback_task = tokio::spawn(async move {

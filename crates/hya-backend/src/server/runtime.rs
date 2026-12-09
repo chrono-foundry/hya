@@ -521,8 +521,13 @@ pub struct EphemeralGrace {
 }
 impl Default for EphemeralGrace {
     fn default() -> Self {
+        let unwatched = std::env::var("HYA_EPHEMERAL_UNWATCHED_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map_or(Duration::from_secs(5), Duration::from_millis);
         Self {
-            unwatched: Duration::from_secs(5),
+            unwatched,
             unclaimed: Duration::from_secs(30),
             startup: Duration::from_secs(30),
         }

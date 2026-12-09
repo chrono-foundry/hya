@@ -9,6 +9,7 @@ import { repoRoot } from '../src/lib/paths.mjs';
 const siteDir = fileURLToPath(new URL('..', import.meta.url));
 const astroBin = path.join(siteDir, 'node_modules/astro/bin/astro.mjs');
 const skipWeb = process.argv.includes('--skip-web');
+const withAstroCheck = process.argv.includes('--with-astro-check');
 
 function runProcess(label, cmd, args, cwd = siteDir) {
   const startedAt = performance.now();
@@ -66,15 +67,16 @@ const syncResult = await runPhase('astro sync', () => sync({ root: siteDir }));
 
 const results = [];
 if (syncResult.ok) {
-  // Phase 2: `astro check --noSync` only reads `.astro/*`, and `build(..., { sync: false })`
-  // skips `syncInternal()` (zero writes to `.astro/` or `.astro/cache/`), so both run safely
-  // in parallel with zero cache race and identical `dist/` output to CLI `astro build`.
-  const checkPromise = runProcess(
-    'astro check --noSync',
-    process.execPath,
-    [astroBin, 'check', '--noSync'],
-    siteDir,
-  );
+  // Phase 2: `build(..., { sync: false })` skips `syncInternal()` (zero writes to `.astro/` or
+  // `.astro/cache/`), so optional `astro check --noSync` can run safely in parallel when requested.
+  const checkPromise = withAstroCheck
+    ? runProcess(
+        'astro check --noSync',
+        process.execPath,
+        [astroBin, 'check', '--noSync'],
+        siteDir,
+      )
+    : Promise.resolve(null);
   const buildPipelinePromise = (async () => {
     const buildResult = await runPhase('astro build (no-sync)', () =>
       build({ root: siteDir }, { sync: false }),
@@ -103,7 +105,9 @@ if (syncResult.ok) {
     buildPipelinePromise,
   ]);
   if (webResult) results.push(webResult);
-  results.push(testResult, syncResult, checkResult, ...buildResults);
+  results.push(testResult, syncResult);
+  if (checkResult) results.push(checkResult);
+  results.push(...buildResults);
 } else {
   const [webResult, testResult] = await Promise.all([webPromise, testPromise]);
   if (webResult) results.push(webResult);

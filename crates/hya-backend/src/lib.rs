@@ -14,7 +14,7 @@ pub mod migrate;
 pub mod plugin;
 pub mod provider;
 #[cfg(test)]
-#[path = "../../hya-e2e/src/provider_test_support.rs"]
+#[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod relay_net;
 pub mod server;

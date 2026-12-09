@@ -1047,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_quote_keeps_safe_tokens_and_escapes_metacharacters() {
+    fn resume_command_quoting_and_bare_or_attach_flag_reconstruction() {
         for safe in [
             "hysec_01JXYZ",
             "/home/user/.config/hya/config.toml",
@@ -1070,10 +1070,7 @@ mod tests {
         assert_eq!(shell_quote("openai/gpt-5#high"), "'openai/gpt-5#high'");
         assert_eq!(shell_quote("http://[::1]:8080"), "'http://[::1]:8080'");
         assert_eq!(shell_quote("$(whoami);rm -rf /"), "'$(whoami);rm -rf /'");
-    }
 
-    #[test]
-    fn bare_launch_reconstructs_flags_omits_ephemeral_options_and_quotes_values() {
         let plain = ResumeLaunchSpec::from_bare_cli(&parse_cli(&["hya"]));
         assert_eq!(plain.format_command("hysec_01J"), "hya --resume hysec_01J");
         assert_eq!(
@@ -1126,10 +1123,7 @@ mod tests {
         let reparsed = Cli::try_parse_from(bare_cmd.split_whitespace()).unwrap();
         assert!(validate_flag_caps(&reparsed, "hya", FlagCaps::FULL_RUNTIME).is_ok());
         assert_eq!(reparsed.resume.as_deref(), Some("new_session"));
-    }
 
-    #[test]
-    fn attach_reconstructs_safe_urls_and_never_echoes_relay_or_url_secrets() {
         let cli_http = parse_cli(&[
             "hya",
             "--profile",
@@ -1215,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_metadata_parsing_and_hint_gating() {
+    fn exit_metadata_hint_gating_cleanup_and_log_redaction() {
         let spec = ResumeLaunchSpec {
             yolo: true,
             ..Default::default()
@@ -1239,40 +1233,21 @@ mod tests {
             Some("Resume this session with:\nhya --yolo --resume hysec_02J\n")
         );
 
-        let non_resumable = parse_exit_metadata(
+        for rejected in [
             r#"{"session_id":"hysec_03J","resumable":false,"exit_mode":"archive"}"#,
-        )
-        .unwrap();
-        assert_eq!(format_exit_resume_hint(&spec, &non_resumable), None);
-
-        let sig = parse_exit_metadata(
             r#"{"session_id":"hysec_04J","resumable":true,"exit_mode":"signal"}"#,
-        )
-        .unwrap();
-        assert_eq!(format_exit_resume_hint(&spec, &sig), None);
-
-        let missing_id =
-            parse_exit_metadata(r#"{"session_id":null,"resumable":true,"exit_mode":"archive"}"#)
-                .unwrap();
-        assert_eq!(format_exit_resume_hint(&spec, &missing_id), None);
-
-        let ctrl_id = parse_exit_metadata(
+            r#"{"session_id":null,"resumable":true,"exit_mode":"archive"}"#,
             r#"{"session_id":"bad\nid","resumable":true,"exit_mode":"archive"}"#,
-        )
-        .unwrap();
-        assert_eq!(format_exit_resume_hint(&spec, &ctrl_id), None);
-
-        let relay_id = parse_exit_metadata(
             r#"{"session_id":"hya://x/r#secret","resumable":true,"exit_mode":"archive"}"#,
-        )
-        .unwrap();
-        assert_eq!(format_exit_resume_hint(&spec, &relay_id), None);
+        ] {
+            let meta = parse_exit_metadata(rejected).unwrap();
+            assert_eq!(format_exit_resume_hint(&spec, &meta), None, "{rejected}");
+        }
 
         assert_eq!(parse_exit_metadata("not json"), None);
         assert_eq!(parse_exit_metadata(r#"{"resumable":"yes"}"#), None);
         assert_eq!(parse_exit_metadata(""), None);
 
-        // Missing file returns None and CleanupFile removes existing temp exit files.
         let dir = tempfile::tempdir().unwrap();
         let exit_path = dir.path().join("exit.json");
         assert!(std::fs::read_to_string(&exit_path).is_err());
@@ -1282,10 +1257,7 @@ mod tests {
             let _guard = CleanupFile(&exit_path);
         }
         assert!(!exit_path.exists());
-    }
 
-    #[test]
-    fn launcher_logs_redact_exit_metadata_and_attach_urls() {
         let secret_meta = parse_exit_metadata(
             r#"{"session_id":"hya://relay.example/room#TOP_SECRET_PSK","resumable":true,"exit_mode":"archive"}"#,
         )

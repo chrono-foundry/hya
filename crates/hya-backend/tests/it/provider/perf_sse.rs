@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::provider::helpers::credential;
+use crate::provider_test_support::request;
 use futures::StreamExt as _;
 use hya_backend::provider::{Decoder as _, HttpProvider, OpenAiChatDecoder};
-use hya_e2e::provider_test_support::request;
 use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;

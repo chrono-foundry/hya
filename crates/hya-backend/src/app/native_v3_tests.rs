@@ -37,20 +37,35 @@ fn prepared() -> &'static PreparedCatalog {
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }
 
+fn host_peer_library_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let path = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|p| {
+                p.join(format!(
+                    "examples/{}test_v3_host_peer{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                ))
+            })
+            .find(|p| p.is_file())
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("stripped_host_peer.so");
+        let stripped = std::process::Command::new("strip")
+            .args(["--strip-unneeded", "-o"])
+            .arg(&out)
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        std::fs::read(if stripped { &out } else { &path }).unwrap()
+    })
+}
+
 fn prepare_host_peer(revision: u8) -> PreparedCatalog {
-    let path = std::env::current_exe()
-        .unwrap()
-        .ancestors()
-        .map(|p| {
-            p.join(format!(
-                "examples/{}test_v3_host_peer{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            ))
-        })
-        .find(|p| p.is_file())
-        .unwrap();
-    let library = std::fs::read(path).unwrap();
+    let library = host_peer_library_bytes().to_vec();
     crate::bundle::prepare::prepare_package(BundleSource::new(
             "test-host-peer",
             vec![
@@ -102,7 +117,7 @@ agents:
 }
 
 struct Fixture {
-    loaded: Arc<LoadedV3>,
+    loaded: Option<Arc<LoadedV3>>,
     host: Arc<AppHostRuntime>,
     engine: Arc<SessionEngine>,
     _dir: tempfile::TempDir,
@@ -112,6 +127,18 @@ struct Fixture {
 
 impl Fixture {
     async fn build(scripts: Vec<Vec<FakeStep>>, install_hooks: bool) -> Self {
+        Self::build_inner(scripts, install_hooks, true).await
+    }
+
+    async fn build_without_direct_load() -> Self {
+        Self::build_inner(Vec::new(), false, false).await
+    }
+
+    async fn build_inner(
+        scripts: Vec<Vec<FakeStep>>,
+        install_hooks: bool,
+        direct_load: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
         let config = dir.path().join("config.toml");
@@ -154,29 +181,35 @@ impl Fixture {
             SessionEngine::new(store, router, runtime, permission, EventBus::default())
                 .with_fenced_sidecars(host.fenced_sidecars.clone());
         let bundle = &prepared().bundles()[0];
-        let (loaded, _, _) = super::load(bundle, &host).unwrap();
+        let loaded = direct_load.then(|| {
+            let (loaded, _, _) = super::load(bundle, &host).unwrap();
+            loaded
+        });
         if install_hooks {
+            let loaded = loaded.as_ref().unwrap();
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
-                super::hooks::entries(bundle, &loaded, &host, false).unwrap(),
+                super::hooks::entries(bundle, loaded, &host, false).unwrap(),
             ));
         }
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
-        let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
-        engine
-            .runtime_registry()
-            .refresh(|c| {
-                c.upsert_sources(vec![
-                    crate::engine::RuntimeSource::new(
-                        crate::engine::RuntimeSourceId::bundle(ID),
-                        [0; 32],
-                        Arc::new(()),
-                        Vec::new(),
-                    )
-                    .with_apis(apis, provider),
-                ])
-            })
-            .unwrap();
+        if let Some(loaded) = &loaded {
+            let (apis, provider) = super::apis(bundle, loaded).unwrap().unwrap();
+            engine
+                .runtime_registry()
+                .refresh(|c| {
+                    c.upsert_sources(vec![
+                        crate::engine::RuntimeSource::new(
+                            crate::engine::RuntimeSourceId::bundle(ID),
+                            [0; 32],
+                            Arc::new(()),
+                            Vec::new(),
+                        )
+                        .with_apis(apis, provider),
+                    ])
+                })
+                .unwrap();
+        }
         let root = engine
             .create(CreateSession {
                 parent: None,
@@ -198,6 +231,10 @@ impl Fixture {
         }
     }
 
+    fn loaded(&self) -> &Arc<LoadedV3> {
+        self.loaded.as_ref().unwrap()
+    }
+
     fn session(&self) -> String {
         self.root.to_string()
     }
@@ -216,7 +253,7 @@ impl Fixture {
         input: Packet<I, Attachment>,
     ) -> Result<Packet<O, Attachment>, CallError> {
         relay(
-            &self.loaded.client(),
+            &self.loaded().client(),
             701,
             (method.id.interface << 16) | method.id.method,
             input,
@@ -252,7 +289,7 @@ async fn relay<I: WireMessage, O: WireMessage>(
 
 async fn hook_probe<O: WireMessage>(f: &Fixture, method: u32, session: String) -> O {
     relay(
-        &f.loaded.client(),
+        &f.loaded().client(),
         703,
         method,
         Packet::new(w::SessionRef { session }),
@@ -289,7 +326,7 @@ async fn service_calls(peer: &V3Client) -> (u64, u64) {
 
 #[tokio::test]
 async fn shutdown_sources_bounds_hanging_native_service_stop() {
-    let f = Fixture::build(Vec::new(), false).await;
+    let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())
         .await
@@ -339,7 +376,7 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
 }
 
 #[tokio::test]
-async fn append_batch_creates_child_session_with_parent_extension() {
+async fn append_batch_and_events_create_child_session_and_reject_duplicates_atomically() {
     let f = Fixture::build(Vec::new(), false).await;
     let child = SessionId::new();
     let mut pkt = Packet::new(h::AppendBatchRequest::default());
@@ -372,16 +409,12 @@ async fn append_batch_creates_child_session_with_parent_extension() {
         .await
         .unwrap();
     assert_eq!(reply.message.envelopes.len(), 2);
-    let child = f.host.session_metadata(child).await.unwrap().unwrap();
-    assert_eq!(child.parent, Some(f.root));
+    let child_meta = f.host.session_metadata(child).await.unwrap().unwrap();
+    assert_eq!(child_meta.parent, Some(f.root));
     assert!(f.engine.store().replay(f.root).await.unwrap().iter().any(|envelope| {
         matches!(&envelope.event, Event::Extension { bundle, kind, .. } if bundle == ID && kind == "member_spawned")
     }));
-}
 
-#[tokio::test]
-async fn session_store_rejects_duplicate_session_creates_before_writing() {
-    let f = Fixture::build(Vec::new(), false).await;
     let store = f.engine.store();
     let existing = SessionId::new();
     let reply = f
@@ -433,6 +466,7 @@ async fn session_store_rejects_duplicate_session_creates_before_writing() {
         assert!(!store.session_exists(new_session).await.unwrap());
         assert!(store.replay(new_session).await.unwrap().is_empty());
     }
+    f.loaded().shutdown().await;
 }
 
 fn child_created(f: &Fixture) -> w::Event {
@@ -454,7 +488,7 @@ fn child_created(f: &Fixture) -> w::Event {
 
 #[tokio::test]
 async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable() {
-    let f = Fixture::build(Vec::new(), false).await;
+    let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())
         .await
@@ -515,167 +549,164 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
 }
 
 #[tokio::test]
-async fn retired_generation_blocks_deferred_start_before_stop_task_runs() {
-    let f = Fixture::build(Vec::new(), false).await;
-    let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
-        .await
-        .unwrap();
-    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-    let refresh = Arc::new(
-        InstalledBundleRefresh::new(path)
-            .with_config_file(f._dir.path().join("config.toml"))
-            .with_host_runtime(f.host.clone())
-            .with_defer_cached_services(true)
-            .with_stop_services_gate(Arc::clone(&gate)),
-    );
-    let runtime = f.engine.runtime_registry();
+async fn deferred_service_start_handles_retirement_late_start_and_failure_replacement() {
+    // 1. Retired generation blocks deferred start before the detached stop_services task runs.
+    {
+        let f = Fixture::build_without_direct_load().await;
+        let path = f._dir.path().join("registry.sqlite3");
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let refresh = Arc::new(
+            InstalledBundleRefresh::new(path)
+                .with_config_file(f._dir.path().join("config.toml"))
+                .with_host_runtime(f.host.clone())
+                .with_defer_cached_services(true)
+                .with_stop_services_gate(Arc::clone(&gate)),
+        );
+        let runtime = f.engine.runtime_registry();
 
-    install_host_peer(&registry, prepared(), 1).await;
-    // Initial non-explicit refresh defers service start.
-    assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
-    let deferred = refresh.take_deferred_services();
-    assert_eq!(deferred.len(), 1);
-    let (retired_native, _ready_tx) = deferred.into_iter().next().unwrap();
-    // Pre-load the native library so we can query RPC counts, without starting its service.
-    let loaded = retired_native.loaded.get_or_load_async().await.unwrap();
-    let peer = loaded.client();
-    assert_eq!(service_calls(&peer).await, (0, 0));
+        install_host_peer(&registry, prepared(), 1).await;
+        assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+        let deferred = refresh.take_deferred_services();
+        assert_eq!(deferred.len(), 1);
+        let (retired_native, _ready_tx) = deferred.into_iter().next().unwrap();
+        let loaded = retired_native.loaded.get_or_load_async().await.unwrap();
+        let peer = loaded.client();
+        assert_eq!(service_calls(&peer).await, (0, 0));
 
-    // Disable the bundle and trigger an explicit refresh that retires `retired_native`.
-    registry
-        .set_bundle_enabled("default", ID, false)
-        .await
-        .unwrap();
-    let refresh_task = {
-        let refresh = Arc::clone(&refresh);
-        let runtime = Arc::clone(&runtime);
-        tokio::spawn(async move { refresh.refresh_explicit(&runtime).await })
-    };
+        registry
+            .set_bundle_enabled("default", ID, false)
+            .await
+            .unwrap();
+        let refresh_task = {
+            let refresh = Arc::clone(&refresh);
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move { refresh.refresh_explicit(&runtime).await })
+        };
+        tokio::time::timeout(Duration::from_secs(15), gate.0.notified())
+            .await
+            .unwrap();
 
-    // Wait until publication has finished and locks are released, while the detached
-    // `stop_services` task is paused before it calls `stop_services()`.
-    tokio::time::timeout(Duration::from_secs(15), gate.0.notified())
-        .await
-        .unwrap();
+        retired_native.start_services().await.unwrap();
+        assert_eq!(service_calls(&peer).await, (0, 0));
 
-    // A concurrent deferred START arriving after publish and before STOP runs must be a no-op.
-    retired_native.start_services().await.unwrap();
-    assert_eq!(service_calls(&peer).await, (0, 0));
+        gate.1.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(15), refresh_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(service_calls(&peer).await, (0, 0));
+        drop(retired_native);
+        loaded.shutdown().await;
+    }
 
-    gate.1.notify_one();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(15), refresh_task)
+    // 2. Start finishing after retired stop gave up immediately stops the service.
+    {
+        let f = Fixture::build_without_direct_load().await;
+        let path = f._dir.path().join("registry.sqlite3");
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let refresh = Arc::new(
+            InstalledBundleRefresh::new(path)
+                .with_config_file(f._dir.path().join("config.toml"))
+                .with_host_runtime(f.host.clone())
+                .with_defer_cached_services(true),
+        );
+        install_host_peer(&registry, prepared(), 1).await;
+        assert!(
+            refresh
+                .refresh_if_changed(&f.engine.runtime_registry())
+                .await
+                .unwrap()
+        );
+        let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+        let loaded = native.loaded.get_or_load_async().await.unwrap();
+        let report = loaded.shutdown_result();
+        let peer = loaded.client();
+        let _: Packet<w::Empty, _> = relay(&peer, 703, 19, Packet::new(w::Empty {}))
+            .await
+            .unwrap();
+
+        let start = {
+            let native = Arc::clone(&native);
+            tokio::spawn(async move { native.start_services().await })
+        };
+        let _: Packet<w::Empty, _> = relay(&peer, 703, 20, Packet::new(w::Empty {}))
+            .await
+            .unwrap();
+        native.retire();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        native.services[0]
+            .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
+            .await
+            .unwrap_err();
+        let _: Packet<w::Empty, _> = relay(&peer, 703, 21, Packet::new(w::Empty {}))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), start)
             .await
             .unwrap()
             .unwrap()
-            .unwrap()
-    );
-    assert_eq!(service_calls(&peer).await, (0, 0));
-    drop(retired_native);
-    loaded.shutdown().await;
-}
+            .unwrap();
+        assert_eq!(service_calls(&peer).await, (1, 1));
 
-#[tokio::test]
-async fn start_finishing_after_retired_stop_gave_up_stops_the_service() {
-    let f = Fixture::build(Vec::new(), false).await;
-    let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
-        .await
-        .unwrap();
-    let refresh = Arc::new(
-        InstalledBundleRefresh::new(path)
+        drop(native);
+        loaded.shutdown().await;
+        let report = report.borrow();
+        let report = report.as_ref().unwrap();
+        assert_eq!(report.finish_status, Some(STATUS_OK));
+        assert!(report.service_errors.is_empty());
+    }
+
+    // 3. Deferred start failure replaces the published generation on refresh_after_failed_start.
+    {
+        let f = Fixture::build_without_direct_load().await;
+        let path = f._dir.path().join("registry.sqlite3");
+        let registry = BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let refresh = InstalledBundleRefresh::new(path)
             .with_config_file(f._dir.path().join("config.toml"))
             .with_host_runtime(f.host.clone())
-            .with_defer_cached_services(true),
-    );
-    install_host_peer(&registry, prepared(), 1).await;
-    assert!(
-        refresh
-            .refresh_if_changed(&f.engine.runtime_registry())
+            .with_defer_cached_services(true);
+        let runtime = f.engine.runtime_registry();
+        let resolver =
+            BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
+
+        install_host_peer(&registry, prepared(), 1).await;
+        assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
+        let (failed, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
+        let peer = failed.loaded.get_or_load_async().await.unwrap().client();
+        relay::<_, b::ExportRef>(&peer, 703, 16, Packet::new(b::ExportRef { handle: 47 }))
             .await
-            .unwrap()
-    );
-    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
-    let loaded = native.loaded.get_or_load_async().await.unwrap();
-    let report = loaded.shutdown_result();
-    let peer = loaded.client();
-    let _: Packet<w::Empty, _> = relay(&peer, 703, 19, Packet::new(w::Empty {}))
-        .await
-        .unwrap();
+            .unwrap();
+        failed.start_services().await.unwrap_err();
 
-    let start = {
-        let native = Arc::clone(&native);
-        tokio::spawn(async move { native.start_services().await })
-    };
-    let _: Packet<w::Empty, _> = relay(&peer, 703, 20, Packet::new(w::Empty {}))
-        .await
-        .unwrap();
-    // Retire while Start is in flight; the stop gives up waiting for the lifecycle lock.
-    native.retire();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-    native.services[0]
-        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
-        .await
-        .unwrap_err();
-    let _: Packet<w::Empty, _> = relay(&peer, 703, 21, Packet::new(w::Empty {}))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), start)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(service_calls(&peer).await, (1, 1));
-
-    drop(native);
-    loaded.shutdown().await;
-    let report = report.borrow();
-    let report = report.as_ref().unwrap();
-    assert_eq!(report.finish_status, Some(STATUS_OK));
-    assert!(report.service_errors.is_empty());
+        assert!(refresh.refresh_after_failed_start(&runtime).await.unwrap());
+        let bundle = &prepared().bundles()[0];
+        let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
+        let key = (
+            ID.to_owned(),
+            fingerprint(bundle, &config, false).unwrap(),
+            false,
+        );
+        let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
+        assert!(!Arc::ptr_eq(&cached, &failed));
+        let peer = cached.loaded.get_if_loaded().unwrap().client();
+        assert_eq!(service_calls(&peer).await, (1, 0));
+    }
 }
 
-#[tokio::test]
-async fn deferred_start_failure_replaces_the_published_generation() {
-    let f = Fixture::build(Vec::new(), false).await;
-    let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
-        .await
-        .unwrap();
-    let refresh = InstalledBundleRefresh::new(path)
-        .with_config_file(f._dir.path().join("config.toml"))
-        .with_host_runtime(f.host.clone())
-        .with_defer_cached_services(true);
-    let runtime = f.engine.runtime_registry();
-    let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
-
-    install_host_peer(&registry, prepared(), 1).await;
-    assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
-    let (failed, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
-    let peer = failed.loaded.get_or_load_async().await.unwrap().client();
-    relay::<_, b::ExportRef>(&peer, 703, 16, Packet::new(b::ExportRef { handle: 47 }))
-        .await
-        .unwrap();
-    failed.start_services().await.unwrap_err();
-
-    assert!(refresh.refresh_after_failed_start(&runtime).await.unwrap());
-    let bundle = &prepared().bundles()[0];
-    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
-    let key = (
-        ID.to_owned(),
-        fingerprint(bundle, &config, false).unwrap(),
-        false,
-    );
-    let cached = refresh.source_cache().get(&key).unwrap().native.unwrap();
-    assert!(!Arc::ptr_eq(&cached, &failed));
-    let peer = cached.loaded.get_if_loaded().unwrap().client();
-    assert_eq!(service_calls(&peer).await, (1, 0));
-}
-
-#[tokio::test]
-async fn failed_lazy_load_is_retried_on_next_use() {
-    let f = Fixture::build(Vec::new(), false).await;
+// Current-thread runtime: a load started in the background cannot finish before `send` returns.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
+    let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())
         .await
@@ -705,31 +736,6 @@ async fn failed_lazy_load_is_retried_on_next_use() {
         .unwrap()
         .join()
         .unwrap();
-
-    native.loaded.get_or_load_async().await.unwrap();
-    reducer.create_initial_async(f.root).await.unwrap();
-}
-
-// Current-thread runtime: a load started in the background cannot finish before `send` returns.
-#[tokio::test(flavor = "current_thread")]
-async fn observation_for_unloaded_library_loads_it_in_the_background() {
-    let f = Fixture::build(Vec::new(), false).await;
-    let path = f._dir.path().join("registry.sqlite3");
-    let registry = BundleRegistry::connect(path.to_str().unwrap())
-        .await
-        .unwrap();
-    let refresh = InstalledBundleRefresh::new(path)
-        .with_config_file(f._dir.path().join("config.toml"))
-        .with_host_runtime(f.host.clone())
-        .with_defer_cached_services(true);
-    install_host_peer(&registry, prepared(), 1).await;
-    assert!(
-        refresh
-            .refresh_if_changed(&f.engine.runtime_registry())
-            .await
-            .unwrap()
-    );
-    let (native, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
     assert!(native.loaded.get_if_loaded().is_none());
 
     let sink = hooks::observe::ObservationSink::lazy(Arc::clone(&native.loaded), "hooks".into());
@@ -742,6 +748,8 @@ async fn observation_for_unloaded_library_loads_it_in_the_background() {
     })
     .await
     .unwrap();
+    native.loaded.get_or_load_async().await.unwrap();
+    reducer.create_initial_async(f.root).await.unwrap();
 }
 
 #[tokio::test]
@@ -749,7 +757,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
-        super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
+        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap(),
     );
     for point in HookPoint::ALL {
         assert!(chain.handles(point), "{}", point.name());
@@ -816,7 +824,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     let edges: b::AwaitReadinessRequest = hook_probe(&f, 6, f.session()).await;
     assert_eq!(edges.handle, 64);
     assert!((1..=64).contains(&edges.readiness_handle));
-    f.loaded.shutdown().await;
+    f.loaded().shutdown().await;
 }
 
 #[tokio::test]
@@ -872,7 +880,7 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
         .find(|e| matches!(&e.event, Event::Extension { session, kind, .. } if session == &target && kind == "hook-stage"))
         .unwrap();
     assert!(event.seq.0 > tool_result.seq.0);
-    f.loaded.shutdown().await;
+    f.loaded().shutdown().await;
 }
 
 #[tokio::test]
@@ -1029,7 +1037,7 @@ base_url = "http://127.0.0.1:{}/v1"
 
     // Declarative cfg: account cannot be activated in auth.json -> STATUS_INVALID_ARGUMENT.
     let cfg_err = relay::<_, h::SetActiveAccountResponse>(
-        &f.loaded.client(),
+        &f.loaded().client(),
         701,
         (provider_accounts::SET_ACTIVE_ACCOUNT.id.interface << 16)
             | provider_accounts::SET_ACTIVE_ACCOUNT.id.method,
@@ -1068,5 +1076,5 @@ base_url = "http://127.0.0.1:{}/v1"
     );
 
     srv.abort();
-    f.loaded.shutdown().await;
+    f.loaded().shutdown().await;
 }

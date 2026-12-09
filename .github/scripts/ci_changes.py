@@ -187,6 +187,7 @@ RUST_ONLY_PREFIXES = (
 )
 
 RUST_ONLY_EXACT_FILES = {
+    ".github/scripts/clippy-workspace-wrapper.sh",
     "CHANGELOG.md",
     "Cargo.lock",
     "Cargo.toml",
@@ -371,6 +372,7 @@ RUST_HASH_PATHSPECS = (
     ".cargo",
     ".config",
     ".github/actions/setup-rust",
+    ".github/scripts/clippy-workspace-wrapper.sh",
     ".github/workflows/ci.yml",
     "Cargo.toml",
     "Cargo.lock",
@@ -379,6 +381,7 @@ RUST_HASH_PATHSPECS = (
     "proto",
     "vendor",
     "crates",
+    "tests",
     "public/schema",
     "scripts/hya-install.sh",
     ":!crates/hya-plugin-bun/adapter/**",

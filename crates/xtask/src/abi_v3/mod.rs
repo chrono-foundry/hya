@@ -199,10 +199,19 @@ pub fn run(args: Vec<String>) -> Result<()> {
 fn check(root: &Path, baseline: &[u8]) -> Result<(usize, usize)> {
     let staging = tempfile::tempdir()?;
     let bytes = gen_native::compile_descriptor(root, staging.path())?;
-    let (live, policy) = (gen_native::interfaces(&bytes)?, Policy::load(root)?);
-    gen_native::check_compat(baseline, &bytes, &live, &policy)?;
+    check_with_descriptor(root, baseline, &bytes, true)
+}
+
+fn check_with_descriptor(
+    root: &Path,
+    baseline: &[u8],
+    bytes: &[u8],
+    run_c_layout: bool,
+) -> Result<(usize, usize)> {
+    let (live, policy) = (gen_native::interfaces(bytes)?, Policy::load(root)?);
+    gen_native::check_compat(baseline, bytes, &live, &policy)?;
     policy.check_live(&live)?;
-    let desc = FileDescriptorSet::decode(bytes.as_slice())?;
+    let desc = FileDescriptorSet::decode(bytes)?;
     let mut msgs = BTreeMap::new();
     for f in &desc.file {
         collect_messages(f.package(), &f.message_type, &mut msgs);
@@ -226,12 +235,14 @@ fn check(root: &Path, baseline: &[u8]) -> Result<(usize, usize)> {
         &fs::read_to_string(&hdr).context("read Native ABI v3 C header")?,
         &exp_disp,
     )?;
-    check_c_layout(
-        hdr.parent().context("C header has no include dir")?,
-        "cc",
-        "c",
-        "c11",
-    )?;
+    if run_c_layout {
+        check_c_layout(
+            hdr.parent().context("C header has no include dir")?,
+            "cc",
+            "c",
+            "c11",
+        )?;
+    }
     Ok((
         live.len(),
         live.values().map(|(_, s)| s.methods.len()).sum(),

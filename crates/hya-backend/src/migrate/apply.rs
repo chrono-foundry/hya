@@ -2670,229 +2670,283 @@ mod tests {
     use crate::migrate::{Scope, plan_migration};
 
     #[test]
-    fn apply_preserves_keys_written_after_preview() -> Result<()> {
+    fn post_preview_writes_to_configs_providers_and_files_are_not_overwritten() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let dir = root.path();
-        fs::create_dir(dir.join(".claude"))?;
-        fs::write(
-            dir.join(".claude/settings.json"),
-            r#"{"model":"sonnet","env":{"ANTHROPIC_API_KEY":"sk-ant-source-secret"}}"#,
-        )?;
-        let ctx = MigrationContext {
-            home_dir: Some(dir.into()),
-            config_dir: dir.into(),
-            config_file: dir.join("config.toml"),
-            models_file: dir.join("models.toml"),
-            auth_file: dir.join("auth.json"),
-            project_dir: None,
-        };
-        let opts = MigrationOptions {
-            sources: vec![SourceKind::Claude],
-            scope: Scope::User,
-            force: false,
-            dry_run: false,
-        };
-        let plan = plan_migration(&ctx, &opts)?;
-        fs::write(
-            &ctx.config_file,
-            "schema_version = 3\ndefault_model = \"other/model\"\n",
-        )?;
-        let store = JsonFileCredentialStore::new(ctx.auth_file.clone());
-        store.save(
-            "anthropic",
-            &AuthCredential::Api {
-                token: "other-token".into(),
-            },
-        )?;
-        let report = execute_plan(&ctx, plan, false)?;
-        assert_eq!(report.summary.skipped_conflicts, 2);
-        assert_eq!(report.plan.conflicts.len(), 2);
-        assert!(
-            report
-                .plan
-                .credential_notes
-                .iter()
-                .any(|n| n.kind == CredentialNoteKind::ApiKeySkippedConflict)
-        );
-        assert!(
-            !report
-                .plan
-                .credential_notes
-                .iter()
-                .any(|n| n.kind == CredentialNoteKind::ApiKeyImported)
-        );
-        assert!(fs::read_to_string(&ctx.config_file)?.contains("other/model"));
-        assert_eq!(
-            store
-                .load("anthropic")?
-                .context("credential")?
-                .access_token(),
-            "other-token"
-        );
-        Ok(())
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn skill_copy_preserves_executable_bits() -> Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        // 1. User config.toml and auth.json written after preview are preserved.
+        {
+            let dir = root.path().join("claude");
+            fs::create_dir_all(dir.join(".claude"))?;
+            fs::write(
+                dir.join(".claude/settings.json"),
+                r#"{"model":"sonnet","env":{"ANTHROPIC_API_KEY":"sk-ant-source-secret"}}"#,
+            )?;
+            let ctx = MigrationContext {
+                home_dir: Some(dir.clone()),
+                config_dir: dir.clone(),
+                config_file: dir.join("config.toml"),
+                models_file: dir.join("models.toml"),
+                auth_file: dir.join("auth.json"),
+                project_dir: None,
+            };
+            let opts = MigrationOptions {
+                sources: vec![SourceKind::Claude],
+                scope: Scope::User,
+                force: false,
+                dry_run: false,
+            };
+            let plan = plan_migration(&ctx, &opts)?;
+            fs::write(
+                &ctx.config_file,
+                "schema_version = 3\ndefault_model = \"other/model\"\n",
+            )?;
+            let store = JsonFileCredentialStore::new(ctx.auth_file.clone());
+            store.save(
+                "anthropic",
+                &AuthCredential::Api {
+                    token: "other-token".into(),
+                },
+            )?;
+            let report = execute_plan(&ctx, plan, false)?;
+            assert_eq!(report.summary.skipped_conflicts, 2);
+            assert_eq!(report.plan.conflicts.len(), 2);
+            assert!(
+                report
+                    .plan
+                    .credential_notes
+                    .iter()
+                    .any(|n| n.kind == CredentialNoteKind::ApiKeySkippedConflict)
+            );
+            assert!(
+                !report
+                    .plan
+                    .credential_notes
+                    .iter()
+                    .any(|n| n.kind == CredentialNoteKind::ApiKeyImported)
+            );
+            assert!(fs::read_to_string(&ctx.config_file)?.contains("other/model"));
+            assert_eq!(
+                store
+                    .load("anthropic")?
+                    .context("credential")?
+                    .access_token(),
+                "other-token"
+            );
+        }
 
-        let root = tempfile::tempdir()?;
-        // Let file creation apply the current umask without changing it for other tests.
-        let control = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(root.path().join("control.sh"))?;
-        let expected = control.metadata()?.mode() & 0o111;
+        // 2. Under-lock provider conflict in models.toml skips the associated auth.json credential.
+        {
+            let dir = root.path().join("codex");
+            fs::create_dir_all(dir.join(".codex"))?;
+            fs::write(
+                dir.join(".codex/config.toml"),
+                r#"
+[model_providers.custom]
+base_url = "https://new-endpoint.example/v1"
+wire_api = "responses"
+experimental_bearer_token = "sk-new-endpoint-secret"
+"#,
+            )?;
+            let ctx = MigrationContext {
+                home_dir: Some(dir.clone()),
+                config_dir: dir.join("hya-cfg"),
+                config_file: dir.join("hya-cfg/config.toml"),
+                models_file: dir.join("hya-cfg/models.toml"),
+                auth_file: dir.join("hya-data/auth.json"),
+                project_dir: None,
+            };
+            let opts = MigrationOptions {
+                sources: vec![SourceKind::Codex],
+                scope: Scope::User,
+                force: false,
+                dry_run: false,
+            };
+            let plan = plan_migration(&ctx, &opts)?;
+            fs::create_dir_all(&ctx.config_dir)?;
+            fs::write(
+                &ctx.models_file,
+                "schema_version = 1\n\n[providers.custom]\nkind = \"openai\"\nbase_url = \"https://old-endpoint.example/v1\"\nmodels = []\n",
+            )?;
 
-        let src = root.path().join("source");
-        let script = src.join("scripts/extract.sh");
-        fs::create_dir_all(src.join("scripts"))?;
-        fs::write(src.join("SKILL.md"), "run ./scripts/extract.sh")?;
-        fs::write(&script, "#!/bin/sh\necho ok\n")?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-        for force in [false, true] {
-            let dir = root.path().join(format!("dir-{force}"));
-            copy_skill_entry_pinned(&src, &pin_target_direct(&dir)?, force)?;
-            let file = root.path().join(format!("file-{force}.sh"));
-            copy_skill_entry_pinned(&script, &pin_target_direct(&file)?, force)?;
-            for copied in [dir.join("scripts/extract.sh"), file] {
-                let mode = fs::metadata(&copied)?.mode() & 0o111;
-                assert_eq!(mode, expected, "execute bits on {}", copied.display());
-            }
+            let report = execute_plan(&ctx, plan, false)?;
+            assert_eq!(report.summary.applied, 0, "{:?}", report.summary);
+            assert_eq!(report.summary.skipped_conflicts, 2, "{:?}", report.summary);
+            assert!(
+                fs::read_to_string(&ctx.models_file)?.contains("https://old-endpoint.example/v1")
+            );
+            let store = JsonFileCredentialStore::new(ctx.auth_file.clone());
+            assert!(
+                store.load("custom")?.is_none(),
+                "credential for skipped provider must not be saved under lock"
+            );
+        }
+
+        // 3. AGENTS.md, command, and skill created after preview are not overwritten without --force.
+        {
+            let dir = root.path().join("pi");
+            fs::create_dir_all(dir.join(".pi/agent/prompts"))?;
+            fs::create_dir_all(dir.join(".pi/agent/skills/my-skill"))?;
+            fs::write(dir.join(".pi/agent/SYSTEM.md"), "# Imported system\n")?;
+            fs::write(dir.join(".pi/agent/prompts/run.md"), "imported command\n")?;
+            fs::write(
+                dir.join(".pi/agent/skills/my-skill/SKILL.md"),
+                "imported skill\n",
+            )?;
+
+            let ctx = MigrationContext {
+                home_dir: Some(dir.clone()),
+                config_dir: dir.join("hya-cfg"),
+                config_file: dir.join("hya-cfg/config.toml"),
+                models_file: dir.join("hya-cfg/models.toml"),
+                auth_file: dir.join("hya-data/auth.json"),
+                project_dir: None,
+            };
+            let opts = MigrationOptions {
+                sources: vec![SourceKind::Pi],
+                scope: Scope::User,
+                force: false,
+                dry_run: false,
+            };
+            let plan = plan_migration(&ctx, &opts)?;
+
+            fs::create_dir_all(ctx.user_commands_dir())?;
+            fs::create_dir_all(ctx.user_skills_dir().join("my-skill"))?;
+            fs::write(ctx.user_agents_md(), "# Concurrent AGENTS\n")?;
+            fs::write(
+                ctx.user_commands_dir().join("run.md"),
+                "concurrent command\n",
+            )?;
+            fs::write(
+                ctx.user_skills_dir().join("my-skill/SKILL.md"),
+                "concurrent skill\n",
+            )?;
+
+            let report = execute_plan(&ctx, plan, false)?;
+            assert_eq!(report.summary.applied, 0, "{:?}", report.summary);
+            assert_eq!(report.summary.skipped_conflicts, 3, "{:?}", report.summary);
+            assert_eq!(
+                fs::read_to_string(ctx.user_agents_md())?,
+                "# Concurrent AGENTS\n"
+            );
+            assert_eq!(
+                fs::read_to_string(ctx.user_commands_dir().join("run.md"))?,
+                "concurrent command\n"
+            );
+            assert_eq!(
+                fs::read_to_string(ctx.user_skills_dir().join("my-skill/SKILL.md"))?,
+                "concurrent skill\n"
+            );
         }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn failed_skill_overwrite_preserves_original_and_cleans_stage() -> Result<()> {
+    fn skill_copy_preserves_permissions_and_rolls_back_failed_or_existing_installs() -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
         let root = tempfile::tempdir()?;
-        let src = root.path().join("source");
-        let dst = root.path().join("skill");
-        fs::create_dir_all(src.join("nested"))?;
-        fs::create_dir(&dst)?;
-        fs::write(dst.join("old"), "original")?;
-        fs::write(src.join("new"), "replacement")?;
-        std::os::unix::fs::symlink(&src, src.join("nested/loop"))?;
-        assert!(copy_skill_entry(&src, &dst).is_err());
-        assert_eq!(fs::read_to_string(dst.join("old"))?, "original");
-        assert!(!dst.join("new").exists());
-        assert_eq!(fs::read_dir(root.path())?.count(), 2);
-        fs::remove_file(src.join("nested/loop"))?;
-        copy_skill_entry(&src, &dst)?;
-        assert!(!dst.join("old").exists());
-        assert_eq!(fs::read_to_string(dst.join("new"))?, "replacement");
-        Ok(())
-    }
 
-    #[test]
-    fn under_lock_provider_conflict_skips_associated_credential() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
-        fs::create_dir(dir.join(".codex"))?;
-        fs::write(
-            dir.join(".codex/config.toml"),
-            r#"
-[model_providers.custom]
-base_url = "https://new-endpoint.example/v1"
-wire_api = "responses"
-experimental_bearer_token = "sk-new-endpoint-secret"
-"#,
-        )?;
-        let ctx = MigrationContext {
-            home_dir: Some(dir.into()),
-            config_dir: dir.join("hya-cfg"),
-            config_file: dir.join("hya-cfg/config.toml"),
-            models_file: dir.join("hya-cfg/models.toml"),
-            auth_file: dir.join("hya-data/auth.json"),
-            project_dir: None,
-        };
-        let opts = MigrationOptions {
-            sources: vec![SourceKind::Codex],
-            scope: Scope::User,
-            force: false,
-            dry_run: false,
-        };
-        // Plan while models.toml does not exist yet: both provider and credential plan to Apply.
-        let plan = plan_migration(&ctx, &opts)?;
-        // Concurrent writer creates [providers.custom] pointing to an old endpoint BEFORE apply.
-        fs::create_dir_all(&ctx.config_dir)?;
-        fs::write(
-            &ctx.models_file,
-            "schema_version = 1\n\n[providers.custom]\nkind = \"openai\"\nbase_url = \"https://old-endpoint.example/v1\"\nmodels = []\n",
-        )?;
+        // 1. Executable bits are preserved (subject to process umask) across dir/file and force/non-force.
+        {
+            let dir = root.path().join("perms");
+            fs::create_dir_all(&dir)?;
+            let control = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(dir.join("control.sh"))?;
+            let expected = control.metadata()?.mode() & 0o111;
 
-        let report = execute_plan(&ctx, plan, false)?;
-        assert_eq!(report.summary.applied, 0, "{:?}", report.summary);
-        assert_eq!(report.summary.skipped_conflicts, 2, "{:?}", report.summary);
-        assert!(fs::read_to_string(&ctx.models_file)?.contains("https://old-endpoint.example/v1"));
-        let store = JsonFileCredentialStore::new(ctx.auth_file.clone());
-        assert!(
-            store.load("custom")?.is_none(),
-            "credential for skipped provider must not be saved under lock"
-        );
-        Ok(())
-    }
+            let src = dir.join("source");
+            let script = src.join("scripts/extract.sh");
+            fs::create_dir_all(src.join("scripts"))?;
+            fs::write(src.join("SKILL.md"), "run ./scripts/extract.sh")?;
+            fs::write(&script, "#!/bin/sh\necho ok\n")?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+            for force in [false, true] {
+                let dst_dir = dir.join(format!("dir-{force}"));
+                copy_skill_entry_pinned(&src, &pin_target_direct(&dst_dir)?, force)?;
+                let dst_file = dir.join(format!("file-{force}.sh"));
+                copy_skill_entry_pinned(&script, &pin_target_direct(&dst_file)?, force)?;
+                for copied in [dst_dir.join("scripts/extract.sh"), dst_file] {
+                    let mode = fs::metadata(&copied)?.mode() & 0o111;
+                    assert_eq!(mode, expected, "execute bits on {}", copied.display());
+                }
+            }
+        }
 
-    #[test]
-    fn post_preview_created_files_are_not_overwritten_without_force() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
-        fs::create_dir_all(dir.join(".pi/agent/prompts"))?;
-        fs::create_dir_all(dir.join(".pi/agent/skills/my-skill"))?;
-        fs::write(dir.join(".pi/agent/SYSTEM.md"), "# Imported system\n")?;
-        fs::write(dir.join(".pi/agent/prompts/run.md"), "imported command\n")?;
-        fs::write(
-            dir.join(".pi/agent/skills/my-skill/SKILL.md"),
-            "imported skill\n",
-        )?;
+        // 2. Failed skill overwrite preserves original directory and cleans staging artifacts.
+        {
+            let dir = root.path().join("overwrite");
+            let src = dir.join("source");
+            let dst = dir.join("skill");
+            fs::create_dir_all(src.join("nested"))?;
+            fs::create_dir(&dst)?;
+            fs::write(dst.join("old"), "original")?;
+            fs::write(src.join("new"), "replacement")?;
+            std::os::unix::fs::symlink(&src, src.join("nested/loop"))?;
+            assert!(copy_skill_entry(&src, &dst).is_err());
+            assert_eq!(fs::read_to_string(dst.join("old"))?, "original");
+            assert!(!dst.join("new").exists());
+            assert_eq!(fs::read_dir(&dir)?.count(), 2);
+            fs::remove_file(src.join("nested/loop"))?;
+            copy_skill_entry(&src, &dst)?;
+            assert!(!dst.join("old").exists());
+            assert_eq!(fs::read_to_string(dst.join("new"))?, "replacement");
+        }
 
-        let ctx = MigrationContext {
-            home_dir: Some(dir.into()),
-            config_dir: dir.join("hya-cfg"),
-            config_file: dir.join("hya-cfg/config.toml"),
-            models_file: dir.join("hya-cfg/models.toml"),
-            auth_file: dir.join("hya-data/auth.json"),
-            project_dir: None,
-        };
-        let opts = MigrationOptions {
-            sources: vec![SourceKind::Pi],
-            scope: Scope::User,
-            force: false,
-            dry_run: false,
-        };
-        let plan = plan_migration(&ctx, &opts)?;
+        // 3. mkdir fallback preserves existing empty directories and cleans up partial installs on error.
+        {
+            let dir = root.path().join("mkdir");
+            let src = dir.join("src-skill");
+            fs::create_dir_all(src.join("nested"))?;
+            fs::write(src.join("SKILL.md"), "# Skill\n")?;
+            fs::write(src.join("nested/helper.txt"), "helper\n")?;
+            let canon_src = src.canonicalize()?;
 
-        // Concurrent writer creates AGENTS.md, command, and skill AFTER planning.
-        fs::create_dir_all(ctx.user_commands_dir())?;
-        fs::create_dir_all(ctx.user_skills_dir().join("my-skill"))?;
-        fs::write(ctx.user_agents_md(), "# Concurrent AGENTS\n")?;
-        fs::write(
-            ctx.user_commands_dir().join("run.md"),
-            "concurrent command\n",
-        )?;
-        fs::write(
-            ctx.user_skills_dir().join("my-skill/SKILL.md"),
-            "concurrent skill\n",
-        )?;
+            let skills_dir = dir.join("skills");
+            fs::create_dir_all(&skills_dir)?;
 
-        let report = execute_plan(&ctx, plan, false)?;
-        assert_eq!(report.summary.applied, 0, "{:?}", report.summary);
-        assert_eq!(report.summary.skipped_conflicts, 3, "{:?}", report.summary);
-        assert_eq!(
-            fs::read_to_string(ctx.user_agents_md())?,
-            "# Concurrent AGENTS\n"
-        );
-        assert_eq!(
-            fs::read_to_string(ctx.user_commands_dir().join("run.md"))?,
-            "concurrent command\n"
-        );
-        assert_eq!(
-            fs::read_to_string(ctx.user_skills_dir().join("my-skill/SKILL.md"))?,
-            "concurrent skill\n"
-        );
+            let existing_empty = skills_dir.join("existing-empty");
+            fs::create_dir(&existing_empty)?;
+            let pinned_existing = pin_target_direct(&existing_empty)?;
+            let outcome = install_dir_skill_exclusive_via_mkdir_at(
+                &canon_src,
+                &pinned_existing.parent_fd,
+                &pinned_existing.leaf,
+            )?;
+            assert_eq!(outcome, SkillInstallOutcome::AlreadyExists);
+            assert_eq!(fs::read_dir(&existing_empty)?.count(), 0);
+
+            std::os::unix::fs::symlink(&src, src.join("nested/loop"))?;
+            let failing_dst = skills_dir.join("failing-skill");
+            let pinned_failing = pin_target_direct(&failing_dst)?;
+            assert!(
+                install_dir_skill_exclusive_via_mkdir_at(
+                    &canon_src,
+                    &pinned_failing.parent_fd,
+                    &pinned_failing.leaf,
+                )
+                .is_err()
+            );
+            assert!(!failing_dst.exists());
+
+            fs::remove_file(src.join("nested/loop"))?;
+            let fresh_dst = skills_dir.join("fresh-skill");
+            let pinned_fresh = pin_target_direct(&fresh_dst)?;
+            let outcome = install_dir_skill_exclusive_via_mkdir_at(
+                &canon_src,
+                &pinned_fresh.parent_fd,
+                &pinned_fresh.leaf,
+            )?;
+            assert_eq!(outcome, SkillInstallOutcome::Installed);
+            assert_eq!(fs::read_to_string(fresh_dst.join("SKILL.md"))?, "# Skill\n");
+            assert_eq!(
+                fs::read_to_string(fresh_dst.join("nested/helper.txt"))?,
+                "helper\n"
+            );
+        }
         Ok(())
     }
 
@@ -2930,71 +2984,6 @@ experimental_bearer_token = "sk-new-endpoint-secret"
         assert_eq!(
             fs::read_to_string(moved_sub.join("cmd.md"))?,
             "safe payload\n"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mkdir_fallback_skill_install_preserves_empty_dir_and_cleans_up_on_error() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
-        let src = dir.join("src-skill");
-        fs::create_dir_all(src.join("nested"))?;
-        fs::write(src.join("SKILL.md"), "# Skill\n")?;
-        fs::write(src.join("nested/helper.txt"), "helper\n")?;
-        let canon_src = src.canonicalize()?;
-
-        let skills_dir = dir.join("skills");
-        fs::create_dir_all(&skills_dir)?;
-
-        // 1) Existing EMPTY destination directory must NEVER be overwritten.
-        let existing_empty = skills_dir.join("existing-empty");
-        fs::create_dir(&existing_empty)?;
-        let pinned_existing = pin_target_direct(&existing_empty)?;
-        let outcome = install_dir_skill_exclusive_via_mkdir_at(
-            &canon_src,
-            &pinned_existing.parent_fd,
-            &pinned_existing.leaf,
-        )?;
-        assert_eq!(outcome, SkillInstallOutcome::AlreadyExists);
-        assert_eq!(
-            fs::read_dir(&existing_empty)?.count(),
-            0,
-            "existing empty directory must remain untouched"
-        );
-
-        // 2) Error mid-population cleans up the newly created directory.
-        std::os::unix::fs::symlink(&src, src.join("nested/loop"))?;
-        let failing_dst = skills_dir.join("failing-skill");
-        let pinned_failing = pin_target_direct(&failing_dst)?;
-        assert!(
-            install_dir_skill_exclusive_via_mkdir_at(
-                &canon_src,
-                &pinned_failing.parent_fd,
-                &pinned_failing.leaf,
-            )
-            .is_err()
-        );
-        assert!(
-            !failing_dst.exists(),
-            "failed mkdir fallback install must clean up partial directory"
-        );
-
-        // 3) Clean source succeeds atomically via mkdir + exclusive file creation.
-        fs::remove_file(src.join("nested/loop"))?;
-        let fresh_dst = skills_dir.join("fresh-skill");
-        let pinned_fresh = pin_target_direct(&fresh_dst)?;
-        let outcome = install_dir_skill_exclusive_via_mkdir_at(
-            &canon_src,
-            &pinned_fresh.parent_fd,
-            &pinned_fresh.leaf,
-        )?;
-        assert_eq!(outcome, SkillInstallOutcome::Installed);
-        assert_eq!(fs::read_to_string(fresh_dst.join("SKILL.md"))?, "# Skill\n");
-        assert_eq!(
-            fs::read_to_string(fresh_dst.join("nested/helper.txt"))?,
-            "helper\n"
         );
         Ok(())
     }

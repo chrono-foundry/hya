@@ -539,13 +539,17 @@ async fn http_error_body_is_cut_inside_a_multibyte_character_without_panicking()
 async fn streamable_http_reply_over_16_mib_is_oversized() {
     let text = "B".repeat(17 << 20);
     let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":text}]}});
-    // The cap counts the whole SSE response; small events keep the parser linear.
-    let progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+    // The cap counts the whole SSE response across frames; 64 KiB frames cross
+    // 16 MiB in ~272 events without spending seconds parsing 290k tiny objects.
+    let progress = format!(
+        "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":\"{}\"}}\n\n",
+        "P".repeat(65_536)
+    );
     for (content_type, body) in [
         ("application/json", reply.to_string()),
         (
             "text/event-stream",
-            progress.repeat((17 << 20) / progress.len()),
+            progress.repeat(((17 << 20) / progress.len()) + 1),
         ),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

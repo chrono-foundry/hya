@@ -25,11 +25,7 @@ pub(crate) fn workspace_root() -> Result<PathBuf> {
     Ok(crate::root())
 }
 
-fn clean_and_protos(gen_dir: &Path, proto_sub: &Path) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(gen_dir)?;
-    for p in crate::files_with_ext(gen_dir, "rs")? {
-        fs::remove_file(p)?;
-    }
+fn proto_files(proto_sub: &Path) -> Result<Vec<PathBuf>> {
     let protos = crate::files_with_ext(proto_sub, "proto")?;
     ensure!(
         !protos.is_empty(),
@@ -39,22 +35,42 @@ fn clean_and_protos(gen_dir: &Path, proto_sub: &Path) -> Result<Vec<PathBuf>> {
     Ok(protos)
 }
 
+fn sync_rs_dir(staged: &Path, gen_dir: &Path) -> Result<usize> {
+    fs::create_dir_all(gen_dir)?;
+    let staged_files = crate::files_with_ext(staged, "rs")?;
+    let keep: std::collections::BTreeSet<_> = staged_files
+        .iter()
+        .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+        .collect();
+    for existing in crate::files_with_ext(gen_dir, "rs")? {
+        if existing.file_name().is_none_or(|name| !keep.contains(name)) {
+            fs::remove_file(existing)?;
+        }
+    }
+    for src in &staged_files {
+        let name = src.file_name().context("staged file name")?;
+        crate::write_file(&gen_dir.join(name), fs::read(src)?)?;
+    }
+    Ok(staged_files.len())
+}
+
 pub fn run(_args: Vec<String>) -> Result<()> {
     let root = crate::root();
     let (proto_dir, gen_dir) = (root.join("proto"), root.join("crates/hya-api/src/gen"));
-    let protos = clean_and_protos(&gen_dir, &proto_dir.join("hya/v2"))?;
+    let protos = proto_files(&proto_dir.join("hya/v2"))?;
     let desc_path = root.join("target/xtask/hya-v2-descriptor.bin");
     fs::create_dir_all(desc_path.parent().context("desc dir")?)?;
     let desc = crate::protoc_fds(&proto_dir, &protos, &desc_path, false)?;
     let fds = prost_types::FileDescriptorSet::decode(desc.as_slice())?;
     let plan = crate::protojson_gen::plan(&fds, "hya.v2", "crate::v2", true, false)?;
+    let stage = tempfile::tempdir()?;
     let mut b = tonic_build::configure()
         .build_client(true)
         .client_mod_attribute(".", "#[cfg(feature = \"client\")]")
         .build_server(false)
         .compile_well_known_types(true)
         .extern_path(".google.protobuf", "crate::protobuf")
-        .out_dir(&gen_dir);
+        .out_dir(stage.path());
     for (p, a) in &plan.type_attrs {
         b = b.type_attribute(p, a);
     }
@@ -63,8 +79,9 @@ pub fn run(_args: Vec<String>) -> Result<()> {
     }
     b.compile_fds(fds)?;
     for (pkg, src) in &plan.serde_files {
-        fs::write(gen_dir.join(format!("{pkg}.serde.rs")), src)?;
+        fs::write(stage.path().join(format!("{pkg}.serde.rs")), src)?;
     }
+    let emitted = sync_rs_dir(stage.path(), &gen_dir)?;
 
     let c = parse_contract(&protos)?;
     write_grpc_routes(
@@ -75,7 +92,6 @@ pub fn run(_args: Vec<String>) -> Result<()> {
     write_api_reference(&docs.join("api-reference.md"), &c)?;
     let tui_ops = root.join("packages/hya-tui/src/operations.json");
     write_openapi_and_tui_ops(&docs.join("openapi.json"), &tui_ops, &c)?;
-    let emitted = crate::files_with_ext(&gen_dir, "rs")?.len();
     let rpcs: usize = c.services.iter().map(|s| s.rpcs.len()).sum();
     println!(
         "gen-api: emitted {emitted} gen files\ngen-api: {} services, {rpcs} rpcs, {} messages",
@@ -91,16 +107,19 @@ pub fn run_relay(_args: Vec<String>) -> Result<()> {
         root.join("proto"),
         root.join("crates/hya-backend/src/relay_net/gen"),
     );
-    let protos = clean_and_protos(&gen_dir, &proto_dir.join("hya/relay/v1"))?;
+    let protos = proto_files(&proto_dir.join("hya/relay/v1"))?;
     let scratch = tempfile::tempdir()?;
+    let stage = scratch.path().join("gen");
+    fs::create_dir_all(&stage)?;
     let desc = crate::protoc_fds(&proto_dir, &protos, &scratch.path().join("desc.bin"), false)?;
     let fds =
         prost_types::FileDescriptorSet::decode(desc.as_slice()).context("decode descriptor set")?;
     tonic_build::configure()
         .build_client(true)
         .build_server(true)
-        .out_dir(&gen_dir)
+        .out_dir(&stage)
         .compile_fds(fds)?;
+    sync_rs_dir(&stage, &gen_dir)?;
     println!("gen-relay: regenerated {}", gen_dir.display());
     Ok(())
 }

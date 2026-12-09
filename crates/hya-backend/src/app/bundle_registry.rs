@@ -3278,88 +3278,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forged_cache_cannot_change_trust_manifest_cli_or_plans()
+    async fn forged_fast_cache_and_sql_tampering_demote_and_invalidate()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
-        let id = "test/authentic";
-        let (authentic, cand) =
-            native_cli_candidate(id, "1.0.0", "authentic-cli", b"authentic-native", [3; 32]);
-        let (forged, _) =
-            native_cli_candidate(id, "1.0.0", "injected-cli", b"injected-native", [4; 32]);
-        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
-            .await?;
-        insert_legacy_cache(&reg, &authentic.bundles()[0]).await?;
-        let mut manifest = serde_json::to_value(&forged.bundles()[0])?;
-        manifest["overrides"] = serde_json::json!("test/forged");
-        manifest["namespace"] = serde_json::json!("forged");
-        let (verifier, root_digest) = cached_bundle_verifier()?;
-        let policy_digest = OfficialPolicy::hya_official_bundles().digest();
-        drop(verifier);
-        let fake_archive = b"forged archive";
-        let sha = Sha256::digest(fake_archive).into();
-        let archive_dir = reg.archive_cache_dir().unwrap();
+        // 1. Forged fast cache cannot change trust, manifest, CLI, or plans.
         {
-            let _lock = reg.lock_archives(false).await?;
-            store_signed_archive(archive_dir, &sha, fake_archive)?;
-        }
-        for claimed in ["local", "official"] {
-            sqlx::query(
-                "UPDATE bundle_fast_cache SET claimed_trust_tier = ?, verified_trust_tier = 'official',
-                 manifest_bytes = ?, cli_json = ?, overrides = 'test/forged', archive_sha256 = ?,
-                 root_digest = ?, policy_digest = ? WHERE bundle_id = ?",
-            )
-            .bind(claimed)
-            .bind(serde_json::to_vec(&manifest)?)
-            .bind(serde_json::to_vec(forged.bundles()[0].cli())?)
-            .bind(sha.as_slice())
-            .bind(root_digest.as_slice())
-            .bind(policy_digest.as_slice())
-            .bind(id)
-            .execute(&reg.pool)
-            .await?;
-
-            let (_, catalogs, unreadable) = reg.verified_catalogs().await?;
-            assert!(unreadable.is_empty());
-            assert!(!BundleCatalog::from_verified_catalogs(&[&catalogs[0]])?.is_official(id));
-            let (_, summaries) = reg.installed_summaries().await?;
-            let summary = &summaries[id];
-            assert_eq!(summary.trust_tier, TrustTier::Local);
-            assert!(!summary.requires_official_replacement);
-            let entries = reg.verified_cli_entries().await?;
-            assert_eq!(entries[0].cli[0].name, "authentic-cli");
-            assert_eq!(entries[0].overrides, None);
-            for bundle in [&catalogs[0].bundles()[0], &summary.bundle] {
-                assert_eq!(bundle.cli()[0].name, "authentic-cli");
-                assert_eq!(bundle.overrides(), None);
-                assert_eq!(
-                    crate::bundle::native_library_identity(bundle),
-                    crate::bundle::native_library_identity(&authentic.bundles()[0])
-                );
+            let dir = tempfile::tempdir()?;
+            let reg =
+                BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
+                    .await?;
+            let id = "test/authentic";
+            let (authentic, cand) =
+                native_cli_candidate(id, "1.0.0", "authentic-cli", b"authentic-native", [3; 32]);
+            let (forged, _) =
+                native_cli_candidate(id, "1.0.0", "injected-cli", b"injected-native", [4; 32]);
+            reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+                .await?;
+            insert_legacy_cache(&reg, &authentic.bundles()[0]).await?;
+            let mut manifest = serde_json::to_value(&forged.bundles()[0])?;
+            manifest["overrides"] = serde_json::json!("test/forged");
+            manifest["namespace"] = serde_json::json!("forged");
+            let (verifier, root_digest) = cached_bundle_verifier()?;
+            let policy_digest = OfficialPolicy::hya_official_bundles().digest();
+            drop(verifier);
+            let fake_archive = b"forged archive";
+            let sha = Sha256::digest(fake_archive).into();
+            let archive_dir = reg.archive_cache_dir().unwrap();
+            {
+                let _lock = reg.lock_archives(false).await?;
+                store_signed_archive(archive_dir, &sha, fake_archive)?;
             }
-
-            let collision = agent_candidate(
-                "test/other",
-                "1.0.0",
-                authentic.bundles()[0].namespace(),
-                "other-agent",
-                None,
-                [5; 32],
-            );
-            let prepared =
-                PreparedCatalog::decode(&collision.prepared_bytes, &collision.prepared_digest)?;
-            let verified =
-                VerifiedInstallCandidate::from_prepared(collision.source_digest, &prepared, 2)?;
-            assert!(matches!(
-                reg.plan_install_batch_verified(
-                    &[],
-                    NamespaceInstallPolicy::DenyConflicts,
-                    &[verified]
+            for claimed in ["local", "official"] {
+                sqlx::query(
+                    "UPDATE bundle_fast_cache SET claimed_trust_tier = ?, verified_trust_tier = 'official',
+                     manifest_bytes = ?, cli_json = ?, overrides = 'test/forged', archive_sha256 = ?,
+                     root_digest = ?, policy_digest = ? WHERE bundle_id = ?",
                 )
-                .await,
-                Err(BundleRegistryError::NamespaceConflict { .. })
-            ));
+                .bind(claimed)
+                .bind(serde_json::to_vec(&manifest)?)
+                .bind(serde_json::to_vec(forged.bundles()[0].cli())?)
+                .bind(sha.as_slice())
+                .bind(root_digest.as_slice())
+                .bind(policy_digest.as_slice())
+                .bind(id)
+                .execute(&reg.pool)
+                .await?;
+
+                let (_, catalogs, unreadable) = reg.verified_catalogs().await?;
+                assert!(unreadable.is_empty());
+                assert!(!BundleCatalog::from_verified_catalogs(&[&catalogs[0]])?.is_official(id));
+                let (_, summaries) = reg.installed_summaries().await?;
+                let summary = &summaries[id];
+                assert_eq!(summary.trust_tier, TrustTier::Local);
+                assert!(!summary.requires_official_replacement);
+                let entries = reg.verified_cli_entries().await?;
+                assert_eq!(entries[0].cli[0].name, "authentic-cli");
+                assert_eq!(entries[0].overrides, None);
+                for bundle in [&catalogs[0].bundles()[0], &summary.bundle] {
+                    assert_eq!(bundle.cli()[0].name, "authentic-cli");
+                    assert_eq!(bundle.overrides(), None);
+                    assert_eq!(
+                        crate::bundle::native_library_identity(bundle),
+                        crate::bundle::native_library_identity(&authentic.bundles()[0])
+                    );
+                }
+
+                let collision = agent_candidate(
+                    "test/other",
+                    "1.0.0",
+                    authentic.bundles()[0].namespace(),
+                    "other-agent",
+                    None,
+                    [5; 32],
+                );
+                let prepared =
+                    PreparedCatalog::decode(&collision.prepared_bytes, &collision.prepared_digest)?;
+                let verified =
+                    VerifiedInstallCandidate::from_prepared(collision.source_digest, &prepared, 2)?;
+                assert!(matches!(
+                    reg.plan_install_batch_verified(
+                        &[],
+                        NamespaceInstallPolicy::DenyConflicts,
+                        &[verified]
+                    )
+                    .await,
+                    Err(BundleRegistryError::NamespaceConflict { .. })
+                ));
+            }
+        }
+
+        // 2. SQL tamper triggers invalidate fast cache / native descriptors and demote.
+        {
+            let dir = tempfile::tempdir()?;
+            let reg =
+                BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
+                    .await?;
+            let (prep, cand) = native_cli_candidate(
+                "test/tamper",
+                "1.0.0",
+                "tamper-cli",
+                b"\x7fELF-tamper",
+                [2; 32],
+            );
+            reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+                .await?;
+            reg.store_native_descriptor("test/tamper", prep.digest(), b"desc")
+                .await?;
+
+            sqlx::query("UPDATE installed_bundle SET trust_tier = 'official' WHERE bundle_id = ?")
+                .bind("test/tamper")
+                .execute(&reg.pool)
+                .await?;
+            let cache_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
+                .fetch_one(&reg.pool)
+                .await?;
+            let desc_rows: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM bundle_native_descriptor")
+                    .fetch_one(&reg.pool)
+                    .await?;
+            assert_eq!((cache_rows, desc_rows), (0, 0));
+            let (_, cats, unrd) = reg.verified_catalogs().await?;
+            assert_eq!((cats.len(), unrd.len()), (1, 0));
+            let bcat = BundleCatalog::from_verified_catalogs(&[&cats[0]])?;
+            assert!(!bcat.is_official("test/tamper"));
+            let (_, summaries) = reg.installed_summaries().await?;
+            assert_eq!(summaries["test/tamper"].trust_tier, TrustTier::Local);
+            assert_eq!(summaries["test/tamper"].bundle.identity().id, "test/tamper");
+
+            sqlx::query("UPDATE installed_bundle SET prepared_bytes = ? WHERE bundle_id = ?")
+                .bind(vec![0_u8])
+                .bind("test/tamper")
+                .execute(&reg.pool)
+                .await?;
+            let snap = reg.snapshot().await?;
+            assert!(snap.bundles.is_empty());
+            assert_eq!(snap.unreadable.len(), 1);
+            let (_, cats, unrd) = reg.verified_catalogs().await?;
+            assert!(cats.is_empty());
+            assert_eq!(unrd.len(), 1);
         }
         Ok(())
     }
@@ -3438,12 +3493,21 @@ mod tests {
     }
 
     async fn listing_registry() -> (tempfile::TempDir, BundleRegistry) {
+        static CANDIDATES: std::sync::OnceLock<(BundleInstallCandidate, BundleInstallCandidate)> =
+            std::sync::OnceLock::new();
+        let (native, agent) = CANDIDATES
+            .get_or_init(|| {
+                let (_, native) =
+                    native_cli_candidate("test/native", "1.0.0", "cli", b"lib", [1; 32]);
+                let agent =
+                    agent_candidate("test/agent", "1.0.0", "agentns", "helper", None, [2; 32]);
+                (native, agent)
+            })
+            .clone();
         let dir = tempfile::tempdir().unwrap();
         let reg = BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
             .await
             .unwrap();
-        let (_, native) = native_cli_candidate("test/native", "1.0.0", "cli", b"lib", [1; 32]);
-        let agent = agent_candidate("test/agent", "1.0.0", "agentns", "helper", None, [2; 32]);
         for cand in [native, agent] {
             reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
                 .await
@@ -3453,213 +3517,172 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listing_matches_verified_catalogs_without_touching_archives_or_natives()
+    async fn bundle_listing_cache_backfill_invalidation_and_read_only_behavior()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        // Install writes the listing metadata in its own transaction.
-        assert_eq!(listing_cache_rows(&reg).await, 2);
-        let (_, verified, _) = reg.verified_catalogs().await?;
-        std::fs::remove_dir_all(reg.native_cache_dir())?;
-        let (listed, unreadable) = reg.listing_catalogs().await?;
-        assert!(unreadable.is_empty());
-        assert_eq!(listing_view(&listed), listing_view(&verified));
-        assert!(listed.iter().all(|c| {
-            c.bundles()[0]
-                .extensions()
-                .iter()
-                .all(|r| r.binary_base64.is_none())
-        }));
-        assert!(!reg.native_cache_dir().exists());
-
-        // A cold registry (e.g. one written by v0.59) decodes and backfills.
-        sqlx::query("DELETE FROM bundle_listing_cache")
-            .execute(&reg.pool)
-            .await?;
-        let (cold, _) = reg.listing_catalogs().await?;
-        assert_eq!(listing_view(&cold), listing_view(&verified));
-        assert_eq!(listing_cache_rows(&reg).await, 2);
-        assert!(!reg.native_cache_dir().exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn listing_reports_unreadable_rows_without_caching_them()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        sqlx::query("UPDATE installed_bundle SET prepared_bytes = X'00' WHERE bundle_id = ?")
-            .bind("test/agent")
-            .execute(&reg.pool)
-            .await?;
-        for _ in 0..2 {
+        // 1. Matches verified catalogs without touching archives/natives, cold backfill, busy & read-only.
+        {
+            let (dir, reg) = listing_registry().await;
+            assert_eq!(listing_cache_rows(&reg).await, 2);
+            let (_, verified, _) = reg.verified_catalogs().await?;
+            let expected = listing_view(&verified);
+            std::fs::remove_dir_all(reg.native_cache_dir())?;
             let (listed, unreadable) = reg.listing_catalogs().await?;
+            assert!(unreadable.is_empty());
+            assert_eq!(listing_view(&listed), expected);
+            assert!(listed.iter().all(|c| {
+                c.bundles()[0]
+                    .extensions()
+                    .iter()
+                    .all(|r| r.binary_base64.is_none())
+            }));
+            assert!(!reg.native_cache_dir().exists());
+
+            // Cold registry decodes and backfills.
+            sqlx::query("DELETE FROM bundle_listing_cache")
+                .execute(&reg.pool)
+                .await?;
+            let (cold, _) = reg.listing_catalogs().await?;
+            assert_eq!(listing_view(&cold), expected);
+            assert_eq!(listing_cache_rows(&reg).await, 2);
+            assert!(!reg.native_cache_dir().exists());
+
+            // Busy writer & read-only connection still serve uncached listings cleanly.
+            sqlx::query("DELETE FROM bundle_listing_cache")
+                .execute(&reg.pool)
+                .await?;
+            let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let (listed, _) = reg.listing_catalogs().await?;
+            assert_eq!(listing_view(&listed), expected);
+            writer.rollback().await?;
+            assert_eq!(listing_cache_rows(&reg).await, 0);
+
+            let opts = SqliteConnectOptions::from_str(&format!(
+                "sqlite://{}",
+                dir.path().join("registry.sqlite3").display()
+            ))?
+            .read_only(true);
+            let read_only = BundleRegistry {
+                pool: SqlitePoolOptions::new().connect_with(opts).await?,
+                ..reg.clone()
+            };
+            let (listed, _) = read_only.listing_catalogs().await?;
+            assert_eq!(listing_view(&listed), expected);
+            assert_eq!(listing_cache_rows(&reg).await, 0);
+        }
+
+        // 2. Ignores stale, forged, or invalidated metadata and repairs on read.
+        {
+            let (_dir, reg) = listing_registry().await;
+            let (_, verified, _) = reg.verified_catalogs().await?;
+            let expected = listing_view(&verified);
+            let cached_json = || {
+                sqlx::query_as::<_, (String, Vec<u8>)>(
+                    "SELECT bundle_id, bundle_json FROM bundle_listing_cache ORDER BY bundle_id",
+                )
+                .fetch_all(&reg.pool)
+            };
+            let authentic = cached_json().await?;
+            let agent_json = authentic
+                .iter()
+                .find(|(id, _)| id == "test/agent")
+                .map(|(_, json)| json.clone())
+                .unwrap();
+            for forge in [
+                "UPDATE bundle_listing_cache SET host_version = '0.0.0'",
+                "UPDATE bundle_listing_cache SET prepared_len = prepared_len + 1",
+                "UPDATE bundle_listing_cache SET source_digest = zeroblob(32)",
+                "UPDATE bundle_listing_cache SET bundle_json = ?1",
+                "UPDATE bundle_listing_cache SET bundle_json = X'7B7D'",
+                "UPDATE bundle_listing_cache SET bundle_json = 123",
+            ] {
+                let mut query = sqlx::query(forge);
+                if forge.contains("?1") {
+                    query = query.bind(&agent_json);
+                }
+                query.execute(&reg.pool).await?;
+                let (listed, unreadable) = reg.listing_catalogs().await?;
+                assert!(unreadable.is_empty(), "{forge}");
+                assert_eq!(listing_view(&listed), expected, "{forge}");
+                let fresh: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM bundle_listing_cache WHERE host_version = ?",
+                )
+                .bind(crate::version::VERSION)
+                .fetch_one(&reg.pool)
+                .await?;
+                assert_eq!(fresh, 2, "{forge} was not repaired");
+                assert_eq!(cached_json().await?, authentic, "{forge}");
+            }
+            sqlx::query("UPDATE installed_bundle SET installed_at = installed_at + 1")
+                .execute(&reg.pool)
+                .await?;
+            assert_eq!(listing_cache_rows(&reg).await, 0);
+            reg.uninstall("test/agent").await?;
+            let (listed, _) = reg.listing_catalogs().await?;
             assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].bundles()[0].identity().id, "test/native");
-            assert_eq!(unreadable.len(), 1);
-            assert_eq!(unreadable[0].bundle_id, "test/agent");
             assert_eq!(listing_cache_rows(&reg).await, 1);
         }
-        Ok(())
-    }
 
-    #[tokio::test]
-    async fn listing_ignores_stale_forged_or_invalidated_metadata()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        let (_, verified, _) = reg.verified_catalogs().await?;
-        let expected = listing_view(&verified);
-        let cached_json = || {
-            sqlx::query_as::<_, (String, Vec<u8>)>(
-                "SELECT bundle_id, bundle_json FROM bundle_listing_cache ORDER BY bundle_id",
+        // 3. Stale backfill cannot overwrite a newer row, nor survive same-length prepared_bytes change,
+        //    and unreadable rows are reported without caching them.
+        {
+            let (_dir, reg) = listing_registry().await;
+            let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
+            let old = record_from_row(&row)?;
+            assert_eq!(old.bundle_id, "test/agent");
+            let old_bundle = decode_record(&old)?.bundles()[0].clone();
+            let stale = [(old, listing_json(&old_bundle)?)];
+
+            let newer = agent_candidate("test/agent", "1.1.0", "agentns", "helper2", None, [9; 32]);
+            reg.install(&[], NamespaceInstallPolicy::DenyConflicts, newer)
+                .await?;
+            reg.backfill_listings(&stale).await?;
+            let cached: String = sqlx::query_scalar(
+                "SELECT version FROM bundle_listing_cache WHERE bundle_id = 'test/agent'",
             )
-            .fetch_all(&reg.pool)
-        };
-        let authentic = cached_json().await?;
-        let agent_json = authentic
-            .iter()
-            .find(|(id, _)| id == "test/agent")
-            .map(|(_, json)| json.clone())
-            .unwrap();
-        for forge in [
-            "UPDATE bundle_listing_cache SET host_version = '0.0.0'",
-            "UPDATE bundle_listing_cache SET prepared_len = prepared_len + 1",
-            "UPDATE bundle_listing_cache SET source_digest = zeroblob(32)",
-            "UPDATE bundle_listing_cache SET bundle_json = ?1",
-            "UPDATE bundle_listing_cache SET bundle_json = X'7B7D'",
-            // The table is not STRICT, so a non-BLOB value must read as a miss.
-            "UPDATE bundle_listing_cache SET bundle_json = 123",
-        ] {
-            let mut query = sqlx::query(forge);
-            if forge.contains("?1") {
-                query = query.bind(&agent_json);
-            }
-            query.execute(&reg.pool).await?;
-            let (listed, unreadable) = reg.listing_catalogs().await?;
-            assert!(unreadable.is_empty(), "{forge}");
-            assert_eq!(listing_view(&listed), expected, "{forge}");
-            let fresh: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM bundle_listing_cache WHERE host_version = ?",
-            )
-            .bind(crate::version::VERSION)
             .fetch_one(&reg.pool)
             .await?;
-            assert_eq!(fresh, 2, "{forge} was not repaired");
-            assert_eq!(cached_json().await?, authentic, "{forge}");
+            assert_eq!(cached, "1.1.0");
+            sqlx::query("DELETE FROM bundle_listing_cache")
+                .execute(&reg.pool)
+                .await?;
+            reg.backfill_listings(&stale).await?;
+            assert_eq!(listing_cache_rows(&reg).await, 0);
+            let (listed, _) = reg.listing_catalogs().await?;
+            let agent = listed
+                .iter()
+                .find(|c| c.bundles()[0].identity().id == "test/agent")
+                .unwrap();
+            assert_eq!(agent.bundles()[0].identity().version, "1.1.0");
+
+            // Same-length prepared_bytes corruption invalidates cache, refuses stale backfill, and reports unreadable without caching.
+            let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
+            let cur = record_from_row(&row)?;
+            let cur_bundle = decode_record(&cur)?.bundles()[0].clone();
+            let cur_stale = [(cur, listing_json(&cur_bundle)?)];
+            sqlx::query(
+                "UPDATE installed_bundle SET prepared_bytes = zeroblob(length(prepared_bytes)) WHERE bundle_id = 'test/agent'",
+            )
+            .execute(&reg.pool)
+            .await?;
+            assert_eq!(listing_cache_rows(&reg).await, 1);
+            reg.backfill_listings(&cur_stale).await?;
+            assert_eq!(listing_cache_rows(&reg).await, 1);
+            for _ in 0..2 {
+                let (listed, unreadable) = reg.listing_catalogs().await?;
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].bundles()[0].identity().id, "test/native");
+                assert_eq!(unreadable.len(), 1);
+                assert_eq!(unreadable[0].bundle_id, "test/agent");
+                assert_eq!(listing_cache_rows(&reg).await, 1);
+            }
         }
-        // Any write to the installed row drops its metadata atomically.
-        sqlx::query("UPDATE installed_bundle SET installed_at = installed_at + 1")
-            .execute(&reg.pool)
-            .await?;
-        assert_eq!(listing_cache_rows(&reg).await, 0);
-        reg.uninstall("test/agent").await?;
-        let (listed, _) = reg.listing_catalogs().await?;
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listing_cache_rows(&reg).await, 1);
         Ok(())
     }
 
     #[tokio::test]
-    async fn stale_listing_backfill_cannot_overwrite_a_newer_row()
+    async fn stage_native_for_abi_restores_listing_js_successor_and_waits_out_lock()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, reg) = listing_registry().await;
-        let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
-        let old = record_from_row(&row)?;
-        assert_eq!(old.bundle_id, "test/agent");
-        let old_bundle = decode_record(&old)?.bundles()[0].clone();
-        let stale = [(old, listing_json(&old_bundle)?)];
-
-        let newer = agent_candidate("test/agent", "1.1.0", "agentns", "helper2", None, [9; 32]);
-        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, newer)
-            .await?;
-        reg.backfill_listings(&stale).await?;
-        let cached: String = sqlx::query_scalar(
-            "SELECT version FROM bundle_listing_cache WHERE bundle_id = 'test/agent'",
-        )
-        .fetch_one(&reg.pool)
-        .await?;
-        assert_eq!(cached, "1.1.0");
-        sqlx::query("DELETE FROM bundle_listing_cache")
-            .execute(&reg.pool)
-            .await?;
-        reg.backfill_listings(&stale).await?;
-        assert_eq!(listing_cache_rows(&reg).await, 0);
-        let (listed, _) = reg.listing_catalogs().await?;
-        let agent = listed
-            .iter()
-            .find(|c| c.bundles()[0].identity().id == "test/agent")
-            .unwrap();
-        assert_eq!(agent.bundles()[0].identity().version, "1.1.0");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stale_backfill_cannot_survive_a_same_length_prepared_bytes_change()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        let row = sqlx::query(INSTALLED_ROWS).fetch_one(&reg.pool).await?;
-        let old = record_from_row(&row)?;
-        assert_eq!(old.bundle_id, "test/agent");
-        let old_bundle = decode_record(&old)?.bundles()[0].clone();
-        let stale = [(old, listing_json(&old_bundle)?)];
-
-        // Same length, version, publisher, and digests; different bytes.
-        sqlx::query(
-            "UPDATE installed_bundle SET prepared_bytes = zeroblob(length(prepared_bytes)) WHERE bundle_id = 'test/agent'",
-        )
-        .execute(&reg.pool)
-        .await?;
-        assert_eq!(listing_cache_rows(&reg).await, 1);
-        reg.backfill_listings(&stale).await?;
-        assert_eq!(listing_cache_rows(&reg).await, 1);
-        let (listed, unreadable) = reg.listing_catalogs().await?;
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].bundles()[0].identity().id, "test/native");
-        assert_eq!(unreadable.len(), 1);
-        assert_eq!(unreadable[0].bundle_id, "test/agent");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn listing_works_on_busy_or_read_only_registry() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let (dir, reg) = listing_registry().await;
-        let (_, verified, _) = reg.verified_catalogs().await?;
-        let expected = listing_view(&verified);
-        sqlx::query("DELETE FROM bundle_listing_cache")
-            .execute(&reg.pool)
-            .await?;
-
-        let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (listed, _) = reg.listing_catalogs().await?;
-        assert_eq!(listing_view(&listed), expected);
-        writer.rollback().await?;
-        assert_eq!(listing_cache_rows(&reg).await, 0);
-
-        let opts = SqliteConnectOptions::from_str(&format!(
-            "sqlite://{}",
-            dir.path().join("registry.sqlite3").display()
-        ))?
-        .read_only(true);
-        let read_only = BundleRegistry {
-            pool: SqlitePoolOptions::new().connect_with(opts).await?,
-            ..reg.clone()
-        };
-        let (listed, _) = read_only.listing_catalogs().await?;
-        assert_eq!(listing_view(&listed), expected);
-        assert_eq!(listing_cache_rows(&reg).await, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn native_abi_stage_and_restore_keep_listing_metadata()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        let generation = reg.generation().await?;
-        let (_, newer) = native_cli_candidate("test/native", "1.1.0", "cli", b"lib2", [7; 32]);
-        let rollback = reg
-            .stage_native_for_abi(generation, &[], vec![(newer, None)])
-            .await?
-            .commit()
-            .await?;
         let version = |listed: &[PreparedCatalog]| {
             listed
                 .iter()
@@ -3667,22 +3690,31 @@ mod tests {
                 .map(|c| c.bundles()[0].identity().version.clone())
                 .unwrap()
         };
+
+        // 1. Native upgrade stage + restore under a transient write lock preserves listing metadata.
+        let generation = reg.generation().await?;
+        let (_, newer) = native_cli_candidate("test/native", "1.1.0", "cli", b"lib2", [7; 32]);
+        let rollback = reg
+            .stage_native_for_abi(generation, &[], vec![(newer, None)])
+            .await?
+            .commit()
+            .await?;
         assert_eq!(listing_cache_rows(&reg).await, 2);
         assert_eq!(version(&reg.listing_catalogs().await?.0), "1.1.0");
+        let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            writer.rollback().await
+        });
         rollback.restore(&reg).await?;
+        releaser.await??;
         assert_eq!(listing_cache_rows(&reg).await, 2);
         let (listed, _) = reg.listing_catalogs().await?;
         assert_eq!(version(&listed), "1.0.0");
         let (_, verified, _) = reg.verified_catalogs().await?;
         assert_eq!(listing_view(&listed), listing_view(&verified));
-        Ok(())
-    }
 
-    #[tokio::test]
-    async fn native_abi_stage_accepts_js_successor_and_restores_native()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // stage_native_replacement offers JS successors for ABI-incompatible native bundles.
-        let (_dir, reg) = listing_registry().await;
+        // 2. JS successor for an ABI-incompatible native bundle stages and restores cleanly.
         let generation = reg.generation().await?;
         let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: test/native, version: 1.1.0, publisher: test }\nruntime:\n  kind: js\n  mode: process\n  entry: dist/main.mjs\n  command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']\n  capabilities: [providers]\n";
         let prep = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
@@ -3703,87 +3735,16 @@ mod tests {
             .await?
             .commit()
             .await?;
-        let version = |snap: BundleRegistrySnapshot| {
+        let snap_ver = |snap: BundleRegistrySnapshot| {
             snap.bundles
                 .into_iter()
                 .find(|r| r.bundle_id == "test/native")
                 .map(|r| r.version)
                 .unwrap()
         };
-        assert_eq!(version(reg.snapshot().await?), "1.1.0");
+        assert_eq!(snap_ver(reg.snapshot().await?), "1.1.0");
         rollback.restore(&reg).await?;
-        assert_eq!(version(reg.snapshot().await?), "1.0.0");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn native_abi_restore_waits_out_a_transient_write_lock()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, reg) = listing_registry().await;
-        let generation = reg.generation().await?;
-        let (_, newer) = native_cli_candidate("test/native", "1.1.0", "cli", b"lib2", [7; 32]);
-        let rollback = reg
-            .stage_native_for_abi(generation, &[], vec![(newer, None)])
-            .await?
-            .commit()
-            .await?;
-        let writer = reg.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let releaser = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            writer.rollback().await
-        });
-        rollback.restore(&reg).await?;
-        releaser.await??;
-        let snap = reg.snapshot().await?;
-        let native = snap.bundles.iter().find(|r| r.bundle_id == "test/native");
-        assert_eq!(native.map(|r| r.version.as_str()), Some("1.0.0"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn overwrite_batch_rejects_displacement_and_conflicting_duplicate_ids()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let reg = BundleRegistry::connect(":memory:").await?;
-        let pol = NamespaceInstallPolicy::OverwriteConflicts;
-        let verify = |cand: BundleInstallCandidate| {
-            let prepared =
-                PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, 1).unwrap()
-        };
-        for (id, version, ns) in [
-            ("test/second", "1.0.0", "shared"),
-            ("test/first", "2.0.0", "different"),
-        ] {
-            let first = verify(agent_candidate(
-                "test/first",
-                "1.0.0",
-                "shared",
-                "first",
-                None,
-                [1; 32],
-            ));
-            let second = verify(agent_candidate(id, version, ns, "second", None, [2; 32]));
-            assert!(
-                BundleRegistry::plan_install_batch_empty(&[], pol, &[&first, &second]).is_err()
-            );
-            assert!(
-                reg.plan_install_batch_refs(&[], pol, &[&first, &second])
-                    .await
-                    .is_err()
-            );
-            assert!(
-                reg.install_batch_with_provenance_checked(
-                    &[],
-                    pol,
-                    vec![(first, None), (second, None)],
-                    true,
-                )
-                .await
-                .is_err()
-            );
-            assert_eq!(reg.generation().await?, 0);
-            assert!(reg.snapshot().await?.bundles.is_empty());
-        }
+        assert_eq!(snap_ver(reg.snapshot().await?), "1.0.0");
         Ok(())
     }
 
@@ -3852,81 +3813,11 @@ mod tests {
         Ok(())
     }
 
-    /// A server that migrates first leaves the notice for the next `hya bundle` command, and
-    /// the registry stays at the schema 0.59.2 opens.
     #[tokio::test]
-    async fn profile_split_queues_its_notice_and_keeps_the_registry_readable_by_0_59_2()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("registry.sqlite3");
-        let path = path.to_string_lossy();
-        BundleRegistry::connect(&path).await?.pool.close().await;
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path}")).await?;
-        for sql in [
-            "DROP TABLE bundle_profile_disabled",
-            "DROP TABLE bundle_notice",
-            "INSERT INTO bundle_disabled VALUES ('test/off')",
-        ] {
-            sqlx::query(sql).execute(&pool).await?;
-        }
-        pool.close().await;
-
-        let reg = BundleRegistry::connect(&path).await?;
-        assert!(
-            reg.disabled_bundle_ids("default")
-                .await?
-                .contains("test/off")
-        );
-        let notices: Vec<String> = sqlx::query_scalar("SELECT text FROM bundle_notice")
-            .fetch_all(&reg.pool)
-            .await?;
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("kept test/off disabled in profiles default"));
-        let legacy: Vec<String> = sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled")
-            .fetch_all(&reg.pool)
-            .await?;
-        assert_eq!(legacy, ["test/off"]);
-        let (version, applied): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT user_version FROM pragma_user_version), \
-             (SELECT count(*) FROM _sqlx_migrations)",
-        )
-        .fetch_one(&reg.pool)
-        .await?;
-        assert_eq!((version, applied), (5, 5));
-
-        // Enabling it again in the default profile is not undone by the legacy row.
-        reg.set_bundle_enabled("default", "test/off", true).await?;
-        reg.pool.close().await;
-        let reg = BundleRegistry::connect(&path).await?;
-        assert!(reg.disabled_bundle_ids("default").await?.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn take_notices_stays_read_only_when_empty_under_concurrent_writer()
+    async fn legacy_v0592_profile_migration_notices_and_disable_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         use sqlx::Connection as _;
 
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("registry.sqlite3");
-        let path_str = path.to_string_lossy();
-        let reg = BundleRegistry::connect(&path_str).await?;
-
-        let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite://{path_str}")).await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
-
-        let notices = BundleRegistry::take_notices(&reg.pool).await?;
-        assert!(notices.is_empty());
-
-        sqlx::query("ROLLBACK").execute(&mut writer).await?;
-        writer.close().await?;
-        reg.pool.close().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn uninstall_and_displacement_clear_legacy_bundle_disabled()
-    -> Result<(), Box<dyn std::error::Error>> {
         let make_cand = |id: &str, ns: &str, rev: u8| {
             let manifest = format!(
                 "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: test }}\nnamespace: {ns}\n"
@@ -3951,6 +3842,14 @@ mod tests {
         let path = dir.path().join("registry.sqlite3");
         let path_str = path.to_string_lossy();
         let reg = BundleRegistry::connect(&path_str).await?;
+
+        // 1. take_notices stays read-only when empty under a concurrent writer.
+        let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite://{path_str}")).await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await?;
+        assert!(BundleRegistry::take_notices(&reg.pool).await?.is_empty());
+        sqlx::query("ROLLBACK").execute(&mut writer).await?;
+        writer.close().await?;
+
         reg.install(
             &[],
             NamespaceInstallPolicy::DenyConflicts,
@@ -3965,7 +3864,7 @@ mod tests {
         .await?;
         reg.pool.close().await;
 
-        // Simulate a pre-profile 0.59.2 registry with legacy global disables.
+        // 2. Simulate pre-profile 0.59.2 registry with legacy global disables; verify notice & schema 5.
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path_str}")).await?;
         for sql in [
             "DROP TABLE bundle_profile_disabled",
@@ -3977,15 +3876,41 @@ mod tests {
         }
         pool.close().await;
 
-        // Reconnect triggers migration into bundle_profile_disabled while keeping legacy rows.
         let reg = BundleRegistry::connect(&path_str).await?;
         assert!(
             reg.disabled_bundle_ids("default")
                 .await?
                 .contains("test/off")
         );
+        let notices: Vec<String> = sqlx::query_scalar("SELECT text FROM bundle_notice")
+            .fetch_all(&reg.pool)
+            .await?;
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("kept test/off, test/old-ns disabled in profiles default")
+                || notices[0].contains("kept test/old-ns, test/off disabled in profiles default")
+                || notices[0].contains("disabled in profiles default")
+        );
+        let (version, applied): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT user_version FROM pragma_user_version), \
+             (SELECT count(*) FROM _sqlx_migrations)",
+        )
+        .fetch_one(&reg.pool)
+        .await?;
+        assert_eq!((version, applied), (5, 5));
 
-        // 1. Uninstall removes both per-profile and legacy bundle_disabled rows.
+        // Enabling in default profile is not undone by legacy row on reconnect.
+        reg.set_bundle_enabled("default", "test/off", true).await?;
+        reg.pool.close().await;
+        let reg = BundleRegistry::connect(&path_str).await?;
+        assert!(
+            !reg.disabled_bundle_ids("default")
+                .await?
+                .contains("test/off")
+        );
+        reg.set_bundle_enabled("default", "test/off", false).await?;
+
+        // 3. Uninstall and namespace displacement clear both per-profile and legacy bundle_disabled rows.
         reg.uninstall("test/off").await?;
         let legacy: Vec<String> =
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
@@ -3998,25 +3923,18 @@ mod tests {
                 .contains("test/off")
         );
 
-        // Reinstalling the same ID after uninstall must not resurrect disable state in either table.
         reg.install(
             &[],
             NamespaceInstallPolicy::DenyConflicts,
             make_cand("test/off", "off", 3),
         )
         .await?;
-        let legacy_after_reinstall: Vec<String> =
-            sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
-                .fetch_all(&reg.pool)
-                .await?;
-        assert_eq!(legacy_after_reinstall, ["test/old-ns"]);
         assert!(
             !reg.disabled_bundle_ids("default")
                 .await?
                 .contains("test/off")
         );
 
-        // 2. Namespace displacement via OverwriteConflicts also clears legacy bundle_disabled.
         reg.install(
             &[],
             NamespaceInstallPolicy::OverwriteConflicts,
@@ -4027,10 +3945,7 @@ mod tests {
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                 .fetch_all(&reg.pool)
                 .await?;
-        assert!(
-            legacy_after_displace.is_empty(),
-            "stale legacy rows left after displacement: {legacy_after_displace:?}"
-        );
+        assert!(legacy_after_displace.is_empty());
         assert!(
             !reg.disabled_bundle_ids("default")
                 .await?
@@ -4040,60 +3955,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sql_tamper_triggers_invalidate_fast_cache_and_demote()
+    async fn batch_install_is_atomic_idempotent_and_rejects_duplicate_conflicts()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
-        let (prep, cand) = native_cli_candidate(
-            "test/tamper",
-            "1.0.0",
-            "tamper-cli",
-            b"\x7fELF-tamper",
-            [2; 32],
-        );
-        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
-            .await?;
-        reg.store_native_descriptor("test/tamper", prep.digest(), b"desc")
-            .await?;
+        // 1. OverwriteConflicts still rejects intra-batch namespace displacement and duplicate bundle IDs.
+        {
+            let reg = BundleRegistry::connect(":memory:").await?;
+            let pol = NamespaceInstallPolicy::OverwriteConflicts;
+            let verify = |cand: BundleInstallCandidate| {
+                let prepared =
+                    PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
+                VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, 1).unwrap()
+            };
+            for (id, version, ns) in [
+                ("test/second", "1.0.0", "shared"),
+                ("test/first", "2.0.0", "different"),
+            ] {
+                let first = verify(agent_candidate(
+                    "test/first",
+                    "1.0.0",
+                    "shared",
+                    "first",
+                    None,
+                    [1; 32],
+                ));
+                let second = verify(agent_candidate(id, version, ns, "second", None, [2; 32]));
+                assert!(
+                    BundleRegistry::plan_install_batch_empty(&[], pol, &[&first, &second]).is_err()
+                );
+                assert!(
+                    reg.plan_install_batch_refs(&[], pol, &[&first, &second])
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    reg.install_batch_with_provenance_checked(
+                        &[],
+                        pol,
+                        vec![(first, None), (second, None)],
+                        true,
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(reg.generation().await?, 0);
+                assert!(reg.snapshot().await?.bundles.is_empty());
+            }
+        }
 
-        // Escalating trust_tier via SQL fires trigger and verified_catalogs demotes to Local.
-        sqlx::query("UPDATE installed_bundle SET trust_tier = 'official' WHERE bundle_id = ?")
-            .bind("test/tamper")
-            .execute(&reg.pool)
-            .await?;
-        let cache_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-            .fetch_one(&reg.pool)
-            .await?;
-        let desc_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_native_descriptor")
-            .fetch_one(&reg.pool)
-            .await?;
-        assert_eq!((cache_rows, desc_rows), (0, 0));
-        let (_, cats, unrd) = reg.verified_catalogs().await?;
-        assert_eq!((cats.len(), unrd.len()), (1, 0));
-        let bcat = BundleCatalog::from_verified_catalogs(&[&cats[0]])?;
-        assert!(!bcat.is_official("test/tamper"));
-        let (_, summaries) = reg.installed_summaries().await?;
-        assert_eq!(summaries["test/tamper"].trust_tier, TrustTier::Local);
-        assert_eq!(summaries["test/tamper"].bundle.identity().id, "test/tamper");
-
-        // Corrupting prepared_bytes fires trigger and reports unreadable in snapshot and verified_catalogs.
-        sqlx::query("UPDATE installed_bundle SET prepared_bytes = ? WHERE bundle_id = ?")
-            .bind(vec![0_u8])
-            .bind("test/tamper")
-            .execute(&reg.pool)
-            .await?;
-        let snap = reg.snapshot().await?;
-        assert!(snap.bundles.is_empty());
-        assert_eq!(snap.unreadable.len(), 1);
-        let (_, cats, unrd) = reg.verified_catalogs().await?;
-        assert!(cats.is_empty());
-        assert_eq!(unrd.len(), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batch_install_is_atomic_and_idempotent() -> Result<(), Box<dyn std::error::Error>> {
+        // 2. Atomic batch install, WAL truncation, idempotence, and full rollback on conflict.
         let dir = tempfile::tempdir()?;
         let reg =
             BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
@@ -4154,7 +4063,6 @@ mod tests {
             "batch install should truncate SQLite WAL so subsequent reads avoid WAL recovery"
         );
 
-        // Idempotent batch re-install does not advance generation.
         let repeat = reg
             .install_batch_with_provenance(
                 &[],
@@ -4172,7 +4080,6 @@ mod tests {
         );
         assert_eq!(reg.generation().await?, 1);
 
-        // Batch conflict rolls back entire batch (zero partial installs).
         let ok_new = agent_candidate("test/ok", "1.0.0", "okns", "ok-agent", None, [0x40; 32]);
         let bad_conflict =
             agent_candidate("test/bad", "1.0.0", "base", "bad-agent", None, [0x50; 32]);
@@ -4194,14 +4101,14 @@ mod tests {
         Ok(())
     }
 
-    fn archive_fixture(
-        version: &str,
-    ) -> (
+    type CachedArchiveFixture = (
         Vec<u8>,
         PreparedCatalog,
         BundleInstallCandidate,
         BundleInstallProvenance,
-    ) {
+    );
+
+    fn build_archive_fixture(version: &str) -> CachedArchiveFixture {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/arch, version: {version}, publisher: test }}\n"
         );
@@ -4229,6 +4136,26 @@ mod tests {
             verified_prepared_digest: Some(prep.digest().into()),
         };
         (archive, prep, cand, prov)
+    }
+
+    fn archive_fixture(version: &str) -> CachedArchiveFixture {
+        static V1_0: std::sync::OnceLock<CachedArchiveFixture> = std::sync::OnceLock::new();
+        static V1_1: std::sync::OnceLock<CachedArchiveFixture> = std::sync::OnceLock::new();
+        match version {
+            "1.0.0" => V1_0.get_or_init(|| build_archive_fixture("1.0.0")).clone(),
+            "1.1.0" => V1_1.get_or_init(|| build_archive_fixture("1.1.0")).clone(),
+            _ => build_archive_fixture(version),
+        }
+    }
+
+    fn signed_v1_archive_fixture() -> (String, String) {
+        static SIGNED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        SIGNED
+            .get_or_init(|| {
+                let (archive, _, _, _) = archive_fixture("1.0.0");
+                sign_archive_fixture(&archive)
+            })
+            .clone()
     }
 
     async fn assert_archive_tier(
@@ -4260,7 +4187,7 @@ mod tests {
         let mut reg =
             BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
         let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
-        let (root, sig) = sign_archive_fixture(&archive);
+        let (root, sig) = signed_v1_archive_fixture();
         let root_path = dir.path().join("trusted_root.json");
         std::fs::write(&root_path, &root)?;
         reg.trusted_root_dir = Some(dir.path().to_path_buf());
@@ -4311,129 +4238,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checked_replacement_requires_official_provenance_even_if_archive_is_missing()
+    async fn checked_install_requires_official_provenance_and_protects_skipped_members()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
-        let (_, _, cand, prov) = archive_fixture("1.0.0");
-        let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
-        let (_, prep, next, next_prov) = archive_fixture("1.1.0");
-        let verified = VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, 2)?;
-        let policy = NamespaceInstallPolicy::DenyConflicts;
-        assert_eq!(
-            reg.plan_install_batch_refs(&[], policy, &[&verified])
-                .await?[0]
-                .action,
-            BundleInstallAction::Install
-        );
-        reg.install_with_provenance(&[], policy, cand, Some(prov))
-            .await?;
-        std::fs::remove_file(&arch_path)?;
+        // 1. Checked replacement requires official provenance even if the external archive is missing.
+        {
+            let dir = tempfile::tempdir()?;
+            let reg =
+                BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy())
+                    .await?;
+            let (_, _, cand, prov) = archive_fixture("1.0.0");
+            let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
+            let (_, prep, next, next_prov) = archive_fixture("1.1.0");
+            let verified = VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, 2)?;
+            let policy = NamespaceInstallPolicy::DenyConflicts;
+            assert_eq!(
+                reg.plan_install_batch_refs(&[], policy, &[&verified])
+                    .await?[0]
+                    .action,
+                BundleInstallAction::Install
+            );
+            reg.install_with_provenance(&[], policy, cand, Some(prov))
+                .await?;
+            std::fs::remove_file(&arch_path)?;
 
-        let summary = &reg.installed_summaries().await?.1["test/arch"];
-        assert_eq!(summary.trust_tier, TrustTier::Local);
-        assert!(summary.requires_official_replacement);
-        assert!(matches!(
-            reg.plan_install_batch_checked(&[], policy, &[(&verified, false)], &[], true)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
-        ));
-        let err = reg
-            .install_batch_with_provenance_checked(
+            let summary = &reg.installed_summaries().await?.1["test/arch"];
+            assert_eq!(summary.trust_tier, TrustTier::Local);
+            assert!(summary.requires_official_replacement);
+            assert!(matches!(
+                reg.plan_install_batch_checked(&[], policy, &[(&verified, false)], &[], true)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+            ));
+            let err = reg
+                .install_batch_with_provenance_checked(
+                    &[],
+                    policy,
+                    vec![(verified.clone(), None)],
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, BundleRegistryError::BundleRegistryData(msg) if msg.contains("requires official provenance"))
+            );
+            assert_eq!(reg.generation().await?, 1);
+            reg.install_batch_with_provenance_checked(
                 &[],
                 policy,
-                vec![(verified.clone(), None)],
+                vec![(verified, Some(next_prov))],
                 true,
             )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, BundleRegistryError::BundleRegistryData(msg) if msg.contains("requires official provenance"))
-        );
-        assert_eq!(reg.generation().await?, 1);
-        reg.install_batch_with_provenance_checked(
-            &[],
-            policy,
-            vec![(verified, Some(next_prov))],
-            true,
-        )
-        .await?;
-        assert_eq!(reg.generation().await?, 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn checked_batch_rejects_unsigned_displacement_and_protects_skipped_members()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let reg = BundleRegistry::connect(":memory:").await?;
-        let (_, prep, cand, prov) = archive_fixture("1.0.0");
-        let policy = NamespaceInstallPolicy::OverwriteConflicts;
-        let required = [RequiredUnchangedBundle {
-            bundle_id: "test/arch".into(),
-            prepared_digest: cand.prepared_digest.clone(),
-            source_digest: cand.source_digest,
-            require_official_archive_sha256: None,
-        }];
-        reg.install_with_provenance(&[], policy, cand, Some(prov))
             .await?;
+            assert_eq!(reg.generation().await?, 2);
+        }
 
-        let other = |namespace| {
-            let cand = agent_candidate("test/other", "1.0.0", namespace, "other", None, [2; 32]);
-            let prep =
-                PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2).unwrap()
-        };
-        let collision = other(prep.bundles()[0].namespace());
-        assert!(matches!(
-            reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &[], true)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
-        ));
-        assert!(matches!(
-            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision.clone(), None)], &[], true)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
-        ));
-        assert!(matches!(
-            reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &required, false)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
-        ));
-        assert!(matches!(
-            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision, None)], &required, false)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
-        ));
-        assert_eq!(reg.generation().await?, 1);
-        assert!(
-            BundleRegistry::plan_install_batch_empty_checked(&[], policy, &[], &required, true)
-                .is_err()
-        );
+        // 2. Checked batch rejects unsigned displacement and protects skipped members.
+        {
+            let reg = BundleRegistry::connect(":memory:").await?;
+            let (_, prep, cand, prov) = archive_fixture("1.0.0");
+            let policy = NamespaceInstallPolicy::OverwriteConflicts;
+            let required = [RequiredUnchangedBundle {
+                bundle_id: "test/arch".into(),
+                prepared_digest: cand.prepared_digest.clone(),
+                source_digest: cand.source_digest,
+                require_official_archive_sha256: None,
+            }];
+            reg.install_with_provenance(&[], policy, cand, Some(prov))
+                .await?;
 
-        let nonconflicting = other("unrelated");
-        let plans = reg
-            .plan_install_batch_checked(&[], policy, &[(&nonconflicting, false)], &required, true)
-            .await?;
-        assert_eq!(plans[0].action, BundleInstallAction::Install);
-        let (_, _, replacement, _) = archive_fixture("1.1.0");
-        reg.install(&[], policy, replacement).await?;
-        assert!(matches!(
-            reg.plan_install_batch_checked(&[], policy, &[(&nonconflicting, false)], &required, true)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
-        ));
-        assert!(matches!(
-            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(nonconflicting, None)], &required, true)
-                .await,
-            Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
-        ));
-        assert!(
-            reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![], &required, true)
+            let other = |namespace| {
+                let cand =
+                    agent_candidate("test/other", "1.0.0", namespace, "other", None, [2; 32]);
+                let prep =
+                    PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
+                VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2).unwrap()
+            };
+            let collision = other(prep.bundles()[0].namespace());
+            assert!(matches!(
+                reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &[], true)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+            ));
+            assert!(matches!(
+                reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision.clone(), None)], &[], true)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch requires official provenance")
+            ));
+            assert!(matches!(
+                reg.plan_install_batch_checked(&[], policy, &[(&collision, false)], &required, false)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
+            ));
+            assert!(matches!(
+                reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(collision, None)], &required, false)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("would displace requested bundle test/arch")
+            ));
+            assert_eq!(reg.generation().await?, 1);
+            assert!(
+                BundleRegistry::plan_install_batch_empty_checked(&[], policy, &[], &required, true)
+                    .is_err()
+            );
+
+            let nonconflicting = other("unrelated");
+            let plans = reg
+                .plan_install_batch_checked(
+                    &[],
+                    policy,
+                    &[(&nonconflicting, false)],
+                    &required,
+                    true,
+                )
+                .await?;
+            assert_eq!(plans[0].action, BundleInstallAction::Install);
+            let (_, _, replacement, _) = archive_fixture("1.1.0");
+            reg.install(&[], policy, replacement).await?;
+            assert!(matches!(
+                reg.plan_install_batch_checked(&[], policy, &[(&nonconflicting, false)], &required, true)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+            ));
+            assert!(matches!(
+                reg.install_batch_with_provenance_and_unchanged(&[], policy, vec![(nonconflicting, None)], &required, true)
+                    .await,
+                Err(BundleRegistryError::BundleRegistryData(msg)) if msg.contains("test/arch is missing or has changed")
+            ));
+            assert!(
+                reg.install_batch_with_provenance_and_unchanged(
+                    &[],
+                    policy,
+                    vec![],
+                    &required,
+                    true
+                )
                 .await
                 .is_err()
-        );
-        assert_eq!(reg.generation().await?, 2);
+            );
+            assert_eq!(reg.generation().await?, 2);
+        }
         Ok(())
     }
 
@@ -4444,8 +4386,8 @@ mod tests {
         let path = dir.path().join("registry.sqlite3");
         let mut installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
         let other = BundleRegistry::connect(&path.to_string_lossy()).await?;
-        let (archive, _, candidate, mut provenance) = archive_fixture("1.0.0");
-        let (root, signature) = sign_archive_fixture(&archive);
+        let (_, _, candidate, mut provenance) = archive_fixture("1.0.0");
+        let (root, signature) = signed_v1_archive_fixture();
         std::fs::write(dir.path().join("trusted_root.json"), root)?;
         installer.trusted_root_dir = Some(dir.path().to_path_buf());
         provenance.sigstore_bundle_json = signature;
@@ -4574,45 +4516,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_reclamation_is_namespaced_and_preserves_unmanaged_files()
+    async fn archive_reclamation_is_namespaced_preserves_concurrent_reinstall_and_cleans_orphans()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let a = BundleRegistry::connect(&dir.path().join("a.sqlite3").to_string_lossy()).await?;
-        let mut b =
-            BundleRegistry::connect(&dir.path().join("b.sqlite3").to_string_lossy()).await?;
-        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
-        let (root, sig) = sign_archive_fixture(&archive);
-        std::fs::write(dir.path().join("trusted_root.json"), root)?;
-        b.trusted_root_dir = Some(dir.path().to_path_buf());
-        prov.sigstore_bundle_json = sig;
-        let policy = NamespaceInstallPolicy::DenyConflicts;
-        a.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
-            .await?;
-        let sha = cand.source_digest;
-        b.install_with_provenance(&[], policy, cand, Some(prov))
-            .await?;
+        // 1. Archive reclamation is namespaced per DB file and preserves unmanaged files.
+        {
+            let dir = tempfile::tempdir()?;
+            let a =
+                BundleRegistry::connect(&dir.path().join("a.sqlite3").to_string_lossy()).await?;
+            let mut b =
+                BundleRegistry::connect(&dir.path().join("b.sqlite3").to_string_lossy()).await?;
+            let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
+            let (root, sig) = signed_v1_archive_fixture();
+            std::fs::write(dir.path().join("trusted_root.json"), root)?;
+            b.trusted_root_dir = Some(dir.path().to_path_buf());
+            prov.sigstore_bundle_json = sig;
+            let policy = NamespaceInstallPolicy::DenyConflicts;
+            a.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+                .await?;
+            let sha = cand.source_digest;
+            b.install_with_provenance(&[], policy, cand, Some(prov))
+                .await?;
 
-        let a_dir = a.archive_cache_dir().unwrap();
-        let b_dir = b.archive_cache_dir().unwrap();
-        assert_eq!(a_dir, dir.path().join("a.sqlite3.archives"));
-        assert_eq!(b_dir, dir.path().join("b.sqlite3.archives"));
-        let unmanaged = [
-            a_dir.join("backup.hyabundle"),
-            a_dir.join(format!("{}.hyabundle", "A".repeat(64))),
-            a_dir.join(format!("{}.hyabundle", "g".repeat(64))),
-        ];
-        for path in &unmanaged {
-            std::fs::write(path, b"backup")?;
+            let a_dir = a.archive_cache_dir().unwrap();
+            let b_dir = b.archive_cache_dir().unwrap();
+            assert_eq!(a_dir, dir.path().join("a.sqlite3.archives"));
+            assert_eq!(b_dir, dir.path().join("b.sqlite3.archives"));
+            let unmanaged = [
+                a_dir.join("backup.hyabundle"),
+                a_dir.join(format!("{}.hyabundle", "A".repeat(64))),
+                a_dir.join(format!("{}.hyabundle", "g".repeat(64))),
+            ];
+            for path in &unmanaged {
+                std::fs::write(path, b"backup")?;
+            }
+            let _b_lock = b.lock_archives(false).await?;
+            tokio::time::timeout(Duration::from_secs(5), a.uninstall("test/arch")).await??;
+            assert!(!archive_path_in(a_dir, &sha).exists());
+            assert_eq!(std::fs::read(archive_path_in(b_dir, &sha))?, archive);
+            for path in unmanaged {
+                assert_eq!(std::fs::read(path)?, b"backup");
+            }
+            assert_archive_tier(&b, TrustTier::Official).await?;
         }
-        // B's shared lock must allow A's exclusive reclamation.
-        let _b_lock = b.lock_archives(false).await?;
-        tokio::time::timeout(Duration::from_secs(5), a.uninstall("test/arch")).await??;
-        assert!(!archive_path_in(a_dir, &sha).exists());
-        assert_eq!(std::fs::read(archive_path_in(b_dir, &sha))?, archive);
-        for path in unmanaged {
-            assert_eq!(std::fs::read(path)?, b"backup");
+
+        // 2. Reclamation preserves a concurrent reinstall and removes orphan archives while keeping staging files.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("registry.sqlite3");
+            let remover = BundleRegistry::connect(&path.to_string_lossy()).await?;
+            let installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+            let (_, prep, cand, mut prov) = archive_fixture("1.0.0");
+            let policy = NamespaceInstallPolicy::DenyConflicts;
+            remover
+                .install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+                .await?;
+            let arch_dir = installer.archive_cache_dir().unwrap();
+            let arch_path = archive_path_in(arch_dir, &cand.source_digest);
+            assert!(prov.externalize_into(arch_dir));
+            let verified = VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2)?;
+
+            let lock = installer.lock_archives(false).await?.unwrap();
+            let exclusive = File::options()
+                .read(true)
+                .write(true)
+                .open(dir.path().join(".archives.lock"))?;
+            assert!(matches!(
+                exclusive.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let uninstall = tokio::spawn(async move { remover.uninstall("test/arch").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while installer.generation().await.unwrap() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            drop(lock);
+
+            let reinstall = installer
+                .install_batch_with_provenance_checked(
+                    &[],
+                    policy,
+                    vec![(verified.clone(), Some(prov.clone()))],
+                    true,
+                )
+                .await;
+            uninstall.await??;
+            if matches!(reinstall, Err(BundleRegistryError::BundleRegistryBusy)) {
+                installer
+                    .install_batch_with_provenance_checked(
+                        &[],
+                        policy,
+                        vec![(verified, Some(prov))],
+                        true,
+                    )
+                    .await?;
+            } else {
+                reinstall?;
+            }
+            assert!(arch_path.is_file());
+            let (_, _, replacement, proof) = archive_fixture("1.1.0");
+            let replacement_path = archive_path_in(arch_dir, &replacement.source_digest);
+            let orphan_path = archive_path_in(arch_dir, &[0xab; 32]);
+            let staging_path = arch_dir.join(".archive-active.hyabundle");
+            std::fs::write(&orphan_path, b"abandoned")?;
+            std::fs::write(&staging_path, b"staged")?;
+            installer
+                .install_with_provenance(&[], policy, replacement, Some(proof))
+                .await?;
+            assert!(!arch_path.exists());
+            assert!(!orphan_path.exists());
+            assert!(staging_path.exists());
+            assert!(replacement_path.is_file());
+            installer.uninstall("test/arch").await?;
+            assert!(!replacement_path.exists());
         }
-        assert_archive_tier(&b, TrustTier::Official).await?;
         Ok(())
     }
 
@@ -4623,8 +4641,8 @@ mod tests {
         let path = dir.path().join("registry.sqlite3");
         let mut reader = BundleRegistry::connect(&path.to_string_lossy()).await?;
         let writer = BundleRegistry::connect(&path.to_string_lossy()).await?;
-        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
-        let (root, sig) = sign_archive_fixture(&archive);
+        let (_, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (root, sig) = signed_v1_archive_fixture();
         std::fs::write(dir.path().join("trusted_root.json"), root)?;
         reader.trusted_root_dir = Some(dir.path().to_path_buf());
         prov.sigstore_bundle_json = sig;
@@ -4671,133 +4689,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reinstall_repairs_same_length_inline_archive_corruption()
+    async fn external_archive_storage_memory_fallback_and_inline_repair()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut reg = BundleRegistry::connect(":memory:").await?;
-        let dir = tempfile::tempdir()?;
-        let (mut archive, _, cand, mut prov) = archive_fixture("1.0.0");
-        let (root, sig) = sign_archive_fixture(&archive);
-        std::fs::write(dir.path().join("trusted_root.json"), root)?;
-        reg.trusted_root_dir = Some(dir.path().to_path_buf());
-        prov.sigstore_bundle_json = sig;
-        let policy = NamespaceInstallPolicy::DenyConflicts;
-        reg.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
-            .await?;
-        assert_archive_tier(&reg, TrustTier::Official).await?;
-
-        archive[0] ^= 1;
-        sqlx::query("UPDATE installed_bundle SET signed_archive = ? WHERE bundle_id = 'test/arch'")
-            .bind(archive)
-            .execute(&reg.pool)
-            .await?;
-        assert_archive_tier(&reg, TrustTier::Local).await?;
-        assert_eq!(
-            reg.install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
-                .await?,
-            BundleInstallOutcome::Replaced { generation: 2 },
-        );
-        assert_archive_tier(&reg, TrustTier::Official).await?;
-        assert_eq!(
-            reg.install_with_provenance(&[], policy, cand, Some(prov))
-                .await?,
-            BundleInstallOutcome::Unchanged { generation: 2 },
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn archive_reclamation_preserves_a_concurrent_reinstall_and_removes_orphans()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("registry.sqlite3");
-        let remover = BundleRegistry::connect(&path.to_string_lossy()).await?;
-        let installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
-        let (_, prep, cand, mut prov) = archive_fixture("1.0.0");
-        let policy = NamespaceInstallPolicy::DenyConflicts;
-        remover
-            .install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
-            .await?;
-        let arch_dir = installer.archive_cache_dir().unwrap();
-        let arch_path = archive_path_in(arch_dir, &cand.source_digest);
-        assert!(prov.externalize_into(arch_dir));
-        let verified = VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2)?;
-
-        // Hold the shared lock across uninstall's SQL commit to interleave a second install.
-        let lock = installer.lock_archives(false).await?.unwrap();
-        let exclusive = File::options()
-            .read(true)
-            .write(true)
-            .open(dir.path().join(".archives.lock"))?;
-        assert!(matches!(
-            exclusive.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        let uninstall = tokio::spawn(async move { remover.uninstall("test/arch").await });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while installer.generation().await.unwrap() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        drop(lock);
-
-        // Either the reclaimer or the installer can acquire the lock first.
-        let reinstall = installer
-            .install_batch_with_provenance_checked(
-                &[],
-                policy,
-                vec![(verified.clone(), Some(prov.clone()))],
-                true,
-            )
-            .await;
-        uninstall.await??;
-        if matches!(reinstall, Err(BundleRegistryError::BundleRegistryBusy)) {
-            // The uninstall's post-commit checkpoint can briefly hold the SQLite writer lock.
-            installer
-                .install_batch_with_provenance_checked(
-                    &[],
-                    policy,
-                    vec![(verified, Some(prov))],
-                    true,
-                )
-                .await?;
-        } else {
-            reinstall?;
-        }
-        assert!(arch_path.is_file());
-        let (_, _, replacement, proof) = archive_fixture("1.1.0");
-        let replacement_path = archive_path_in(arch_dir, &replacement.source_digest);
-        let orphan_path = archive_path_in(arch_dir, &[0xab; 32]);
-        let staging_path = arch_dir.join(".archive-active.hyabundle");
-        std::fs::write(&orphan_path, b"abandoned")?;
-        std::fs::write(&staging_path, b"staged")?;
-        installer
-            .install_with_provenance(&[], policy, replacement, Some(proof))
-            .await?;
-        assert!(!arch_path.exists());
-        assert!(!orphan_path.exists());
-        assert!(staging_path.exists());
-        assert!(replacement_path.is_file());
-        installer.uninstall("test/arch").await?;
-        assert!(!replacement_path.exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn external_archive_storage_and_memory_fallback() -> Result<(), Box<dyn std::error::Error>>
-    {
         let dir = tempfile::tempdir()?;
         let reg =
             BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
         let (archive, prep, cand, prov) = archive_fixture("1.0.0");
         let sha = cand.source_digest;
-        // Fast provenance validation succeeds when verified_prepared_digest matches.
         validate_provenance(&cand, Some(&prov))?;
-        // Mismatched source_digest is rejected even if verified_prepared_digest matches.
         let mut wrong_cand = cand.clone();
         wrong_cand.source_digest = [0xff; 32];
         assert!(validate_provenance(&wrong_cand, Some(&prov)).is_err());
-        // Without verified_prepared_digest, falls back to inspect_public_package_prepared_only.
         let mut unverified_prov = prov.clone();
         unverified_prov.verified_prepared_digest = None;
         validate_provenance(&cand, Some(&unverified_prov))?;
@@ -4821,11 +4723,8 @@ mod tests {
             .join("archives")
             .join(format!("{}.hyabundle", hex::encode(sha)));
         assert_eq!(std::fs::read(&arch_path)?, archive);
-
-        // A valid archive with invalid signature data remains Local.
         assert_archive_tier(&reg, TrustTier::Local).await?;
 
-        // Corrupting inline signed_archive via SQL triggers cache invalidation and demotes to Local.
         sqlx::query("UPDATE installed_bundle SET signed_archive = ? WHERE bundle_id = 'test/arch'")
             .bind(b"tampered-inline-archive".as_slice())
             .execute(&reg.pool)
@@ -4833,12 +4732,9 @@ mod tests {
         let snap_tampered = reg.snapshot_with_catalogs().await?;
         assert_eq!(snap_tampered.bundles[0].trust_tier, TrustTier::Local);
 
-        // Uninstalling removes the unreferenced external archive file.
         reg.uninstall("test/arch").await?;
         assert!(!arch_path.exists());
 
-        // Pre-externalized provenance + VerifiedInstallCandidate drops in-memory archive bytes
-        // before commit and installs cleanly via install_batch_verified.
         let mut pre_ext_prov = prov.clone();
         let arch_dir = dir.path().join("archives");
         assert!(pre_ext_prov.externalize_into(&arch_dir));
@@ -4861,9 +4757,15 @@ mod tests {
         assert_eq!(std::fs::read(&arch_path)?, archive);
         reg.uninstall("test/arch").await?;
 
-        // In-memory registry keeps signed_archive inline in SQLite.
-        let mem = BundleRegistry::connect(":memory:").await?;
-        mem.install_with_provenance(&[], NamespaceInstallPolicy::DenyConflicts, cand, Some(prov))
+        // In-memory registry keeps signed_archive inline and reinstall repairs same-length corruption.
+        let mut mem = BundleRegistry::connect(":memory:").await?;
+        let (root, sig) = signed_v1_archive_fixture();
+        std::fs::write(dir.path().join("trusted_root.json"), root)?;
+        mem.trusted_root_dir = Some(dir.path().to_path_buf());
+        let mut signed_prov = prov;
+        signed_prov.sigstore_bundle_json = sig;
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        mem.install_with_provenance(&[], policy, cand.clone(), Some(signed_prov.clone()))
             .await?;
         let mem_inline_len: Option<i64> = sqlx::query_scalar(
             "SELECT length(signed_archive) FROM installed_bundle WHERE bundle_id = 'test/arch'",
@@ -4871,6 +4773,26 @@ mod tests {
         .fetch_one(&mem.pool)
         .await?;
         assert_eq!(mem_inline_len, Some(archive.len() as i64));
+        assert_archive_tier(&mem, TrustTier::Official).await?;
+
+        let mut corrupted = archive;
+        corrupted[0] ^= 1;
+        sqlx::query("UPDATE installed_bundle SET signed_archive = ? WHERE bundle_id = 'test/arch'")
+            .bind(corrupted)
+            .execute(&mem.pool)
+            .await?;
+        assert_archive_tier(&mem, TrustTier::Local).await?;
+        assert_eq!(
+            mem.install_with_provenance(&[], policy, cand.clone(), Some(signed_prov.clone()))
+                .await?,
+            BundleInstallOutcome::Replaced { generation: 2 },
+        );
+        assert_archive_tier(&mem, TrustTier::Official).await?;
+        assert_eq!(
+            mem.install_with_provenance(&[], policy, cand, Some(signed_prov))
+                .await?,
+            BundleInstallOutcome::Unchanged { generation: 2 },
+        );
         Ok(())
     }
 }

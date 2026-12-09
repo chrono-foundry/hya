@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 default-run = "hya"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "hya"
 path = "src/main.rs"
@@ -113,7 +116,6 @@ zune-jpeg = "0.5"
 
 [dev-dependencies]
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
-hya-e2e = { path = "../hya-e2e" }
 rcgen = { workspace = true }
 ring = "0.17"
 serde_json_canonicalizer = "0.4"

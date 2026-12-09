@@ -345,19 +345,19 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     let mut agent = agent_with_model("fake/model", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
-    let provider = hya_e2e::provider_test_support::FakeProvider::scripted_turns(vec![
+    let provider = crate::provider_test_support::FakeProvider::scripted_turns(vec![
         vec![
-            hya_e2e::provider_test_support::FakeStep::ToolCall {
+            crate::provider_test_support::FakeStep::ToolCall {
                 name: "bash".into(),
                 input: serde_json::json!({ "command": "git push" }),
             },
-            hya_e2e::provider_test_support::FakeStep::Finish(
+            crate::provider_test_support::FakeStep::Finish(
                 hya_native_v3_wire::domain::FinishReason::ToolCalls,
             ),
         ],
         vec![
-            hya_e2e::provider_test_support::FakeStep::Text("denied".into()),
-            hya_e2e::provider_test_support::FakeStep::Finish(
+            crate::provider_test_support::FakeStep::Text("denied".into()),
+            crate::provider_test_support::FakeStep::Finish(
                 hya_native_v3_wire::domain::FinishReason::Stop,
             ),
         ],

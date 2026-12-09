@@ -45,11 +45,20 @@ runtime:
   library: native/libprovider-peer.so
   capabilities: [providers, rewriters, tools, services]
 "#;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("stripped_provider_peer.so");
+        let stripped = std::process::Command::new("strip")
+            .args(["--strip-unneeded", "-o"])
+            .arg(&out)
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        let lib_bytes = std::fs::read(if stripped { &out } else { &path }).unwrap();
         crate::bundle::prepare::prepare_package(BundleSource::new(
             "test-provider-peer",
             vec![
                 SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
-                SourceFile::new("native/libprovider-peer.so", std::fs::read(path).unwrap()),
+                SourceFile::new("native/libprovider-peer.so", lib_bytes),
             ],
         ))
         .unwrap()
@@ -288,8 +297,9 @@ fn concat_slices(slices: &[Bytes]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn long_multi_turn_history_encodes_and_compacts_without_envelope_overflow() {
+async fn long_multi_turn_and_640_short_messages_encode_and_compact_beyond_64k_envelope() {
     use hya_native_v3_wire::domain::{TokenUsage, ToolCallId, ToolPartState};
+    use prost::Message as _;
 
     let kinds = kinds();
     let codec = kinds.host_codec("fixture").unwrap().clone();
@@ -297,7 +307,7 @@ async fn long_multi_turn_history_encodes_and_compacts_without_envelope_overflow(
     let compat = ModelCompat::default();
     let system = "s".repeat(3000);
 
-    // 60 turns = 120 messages, each with ~940 B sub-1-KiB text/reasoning parts plus tool calls
+    // 1. 60 turns = 120 messages, each with ~940 B sub-1-KiB text/reasoning parts plus tool calls
     // (total inline text > 150 KiB before per-packet spilling).
     let turns = 60usize;
     let mut messages = Vec::with_capacity(turns * 2);
@@ -426,28 +436,16 @@ async fn long_multi_turn_history_encodes_and_compacts_without_envelope_overflow(
         compact_body["text_bytes"].as_u64(),
         Some(expected_text_bytes as u64)
     );
-}
 
-#[tokio::test]
-async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
-    use hya_native_v3_wire::domain::TokenUsage;
-    use prost::Message as _;
-
-    let kinds = kinds();
-    let codec = kinds.host_codec("fixture").unwrap().clone();
-    let mut encoder = codec.encoder();
-    let compat = ModelCompat::default();
-
-    // 640 short messages so per-message protobuf metadata alone exceeds HOST_MESSAGE_BYTES (64 KiB),
-    // even with zero inline text.
+    // 2. 640 short messages so per-message protobuf metadata alone exceeds HOST_MESSAGE_BYTES (64 KiB).
     let total_messages = 640usize;
-    let mut messages = Vec::with_capacity(total_messages);
-    let mut expected_text_bytes = 0usize;
+    let mut short_messages = Vec::with_capacity(total_messages);
+    let mut short_text_bytes = 0usize;
     for i in 0..total_messages {
         let text = format!("m{i:03}");
-        expected_text_bytes += text.len();
+        short_text_bytes += text.len();
         if i % 2 == 0 {
-            messages.push(Message::User {
+            short_messages.push(Message::User {
                 id: MessageId::new(),
                 parts: vec![Part::Text {
                     id: PartId::new(),
@@ -455,7 +453,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
                 }],
             });
         } else {
-            messages.push(Message::Assistant {
+            short_messages.push(Message::Assistant {
                 id: MessageId::new(),
                 agent: "build".into(),
                 model: ModelRef::new("fixture/model"),
@@ -478,11 +476,10 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
         }
     }
 
-    // Confirm metadata alone exceeds HOST_MESSAGE_BYTES (64 KiB) even with inline budget = 0.
     let mut probe = Packet::new(p::EncodeRequest::default());
     let mut probe_compact = Packet::new(p::CompactEncodeRequest::default());
     let mut zero_budget = 0usize;
-    for (idx, m) in messages.iter().enumerate() {
+    for (idx, m) in short_messages.iter().enumerate() {
         let wm = encode_v3_message_with_budget(&mut probe, m, &mut zero_budget).unwrap();
         probe.message.segments.push(p::EncodeSegment {
             kind: p::SegmentKind::History as i32,
@@ -512,7 +509,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
             authority: test_authority(Purpose::Completion),
             compat: &compat,
             system: None,
-            messages: &messages,
+            messages: &short_messages,
             unchanged_messages: 0,
             tools: &[],
             tool_revision: None,
@@ -525,7 +522,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
             session: Some(SessionId::new()),
         })
         .await
-        .expect("420-message history exceeding 64 KiB metadata must encode cleanly");
+        .expect("640-message history exceeding 64 KiB metadata must encode cleanly");
     let body: Value = serde_json::from_slice(&concat_slices(&encoded.slices)).unwrap();
     assert_eq!(body["messages"].as_array().unwrap().len(), total_messages);
 
@@ -536,7 +533,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
             authority: test_authority(Purpose::Compaction),
             compat: &compat,
             system: None,
-            messages: &messages,
+            messages: &short_messages,
             unchanged_messages: 0,
             tools: &[],
             tool_revision: None,
@@ -549,7 +546,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
             session: Some(SessionId::new()),
         })
         .await
-        .expect("420-message compact_request exceeding 64 KiB metadata must succeed")
+        .expect("640-message compact_request exceeding 64 KiB metadata must succeed")
         .expect("fixture supports compact_request");
     let compact_body: Value = serde_json::from_slice(&concat_slices(&compact.slices)).unwrap();
     assert_eq!(
@@ -558,7 +555,7 @@ async fn four_hundred_short_messages_encode_and_compact_beyond_64k_metadata() {
     );
     assert_eq!(
         compact_body["text_bytes"].as_u64(),
-        Some(expected_text_bytes as u64)
+        Some(short_text_bytes as u64)
     );
 }
 
@@ -725,7 +722,7 @@ async fn oversized_rpc_envelope_reports_explicit_non_leaking_diagnostics() {
 }
 
 // The deadline passes while the bundle formats; its successful reply still counts.
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
     use crate::tool::post_write::PostWriteNormalizer;
     let loaded = Arc::new(
