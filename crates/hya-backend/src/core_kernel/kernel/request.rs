@@ -172,13 +172,13 @@ pub fn compacted_messages(p: &Projection) -> &[MessageProjection] {
     let i = p.session.messages.iter().rposition(is_marker).unwrap_or(0);
     &p.session.messages[i..]
 }
-pub(super) fn is_marker(m: &MessageProjection) -> bool {
+pub(crate) fn is_marker(m: &MessageProjection) -> bool {
     m.role == Role::System && collect_text(&m.parts).starts_with(COMPACT_CONTEXT_MARKER)
 }
 pub(super) fn head_marker(msgs: &[MessageProjection]) -> Option<&MessageProjection> {
     msgs.first().filter(|r| is_marker(r))
 }
-pub(super) fn usage_in_current_context(
+pub(crate) fn usage_in_current_context(
     message: &MessageProjection,
     marker: Option<&MessageProjection>,
 ) -> bool {

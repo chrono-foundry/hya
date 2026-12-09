@@ -26,6 +26,7 @@ use crate::core_kernel::{
     CoreError,
     kernel::{
         file_snapshot::{BatchBlobBudget, verify_undo_snapshot},
+        request::{is_marker, usage_in_current_context},
         round::CompleteText,
     },
 };
@@ -861,11 +862,15 @@ impl SessionEngine {
             )
             .await?;
         }
-        for msg in &source.session.messages {
-            if before == Some(msg.id) {
-                break;
-            }
-            self.copy_message(target, source.session.id, msg).await?;
+        let messages = &source.session.messages;
+        let end = before
+            .and_then(|id| messages.iter().position(|msg| msg.id == id))
+            .unwrap_or(messages.len());
+        let messages = &messages[..end];
+        let marker = messages.iter().rfind(|msg| is_marker(msg));
+        for msg in messages {
+            self.copy_message(target, source.session.id, msg, marker)
+                .await?;
         }
         Ok(())
     }
@@ -874,6 +879,7 @@ impl SessionEngine {
         session: SessionId,
         from: Option<SessionId>,
         src: &MessageProjection,
+        marker: Option<&MessageProjection>,
     ) -> Result<(), CoreError> {
         if let Some(from) = from {
             for att in crate::engine::attachments::recorded_attachments(&src.files) {
@@ -978,7 +984,9 @@ impl SessionEngine {
                 message,
                 role: src.role,
                 finish,
-                tokens: src.tokens,
+                tokens: src.tokens.filter(|_| {
+                    src.role != Role::Assistant || usage_in_current_context(src, marker)
+                }),
                 cause: None,
             });
         }

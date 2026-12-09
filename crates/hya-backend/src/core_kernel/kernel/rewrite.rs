@@ -1103,6 +1103,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_of_compacted_session_drops_stale_usage_and_preserves_fresh_usage() {
+        use crate::engine::engine::read_in_code_tests::engine;
+        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let model = ModelRef::new("p/m");
+        log.push_user(session, "old prompt".into());
+        let folded = log.snap().session.messages[0].id;
+        let reply = |input| {
+            let (message, part) = (MessageId::new(), PartId::new());
+            for event in [
+                Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: Some(model.clone()),
+                },
+                Event::TextStart {
+                    session,
+                    message,
+                    part,
+                },
+                Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "short reply".into(),
+                },
+                Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    tokens: Some(TokenUsage {
+                        input,
+                        ..TokenUsage::default()
+                    }),
+                    cause: None,
+                },
+            ] {
+                log.push(event);
+            }
+            message
+        };
+        let retained = reply(8_500);
+        let marker = MessageId::new();
+        for event in system_message_events(
+            session,
+            marker,
+            format!("{COMPACT_CONTEXT_MARKER}{}", "earlier work ".repeat(130)),
+        ) {
+            log.push(event);
+        }
+        log.push(Event::ContextCompacted {
+            session,
+            message: marker,
+            strategy: CompactionStrategy::Rewrite,
+            from_message: folded,
+            to_message: folded,
+            folded_count: 1,
+            input_tokens_est: 8_500,
+            threshold: 8_000,
+            step_cut: None,
+        });
+        let fresh = reply(500);
+        let source = log.snap();
+        let engine = engine().await;
+        let transcript = MemTranscript(model.clone());
+        let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+        let source_messages = transcript.messages(&source).await.unwrap();
+        let source_estimate = accounting.estimate(&source_messages[..2]);
+        assert!((200..350).contains(&source_estimate), "{source_estimate}");
+        assert_eq!(compacted_messages(&source)[1].id, retained);
+
+        for (before, expected, token_source) in [
+            (Some(fresh), source_estimate, TokenSource::Estimate),
+            (None, 500, TokenSource::Provider),
+        ] {
+            let fork = SessionId::new();
+            engine
+                .copy_messages_to_session(fork, &source, before)
+                .await
+                .unwrap();
+            let forked = engine.read_projection(fork).await.unwrap();
+            let cx = RewriteCtx {
+                log: &log,
+                transcript: &transcript,
+                session: fork,
+                message: retained,
+                model: &model,
+                workdir: Path::new("/w"),
+                projection: &forked,
+                pressure: None,
+                window: Some(ModelWindow {
+                    max_context: 10_000,
+                    usage_reporting: true,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Provider,
+                hooks: None,
+                models: None,
+                todo_offered: false,
+            };
+            let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
+            assert_eq!(pressure.used, expected as u64);
+            assert!(!pressure.over());
+            assert!(recorded_pressure(&forked, Some(10_000)).is_none());
+            let messages = transcript.messages(&forked).await.unwrap();
+            let usage = accounting.tokens_in_use(&messages, true);
+            assert_eq!((usage.tokens, usage.source), (expected, token_source));
+
+            let copied = compacted_messages(&forked);
+            assert!(copied[1].tokens.is_none());
+            if before.is_none() {
+                assert!(copied[2].context_seq > copied[0].context_seq);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_round_cannot_revive_pre_compaction_usage() {
         let session = SessionId::new();
         let log = MemLog(Mutex::new(Projection::default()));
