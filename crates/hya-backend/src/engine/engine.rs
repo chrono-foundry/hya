@@ -868,8 +868,14 @@ impl SessionEngine {
             .unwrap_or(messages.len());
         let messages = &messages[..end];
         let marker = messages.iter().rfind(|msg| is_marker(msg));
+        let mut resends_folded = false;
         for msg in messages {
-            self.copy_message(target, source.session.id, msg, marker)
+            if is_marker(msg) {
+                resends_folded = false;
+            } else if msg.folded_parts > 0 {
+                resends_folded = true;
+            }
+            self.copy_message(target, source.session.id, msg, marker, resends_folded)
                 .await?;
         }
         Ok(())
@@ -880,6 +886,7 @@ impl SessionEngine {
         from: Option<SessionId>,
         src: &MessageProjection,
         marker: Option<&MessageProjection>,
+        resends_folded: bool,
     ) -> Result<(), CoreError> {
         if let Some(from) = from {
             for att in crate::engine::attachments::recorded_attachments(&src.files) {
@@ -980,12 +987,8 @@ impl SessionEngine {
         }
         if let Some(finish) = src.finish {
             let tokens = match src.role {
-                // The fork resends folded parts, invalidating the source usage anchor.
-                Role::Assistant
-                    if src.folded_parts > 0 || !usage_in_current_context(src, marker) =>
-                {
-                    None
-                }
+                // Resent parts invalidate all later usage anchors in this context window.
+                Role::Assistant if resends_folded || !usage_in_current_context(src, marker) => None,
                 Role::Assistant => {
                     // Preserve the context anchor without recording new provider usage.
                     src.usage

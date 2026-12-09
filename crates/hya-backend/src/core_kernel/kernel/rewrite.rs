@@ -1241,6 +1241,173 @@ mod tests {
         assert_fork_usage_after_harness_compaction(true, true).await;
     }
 
+    #[tokio::test]
+    async fn fork_drops_later_usage_after_step_cut() {
+        assert_fork_usage_in_step_cut_window(false).await;
+    }
+
+    #[tokio::test]
+    async fn fork_preserves_usage_after_full_compaction_resets_step_cut_window() {
+        assert_fork_usage_in_step_cut_window(true).await;
+    }
+
+    async fn assert_fork_usage_in_step_cut_window(full_compaction: bool) {
+        use crate::engine::engine::read_in_code_tests::engine;
+        use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
+
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let model = ModelRef::new("p/m");
+        let start_turn = || {
+            log.push_user(session, "next request".into());
+            let message = MessageId::new();
+            log.push(Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: Some(model.clone()),
+            });
+            message
+        };
+        let text = |message, delta| {
+            let part = PartId::new();
+            log.push(Event::TextStart {
+                session,
+                message,
+                part,
+            });
+            log.push(Event::TextDelta {
+                session,
+                message,
+                part,
+                delta,
+            });
+            log.push(Event::TextEnd {
+                session,
+                message,
+                part,
+            });
+        };
+        let compact = |message| {
+            let (events, _) = rewrite_events(&log.snap(), session, message, Initiator::Model, None)
+                .unwrap()
+                .unwrap();
+            for event in events {
+                log.push(event);
+            }
+        };
+        let finish = |message, input| {
+            text(message, "short reply".into());
+            let tokens = TokenUsage {
+                input,
+                ..TokenUsage::default()
+            };
+            log.push(Event::UsageRecorded {
+                session,
+                message: Some(message),
+                step: None,
+                model: model.clone(),
+                purpose: UsagePurpose::Turn,
+                tokens,
+            });
+            log.push(Event::MessageFinished {
+                session,
+                message,
+                role: Role::Assistant,
+                finish: FinishReason::Stop,
+                tokens: Some(tokens),
+                cause: None,
+            });
+        };
+
+        let folded = start_turn();
+        let folded_text = "folded step output from the earlier tool call here\n".repeat(1_000);
+        text(folded, folded_text.clone());
+        log.push(Event::StepStarted {
+            session,
+            message: folded,
+            step: 1,
+            view: None,
+        });
+        compact(folded);
+        finish(folded, 500);
+        finish(start_turn(), 600);
+        if full_compaction {
+            let fresh = start_turn();
+            compact(fresh);
+            finish(fresh, 600);
+        }
+
+        let source = log.snap();
+        assert!(
+            source
+                .session
+                .messages
+                .iter()
+                .any(|m| m.id == folded && m.folded_parts == 1)
+        );
+        assert_eq!(recorded_pressure(&source, Some(10_000)).unwrap().used, 600);
+        let engine = engine().await;
+        let fork = SessionId::new();
+        engine
+            .copy_messages_to_session(fork, &source, None)
+            .await
+            .unwrap();
+        let forked = engine.read_projection(fork).await.unwrap();
+        let transcript = MemTranscript(model.clone());
+        let cx = RewriteCtx {
+            log: &log,
+            transcript: &transcript,
+            session: fork,
+            message: forked.session.messages.last().unwrap().id,
+            model: &model,
+            workdir: Path::new("/w"),
+            projection: &forked,
+            pressure: None,
+            window: Some(ModelWindow {
+                max_context: 10_000,
+                usage_reporting: true,
+                reasoning_replay: ReasoningReplayPolicy::None,
+                sends_tool_images: false,
+            }),
+            overhead_tokens: 0,
+            token_accounting: TokenAccountingMode::Provider,
+            hooks: None,
+            models: None,
+            todo_offered: false,
+        };
+        let messages = transcript.messages(&forked).await.unwrap();
+        let resends_folded = messages.iter().any(|message| {
+            matches!(message, Message::Assistant { parts, .. } if parts.iter().any(
+                |part| matches!(part, Part::Text { text, .. } if text == &folded_text)
+            ))
+        });
+        assert_eq!(resends_folded, !full_compaction);
+        let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
+        let usage = accounting.tokens_in_use(&messages, true);
+        let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
+        if full_compaction {
+            assert_eq!(usage.source, TokenSource::Provider);
+            assert_eq!(pressure.used, 600);
+            assert!(!pressure.over());
+        } else {
+            assert!(
+                pressure.over(),
+                "fork resends 1,000 folded lines with {usage:?}, {pressure:?}, over={}",
+                pressure.over()
+            );
+            assert_eq!(usage.source, TokenSource::Estimate);
+            assert_eq!(pressure.used, accounting.estimate(&messages) as u64);
+            assert!(
+                compacted_messages(&forked)
+                    .iter()
+                    .filter(|m| m.role == Role::Assistant)
+                    .all(|m| m.tokens.is_none())
+            );
+        }
+    }
+
     async fn assert_fork_usage_after_harness_compaction(record_rounds: bool, step_fold: bool) {
         use crate::engine::engine::read_in_code_tests::engine;
         use hya_native_v3_wire::domain::{FinishReason, context_tokens::TokenSource};
