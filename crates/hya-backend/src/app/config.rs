@@ -1372,9 +1372,17 @@ pub(crate) fn parse_models_document(
 }
 
 pub(crate) fn validate_models_document(doc: &DocumentMut) -> Result<String, ConfigEditError> {
+    validate_models_document_for(doc, None)
+}
+
+/// Validates the enabled providers in `only`, or all of them when `only` is `None`.
+fn validate_models_document_for(
+    doc: &DocumentMut,
+    only: Option<&BTreeSet<String>>,
+) -> Result<String, ConfigEditError> {
     let s = doc.to_string();
     provider::parse_models(&s)
-        .and_then(|f| provider::resolve_providers_filtered(&f, None, None, false))
+        .and_then(|f| provider::resolve_providers_filtered(&f, None, only, false))
         .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?;
     Ok(s)
 }
@@ -1461,8 +1469,11 @@ pub(super) fn with_oauth_provider<R>(
         .map_err(|e| config_error(e.into()))?;
     let (created, provider) =
         oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
-    // Validate existing entries too: runtime resolution would reject them after login.
-    let body = validate_models_document(&doc).map_err(|e| config_error(e.into()))?;
+    // A new entry publishes the whole document, so validate all of it. An existing entry
+    // leaves models.toml untouched and runtime rebuilds only this provider, so validate it alone.
+    let only = (!created).then(|| BTreeSet::from([id.to_owned()]));
+    let body =
+        validate_models_document_for(&doc, only.as_ref()).map_err(|e| config_error(e.into()))?;
     let pending = created
         .then(|| stage_doc(&path, &body))
         .transpose()
