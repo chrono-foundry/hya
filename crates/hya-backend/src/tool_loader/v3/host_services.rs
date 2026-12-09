@@ -114,8 +114,7 @@ pub fn decode_v3_event<M>(
         // Kernel-owned session state. Job events have no typed wire form and
         // travel only as AttachedEvent, which is rejected above.
         Some(
-            E::SessionCreated(_)
-            | E::SessionPermissionModeSet(_)
+            E::SessionPermissionModeSet(_)
             | E::SessionArchived(_)
             | E::SessionUnarchived(_)
             | E::TurnBindingRecorded(_),
@@ -649,6 +648,22 @@ wire_conv! {
 }
 
 impl Services {
+    async fn check_session_creation(
+        &self,
+        event: &p::Event,
+        created: &mut HashSet<SessionId>,
+    ) -> Result<()> {
+        if let p::Event::SessionCreated { session, .. } = event
+            && (!created.insert(*session) || self.host.session_exists(*session).await.he()?)
+        {
+            return Err(error(
+                STATUS_PERMISSION_DENIED,
+                format!("duplicate SessionCreated for session {session}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn own(&self, bundle: &str, op: &str) -> Result<()> {
         if bundle == self.bundle {
             return Ok(());
@@ -1308,7 +1323,11 @@ rpc_impl! { session_store {
         let (sess, fence) = (parse(&r.message.session)?, self.fence(r.message.fence.as_ref()).await?);
         check_writes(r.message.events.len())?;
         let evs: Vec<_> = r.message.events.iter().cloned().map(|e| decode_v3_event(&r, sess, e)).collect::<Result<_>>()?;
-        for e in &evs { if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; } }
+        let mut created = HashSet::new();
+        for e in &evs {
+            if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; }
+            self.check_session_creation(e, &mut created).await?;
+        }
         precheck_append_events_response(&evs, c.options.encoding)?;
         let res = self.host.append_events(sess, fence, evs).await.he()?;
         ok_with(|out| { for e in &res { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); } Ok(()) })
@@ -1412,6 +1431,7 @@ rpc_impl! { session_store {
         let m = &r.message;
         check_writes(m.expect.len().saturating_add(m.events.len()).saturating_add(m.acquire.len()).saturating_add(m.release.len()))?;
         let (mut grants, mut events, mut acquire, mut release) = (vec![], vec![], vec![], vec![]);
+        let mut created = HashSet::new();
         for w in &m.events {
             let sess = parse(&w.session)?;
             let ev = decode_v3_event(&r, sess, required(w.event.clone(), "event")?)?;
@@ -1421,6 +1441,7 @@ rpc_impl! { session_store {
                 (_, Some(_)) => return Err(invalid("unexpected prepared capability")),
                 _ => {}
             }
+            self.check_session_creation(&ev, &mut created).await?;
             events.push((sess, ev));
         }
         for e in &m.acquire { let cl = decode_claim(&r, e)?; self.check_claim_req(&cl)?; acquire.push(cl); }
@@ -1945,17 +1966,9 @@ mod tests {
             Payload::SessionPermissionModeSet(w::SessionPermissionModeSet {
                 mode: "yolo".into(),
             }),
-            Payload::SessionCreated(w::SessionCreated {
-                agent: "build".into(),
-                model: Some(w::ModelRef {
-                    provider: "fake".into(),
-                    model: "fake".into(),
-                    ..Default::default()
-                }),
-                workdir: b"/other".to_vec(),
-                kind: w::SessionKind::Project as i32,
-                ..Default::default()
-            }),
+            Payload::SessionArchived(w::SessionArchived::default()),
+            Payload::SessionUnarchived(w::Empty {}),
+            Payload::TurnBindingRecorded(w::TurnBindingRecorded::default()),
         ] {
             let denied = append(Some(payload)).await;
             assert_eq!(denied.code, STATUS_PERMISSION_DENIED, "{}", denied.message);

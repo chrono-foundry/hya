@@ -15,13 +15,13 @@ use crate::engine::{
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
-use crate::tool::host_runtime::HookPoint;
+use crate::tool::host_runtime::{HookPoint, HostRuntime};
 use crate::tool::{PermissionPlane, PermissionPolicy};
 use hya_native_v3_wire::domain::{
     AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
-    dispatch::host::turn_runner,
+    dispatch::host::{session_store, turn_runner},
     rpc::{CallError, Encoded, Method, WireMessage},
     wire::host as h,
 };
@@ -207,14 +207,21 @@ impl Fixture {
         method: Method<I, O>,
         input: I,
     ) -> Packet<O, Attachment> {
+        self.rpc_packet(method, Packet::new(input)).await.unwrap()
+    }
+
+    async fn rpc_packet<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        input: Packet<I, Attachment>,
+    ) -> Result<Packet<O, Attachment>, CallError> {
         relay(
             &self.loaded.client(),
             701,
             (method.id.interface << 16) | method.id.method,
-            Packet::new(input),
+            input,
         )
         .await
-        .unwrap()
     }
 }
 
@@ -278,6 +285,120 @@ async fn service_calls(peer: &V3Client) -> (u64, u64) {
             .unwrap()
             .message;
     (counts.handle, counts.readiness_handle)
+}
+
+#[tokio::test]
+async fn append_batch_creates_child_session_with_parent_extension() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let child = SessionId::new();
+    let mut pkt = Packet::new(h::AppendBatchRequest::default());
+    let payload = pkt
+        .attach(Attachment::Bytes {
+            media: MEDIA_JSON,
+            data: b"{}".to_vec(),
+        })
+        .unwrap();
+    pkt.message.events = vec![
+        h::EventWrite {
+            session: child.to_string(),
+            event: Some(child_created(&f)),
+            capability: None,
+        },
+        h::EventWrite {
+            session: f.session(),
+            event: Some(w::Event {
+                payload: Some(w::event::Payload::Extension(w::EventExtension {
+                    bundle: ID.into(),
+                    kind: "member_spawned".into(),
+                    payload: Some(payload),
+                })),
+            }),
+            capability: None,
+        },
+    ];
+    let reply = f
+        .rpc_packet(session_store::APPEND_BATCH, pkt)
+        .await
+        .unwrap();
+    assert_eq!(reply.message.envelopes.len(), 2);
+    let child = f.host.session_metadata(child).await.unwrap().unwrap();
+    assert_eq!(child.parent, Some(f.root));
+    assert!(f.engine.store().replay(f.root).await.unwrap().iter().any(|envelope| {
+        matches!(&envelope.event, Event::Extension { bundle, kind, .. } if bundle == ID && kind == "member_spawned")
+    }));
+}
+
+#[tokio::test]
+async fn session_store_rejects_duplicate_session_creates_before_writing() {
+    let f = Fixture::build(Vec::new(), false).await;
+    let store = f.engine.store();
+    let existing = SessionId::new();
+    let reply = f
+        .rpc(
+            session_store::APPEND_EVENTS,
+            h::AppendEventsRequest {
+                session: existing.to_string(),
+                events: vec![child_created(&f)],
+                fence: None,
+            },
+        )
+        .await;
+    assert_eq!(reply.message.envelopes.len(), 1);
+    for batch in [false, true] {
+        let new_session = SessionId::new();
+        for (target, count) in [(existing, 1), (new_session, 2)] {
+            let created = child_created(&f);
+            let error = if batch {
+                f.rpc_packet(
+                    session_store::APPEND_BATCH,
+                    Packet::new(h::AppendBatchRequest {
+                        events: (0..count)
+                            .map(|_| h::EventWrite {
+                                session: target.to_string(),
+                                event: Some(created.clone()),
+                                capability: None,
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap_err()
+            } else {
+                f.rpc_packet(
+                    session_store::APPEND_EVENTS,
+                    Packet::new(h::AppendEventsRequest {
+                        session: target.to_string(),
+                        events: vec![created; count],
+                        fence: None,
+                    }),
+                )
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(error.code, STATUS_PERMISSION_DENIED, "{error}");
+        }
+        assert_eq!(store.replay(existing).await.unwrap().len(), 1);
+        assert!(!store.session_exists(new_session).await.unwrap());
+        assert!(store.replay(new_session).await.unwrap().is_empty());
+    }
+}
+
+fn child_created(f: &Fixture) -> w::Event {
+    w::Event {
+        payload: Some(w::event::Payload::SessionCreated(w::SessionCreated {
+            parent: Some(f.session()),
+            agent: "worker".into(),
+            model: Some(w::ModelRef {
+                provider: "fake".into(),
+                model: "fake".into(),
+                ..Default::default()
+            }),
+            workdir: f._dir.path().as_os_str().as_encoded_bytes().to_vec(),
+            project: Some(f.project.to_string()),
+            kind: w::SessionKind::Project as i32,
+        })),
+    }
 }
 
 #[tokio::test]

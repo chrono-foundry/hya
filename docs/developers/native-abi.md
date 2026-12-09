@@ -233,7 +233,7 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 
 | Host Service (`hya.native.v3.host.*`) | ID | Capabilities |
 | --- | ---: | --- |
-| `SessionStore` | `1` | Read/append events and batches, paged `ReadProjection` / `ReadExtensionState`, stage tool-bound extension events, query `ProjectChanges` and `AllowedWorkspaceRoots`. Appending the kernel-owned `SessionCreated`, `SessionPermissionModeSet`, `SessionArchived`, `SessionUnarchived` or `TurnBindingRecorded` fails with `PERMISSION_DENIED`. Bundles create sessions through `TurnRunner.SpawnSessionAndRun`. |
+| `SessionStore` | `1` | Read/append events and batches, paged `ReadProjection` / `ReadExtensionState`, stage tool-bound extension events, query `ProjectChanges` and `AllowedWorkspaceRoots`. Bundles may append `SessionCreated` for a new target session. A creation for an existing session or a repeated creation for the same session in one request fails with `PERMISSION_DENIED`. Appending the kernel-owned `SessionPermissionModeSet`, `SessionArchived`, `SessionUnarchived` or `TurnBindingRecorded` also fails with `PERMISSION_DENIED`. `AttachedEvent` is rejected with `INVALID_ARGUMENT`. |
 | `BundleStorage` | `2` | Per-bundle durable CAS key-value state (`GetState`/`PutState`), fenced distributed leases (`AcquireClaim`/`RenewClaim`/`ReleaseClaim`), and conflated transient state watches. |
 | `TurnRunner` | `3` | `RunTurn`, `RunTurnWithAdmission` (paired with `bundle.Admission`), `SpawnSessionAndRun`, `StopFencedSidecar`, `CancelTurn`, and `TurnStatus`. |
 | `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
