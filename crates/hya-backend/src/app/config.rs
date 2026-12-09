@@ -24,7 +24,7 @@ use crate::plugin::{
     config::{PluginEntry, PluginSpec},
     mcp::McpServerConfig,
 };
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{OAuthError, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
@@ -1403,51 +1403,71 @@ pub fn ensure_oauth_provider(
     kind: &str,
     url: &str,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    let provider = ensure_oauth_provider_config(cfg, id, kind, url)?;
+    let provider = edit_models(cfg, |doc| oauth_provider_entry(doc, id, kind, url))?;
     Ok((provider.kind, provider.base_url))
 }
 
-fn ensure_oauth_provider_config(
-    cfg: &Path,
+fn oauth_provider_entry(
+    doc: &mut DocumentMut,
     id: &str,
     kind: &str,
     url: &str,
-) -> anyhow::Result<provider::ProviderConfig> {
-    Ok(edit_models(cfg, |doc| {
-        let ps = table_at(doc.as_table_mut(), "providers")?;
-        let created = !ps.get(id).is_some_and(|p| p.as_table_like().is_some());
-        if created {
-            let p = table_at(ps, id)?;
-            set_value(p, "kind", kind);
-            set_value(p, "base_url", url);
-            p.insert("models", value(Array::new()));
-        }
-        let provider = provider::parse_models(&doc.to_string())?
-            .providers
-            .remove(id)
-            .with_context(|| format!("read provider {id}"))?;
-        Ok((created, provider))
-    })?)
+) -> Result<(bool, provider::ProviderConfig), ConfigEditError> {
+    let providers = table_at(doc.as_table_mut(), "providers")?;
+    let created = !providers
+        .get(id)
+        .is_some_and(|p| p.as_table_like().is_some());
+    if created {
+        let entry = table_at(providers, id)?;
+        set_value(entry, "kind", kind);
+        set_value(entry, "base_url", url);
+        entry.insert("models", value(Array::new()));
+    }
+    let provider = provider::parse_models(&doc.to_string())?
+        .providers
+        .remove(id)
+        .with_context(|| format!("read provider {id}"))?;
+    Ok((created, provider))
 }
 
 pub(super) struct OAuthProviderConfig {
+    pub path: PathBuf,
     pub kind: Option<String>,
     pub base_url: Option<String>,
     pub headers: BTreeMap<String, String>,
 }
 
-pub(super) fn prepare_oauth_provider(
+pub(super) fn with_oauth_provider<R>(
     cfg: &Path,
     id: &str,
     kind: &str,
     url: &str,
-) -> anyhow::Result<OAuthProviderConfig> {
-    let provider = ensure_oauth_provider_config(cfg, id, kind, url)?;
-    Ok(OAuthProviderConfig {
+    save_credential: impl FnOnce(&OAuthProviderConfig) -> std::io::Result<R>,
+) -> Result<(OAuthProviderConfig, R), OAuthError> {
+    let config_error = |e: anyhow::Error| OAuthError::Config(e.to_string());
+    let report = load_existing_layers(cfg, &[]).map_err(config_error)?;
+    let path = models_path_from_report(cfg, &report);
+    let _lock = lock_for(&path).map_err(config_error)?;
+    let mut doc = parse_models_document(&path, read_opt(&path).map_err(config_error)?)
+        .map_err(|e| config_error(e.into()))?;
+    let (created, provider) =
+        oauth_provider_entry(&mut doc, id, kind, url).map_err(|e| config_error(e.into()))?;
+    let pending = created
+        .then(|| validate_models_document(&doc))
+        .transpose()
+        .map_err(|e| config_error(e.into()))?;
+    let provider_config = OAuthProviderConfig {
+        path,
         kind: provider.effective_kind(id).map(str::to_owned),
         base_url: provider.effective_base_url(id).map(str::to_owned),
-        headers: provider::expand_hdrs(&provider.headers, true)?,
-    })
+        headers: provider::expand_hdrs(&provider.headers, true).map_err(config_error)?,
+    };
+    // The file lock covers validation and publication of the staged provider entry.
+    let saved = save_credential(&provider_config)?;
+    if let Some(pending) = pending {
+        save_doc(&provider_config.path, &pending).map_err(|e| config_error(e.into()))?;
+    }
+    Ok((provider_config, saved))
 }
 
 pub fn upsert_provider_entry(

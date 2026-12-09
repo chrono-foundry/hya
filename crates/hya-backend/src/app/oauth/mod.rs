@@ -213,35 +213,35 @@ pub(crate) async fn login(
     let config_path = opts
         .config_path
         .unwrap_or_else(config::expected_config_path);
-    // Runs before the credential is saved so a models.toml error saves nothing.
-    let provider_config = config::prepare_oauth_provider(&config_path, p, &kind, &base_url)
-        .map_err(|e| OAuthError::Config(e.to_string()))?;
+    let (provider_config, saved) =
+        config::with_oauth_provider(&config_path, p, &kind, &base_url, |provider| {
+            let normalized = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
+            let login_url = normalized(&base_url);
+            let needs_fallback = opts.base_url.is_none()
+                && (login_url.is_none()
+                    || provider.base_url.as_deref().and_then(normalized) != login_url);
+            store.save_account_with_endpoint(
+                p,
+                &auth_cred,
+                SaveAccountOptions {
+                    mode: if opts.new_account {
+                        SaveAccountMode::InsertNew
+                    } else {
+                        SaveAccountMode::ReplaceOrInsert
+                    },
+                    label: opts.label,
+                    base_url: opts.base_url,
+                    headers: Default::default(),
+                },
+                opts.account,
+                needs_fallback.then_some(&base_url),
+            )
+        })?;
     if let Some(k) = provider_config.kind.filter(|k| *k != kind) {
         eprintln!(
             "hya: provider `{p}` in models.toml has kind `{k}`; OAuth login uses `{kind}`. The provider entry was left unchanged"
         );
     }
-    let provider_base_url = provider_config.base_url.as_deref();
-    let normalized = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
-    let login_url = normalized(&base_url);
-    let needs_fallback = opts.base_url.is_none()
-        && (login_url.is_none() || provider_base_url.and_then(normalized) != login_url);
-    let saved = store.save_account_with_endpoint(
-        p,
-        &auth_cred,
-        SaveAccountOptions {
-            mode: if opts.new_account {
-                SaveAccountMode::InsertNew
-            } else {
-                SaveAccountMode::ReplaceOrInsert
-            },
-            label: opts.label,
-            base_url: opts.base_url,
-            headers: Default::default(),
-        },
-        opts.account,
-        needs_fallback.then_some(&base_url),
-    )?;
     let base_url = saved
         .base_url
         .or(provider_config.base_url)
@@ -744,6 +744,51 @@ base_url = "https://configured.invalid/v1"
                 .remove(0);
             assert_eq!(saved.base_url, None);
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_login_label_leaves_models_and_auth_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_path = dir.path().join("models.toml");
+        let models_before = "# Keep this comment\nschema_version = 1\n";
+        std::fs::write(&models_path, models_before).unwrap();
+        let auth_path = crate::app::auth::auth_file_in(dir.path());
+        JsonFileCredentialStore::new(auth_path.clone())
+            .save_account(
+                "oauth-test",
+                &AuthCredential::OAuth(DummyFlow.credential("other-account")),
+                SaveAccountOptions {
+                    label: Some("work".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let auth_before = std::fs::read(&auth_path).unwrap();
+        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.new_account = true;
+        opts.label = Some("work".into());
+        let err = login(opts, &kinds).await.unwrap_err();
+        assert!(
+            matches!(err, OAuthError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                && e.to_string().contains("already has an account labeled `work`"))
+        );
+        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
+        assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
+    }
+
+    #[tokio::test]
+    async fn malformed_models_config_leaves_auth_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_path = dir.path().join("models.toml");
+        let models_before = "schema_version = 1\n[providers.oauth-test\n";
+        std::fs::write(&models_path, models_before).unwrap();
+        let auth_path = crate::app::auth::auth_file_in(dir.path());
+        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+        let error = login(opts, &kinds).await.unwrap_err();
+
+        assert!(matches!(error, OAuthError::Config(_)));
+        assert!(!auth_path.exists());
+        assert_eq!(std::fs::read_to_string(models_path).unwrap(), models_before);
     }
 
     #[tokio::test]
