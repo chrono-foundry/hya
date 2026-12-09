@@ -825,7 +825,9 @@ base_url = "https://configured.invalid/v1"
     fn models_rename_failure_rolls_back_credentials() {
         use std::fs;
 
-        for existing in [false, true] {
+        for (existing, other_provider) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let config = tempfile::tempdir().unwrap();
             let auth = tempfile::tempdir().unwrap();
             let models_path = config.path().join("models.toml");
@@ -839,6 +841,23 @@ base_url = "https://configured.invalid/v1"
             let mut credential = DummyFlow.credential("other-account");
             credential.client_id = Some("client".into());
             let credential = AuthCredential::OAuth(credential);
+            if other_provider {
+                let id = store.save("other-provider", &credential).unwrap();
+                store
+                    .begin_logout("other-provider", id)
+                    .unwrap()
+                    .unwrap()
+                    .finish(false)
+                    .unwrap();
+                store
+                    .save(
+                        "other-provider",
+                        &AuthCredential::Api {
+                            token: "fixture-api-key".into(),
+                        },
+                    )
+                    .unwrap();
+            }
             let account = existing.then(|| {
                 let id = store.save("oauth-test", &credential).unwrap();
                 store
@@ -849,8 +868,8 @@ base_url = "https://configured.invalid/v1"
                     .unwrap();
                 id
             });
-            let before =
-                existing.then(|| (fs::read(&auth_path).unwrap(), fs::read(&regs_path).unwrap()));
+            let before = (existing || other_provider)
+                .then(|| (fs::read(&auth_path).unwrap(), fs::read(&regs_path).unwrap()));
 
             let error = store
                 .save_login(

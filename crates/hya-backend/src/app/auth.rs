@@ -988,11 +988,7 @@ impl JsonFileCredentialStore {
         };
         let auth_backup = stage_credential_backup(&self.path)?;
         let regs_path = self.regs_path();
-        let regs_backup = if regs.contains_key(p) {
-            stage_credential_backup(&regs_path)?
-        } else {
-            None
-        };
+        let regs_backup = stage_credential_backup(&regs_path)?;
         let regs_changed = self.write_provider(p, cur, raw_creds, regs, false)?;
         if let Err(error) = models.persist(models_path) {
             let mut message = format!("publish {}: {}", models_path.display(), error.error);
