@@ -757,22 +757,30 @@ async fn probe_idle(
         let req = hyper::Request::get("/v2/health")
             .header(hyper::header::HOST, "127.0.0.1")
             .body(Empty::<Bytes>::new())?;
-        // Read the body too, so the next probe reuses this connection.
         let answered = async {
-            let response = tx.send_request(req).await?;
+            let response = tx
+                .send_request(req)
+                .await
+                .context("the remote backend health probe failed")?;
             let status = response.status();
-            response.into_body().collect().await?;
-            Ok::<_, hyper::Error>(status)
+            response
+                .into_body()
+                .collect()
+                .await
+                .context("the remote backend health probe failed")?;
+            ensure!(
+                status.is_success(),
+                "the remote backend health probe returned HTTP {status}"
+            );
+            // Let Hyper finish the response and confirm the connection is reusable
+            // before treating closure as a cut during an idle gap.
+            tx.ready()
+                .await
+                .context("cannot measure relay idle cutoff over a non-persistent HTTP connection")
         };
-        let status = timeout(probe_timeout, answered)
+        timeout(probe_timeout, answered)
             .await
             .context("the remote backend health probe timed out")?
-            .context("the remote backend health probe failed")?;
-        ensure!(
-            status.is_success(),
-            "the remote backend health probe returned HTTP {status}"
-        );
-        Ok(())
     };
     probe().await?;
     let mut survived = 0;
@@ -1069,6 +1077,46 @@ mod tests {
             request.push(server.read_u8().await.unwrap());
         }
         assert!(request.starts_with(b"GET /v2/health HTTP/1.1\r\n"));
+    }
+
+    async fn assert_non_persistent_probe_error(responses: &[&[u8]]) {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let serve = async {
+            for response in responses {
+                read_health_request(&mut server).await;
+                server.write_all(response).await.unwrap();
+            }
+            server
+        };
+
+        // Keep the stream open so any closure comes from HTTP alone.
+        let (result, _server) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot measure relay idle cutoff over a non-persistent HTTP connection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_rejects_initial_connection_close() {
+        assert_non_persistent_probe_error(&[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_rejects_http_10_without_keep_alive() {
+        assert_non_persistent_probe_error(&[b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_probe_rejects_connection_close_after_a_gap() {
+        assert_non_persistent_probe_error(&[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, ClOsE\r\n\r\n{}",
+        ])
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
