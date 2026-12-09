@@ -58,6 +58,29 @@ test.concurrent("real PTY renders overwritten cells, truecolor, wide glyphs, DSR
   ])
 })
 
+test.concurrent("focus waits for focus reporting enabled after the first paint and fails if the app exits first", async () => {
+  await Promise.all([
+    (async () => {
+      // The app paints before it enables CSI ?1004h, as the TUI does.
+      const late = `process.stdin.setRawMode(true); process.stdout.write("ready\\r\\n"); setTimeout(() => process.stdout.write("\\x1b[?1004h"), 300);
+        let rx = ""; process.stdin.on("data", b => { rx += b.toString("hex"); process.stdout.write("\\x1b[2;1H\\x1b[2Kinput:" + rx); });`
+      const t = PtyTerminal.launch(["bun", "-e", late], { cols: 80, rows: 24 })
+      try {
+        await t.waitForText("ready")
+        await t.focus(true)
+        await t.waitForText(`input:${Buffer.from("\x1b[I").toString("hex")}`)
+      } finally { await t.close() }
+    })(),
+    (async () => {
+      const t = PtyTerminal.launch(["sh", "-c", "printf ready; sleep 0.3; exit 7"])
+      try {
+        await t.waitForText("ready")
+        await expect(t.focus(true)).rejects.toThrow("Process exited (7) while waiting for terminal focus reporting")
+      } finally { await t.close() }
+    })(),
+  ])
+})
+
 test.concurrent("OpenTUI renders at cell dimensions and handles real key input and resize", async () => {
   const terminal = PtyTerminal.launch(["bun", fileURLToPath(new URL("../e2e/fixtures/opentui-probe.ts", import.meta.url))], { cols: 100, rows: 30 })
   try {
