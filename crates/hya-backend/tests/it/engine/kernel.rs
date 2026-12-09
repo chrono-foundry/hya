@@ -2045,6 +2045,60 @@ impl Drop for BashGroupFile {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_stops_capture_writers_after_the_shell_exits() {
+    let dir = super::support::TestDir::new("kernel-tool");
+    let pid_file = PidFile(dir.path().join("writer.pid"));
+    let bash = builtin_tool("bash");
+    let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        bash.execute(
+            &ctx,
+            json!({"command": r#"
+python3 -c '
+import os, time
+while not os.path.exists("write"):
+    time.sleep(0.01)
+chunk = b"x" * (1 << 20)
+for _ in range(65):
+    os.write(1, chunk)
+time.sleep(30)
+' & echo $! > writer.pid
+echo started
+"#}),
+        ),
+    )
+    .await
+    .expect("the writer must not delay the foreground result")
+    .unwrap();
+    assert_eq!(result["output"], "started\n[exit code: 0]");
+    let pid = std::fs::read_to_string(&pid_file.0).unwrap();
+    let proc_stat = format!("/proc/{}/stat", pid.trim());
+    assert!(
+        !std::fs::read_to_string(&proc_stat)
+            .unwrap()
+            .contains(") Z ")
+    );
+    // The child starts filling the capture only after the tool has returned.
+    std::fs::write(dir.path().join("write"), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::read_to_string(&proc_stat) {
+                Ok(stat) if stat.contains(") Z ") => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                result => {
+                    result.unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("an over-limit capture writer survived the foreground call");
+}
+
 async fn bash_result_after_timeout(dir: &Path, input: Value, wait: Duration) -> Value {
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(dir, &CancellationToken::new());
@@ -3112,8 +3166,15 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
     {
         let deadline = deadline::install_scoped(Duration::from_secs(180));
         let cancel = CancellationToken::new();
-        let run =
-            |command, wait| BudgetGroup::run(command, deadline::current(), &cancel, sleep(wait));
+        let run = |command, wait| {
+            BudgetGroup::run(
+                command,
+                deadline::current(),
+                &cancel,
+                sleep(wait),
+                std::future::pending(),
+            )
+        };
         let mut sleeper = Command::new("sleep");
         sleeper.arg("60");
         let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));
@@ -3158,7 +3219,9 @@ async fn bash_unbudgeted_shutdown_child() {
         return;
     }
     let cancel = CancellationToken::new();
-    let run = |command, wait| BudgetGroup::run(command, None, &cancel, sleep(wait));
+    let run = |command, wait| {
+        BudgetGroup::run(command, None, &cancel, sleep(wait), std::future::pending())
+    };
     let mut sleeper = Command::new("sleep");
     sleeper.arg("60");
     let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));

@@ -49,6 +49,7 @@ impl BudgetGroup {
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
         timer: impl Future<Output = ()> + Send + 'static,
+        capture_limit: impl Future<Output = io::Result<()>> + Send + 'static,
     ) -> Result<GroupOutcome, ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {
@@ -67,7 +68,8 @@ impl BudgetGroup {
             .ok();
         let cap = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
-            let (_cap, _reg, _host) = (cap, reg, host);
+            let tokens = (cap, reg, host);
+            tokio::pin!(capture_limit);
             let fg: Result<Option<ExitStatus>, ToolError> = tokio::select! {
                 biased;
                 () = gcancel.cancelled() => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
@@ -76,6 +78,7 @@ impl BudgetGroup {
                     Ok(None) => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
                     Err(e) => Err(e.into()),
                 },
+                r = &mut capture_limit => r.map(|()| None).map_err(Into::into),
                 s = wait_leader(pgid) => s.map(Some).map_err(Into::into),
                 () = timer => peek_exit(pgid).map_err(Into::into),
             };
@@ -85,6 +88,16 @@ impl BudgetGroup {
                     {
                         let _ = g.0.wait().await;
                         g.detach();
+                        // The tool is done, but descendants can still append to its capture.
+                        drop(tokens);
+                        let monitor = tokio::select! {
+                            biased;
+                            r = capture_limit => r.and_then(|()| signal_group(pgid, libc::SIGKILL).map(|_| ())),
+                            r = wait_detached_group(pgid) => r,
+                        };
+                        if let Err(e) = monitor {
+                            tracing::warn!(pgid, error = %e, "failed to supervise detached Bash capture");
+                        }
                     } else {
                         let _ = g.stop(true).await;
                     }
@@ -199,6 +212,21 @@ impl BudgetGroup {
         self.detach();
         Ok(())
     }
+}
+
+async fn wait_detached_group(pgid: u32) -> io::Result<()> {
+    while signal_group(pgid, 0)? {
+        #[cfg(target_os = "linux")]
+        if !tokio::task::spawn_blocking(move || group_live(pgid))
+            .await
+            .map_err(io::Error::other)?
+        {
+            break;
+        }
+        // Capture size is polled separately so group enumeration can run less often.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
 }
 
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
@@ -332,6 +360,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 tokio::time::sleep(Duration::from_secs(5)),
+                std::future::pending(),
             ),
         )
         .await
@@ -346,7 +375,13 @@ mod tests {
             .args(["-c", "sleep 60 & echo $$ > pgid; wait"]);
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(30);
-        let group = BudgetGroup::run(cmd, None, &cancel, tokio::time::sleep(timeout));
+        let group = BudgetGroup::run(
+            cmd,
+            None,
+            &cancel,
+            tokio::time::sleep(timeout),
+            std::future::pending(),
+        );
         let started = async {
             let pid_file = root.join("pgid");
             let pgid = tokio::time::timeout(Duration::from_secs(5), async {

@@ -36,6 +36,9 @@ and a path to the full output in `.hya/tool-output/`. Bash removes these output 
 after 7 days. A foreground command that writes more than 64 MiB (67,108,864 bytes) of
 output is stopped: Bash kills its process group, keeps the first 64 MiB, and `exit_code`
 is `null`.
+If the shell exits while a same-group descendant still holds the capture open,
+the call returns the shell's result immediately. Bash continues checking the
+capture size and stops the group if it exceeds the limit.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 

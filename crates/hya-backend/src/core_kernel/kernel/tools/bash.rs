@@ -132,17 +132,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .stderr(file);
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
-    let timer = async move {
-        tokio::select! {
-            () = tokio::time::sleep(limit) => {}
-            () = async {
-                while !size.metadata().is_ok_and(|m| m.len() > MAX_CAPTURE) {
-                    tokio::time::sleep(CAPTURE_POLL).await;
-                }
-            } => {}
+    let capture_limit = async move {
+        while size.metadata()?.len() <= MAX_CAPTURE {
+            tokio::time::sleep(CAPTURE_POLL).await;
         }
+        Ok(())
     };
-    let outcome = BudgetGroup::run(proc, dl, &cancel, timer).await?;
+    let outcome =
+        BudgetGroup::run(proc, dl, &cancel, tokio::time::sleep(limit), capture_limit).await?;
     let (output, spilled, capped) = tokio::task::spawn_blocking(move || {
         let n = std::fs::metadata(&path)?.len();
         let len = n.min(MAX_CAPTURE);
