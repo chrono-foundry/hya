@@ -226,16 +226,21 @@ async fn prepare_phased(
     timeout: Duration,
 ) -> Result<PreparedMcpServer, McpStartupError> {
     let at = |phase| move |error| McpStartupError { phase, error };
-    let init = client.initialize().await.map_err(at("initialize"))?;
+    let init = client.initialize(timeout).await.map_err(at("initialize"))?;
     let instructions = init
         .get("instructions")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    client
-        .notify("notifications/initialized", json!({}))
+    let initialized = "notifications/initialized";
+    tokio::time::timeout(timeout, client.notify(initialized, json!({})))
         .await
+        .unwrap_or_else(|_| {
+            Err(McpError::Timeout {
+                method: initialized.into(),
+            })
+        })
         .map_err(at("initialize"))?;
     let val = client
         .call("tools/list", json!({}), timeout)
@@ -568,6 +573,53 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(server.tools()[0].name(), "mcp__good__ping");
         assert!(server.resources().is_empty());
+    }
+
+    /// A stdio peer that answers `initialize` after `delay` and everything else at once.
+    fn slow_initialize_peer(delay: Duration) -> McpClient {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client_io);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id") else { continue };
+                let result = match req["method"].as_str().unwrap() {
+                    "initialize" => {
+                        tokio::time::sleep(delay).await;
+                        json!({"capabilities": {}})
+                    }
+                    "tools/list" => json!({"tools": []}),
+                    _ => json!({"resources": []}),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+                if sw.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        McpClient::new(r, w)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initialize_uses_the_configured_timeout() {
+        let delay = Duration::from_secs(6);
+        let client = slow_initialize_peer(delay);
+        assert!(
+            prepare_phased("slow".into(), client, None, delay * 2)
+                .await
+                .is_ok()
+        );
+        let client = slow_initialize_peer(delay);
+        let error = prepare_phased("slow".into(), client, None, delay / 2)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.phase, "initialize");
+        assert!(matches!(error.error, McpError::Timeout { .. }), "{error}");
     }
 
     #[tokio::test]
