@@ -778,39 +778,50 @@ fn brace_command_substitution_requires_explicit_allow_and_keeps_deny() {
             "{cmd:?}"
         );
     }
-    for cmd in [
-        "git diff '${ echo hidden; }'",
-        "git diff ${x:-'a|b'}",
-        r#"git diff "${x:-a}""#,
-    ] {
+    // Quoted literal text is a plain word.
+    assert_eq!(
+        rules.evaluate_resource(
+            &Action::Bash,
+            &Resource::Command("git diff '${ echo hidden; }'".into()),
+            None
+        ),
+        Mode::Allow
+    );
+    let bypass = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    });
+    for cmd in ["git diff ${x:-'a|b'}", r#"git diff "${x:-a}""#] {
         let resource = Resource::Command(cmd.into());
         assert_eq!(
             rules.evaluate_resource(&Action::Bash, &resource, None),
+            Mode::Ask,
+            "{cmd:?}"
+        );
+        assert_eq!(
+            bypass.evaluate_resource(&Action::Bash, &resource, None),
             Mode::Allow,
             "{cmd:?}"
         );
     }
 }
 
+/// Bash expands a parameter word as text, so a separator in it runs nothing,
+/// but a substitution in it runs.
 #[test]
-fn parameter_word_separators_require_explicit_allow_and_keep_deny() {
-    let allow_only = policy(&["Bash(git diff *)"], &[]);
+fn parameter_words_are_text_but_their_substitutions_run() {
     let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
-    for cmd in ["git diff ${x:-a|b}", "git diff ${x:- #; echo hidden; }"] {
-        assert_eq!(
-            allow_only.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
-            Mode::Ask,
-            "{cmd:?}"
-        );
-    }
-    for cmd in [
-        "git diff ${x:- #; echo hidden; }",
-        r#"git diff "${x:-$(echo hidden)}""#,
-        "X=${x:-a echo hidden }",
+    for (cmd, expected) in [
+        ("git diff ${x:-a|b}", Mode::Ask),
+        ("git diff ${x:- #; echo hidden; }", Mode::Ask),
+        ("X=${x:-a echo hidden }", Mode::Ask),
+        (r#"git diff "${x:-$(echo hidden)}""#, Mode::Deny),
+        ("git diff ${x:-`echo hidden`}", Mode::Deny),
     ] {
         assert_eq!(
             rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
-            Mode::Deny,
+            expected,
             "{cmd:?}"
         );
     }
@@ -835,19 +846,25 @@ fn env_prefix_with_parameter_expansion_keeps_deny() {
     }
 }
 
+/// Parameter words nest up to 16 parses; deeper input is unanalyzable.
 #[test]
 fn deeply_nested_parameter_expansion_keeps_deny() {
     let rules = policy(&["Bash(git diff *)"], &["Bash(echo hidden*)"]);
-    for depth in [32, 33, 64] {
+    let bypass = PermissionPolicy::with_mode(PermissionModel::Bypass);
+    for (depth, analyzable) in [(8, true), (16, true), (17, false), (64, false)] {
         let expansion = format!("{}x{}", "${x:-".repeat(depth), "}".repeat(depth));
-        for (suffix, expected) in [("; echo hidden", Mode::Deny), ("", Mode::Allow)] {
+        let eval = |p: &PermissionPolicy, suffix: &str| {
             let resource = Resource::Command(format!("git diff {expansion}{suffix}"));
-            assert_eq!(
-                rules.evaluate_resource(&Action::Bash, &resource, None),
-                expected,
-                "{depth} levels, suffix {suffix:?}"
-            );
-        }
+            p.evaluate_resource(&Action::Bash, &resource, None)
+        };
+        assert_eq!(eval(&rules, "; echo hidden"), Mode::Deny, "{depth}");
+        let (plain, bypassed) = if analyzable {
+            (Mode::Ask, Mode::Allow)
+        } else {
+            (Mode::Deny, Mode::Ask)
+        };
+        assert_eq!(eval(&rules, ""), plain, "{depth}");
+        assert_eq!(eval(&bypass, ""), bypassed, "{depth}");
     }
 }
 
@@ -911,8 +928,8 @@ fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
         for (cmd, unanalyzable) in [
             ("git diff ${ echo a; }".to_owned(), true),
             (r#"git diff "${x:-unclosed""#.to_owned(), true),
-            (alternating(32), false),
-            (alternating(33), true),
+            (alternating(8), false),
+            (alternating(9), true),
         ] {
             let resource = Resource::Command(cmd.clone());
             for (denies, asks, expected) in [
@@ -1381,8 +1398,6 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "echo \"${x:-'hello'}\"",
         "echo \"${x:-\"hello\"}\"",
         "[[ a == a ]] && echo ok",
-        "[[ 'issue#12' =~ ^(issue)#([0-9]+)$ ]] && echo ok",
-        "[[ c#b =~ a|#b ]] && echo ok",
         "[[ a =~ [[:space:]] ]] || echo ok",
         "[[ a == =~ ]] || echo ok",
         "[[ ! -z a && (a == a || b =~ ^(x|y)$) ]] && echo ok",
@@ -1411,8 +1426,15 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "for ((i=0;i<1;i++)) do echo ok; done",
         "set -- a; for x do echo ok; done",
         "cat <<E; echo $(echo a\nb)\nE",
-        "(echo ok)#c",
         "echo a | time cat",
+        "cd crates && cargo test --locked -p hya-backend --lib tool:: 2>&1 | tail -20",
+        "for f in *.rs; do wc -l \"$f\"; done | sort -n | tail -5",
+        "python3 - <<'EOF'\nimport json\nprint(json.dumps({'a': 1}))\nEOF",
+        "if [ -f Cargo.toml ]; then cargo fmt --all -- --check || echo needs-fmt; fi",
+        "export RUST_LOG=debug; cargo run -q -- --help >/tmp/out.txt 2>&1; echo $?",
+        "find . -name '*.rs' -print0 | xargs -0 grep -l 'unwrap()' | head",
+        "x=$(git rev-parse HEAD); echo \"${x:0:8}\"",
+        "case \"$OSTYPE\" in linux*) echo linux ;; darwin*) echo mac ;; *) echo other ;; esac",
     ];
     let mut failures = Vec::new();
     for (default_mode, deny, expected) in [
@@ -1544,6 +1566,8 @@ fn bash_scanner_checks_commands_inside_process_arithmetic_and_case() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `brush-parser` ends `$(...)` at the `)` of a `case` pattern without a
+/// leading `(` (reubeno/brush#1052), so such input fails closed.
 #[test]
 fn bash_scanner_accepts_benign_case_commands() {
     for (default_mode, expected) in [
@@ -1558,11 +1582,10 @@ fn bash_scanner_accepts_benign_case_commands() {
         })
         .unwrap();
         for cmd in [
-            r#"git diff "$(case a in a) echo ok ;; esac)""#,
             r#"git diff "$(case b in (a) echo a ;& (b|c) echo b ;;& (*) echo rest; esac)""#,
             r#"git diff "$(echo case)""#,
             r#"git diff "$(case ')' in (')') { echo ok; } esac)""#,
-            "git diff \"$(ca\\\nse a i\\\nn a) case a in (a) echo ok ;; esac ;; esac)\"",
+            "case a in a) echo ok ;; esac; git diff",
         ] {
             assert_eq!(
                 rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
@@ -1571,6 +1594,8 @@ fn bash_scanner_accepts_benign_case_commands() {
             );
         }
         for cmd in [
+            r#"git diff "$(case a in a) echo ok ;; esac)""#,
+            "git diff \"$(ca\\\nse a i\\\nn a) case a in (a) echo ok ;; esac ;; esac)\"",
             r#"git diff "$(case a a) echo ok ;; esac)""#,
             r#"git diff "$(case a in a) echo ok)""#,
             r#"git diff "$(case a in a | ) echo ok ;; esac)""#,
@@ -1585,7 +1610,8 @@ fn bash_scanner_accepts_benign_case_commands() {
 }
 
 /// Bash evaluates the value of `x` as code in `${!x}`, `${a[x]}`, `${v:x}`,
-/// and `${x@P}`, so a prefix rule cannot see what such a word runs.
+/// and `${x@P}`, so no static rule sees what such a word runs: a prefix rule
+/// never allows it, and a deny rule cannot match what it runs.
 #[test]
 fn bash_scanner_requires_explicit_allow_for_value_evaluation() {
     let rules = policy(&["Bash(git diff *)"], &["Bash(hidden*)"]);
@@ -1599,15 +1625,10 @@ fn bash_scanner_requires_explicit_allow_for_value_evaluation() {
         "git diff ${#a[_]}",
         "git diff ${a[@]@\\\nP}",
         "git diff \"${x:-${_:_}}\"",
+        "git diff \"${a[@]}\"",
+        "git diff ${#a[*]} ${x:-1}",
     ] {
-        assert_eq!(
-            rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
-            Mode::Ask,
-            "{cmd:?}"
-        );
-    }
-    for cmd in ["git diff \"${a[@]}\"", "git diff ${#a[*]} ${x:-1}"] {
-        assert_eq!(
+        assert_ne!(
             rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
             Mode::Allow,
             "{cmd:?}"
@@ -1619,11 +1640,386 @@ fn bash_scanner_requires_explicit_allow_for_value_evaluation() {
         ..Default::default()
     })
     .unwrap();
-    for cmd in [r#"echo "${arr[0]}""#, r#"echo "${x:0:5}""#, "echo ${!x}"] {
+    for cmd in [
+        r#"echo "${arr[0]}""#,
+        r#"echo "${x:0:5}""#,
+        "echo ${!x}",
+        "git diff \"${a[@]}\"",
+        "git diff ${#a[*]} ${x:-1}",
+    ] {
         assert_eq!(
             bypass.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
             Mode::Allow,
             "{cmd:?}"
         );
     }
+}
+
+/// Prefix rules allow only plain literal simple commands joined by `;`, `&&`,
+/// `||`, `|`, or newlines; anything else needs an exact or regex rule.
+#[test]
+fn prefix_allow_rules_apply_only_to_literal_commands() {
+    let rules = policy(&["Bash(git diff *)", "Bash(git status)"], &[]);
+    let bypass = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    });
+    let eval = |p: &PermissionPolicy, c: &str| {
+        p.evaluate_resource(&Action::Bash, &Resource::Command(c.into()), None)
+    };
+    for cmd in [
+        "git diff --stat",
+        "  git diff --stat  ",
+        "git diff 'a b' -- x.rs",
+        r#"git diff "a b""#,
+        "git diff a && git status",
+        "git diff a || git diff b; git status | git diff c",
+        "git diff a\ngit status\n",
+        "git diff\ta",
+    ] {
+        assert_eq!(eval(&rules, cmd), Mode::Allow, "{cmd:?}");
+    }
+    for cmd in [
+        "git diff $x",
+        "git diff ${x}",
+        r#"git diff "$x""#,
+        "git diff $(pwd)",
+        "git diff `pwd`",
+        "git diff $((1))",
+        "git diff $'x'",
+        "git diff <(true)",
+        "git diff > out",
+        "git diff 2>&1",
+        "git diff <<< x",
+        "X=1 git diff",
+        "git diff # note",
+        "git diff *.rs",
+        "git diff {a,b}",
+        "git diff ~/x",
+        "git diff a\\ b",
+        "git diff a\\\nb",
+        r#"git diff "a\"b""#,
+        "git diff &",
+        "! git diff",
+        "time git diff",
+        "(git diff)",
+        "{ git diff; }",
+        "if true; then git diff; fi",
+        "for x in a; do git diff; done",
+        "f() { git diff; }",
+        "git status; echo ok",
+    ] {
+        assert_eq!(eval(&rules, cmd), Mode::Ask, "{cmd:?}");
+        assert_eq!(eval(&bypass, cmd), Mode::Allow, "{cmd:?}");
+    }
+    assert_eq!(
+        eval(&policy(&["Bash(git diff $x)"], &[]), "git diff $x"),
+        Mode::Allow
+    );
+    assert_eq!(
+        eval(
+            &policy(&[r"Bash(re:^git diff \$\(pwd\)$)"], &[]),
+            "git diff $(pwd)"
+        ),
+        Mode::Allow
+    );
+}
+
+/// Deny rules match the commands Bash runs in every construct, including
+/// names that quotes or escapes spell.
+#[test]
+fn deny_rules_see_commands_in_every_construct() {
+    let nested_case = |n| {
+        format!(
+            "{}hidden{}",
+            "case x in x) ".repeat(n),
+            " ;; esac".repeat(n)
+        )
+    };
+    let mut cases: Vec<String> = [
+        "git diff | hidden",
+        "git diff |& hidden",
+        "git diff && hidden",
+        "git diff || hidden",
+        "git diff; hidden",
+        "git diff & hidden",
+        "git diff\nhidden",
+        "! hidden",
+        "time hidden",
+        "time -p hidden",
+        "time -- hidden",
+        "(hidden)",
+        "{ hidden; }",
+        "if hidden; then :; fi",
+        "if :; then :; elif hidden; then :; fi",
+        "if :; then :; else hidden; fi",
+        "while hidden; do break; done",
+        "until hidden; do :; done",
+        "for x in a; do hidden; done",
+        "for ((i=0;i<1;i++)); do hidden; done",
+        "case a in a) hidden;; esac",
+        "f() { hidden; }; f",
+        "function f { hidden; }; f",
+        "a[x]() { hidden; }; a[x]",
+        "a?() { hidden; }; a?",
+        "coproc hidden",
+        "coproc n { hidden; }",
+        "'hid''den'",
+        "\\hidden",
+        "\"hidden\"",
+        "hid\"den\"",
+        "X=1 hidden",
+        ">out hidden 2>&1",
+        "git diff $(hidden)",
+        "git diff `hidden`",
+        "git diff \"$(hidden)\"",
+        "git diff $(git diff $(hidden))",
+        "git diff <(hidden)",
+        "git diff >(hidden)",
+        "git diff > $(hidden)",
+        "git diff <<< $(hidden)",
+        "cat <<E\n$(hidden)\nE",
+        "cat <<E\n`hidden`\nE",
+        "git diff ${x:-$(hidden)}",
+        "git diff $(( $(hidden) ))",
+        "git diff $[ $(hidden) ]",
+        "a[$(hidden)]=1",
+        "X=$(hidden)",
+        "declare a=$(hidden)",
+        "[[ $(hidden) ]]",
+        "(( $(hidden) ))",
+        "case $(hidden) in *) ;; esac",
+        "for x in $(hidden); do :; done",
+    ]
+    .map(str::to_owned)
+    .into();
+    cases.push(nested_case(4));
+    let prefix = policy(&["Bash(git diff *)"], &["Bash(hidden*)"]);
+    let bypass = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(hidden*)".into()],
+        ..Default::default()
+    });
+    let unrelated = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    });
+    let mut failures = Vec::new();
+    for cmd in &cases {
+        let resource = Resource::Command(cmd.clone());
+        let modes = [&prefix, &bypass, &unrelated]
+            .map(|p| p.evaluate_resource(&Action::Bash, &resource, None));
+        // Allowed under an unrelated deny rule: the deny comes from extraction.
+        if modes != [Mode::Deny, Mode::Deny, Mode::Allow] {
+            failures.push(format!("{modes:?} for {cmd:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The R2-6 review inputs on Bash 5.2: F1 to F10 run `hidden`, F11 is benign.
+#[test]
+fn review_r2_6_findings_keep_deny() {
+    let hidden: &[(&str, &[&str])] = &[
+        (
+            "F1",
+            &[
+                "git diff \"${HOME#${u:-<$'(hidden)'}}\"",
+                "git diff \"${HOME%${u:-<$'(hidden)'}}\"",
+                "git diff \"${HOME/a/${HOME:+>$'(hidden)'}}\"",
+                "git diff \"${HOME#${u:-$'<'$'(hidden)'}}\"",
+                "shopt -s compat42\ngit diff \"${HOME#<$'(hidden)'}\"",
+                "cat <<EOF\n${HOME#${u:-<$'(hidden)'}}\nEOF",
+            ],
+        ),
+        (
+            "F2",
+            &[
+                "a[x]() { hidden; }; a[x]",
+                "a?() { hidden; }; a?",
+                "?() { hidden; }; ?",
+                "function a[x] { hidden; }; 'a[x]'",
+            ],
+        ),
+        (
+            "F3",
+            &[
+                "!(:)#\\\nhidden",
+                "if(:)#\\\nhidden\nthen :; fi",
+                "time(:)#\\\nhidden",
+                "coproc c (:)#\\\nhidden",
+                "!((1))#'\nhidden\n#'",
+            ],
+        ),
+        (
+            "F4",
+            &[
+                "shopt -s extglob\ncoproc @() b[ #]; hidden",
+                "shopt -s extglob\nx=@(a) b[<#]; hidden",
+                "shopt -s extglob\nx=@() b[ #]; hidden",
+                "shopt -s extglob\n>@(a) b[ #]; hidden",
+                "shopt -s extglob\ndeclare -A a=(@(x) [ #]=1); hidden\n)",
+            ],
+        ),
+        (
+            "F5",
+            &[
+                "set -o posix\ntime -p [[ x | hidden ]]",
+                "set -o posix\ntime -- [[|hidden ]]",
+                "POSIXLY_CORRECT=\ntime -p [[ x ; hidden ]]",
+                "set -o posix;`time -p [[|hidden ]]`",
+            ],
+        ),
+        (
+            "F6",
+            &[
+                ": <&>(:)#;hidden",
+                ": >&>(:)#;hidden",
+                ":&&>(:)#;hidden",
+                "git diff&&>(:)#|hidden",
+            ],
+        ),
+        (
+            "F7",
+            &[
+                "echo \"$(( #))\nhidden\n) )\"",
+                "git diff \"$(( 1 #))\nhidden\n) )\"",
+                "cat <<E\n$(( #))\nhidden\n) )\nE",
+            ],
+        ),
+        (
+            "F8",
+            &[
+                "a=(;'\nhidden\n')",
+                "a=(x;)'\nhidden\n'",
+                "declare a=(;'\nhidden\n')",
+                "a=(@(x)#'\nhidden\n#')",
+            ],
+        ),
+        (
+            "F9",
+            &[
+                "if (:)then hidden;fi",
+                "if((1))then hidden;fi",
+                "if [[ x ]] then hidden; fi",
+                "while (:)do hidden;break;done",
+                "if false; then { :; } else hidden; fi",
+            ],
+        ),
+        (
+            "F10",
+            &[
+                "cat <<EOF\n${u:-$\"(hidden)\"}\nEOF",
+                "git diff <<EOF\n${HOME:+$\"(hidden)\"}\nEOF",
+                "cat <<EOF\n${u:-\"$\"\"(hidden)\"}\nEOF",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        let rules = spec_policy(PermissionRuleSpec {
+            default_mode,
+            allow: vec!["Bash(git diff *)".into()],
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        });
+        for (finding, cmds) in hidden {
+            for cmd in *cmds {
+                let mode =
+                    rules.evaluate_resource(&Action::Bash, &Resource::Command((*cmd).into()), None);
+                if mode != Mode::Deny {
+                    failures.push(format!("{finding} {default_mode:?}: {mode:?} for {cmd:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let bypass = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    });
+    for cmd in [
+        "x=$(cat <<END\nENDPOINT=1\nEND\n); test \"$x\" = ENDPOINT=1",
+        "git commit -m \"$(cat <<'EOF'\nfix: handle EOF in tokenizer\n\nEOF tokens were dropped.\nEOF\n)\"",
+        "sql=$(cat <<SQL\nSQLITE_BUSY handling\nSQL\n); echo \"$sql\"",
+        "diff <(cat <<'EOF'\nEOF a\nEOF\n) <(echo 'EOF a')",
+    ] {
+        assert_eq!(
+            bypass.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None),
+            Mode::Allow,
+            "F11: {cmd:?}"
+        );
+    }
+}
+
+/// Input past the analysis limits, or syntax where `brush-parser` and Bash
+/// read different commands, is unanalyzable: denied under any Bash deny rule,
+/// otherwise asked even in bypass mode and despite an exact allow rule.
+#[test]
+fn shell_analysis_guards_fail_closed() {
+    let nested_case = |n| {
+        format!(
+            "{}hidden{}",
+            "case x in x) ".repeat(n),
+            " ;; esac".repeat(n)
+        )
+    };
+    let cases = [
+        // Bash 5.3 brace command substitutions.
+        "git diff ${ hidden; }".to_owned(),
+        "git diff ${| hidden; }".to_owned(),
+        // Unclosed `${` (reubeno/brush#540).
+        "git diff ${USER".to_owned(),
+        "git diff ${x:-unclosed; hidden".to_owned(),
+        "git diff $[ ${x ]; hidden".to_owned(),
+        // Size, nested parses, and nesting limits.
+        format!("git diff {}", "a".repeat(64 * 1024)),
+        format!("git diff {}hidden{}", "$(".repeat(17), ")".repeat(17)),
+        format!("git diff {}x{}", "${x:-".repeat(17), "}".repeat(17)),
+        format!("{}hidden{}", "(".repeat(1000), ")".repeat(1000)),
+        format!("{}hidden; {}", "{ ".repeat(1000), "} ".repeat(1000)),
+        // Nested `case` backtracks exponentially (reubeno/brush#1420).
+        nested_case(5),
+        nested_case(20),
+        // `select` loops, which `brush-parser` does not parse.
+        "select x in a; do hidden; break; done".to_owned(),
+        // `case` patterns inside `$(...)` (reubeno/brush#1052).
+        "git diff $(case x in x) hidden;; esac)".to_owned(),
+        // `brush-parser` reads a comment where Bash reads none.
+        "[[ 'issue#12' =~ ^(issue)#([0-9]+)$ ]] && echo ok".to_owned(),
+        "[[ c#b =~ a|#b ]] && echo ok".to_owned(),
+        "(echo ok)#c".to_owned(),
+        "A=(x)#; hidden".to_owned(),
+        "git diff $((1 #$(hidden)\n))".to_owned(),
+        "[[ a =~ (]] <<:) ]]\nhidden\n:".to_owned(),
+    ];
+    for cmd in &cases {
+        let resource = Resource::Command(cmd.clone());
+        for (default_mode, deny, expected) in [
+            (PermissionModel::Bypass, "Read(*)", Mode::Ask),
+            (PermissionModel::Bypass, "Bash(rm -rf *)", Mode::Deny),
+            (PermissionModel::Default, "Read(*)", Mode::Ask),
+            (PermissionModel::DontAsk, "Read(*)", Mode::Deny),
+        ] {
+            let rules = spec_policy(PermissionRuleSpec {
+                default_mode,
+                allow: vec![format!("Bash({cmd})")],
+                deny: vec![deny.into()],
+                ..Default::default()
+            });
+            assert_eq!(
+                rules.evaluate_resource(&Action::Bash, &resource, None),
+                expected,
+                "{default_mode:?} {deny}: {:?}",
+                &cmd[..cmd.len().min(80)]
+            );
+        }
+    }
+    let started = std::time::Instant::now();
+    let rules = policy(&[], &["Bash(rm -rf *)"]);
+    rules.evaluate_resource(&Action::Bash, &Resource::Command(nested_case(20)), None);
+    assert!(started.elapsed() < Duration::from_millis(500));
 }

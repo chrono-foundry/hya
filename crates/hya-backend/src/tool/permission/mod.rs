@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 #[doc(hidden)]
 pub mod batch;
 mod policy;
+mod shell_ast;
 pub use policy::{
     ParsedRule, PermissionPolicy, PermissionRuleError, PermissionRuleSpec, ProjectTrust,
     ProjectTrustStatus, format_rule_for_grant,
