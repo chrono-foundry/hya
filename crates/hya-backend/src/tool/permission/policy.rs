@@ -526,7 +526,10 @@ enum ShellStep {
     Word,
     Continuation,
     Explicit,
-    Parameter(Option<usize>),
+    Parameter {
+        boundary: Option<usize>,
+        explicit: bool,
+    },
 }
 
 type Fragment<'a> = (Cow<'a, str>, ShellScope);
@@ -549,6 +552,14 @@ fn check_depth(depth: usize) -> Result<(), ShellScanError> {
 fn after_continuations(bytes: &[u8], mut i: usize) -> usize {
     while bytes.get(i..i + 2) == Some(b"\\\n") {
         i += 2;
+    }
+    i
+}
+
+fn skip_blanks(bytes: &[u8], mut i: usize) -> usize {
+    i = after_continuations(bytes, i);
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i = after_continuations(bytes, i + 1);
     }
     i
 }
@@ -618,17 +629,18 @@ fn step_parameter<'a>(
     in_double_quotes: bool,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
 ) -> Result<ShellStep, ShellScanError> {
-    let (end, boundary, has_separator) =
-        find_param_end(full, body, depth, in_double_quotes, on_fragment)?;
-    if has_separator {
-        on_fragment((Cow::Borrowed(&full[body..end - 1]), ShellScope::Parameter));
+    let word = find_param_end(full, body, depth, in_double_quotes, on_fragment)?;
+    if word.separator {
+        on_fragment((
+            Cow::Borrowed(&full[body..word.end - 1]),
+            ShellScope::Parameter,
+        ));
     }
-    *i = end;
-    Ok(ShellStep::Parameter(if in_double_quotes {
-        None
-    } else {
-        boundary
-    }))
+    *i = word.end;
+    Ok(ShellStep::Parameter {
+        boundary: word.boundary.filter(|_| !in_double_quotes),
+        explicit: word.evaluates_value,
+    })
 }
 
 fn step_shell_common<'a>(
@@ -731,11 +743,7 @@ impl Heredoc {
     // Delimiter words undergo quote removal, but no shell expansions.
     fn read(bytes: &[u8], mut i: usize) -> Result<(Self, usize), ShellScanError> {
         let strip_tabs = bytes.get(i) == Some(&b'-');
-        i += usize::from(strip_tabs);
-        i = after_continuations(bytes, i);
-        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-            i = after_continuations(bytes, i + 1);
-        }
+        i = skip_blanks(bytes, i + usize::from(strip_tabs));
         if matches!(bytes.get(i), None | Some(b'#')) {
             return Err(ShellScanError::Unclosed);
         }
@@ -868,17 +876,17 @@ fn parse_shell(
             })?
         };
         if let Some(step) = step {
-            for (fragment, scope) in fragments.drain(..) {
-                scan.requires_explicit_allow = true;
-                parse_shell(&fragment, depth + 1, scan, scope)?;
-            }
+            parse_fragments(&mut fragments, depth, scan)?;
             match step {
                 ShellStep::Continuation => {
                     scan.requires_explicit_allow = true;
                     continuations.push(at);
                 }
                 _ => {
-                    scan.requires_explicit_allow |= matches!(step, ShellStep::Explicit);
+                    scan.requires_explicit_allow |= matches!(
+                        step,
+                        ShellStep::Explicit | ShellStep::Parameter { explicit: true, .. }
+                    );
                     cases.word(ws)?;
                     ws = false;
                     command_start = false;
@@ -911,14 +919,26 @@ fn parse_shell(
             continue;
         }
         if !case_syntax && command_start {
-            if let Some(end) = command_prefix(bytes, i) {
+            let header = function_header(bytes, i);
+            // A function definition changes what later commands run.
+            scan.requires_explicit_allow |= header.is_some();
+            if let Some(end) = command_prefix(bytes, i).or(header) {
                 i = end;
                 ws = false;
                 continue;
             }
-            if let Some(end) =
-                shell_keyword(bytes, i, b"fi").or_else(|| shell_keyword(bytes, i, b"done"))
+            // In a parameter word, `[[` is pattern text.
+            let compound_end = if scope != ShellScope::Parameter
+                && let Some(end) = shell_keyword(bytes, i, b"[[")
             {
+                scan.requires_explicit_allow = true;
+                let end = find_cond_end(full, end, depth, &mut |f| fragments.push(f))?;
+                parse_fragments(&mut fragments, depth, scan)?;
+                Some(end)
+            } else {
+                shell_keyword(bytes, i, b"fi").or_else(|| shell_keyword(bytes, i, b"done"))
+            };
+            if let Some(end) = compound_end {
                 i = end;
                 command_start = false;
                 after_compound = true;
@@ -938,23 +958,36 @@ fn parse_shell(
                 i = next_newline(bytes, i);
                 start = i;
             }
-            b'(' => {
+            b'(' | b'{' if b == b'(' || command_start && brace_word_ends(bytes, i) => {
                 scan.requires_explicit_allow = true;
-                let (sub, end, sub_scope) = find_parens(full, i + 1, depth + 1)?;
-                parse_shell(sub, depth + 1, scan, sub_scope)?;
-                i = end;
-                ws = true;
-                command_start = false;
-                after_compound = true;
-            }
-            b'{' if command_start && brace_word_ends(bytes, i) => {
-                scan.requires_explicit_allow = true;
-                let (sub, end) = find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)?;
-                parse_shell(sub, depth + 1, scan, ShellScope::Subcommand)?;
-                i = end;
-                ws = false;
-                command_start = false;
-                after_compound = true;
+                let group = if b == b'(' {
+                    find_parens(full, i + 1, depth + 1)
+                } else {
+                    find_delim(full, i + 1, b'}', depth + 1, ShellScope::Subcommand)
+                        .map(|(sub, end)| (sub, end, ShellScope::Subcommand))
+                };
+                match group {
+                    Ok((sub, end, sub_scope)) => {
+                        parse_shell(sub, depth + 1, scan, sub_scope)?;
+                        i = end;
+                        ws = b == b'(';
+                        command_start = false;
+                        after_compound = true;
+                    }
+                    // Pattern text such as `${x%%(*}` runs nothing, and
+                    // find_param_end already reported the word's substitutions.
+                    Err(ShellScanError::Unclosed | ShellScanError::AmbiguousExpansion)
+                        if scope == ShellScope::Parameter =>
+                    {
+                        record_unit(full, start..i, &mut continuations, scan, top)?;
+                        i += 1;
+                        start = i;
+                        ws = true;
+                        command_start = true;
+                        after_compound = false;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             b'&' if bytes.get(after_continuations(bytes, i + 1)) == Some(&b'>') => {
                 scan.requires_explicit_allow = true;
@@ -965,7 +998,12 @@ fn parse_shell(
             }
             b'>' | b'<' | b')' => {
                 scan.requires_explicit_allow = true;
-                i = redirect(bytes, i, &mut heredocs)?;
+                // A parameter word has no here-documents.
+                i = if scope == ShellScope::Parameter {
+                    i + 1
+                } else {
+                    redirect(bytes, i, &mut heredocs)?
+                };
                 ws = true;
                 command_start = false;
                 after_compound = false;
@@ -1009,6 +1047,18 @@ fn parse_shell(
     Ok(())
 }
 
+fn parse_fragments(
+    fragments: &mut Vec<Fragment<'_>>,
+    depth: usize,
+    scan: &mut ShellScan,
+) -> Result<(), ShellScanError> {
+    for (fragment, scope) in fragments.drain(..) {
+        scan.requires_explicit_allow = true;
+        parse_shell(&fragment, depth + 1, scan, scope)?;
+    }
+    Ok(())
+}
+
 fn find_parens(
     full: &str,
     start: usize,
@@ -1040,6 +1090,9 @@ fn shell_keyword(bytes: &[u8], mut i: usize, word: &[u8]) -> Option<usize> {
 }
 
 fn command_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some(end) = shell_keyword(bytes, i, b"time") {
+        return Some(shell_keyword(bytes, skip_blanks(bytes, end), b"-p").unwrap_or(end));
+    }
     [
         b"if".as_slice(),
         b"then",
@@ -1052,6 +1105,70 @@ fn command_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     ]
     .iter()
     .find_map(|word| shell_keyword(bytes, i, word))
+}
+
+/// The end of `name ()` or `function name [()]`, where a compound command starts.
+fn function_header(bytes: &[u8], i: usize) -> Option<usize> {
+    let keyword = shell_keyword(bytes, i, b"function");
+    let name = keyword.map_or(i, |end| skip_blanks(bytes, end));
+    let mut end = name;
+    while bytes.get(end).is_some_and(|&b| {
+        !shell_word_end(b) && !matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`' | b'=')
+    }) {
+        end = after_continuations(bytes, end + 1);
+    }
+    if end == name {
+        return None;
+    }
+    let open = skip_blanks(bytes, end);
+    if bytes.get(open) == Some(&b'(') {
+        let close = skip_blanks(bytes, open + 1);
+        if bytes.get(close) == Some(&b')') {
+            return Some(close + 1);
+        }
+    }
+    keyword.map(|_| end)
+}
+
+/// Read a `[[ ... ]]` conditional from just after `[[`. Its operators and
+/// parentheses are not command syntax, but `#` after a blank starts a comment.
+fn find_cond_end<'a>(
+    full: &'a str,
+    mut i: usize,
+    depth: usize,
+    on_fragment: &mut dyn FnMut(Fragment<'a>),
+) -> Result<usize, ShellScanError> {
+    let bytes = full.as_bytes();
+    let (mut quote, mut blank, mut word_end) = (None, true, true);
+    while let Some(&b) = bytes.get(i) {
+        if let Some(step) = step_shell_common(
+            full,
+            &mut i,
+            &mut quote,
+            depth,
+            ShellScope::Subcommand,
+            on_fragment,
+        )? {
+            if !matches!(step, ShellStep::Continuation) {
+                (blank, word_end) = (false, false);
+            }
+            continue;
+        }
+        match b {
+            b'#' if blank => {
+                i = next_newline(bytes, i);
+                continue;
+            }
+            // `(#)` is a regex after `=~`, but `#` starts a comment after an operator.
+            b'#' if word_end => return Err(ShellScanError::AmbiguousExpansion),
+            _ if word_end && let Some(end) = shell_keyword(bytes, i, b"]]") => return Ok(end),
+            _ => {}
+        }
+        blank = matches!(b, b' ' | b'\t' | b'\n');
+        word_end = shell_word_end(b);
+        i += 1;
+    }
+    Err(ShellScanError::Unclosed)
 }
 
 fn follows_pattern_operator(bytes: &[u8], mut i: usize) -> bool {
@@ -1283,13 +1400,19 @@ fn find_delim(
                 (ws, command_start, after_compound) = step.position(b);
                 continue;
             }
-            if !cases.in_syntax()
-                && command_start
-                && let Some(end) = command_prefix(bytes, i)
-            {
-                i = end;
-                ws = false;
-                continue;
+            if !cases.in_syntax() && command_start {
+                if let Some(end) = command_prefix(bytes, i).or_else(|| function_header(bytes, i)) {
+                    i = end;
+                    ws = false;
+                    continue;
+                }
+                if let Some(end) = shell_keyword(bytes, i, b"[[") {
+                    i = find_cond_end(full, end, depth, &mut |_| {})?;
+                    ws = false;
+                    command_start = false;
+                    after_compound = true;
+                    continue;
+                }
             }
         }
         if b == close
@@ -1389,60 +1512,129 @@ fn step_heredoc<'a>(
     Ok(())
 }
 
-/// Read a parameter word. Quotes affect its boundaries, but Bash can expand
-/// substitutions even inside apostrophes in double quotes or arithmetic.
+struct ParamWord {
+    end: usize,
+    boundary: Option<usize>,
+    separator: bool,
+    evaluates_value: bool,
+}
+
+/// Whether the parameter at `body` evaluates a variable's value as code:
+/// indirection, a subscript, a substring offset, or a prompt transform.
+fn evaluates_value(bytes: &[u8], body: usize) -> bool {
+    let mut i = after_continuations(bytes, body);
+    match bytes.get(i) {
+        Some(b'!') => return true,
+        Some(b'#')
+            if bytes
+                .get(after_continuations(bytes, i + 1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+        {
+            i = after_continuations(bytes, i + 1);
+        }
+        _ => {}
+    }
+    let name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    if bytes.get(i).is_some_and(name) {
+        while bytes.get(i).is_some_and(name) {
+            i = after_continuations(bytes, i + 1);
+        }
+    } else {
+        i = after_continuations(bytes, i + 1);
+    }
+    // Only these subscripts skip arithmetic evaluation.
+    if matches!(bytes.get(i..i + 3), Some(b"[@]" | b"[*]")) {
+        i = after_continuations(bytes, i + 3);
+    }
+    let next = bytes.get(after_continuations(bytes, i + 1));
+    match bytes.get(i) {
+        Some(b'[') => true,
+        Some(b'@') => next == Some(&b'P'),
+        Some(b':') => !matches!(next, Some(b'-' | b'=' | b'?' | b'+')),
+        _ => false,
+    }
+}
+
+/// The end of a single-quoted span that starts at `start`, failing closed if
+/// the span holds any byte from `ambiguous`.
+fn quoted_span_end(bytes: &[u8], start: usize, ambiguous: &[u8]) -> Result<usize, ShellScanError> {
+    let len = bytes[start..]
+        .iter()
+        .position(|&c| c == b'\'')
+        .ok_or(ShellScanError::Unclosed)?;
+    if bytes[start..start + len]
+        .iter()
+        .any(|c| ambiguous.contains(c))
+    {
+        return Err(ShellScanError::AmbiguousExpansion);
+    }
+    Ok(start + len + 1)
+}
+
+/// Read a parameter word with Bash's parser rules: a backslash escapes the next
+/// byte, and apostrophes quote unless inside a nested double-quoted string.
+/// Arithmetic can still expand substitutions that start inside apostrophes.
 fn find_param_end<'a>(
     full: &'a str,
     body: usize,
     depth: usize,
     mut in_double_quotes: bool,
     on_fragment: &mut dyn FnMut(Fragment<'a>),
-) -> Result<(usize, Option<usize>, bool), ShellScanError> {
+) -> Result<ParamWord, ShellScanError> {
+    // POSIX mode reads apostrophes in a double-quoted `${...}` literally, so
+    // they must not hide bytes that could move the word's end.
+    const DOUBLE_QUOTED_SPAN: &[u8] = b"}\"$`\\";
     let bytes = full.as_bytes();
     let (mut i, mut quote, mut enclosing) = (body, None, Vec::new());
-    let (mut boundary, mut has_separator) = (None, false);
+    let (mut boundary, mut separator) = (None, false);
+    let mut evaluates = evaluates_value(bytes, body);
     check_parameter_form(bytes, body)?;
     while let Some(&b) = bytes.get(i) {
         let next = after_continuations(bytes, i + 1);
         let double = in_double_quotes || quote == Some(b'"');
-        if b == b'\\' {
-            let raw_next = bytes.get(i + 1).copied();
-            if raw_next == Some(b'\n')
-                || quote != Some(b'\'')
-                    && (!double || matches!(raw_next, Some(b'$' | b'\x60' | b'"' | b'\\')))
-            {
-                i += 1 + usize::from(raw_next.is_some());
-                continue;
-            }
+        if b == b'\\' && quote != Some(b'\'') {
+            i = (i + 2).min(bytes.len());
+            continue;
         }
         if b == b'$' {
             if step_pid_or_legacy(bytes, next, &mut i)? {
                 continue;
             }
-            if bytes.get(next) == Some(&b'{') {
+            if bytes.get(next) == Some(&b'{') && quote != Some(b'\'') {
                 check_parameter_form(bytes, next + 1)?;
+                evaluates |= evaluates_value(bytes, next + 1);
                 enclosing.push((quote.take(), in_double_quotes));
                 in_double_quotes = double;
                 i = next + 1;
                 continue;
             }
-            if bytes.get(next) == Some(&b'\'') && quote != Some(b'\'') {
-                let mut end = next + 1;
-                while let Some(&c) = bytes.get(end) {
-                    match c {
-                        b'\\' | b'$' | b'\x60' => return Err(ShellScanError::AmbiguousExpansion),
-                        b'\'' => break,
-                        _ => end += 1,
-                    }
-                }
-                if end == bytes.len() {
-                    return Err(ShellScanError::Unclosed);
-                }
-                i = end + 1;
+            if bytes.get(next) == Some(&b'\'') && quote.is_none() {
+                // Escapes in `$'...'` can hide quotes and substitutions.
+                let ambiguous = if in_double_quotes {
+                    DOUBLE_QUOTED_SPAN
+                } else {
+                    b"$`\\"
+                };
+                i = quoted_span_end(bytes, next + 1, ambiguous)?;
                 continue;
             }
         }
-        if let Some(fragment) = step_substitution(full, &mut i, next, depth, double, true)? {
+        if quote == Some(b'\'') {
+            // The next apostrophe ends the quote even if a substitution runs past it.
+            let close = bytes[i..].iter().position(|&c| c == b'\'').map(|n| i + n);
+            let mut end = i;
+            match step_substitution(full, &mut end, next, depth, false, true) {
+                Ok(Some(fragment)) => {
+                    on_fragment(fragment);
+                    if close.is_some_and(|c| end <= c) {
+                        i = end;
+                        continue;
+                    }
+                }
+                Ok(None) | Err(ShellScanError::Unclosed) => {}
+                Err(e) => return Err(e),
+            }
+        } else if let Some(fragment) = step_substitution(full, &mut i, next, depth, double, true)? {
             on_fragment(fragment);
             continue;
         }
@@ -1467,7 +1659,11 @@ fn find_param_end<'a>(
                     Some(b'"')
                 };
             }
-            b'\'' if !double => {
+            b'\'' if quote.is_none() && in_double_quotes => {
+                i = quoted_span_end(bytes, i + 1, DOUBLE_QUOTED_SPAN)?;
+                continue;
+            }
+            b'\'' if quote != Some(b'"') => {
                 quote = if quote == Some(b'\'') {
                     None
                 } else {
@@ -1479,11 +1675,18 @@ fn find_param_end<'a>(
                     quote = outer_quote;
                     in_double_quotes = outer_double;
                 }
-                None => return Ok((i + 1, boundary, has_separator)),
+                None => {
+                    return Ok(ParamWord {
+                        end: i + 1,
+                        boundary,
+                        separator,
+                        evaluates_value: evaluates,
+                    });
+                }
             },
             b'&' | b'|' | b';' | b'\n' | b'(' | b')' if quote.is_none() => {
                 boundary.get_or_insert(i + 1);
-                has_separator = true;
+                separator = true;
             }
             b' ' | b'\t' if quote.is_none() => {
                 boundary.get_or_insert(i + 1);
@@ -1571,6 +1774,11 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
         while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
             idx += 1;
         }
+        if let Some(end) = command_prefix(bytes, idx) {
+            idx = end;
+            stripped = true;
+            continue;
+        }
         let Some(&first) = bytes.get(idx) else { break };
         if !(first.is_ascii_alphabetic() || first == b'_') {
             break;
@@ -1597,7 +1805,11 @@ fn strip_leading_env(unit: &str, inner: &mut Vec<String>) -> Result<(), ShellSca
                 ShellScope::Subcommand,
                 &mut |_| {},
             )? {
-                if let ShellStep::Parameter(Some(boundary)) = step {
+                if let ShellStep::Parameter {
+                    boundary: Some(boundary),
+                    ..
+                } = step
+                {
                     // Keep both the actual suffix and the possible command inside the word.
                     inner.push(unit[boundary..].trim_start().into());
                 }
