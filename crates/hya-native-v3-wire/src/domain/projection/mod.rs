@@ -17,7 +17,7 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 20;
+pub const PROJECTION_REDUCER_VERSION: u32 = 21;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0

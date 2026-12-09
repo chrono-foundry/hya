@@ -72,14 +72,8 @@ impl FileRestore {
         for old in previous {
             match current.iter_mut().find(|file| file.path == old.path) {
                 Some(file) if file.can_redo() && old.can_redo() => file.saved = old.saved,
-                Some(file)
-                    if file.error.is_none()
-                        && !file.restored.restorable()
-                        && old.can_redo()
-                        && file.saved == old.restored =>
-                {
-                    *file = old;
-                }
+                // A skipped or failed restore left the previous undo's snapshot in place.
+                Some(file) if old.can_redo() && file.saved == old.restored => *file = old,
                 Some(_) => {}
                 None => current.push(old),
             }

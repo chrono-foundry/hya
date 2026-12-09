@@ -353,6 +353,87 @@ async fn redo_survives_a_second_undo_skipping_an_oversized_preimage() {
     assert_eq!(read_opt(&file).as_deref(), Some("two"));
 }
 
+#[cfg(unix)]
+async fn redo_after_failed_second_undo(external_edit: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::TestDir::new("revert-staging-failure");
+    let root = dir.path().canonicalize().unwrap();
+    let subdir = root.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let file = subdir.join("file.txt");
+    std::fs::write(&file, "zero").unwrap();
+    let script = ["one", "two"]
+        .map(|content| {
+            tool_turn(
+                "write",
+                json!({"path": "subdir/file.txt", "content": content}),
+            )
+        })
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("first").await;
+    let second = fx.prompt("second").await;
+    assert_eq!(read_opt(&file).as_deref(), Some("two"));
+    let first_undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(second))
+        .await
+        .unwrap();
+    assert!(
+        first_undo.files[0].error.is_none(),
+        "{:?}",
+        first_undo.files[0]
+    );
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    let permissions = std::fs::metadata(&subdir).unwrap().permissions();
+    std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await;
+    std::fs::set_permissions(&subdir, permissions).unwrap();
+    let undo = undo.unwrap();
+    assert!(undo.files[0].error.is_some(), "{:?}", undo.files[0]);
+    assert_eq!(read_opt(&file).as_deref(), Some("one"));
+
+    if external_edit {
+        std::fs::write(&file, "edited").unwrap();
+    }
+    let replayed = hya_native_v3_wire::domain::Projection::from_events(
+        &fx.engine.replay(fx.session).await.unwrap(),
+    );
+    assert_eq!(replayed.session.revert.unwrap().files, first_undo.files);
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    if external_edit {
+        assert!(
+            redo[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("file changed")),
+            "{:?}",
+            redo[0]
+        );
+        assert_eq!(read_opt(&file).as_deref(), Some("edited"));
+    } else {
+        assert!(redo[0].error.is_none(), "{:?}", redo[0]);
+        assert_eq!(read_opt(&file).as_deref(), Some("two"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redo_survives_a_second_undo_failing_to_stage_a_file() {
+    redo_after_failed_second_undo(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn redo_checks_for_edits_after_a_second_undo_fails_to_stage_a_file() {
+    redo_after_failed_second_undo(true).await;
+}
+
 #[tokio::test]
 async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     let dir = support::TestDir::new("revert-skipped-redo");

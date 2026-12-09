@@ -366,7 +366,7 @@ async fn read_prior(p: &Path, limit: u64) -> Prior {
         .await
         .map_or_else(|_| omitted("unreadable"), Prior::Content)
 }
-pub(crate) async fn verify_undo_snapshot(path: &Path, saved: &FileState) -> Result<(), String> {
+pub(crate) async fn verify_restore_snapshot(path: &Path, saved: &FileState) -> Result<(), String> {
     let unchanged = match saved {
         FileState::Absent => matches!(
             tokio::fs::symlink_metadata(path).await,
@@ -378,12 +378,12 @@ pub(crate) async fn verify_undo_snapshot(path: &Path, saved: &FileState) -> Resu
             }
             _ => false,
         },
-        FileState::Omitted { .. } => unreachable!("undo checks a restorable snapshot"),
+        FileState::Omitted { .. } => unreachable!("restore checks a restorable snapshot"),
     };
     if unchanged {
         Ok(())
     } else {
-        Err("file changed during undo preflight; file left unchanged".into())
+        Err("file changed since the snapshot; file left unchanged".into())
     }
 }
 async fn changed_since(p: &Path, prior: &Prior) -> bool {

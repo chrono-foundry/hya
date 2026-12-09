@@ -55,12 +55,11 @@ async fn undo_preserves_editor_saves_after_preflight() {
                 restored,
                 saved,
                 false,
-                true,
             )
             .await;
         assert_eq!(
             outcome.error.as_deref(),
-            Some("file changed during undo preflight; file left unchanged")
+            Some("file changed since the snapshot; file left unchanged")
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "edit");
         std::fs::remove_file(&file).unwrap();
@@ -125,7 +124,6 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
             },
             saved,
             false,
-            true,
         )
         .await;
     assert!(outcome.error.is_some());
