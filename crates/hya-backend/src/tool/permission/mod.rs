@@ -65,6 +65,8 @@ pub struct Invocation {
     pub(crate) primary: ExactSubject,
     pub(crate) fallback: Mode,
     pub(crate) resource: Option<(Action, Resource)>,
+    /// Text typed into a job's terminal rather than run by `bash -c`.
+    pub(crate) terminal: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvocationDecision {
@@ -208,6 +210,7 @@ impl Invocation {
             primary,
             fallback,
             resource: None,
+            terminal: false,
         }
     }
     pub fn mcp(name: impl Into<String>) -> Self {
@@ -217,6 +220,7 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            terminal: false,
         }
     }
     pub fn command(tool: impl Into<String>, cmd: impl Into<String>) -> Self {
@@ -229,6 +233,16 @@ impl Invocation {
             primary,
             fallback: Mode::Ask,
             resource: None,
+            terminal: false,
+        }
+    }
+    /// Text typed into a job's terminal. An interactive shell reads it with
+    /// line editing and history expansion, so prefix allow rules, which vouch
+    /// for `bash -c` commands, do not apply; deny rules and exact allow rules do.
+    pub fn terminal_input(tool: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            terminal: true,
+            ..Self::command(tool, text)
         }
     }
     pub fn with_resource(mut self, a: Action, r: Resource) -> Self {

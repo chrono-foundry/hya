@@ -838,7 +838,11 @@ pub(crate) fn resolved_invocation_subjects(
         .iter()
         .map(|s| {
             let (a, r) = s.permission();
-            Subject::resolve(a, &r, wd, resolve)
+            let mut sub = Subject::resolve(a, &r, wd, resolve);
+            if let Target::Shell(sh) = &mut sub.target {
+                sh.requires_explicit_allow |= inv.terminal;
+            }
+            sub
         })
         .collect();
     if let Some((a, r)) = &inv.resource {

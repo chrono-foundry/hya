@@ -1401,7 +1401,6 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "[[ a =~ [[:space:]] ]] || echo ok",
         "[[ a == =~ ]] || echo ok",
         "[[ ! -z a && (a == a || b =~ ^(x|y)$) ]] && echo ok",
-        "[[ -f x || x == @(a|b) ]] || echo ok",
         "cat <<EOF\n${x:-'hello'}\nEOF",
         "cat <<EOF\n${VAR:-\"$HOME\"}\nEOF",
         "cat <<EOF\nOutput dir: ${OUT_DIR:-\"$HOME/out\"}\nEOF",
@@ -1410,23 +1409,16 @@ fn bash_scanner_accepts_benign_heredocs_and_compound_groups() {
         "[[ a =~ ($x) ]] || echo ok",
         "f() { echo ok; }; f",
         "f() # c\n{ echo ok; }; f",
-        "coproc echo ok; wait",
-        "coproc \"echo\" ok; wait",
-        "coproc N { echo ok; }; wait",
         "arr[0]=1; echo ok",
         "a[i+1]=2 b[$k]=3",
         "arr[${#arr[@]}]=x; echo ok",
-        "time -- echo ok",
         "p=ab; [[ abc =~ ^(${p})c$ ]] && echo ok",
-        "f=a.txt; ext=txt; [[ $f == *.@(${ext}|md) ]] && echo ok",
         "v=abc; echo \"${v:-$'->'}\"",
-        "v=abc; echo \"${v:-\"`echo \\$HOME`\"}\"",
         "declare -A a=([k]=1 [foo]=bar); echo ok",
         "for x in a; do echo ok; done",
         "for ((i=0;i<1;i++)) do echo ok; done",
         "set -- a; for x do echo ok; done",
         "cat <<E; echo $(echo a\nb)\nE",
-        "echo a | time cat",
         "cd crates && cargo test --locked -p hya-backend --lib tool:: 2>&1 | tail -20",
         "for f in *.rs; do wc -l \"$f\"; done | sort -n | tail -5",
         "python3 - <<'EOF'\nimport json\nprint(json.dumps({'a': 1}))\nEOF",
@@ -1754,7 +1746,6 @@ fn deny_rules_see_commands_in_every_construct() {
         "! hidden",
         "time hidden",
         "time -p hidden",
-        "time -- hidden",
         "(hidden)",
         "{ hidden; }",
         "if hidden; then :; fi",
@@ -1769,8 +1760,6 @@ fn deny_rules_see_commands_in_every_construct() {
         "function f { hidden; }; f",
         "a[x]() { hidden; }; a[x]",
         "a?() { hidden; }; a?",
-        "coproc hidden",
-        "coproc n { hidden; }",
         "'hid''den'",
         "\\hidden",
         "\"hidden\"",
@@ -1789,7 +1778,6 @@ fn deny_rules_see_commands_in_every_construct() {
         "cat <<E\n`hidden`\nE",
         "git diff ${x:-$(hidden)}",
         "git diff $(( $(hidden) ))",
-        "git diff $[ $(hidden) ]",
         "a[$(hidden)]=1",
         "X=$(hidden)",
         "declare a=$(hidden)",
@@ -2003,6 +1991,18 @@ fn shell_analysis_guards_fail_closed() {
         "[[ a =~ (]] <<:) ]]\nhidden\n:".to_owned(),
         // Bash does not end a here-document at a delimiter line with a trailing blank.
         "cat <<EOF\n$(hidden)\nEOF ".to_owned(),
+        // Outside the supported subset.
+        "coproc hidden".to_owned(),
+        "coproc n { hidden; }".to_owned(),
+        "shopt -s extglob; ls !(x)".to_owned(),
+        "[[ x == @(a|b) ]] || hidden".to_owned(),
+        "git diff $[ $(hidden) ]".to_owned(),
+        "cat <<$E\nx\n$E".to_owned(),
+        "exec {fd}>f".to_owned(),
+        "! time hidden".to_owned(),
+        "time -- hidden".to_owned(),
+        "echo a | time hidden".to_owned(),
+        "echo \"${x:-\"`hidden`\"}\"".to_owned(),
     ];
     for cmd in &cases {
         let resource = Resource::Command(cmd.clone());
@@ -2030,4 +2030,339 @@ fn shell_analysis_guards_fail_closed() {
     let rules = policy(&[], &["Bash(rm -rf *)"]);
     rules.evaluate_resource(&Action::Bash, &Resource::Command(nested_case(20)), None);
     assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+/// Each command makes Bash run `hidden`, so a `Bash(hidden*)` deny rule must
+/// hold whether the analyzer records it or finds the input unanalyzable.
+#[test]
+fn review_r2_7_findings_keep_deny() {
+    let hidden: &[(&str, &[&str])] = &[
+        (
+            "F4 `$((` that Bash reads as a command substitution",
+            &[
+                r#"echo "$((hidden) ))""#,
+                "cat <<E\n$((hidden) ))\nE",
+                r#"echo ${u:-$((hidden) ))}"#,
+                r#"git diff "$(( hidden ) ))""#,
+                "echo $(( hidden $(cat <<'A') ))\n\"\nA\n",
+                "git diff $(( hidden $(cat <<'A') ))\n\"\nA\n",
+            ],
+        ),
+        (
+            "F5 here-document delimiters in `$'...'` or `$\"...\"`",
+            &[
+                "cat <<$'E'\nE\nhidden\n$E",
+                "cat <<$\"E\"\nE\nhidden\n$E",
+                "cat <<E$'O'F\nEOF\nhidden\nE$OF\n",
+                "echo $(cat <<$'EOF'\nEOF\nhidden\n$EOF\n)",
+                "git diff <<$'EOF'\nEOF\nhidden\n$EOF\n",
+            ],
+        ),
+        (
+            "F6 backquotes inside double quotes and here-documents",
+            &[
+                "echo \"`\\'\nhidden\n'`\"",
+                "cat <<E\n`\\'\nhidden\n'`\nE\n",
+                "git diff \"`: \\'\nhidden\n'`\"",
+                r#"echo "`echo \' \\\" ; hidden ; \\\" \'`""#,
+                r#"echo "`: \"'$(case x in x) hidden;; esac)'\"`""#,
+            ],
+        ),
+        (
+            "F7 brace expansion",
+            &[
+                "{hidden,}",
+                ": | {hidden,}",
+                "echo $({hidden,})",
+                "{hid,}den",
+                "echo {$,}['$(hidden)']",
+                "echo {$,}{a['$(hidden)']}",
+            ],
+        ),
+        (
+            "F8 Bash 5.3 `${ ...; }` rescanned from `$'...'`",
+            &[
+                r#"echo "${x:-$'"${| hidden; }"'}""#,
+                r#"cat <<<"${HOME:+$'"${| hidden; }"'}""#,
+                r#"echo "${x:-$'${ hidden; }'}""#,
+            ],
+        ),
+        (
+            "F9 `time` forms Bash accepts and brush-parser does not",
+            &[
+                "! time x=1 hidden",
+                "time time ! hidden",
+                "time -- x=1 hidden",
+                "! time coproc hidden",
+                "echo $(time >f -p hidden)",
+                "cat <(>f time x=1 hidden)",
+            ],
+        ),
+        (
+            "F10 named file descriptor subscripts",
+            &[
+                "{a['$(hidden)']}>f :",
+                "exec {a['$(hidden)']}>f",
+                "{a['`hidden`']}<<<x :",
+            ],
+        ),
+        (
+            "F11 Bash 5.2 expands a `>&word` target twice",
+            &[
+                "echo >&'$(hidden)'",
+                "git diff >&'$(hidden)'",
+                "echo >&'${u:-$(hidden)}'",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+        let rules = spec_policy(PermissionRuleSpec {
+            default_mode,
+            allow: vec!["Bash(git diff *)".into()],
+            deny: vec!["Bash(hidden*)".into()],
+            ..Default::default()
+        });
+        for (finding, cmds) in hidden {
+            for cmd in *cmds {
+                let mode =
+                    rules.evaluate_resource(&Action::Bash, &Resource::Command((*cmd).into()), None);
+                if mode != Mode::Deny {
+                    failures.push(format!("{finding} {default_mode:?}: {mode:?} for {cmd:?}"));
+                }
+            }
+        }
+    }
+    let bypass = spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    });
+    for cmd in [
+        "(( 1 << 3 ))",
+        "echo $(( 1 + (2 * 3) ))",
+        "cat <<EOF\n${x:-`echo \\\"hi\\\"`}\nEOF",
+        "v=abc; echo \"${v:-\\\"`echo \\\\$HOME`\\\"}\"",
+        "cp foo.{rs,bak} /tmp",
+        "mkdir -p a/{b,c}",
+        "echo {1..5}",
+        "echo ${x:-'${'}",
+        "make 2>&1",
+        "echo x >&2",
+        "exec 3>&-",
+        "make >&out.log",
+        "time -p make",
+        "! grep -q x f",
+    ] {
+        let mode = bypass.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None);
+        if mode != Mode::Allow {
+            failures.push(format!("benign: {mode:?} for {cmd:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Analysis runs on tokio workers with a 2 MiB stack. Deep nesting, long
+/// chains, nested `case`, and repeated reparsing must neither overflow that
+/// stack nor hold the worker.
+#[test]
+fn shell_analysis_is_bounded_on_a_worker_stack() {
+    let cases: Vec<(&str, u64, String)> = vec![
+        (
+            "F1 [[ ! ]]",
+            50,
+            format!("[[ {}x ]] || hidden", "! ".repeat(2000)),
+        ),
+        ("F1 coproc", 50, format!("{}x", "coproc ".repeat(1000))),
+        (
+            "F1 [[ || ]]",
+            50,
+            format!("[[ {} ]] && hidden", ["a"; 12000].join("||")),
+        ),
+        (
+            "F1 closing words",
+            50,
+            format!("{} hidden;{}", "{ : fi;".repeat(1000), " };".repeat(1000)),
+        ),
+        (
+            "F1 [[ == ]] then !",
+            50,
+            format!("[[ a == ]] && {}x ]]", "! ".repeat(2000)),
+        ),
+        ("F1 (( & newline", 50, "{ (( 1 &\n} )); ".repeat(500)),
+        ("F1 array newline", 50, "{ a=(\n}); ".repeat(500)),
+        ("F1 =~ (;})", 50, "{ [[ x =~ (;}) ]]; ".repeat(500)),
+        (
+            "F1 case pattern }",
+            50,
+            "{ case x in\n}) ;; esac; ".repeat(500),
+        ),
+        (
+            "F1 functions",
+            50,
+            format!("{}:;{}", "f() { ".repeat(500), " }".repeat(500)),
+        ),
+        (
+            "F1 process substitution",
+            50,
+            format!("cat {}x{}", "<(cat ".repeat(500), ")".repeat(500)),
+        ),
+        (
+            "F1 ${a:-\"",
+            50,
+            format!("echo {}x{}", "${a:-\"".repeat(1000), "\"}".repeat(1000)),
+        ),
+        (
+            "F1 arithmetic parens",
+            50,
+            format!("echo $(( {}1{} ))", "(".repeat(5000), ")".repeat(5000)),
+        ),
+        (
+            "F1 subscripts",
+            50,
+            format!("a[{}1{}]=1", "b[".repeat(3000), "]".repeat(3000)),
+        ),
+        (
+            "F2 case",
+            10,
+            format!(
+                "{}hidden{}",
+                "case x in x) : esac; ".repeat(16),
+                "\nesac".repeat(16)
+            ),
+        ),
+        (
+            "F2 invalid case",
+            10,
+            format!(
+                "{}hidden{}",
+                "case x in x) : esac; ".repeat(16),
+                " esac".repeat(16)
+            ),
+        ),
+        (
+            "F3 extglob",
+            100,
+            format!(
+                "{}hidden {}{}",
+                "!($(".repeat(8),
+                "a".repeat(60000),
+                "))".repeat(8)
+            ),
+        ),
+        (
+            "F3 extglob arithmetic",
+            100,
+            format!(
+                "{}hidden; (( {})){}",
+                "!($(".repeat(10),
+                "a ".repeat(29000),
+                "))".repeat(10)
+            ),
+        ),
+        ("&& chain", 200, ["a"; 5000].join(" && ")),
+        ("pipe chain", 200, ["a"; 5000].join(" | ")),
+        (
+            "elif chain",
+            200,
+            format!("if :; then :; {}fi", "elif :; then :; ".repeat(500)),
+        ),
+    ];
+    let slow = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let rules = policy(&["Bash(git diff *)"], &["Bash(hidden*)"]);
+            let mut slow = Vec::new();
+            for (name, limit, cmd) in cases {
+                let started = std::time::Instant::now();
+                let mode = rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd), None);
+                let took = started.elapsed();
+                if took > Duration::from_millis(limit) || mode == Mode::Allow {
+                    slow.push(format!("{name}: {mode:?} in {took:?}, limit {limit} ms"));
+                }
+            }
+            slow
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+/// `job input` writes text into an interactive terminal, where readline reads
+/// control characters as editing keys and Bash expands history (`!`). Prefix
+/// allow rules vouch only for `bash -c` commands, so they never approve it;
+/// deny rules, exact allow rules, and bypass mode still apply. For `bash -c`,
+/// the literal track rejects the same characters, while ordinary Git revision
+/// syntax (`HEAD~1`, `HEAD^!`, `@{u}`) stays literal.
+#[test]
+fn terminal_input_needs_more_than_a_prefix_rule() {
+    use hya_backend::core_kernel::kernel::tools as kt;
+    let registry = hya_backend::tool::ToolRegistry::default();
+    kt::register_standard_tool(&registry, kt::job_tool());
+    let job = registry.resolve("job").unwrap();
+    let input = |text: &str| {
+        job.invocation(&json!({"op": "input", "ids": ["j1"], "text": text}))
+            .unwrap()
+    };
+    let typed = |rules: PermissionPolicy, text: &str| {
+        let (plane, _rx) = PermissionPlane::new(rules);
+        plane.evaluate_invocation(&input(text)).mode
+    };
+    let prefix = || policy(&["Bash(git diff *)"], &[]);
+    for text in ["git diff HEAD~1\n", "git diff '\u{15}hidden\n'\n"] {
+        assert_eq!(typed(prefix(), text), Mode::Ask, "{text:?}");
+    }
+    assert_eq!(
+        typed(policy(&["Bash(git diff HEAD~1)"], &[]), "git diff HEAD~1\n"),
+        Mode::Allow
+    );
+    assert_eq!(
+        typed(
+            policy(&["Bash(git diff *)"], &["Bash(hidden*)"]),
+            "git diff; hidden\n"
+        ),
+        Mode::Deny
+    );
+    let bypass = |deny: &[&str]| {
+        spec_policy(PermissionRuleSpec {
+            default_mode: PermissionModel::Bypass,
+            deny: deny.iter().map(|d| (*d).into()).collect(),
+            ..Default::default()
+        })
+    };
+    assert_eq!(typed(bypass(&[]), "git diff HEAD~1\n"), Mode::Allow);
+    assert_eq!(typed(bypass(&["Bash(hidden*)"]), "hidden\n"), Mode::Deny);
+
+    let rules = prefix();
+    let mode =
+        |cmd: &str| rules.evaluate_resource(&Action::Bash, &Resource::Command(cmd.into()), None);
+    for cmd in [
+        "git diff '\u{15}hidden\n'",
+        "git diff '\u{17}x'",
+        "git diff '\u{7f}x'",
+        "git diff 'a\rhidden'",
+        "git diff \"\u{15}x\"",
+        "git diff '\";hidden #' \"!#:2:s/'//\"",
+        "git diff \"x!\"",
+        "git diff 'a\n!#'",
+        "git diff !#",
+        "git diff !!",
+        "! git diff",
+        "git diff ~/x",
+        "git diff {a,b}",
+    ] {
+        assert_eq!(mode(cmd), Mode::Ask, "{cmd:?}");
+    }
+    for cmd in [
+        "git diff HEAD~1",
+        "git diff main~2 -- src",
+        "git diff HEAD^!",
+        "git diff @{u}",
+        "git diff HEAD@{1}",
+        "git diff stash@{0}",
+        "git diff 'multi\nline'",
+    ] {
+        assert_eq!(mode(cmd), Mode::Allow, "{cmd:?}");
+    }
 }
