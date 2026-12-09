@@ -511,15 +511,33 @@ fn stage_json(path: &Path, val: &impl Serialize) -> io::Result<tempfile::NamedTe
     stage_replace(path, json.as_bytes(), None).map_err(io::Error::other)
 }
 
-/// Stages a sibling that rollback renames over `path`: a copy of a regular file or, on Unix, a
-/// symlink to the same target. `None` means `path` did not exist.
+/// Stages a sibling that rollback renames over `path`. A regular file gets a hard link that pins
+/// its inode, so rollback keeps its other links; a copy is used only where hard links are
+/// unsupported and the file has no other link to lose. On Unix a symlink gets a symlink to the
+/// same target. `None` means `path` did not exist.
 fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::TempPath>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == EK::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     if meta.is_file() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let err = match tempfile::Builder::new().make_in(dir, |link| fs::hard_link(path, link)) {
+            Ok(link) => return Ok(Some(link.into_temp_path())),
+            Err(e) => e,
+        };
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            return Err(io_err(
+                err.kind(),
+                format!("back up hard-linked {}: {err}", path.display()),
+            ));
+        }
         return stage_replace(path, &fs::read(path)?, Some(meta.permissions()))
             .map(|file| Some(file.into_temp_path()))
             .map_err(io::Error::other);
@@ -527,7 +545,6 @@ fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::TempPath>
     #[cfg(unix)]
     if meta.is_symlink() {
         let target = fs::read_link(path)?;
-        let dir = path.parent().unwrap_or(Path::new("."));
         return tempfile::Builder::new()
             .make_in(dir, |link| std::os::unix::fs::symlink(&target, link))
             .map(|link| Some(link.into_temp_path()));
