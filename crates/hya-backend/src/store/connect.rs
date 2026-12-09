@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -255,10 +255,7 @@ impl SessionStore {
         std::thread::available_parallelism().map_or(4, |cpus| cpus.get().clamp(4, 16)) as u32
     }
 
-    fn read_pool_options(
-        max_connections: u32,
-        read_interrupt_until: Arc<AtomicU64>,
-    ) -> SqlitePoolOptions {
+    fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
         SqlitePoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
@@ -266,8 +263,7 @@ impl SessionStore {
             .test_before_acquire(false)
             .max_lifetime(None)
             .idle_timeout(Some(Duration::from_secs(60)))
-            .after_connect(move |conn, _| {
-                let interrupt_until = Arc::clone(&read_interrupt_until);
+            .after_connect(|conn, _| {
                 Box::pin(async move {
                     let mut handle = conn.lock_handle().await?;
                     // A retiring read-only connection must not attempt WAL
@@ -285,12 +281,6 @@ impl SessionStore {
                             "disable reader checkpoint-on-close: SQLite code {rc}"
                         )));
                     }
-                    // Persistent atomic progress handler avoids two lock_handle()
-                    // cross-thread roundtrips on every bounded read.
-                    handle.set_progress_handler(1_000, move || {
-                        let until = interrupt_until.load(Ordering::Relaxed);
-                        until == 0 || write_queue::now_mono_ms() >= until
-                    });
                     Ok(())
                 })
             })
@@ -415,15 +405,13 @@ impl SessionStore {
         .execute(&writer_pool)
         .await?;
 
-        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT))
             .pragma("cache_size", "-16384")
             .pragma("temp_store", "MEMORY");
-        let read_pool_options =
-            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until));
+        let read_pool_options = Self::read_pool_options(Self::read_pool_size());
         let interactive_reads = read_pool_options
             .clone()
             .max_connections(2)
@@ -484,7 +472,6 @@ impl SessionStore {
             session_index,
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty,
-            read_interrupt_until,
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,
@@ -710,17 +697,15 @@ impl SessionStore {
         else {
             return Self::connect_memory().await;
         };
-        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
             .busy_timeout(READ_TIMEOUT)
             .pragma("cache_size", "-16384")
             .pragma("temp_store", "MEMORY");
-        let pool =
-            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until))
-                .connect_with(opts)
-                .await?;
+        let pool = Self::read_pool_options(Self::read_pool_size())
+            .connect_with(opts)
+            .await?;
         let db_display = paths.database.display().to_string();
         let project_changes_indexed = Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
@@ -735,7 +720,6 @@ impl SessionStore {
             session_index: Arc::new(SessionSummaryIndex::new()),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
-            read_interrupt_until,
             read_only: true,
             project_changes_indexed,
             memory_fallback: None,
@@ -769,7 +753,6 @@ impl SessionStore {
             session_index: Arc::new(SessionSummaryIndex::new()),
             preferences: Arc::new(PreferenceCache::new()),
             pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
-            read_interrupt_until: Arc::new(AtomicU64::new(0)),
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,

@@ -686,8 +686,13 @@ async fn reap(st: &ServerState, c: Check) {
             st.watchers.schedule(c.session, Wait::Unwatched);
             return;
         };
-        let Ok(p) = st.store().read_projection_core(c.session).await else {
-            return;
+        let p = match st.store().read_projection_core(c.session).await {
+            Ok(p) => p,
+            Err(error) => {
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a read failure");
+                st.watchers.schedule(c.session, Wait::Unwatched);
+                return;
+            }
         };
         if !p.session.ephemeral {
             return;
@@ -711,7 +716,11 @@ async fn reap(st: &ServerState, c: Check) {
                 drop(r);
                 st.watchers.schedule(c.session, Wait::Unwatched);
             }
-            Err(_) => {}
+            Err(error) => {
+                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a delete failure");
+                drop(r);
+                st.watchers.schedule(c.session, Wait::Unwatched);
+            }
         }
     } else {
         st.watchers.forget(&c);

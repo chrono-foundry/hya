@@ -178,42 +178,63 @@ impl PersistentAgentModelControl {
         id: &str,
         ident: Option<AgentModelIdentity>,
     ) -> Res<Option<ModelRef>> {
-        let (mut prefs, def) = (self.preferences.lock().await, def_of(b, id)?);
-        let out = match ident {
-            Some(m) => {
-                if b.configured_agent_model(id).is_some()
-                    || def.model_policy.model.is_some()
-                    || def.model_policy.category.is_some()
-                {
-                    return Err(AgentModelControlError::ConfiguredAgent {
-                        agent_id: id.into(),
-                    });
+        let (mut prefs, def) = (
+            Arc::clone(&self.preferences).lock_owned().await,
+            def_of(b, id)?,
+        );
+        if let Some(m) = &ident {
+            if b.configured_agent_model(id).is_some()
+                || def.model_policy.model.is_some()
+                || def.model_policy.category.is_some()
+            {
+                return Err(AgentModelControlError::ConfiguredAgent {
+                    agent_id: id.into(),
+                });
+            }
+            check_avail(&self.engine.provider_router().catalog(), m)?;
+        }
+        // Write and publish in one task: a caller dropped after the write is
+        // queued must not leave the runtime behind the committed preference.
+        let (store, owner, runtime, id) = (
+            self.store.clone(),
+            self.owner,
+            Arc::clone(&self.runtime),
+            id.to_owned(),
+        );
+        tokio::spawn(async move {
+            let out = match ident {
+                Some(m) => {
+                    let mref = m.model_ref();
+                    store
+                        .upsert_agent_model_preference(
+                            owner,
+                            &AgentModelPreference {
+                                agent: AgentName::new(&id),
+                                provider_id: m.provider_id,
+                                model_id: m.model_id,
+                            },
+                        )
+                        .await?;
+                    prefs.insert(id, mref.clone());
+                    Some(mref)
                 }
-                check_avail(&self.engine.provider_router().catalog(), &m)?;
-                let mref = m.model_ref();
-                self.store
-                    .upsert_agent_model_preference(
-                        self.owner,
-                        &AgentModelPreference {
-                            agent: AgentName::new(id),
-                            provider_id: m.provider_id,
-                            model_id: m.model_id,
-                        },
-                    )
-                    .await?;
-                prefs.insert(id.into(), mref.clone());
-                Some(mref)
-            }
-            None => {
-                self.store
-                    .remove_agent_model_preference(self.owner, &AgentName::new(id))
-                    .await?;
-                prefs.remove(id);
-                None
-            }
-        };
-        self.runtime.publish_agent_model_preferences(prefs.clone());
-        Ok(out)
+                None => {
+                    store
+                        .remove_agent_model_preference(owner, &AgentName::new(&id))
+                        .await?;
+                    prefs.remove(&id);
+                    None
+                }
+            };
+            runtime.publish_agent_model_preferences(prefs.clone());
+            Ok(out)
+        })
+        .await
+        .map_err(|err| {
+            StoreError::from(sqlx::Error::Protocol(format!(
+                "Agent model preference task failed: {err}"
+            )))
+        })?
     }
 
     pub(crate) async fn list_model_effort_preferences(

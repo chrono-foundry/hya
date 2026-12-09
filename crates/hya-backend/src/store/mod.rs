@@ -29,7 +29,7 @@ mod session_placement;
 mod wal;
 mod write_queue;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,7 +91,6 @@ pub struct SessionStore {
     session_index: Arc<SessionSummaryIndex>,
     preferences: Arc<PreferenceCache>,
     pending_resume_nonempty: Arc<AtomicBool>,
-    read_interrupt_until: Arc<AtomicU64>,
     read_only: bool,
     project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
@@ -133,6 +132,35 @@ pub struct SessionInfo {
 }
 tokio::task_local! {
     static INTERACTIVE_READ: ();
+}
+
+/// Raw handle of a reader connection, used only for `sqlite3_interrupt`.
+struct RawSqliteHandle(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: SQLite allows `sqlite3_interrupt` from any thread.
+unsafe impl Send for RawSqliteHandle {}
+
+/// A reader connection whose statement is interrupted, and the connection
+/// closed, if the read is dropped before it finishes: by a timeout or by its
+/// caller going away. Otherwise the abandoned statement would keep running and
+/// hold the connection's pool slot.
+struct BoundedReader {
+    conn: sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    interrupt_on_drop: Option<(RawSqliteHandle, Arc<AtomicBool>)>,
+}
+
+impl Drop for BoundedReader {
+    fn drop(&mut self) {
+        if let Some((handle, abandoned)) = &self.interrupt_on_drop {
+            // SQLite clears interrupts issued before a statement starts.
+            abandoned.store(true, Ordering::Release);
+            // Abort a runaway VM step so its WAL read mark is released.
+            // SAFETY: `conn` keeps the connection open, and SQLite allows
+            // `sqlite3_interrupt` from any thread.
+            unsafe { libsqlite3_sys::sqlite3_interrupt(handle.0.as_ptr()) };
+            self.conn.close_on_drop();
+        }
+    }
 }
 
 impl SessionStore {
@@ -825,32 +853,30 @@ impl SessionStore {
         read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let interrupt = self.write_queue.is_some() || self.read_only;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
             let mut conn = pool.acquire().await?;
-            read(&mut conn).await
+            let mut locked = conn.lock_handle().await?;
+            let interrupt_on_drop = interrupt.then(|| {
+                let abandoned = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&abandoned);
+                locked.set_progress_handler(1_000, move || !flag.load(Ordering::Acquire));
+                (RawSqliteHandle(locked.as_raw_handle()), abandoned)
+            });
+            drop(locked);
+            let mut reader = BoundedReader {
+                conn,
+                interrupt_on_drop,
+            };
+            let value = read(&mut reader.conn).await;
+            // The returned connection retains an inert handler until replacement or close.
+            reader.interrupt_on_drop = None;
+            value
         })
         .await;
         match result {
             Err(_) => {
-                self.preferences.invalidate_all();
-                if self.write_queue.is_some() || self.read_only {
-                    // Signal the persistent reader progress handler to abort any
-                    // runaway SQLite VM step so its WAL read mark is released.
-                    self.read_interrupt_until.store(
-                        write_queue::now_mono_ms().saturating_add(15),
-                        Ordering::Release,
-                    );
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                Err(StoreError::StorageTimeout { operation, timeout })
-            }
-            Ok(Err(StoreError::Sqlite(error)))
-                if error
-                    .as_database_error()
-                    .and_then(|db| db.code())
-                    .is_some_and(|code| code.parse() == Ok(libsqlite3_sys::SQLITE_INTERRUPT)) =>
-            {
                 self.preferences.invalidate_all();
                 Err(StoreError::StorageTimeout { operation, timeout })
             }
@@ -1345,15 +1371,6 @@ fn bind_event_insert<'q>(
         .bind(ts))
 }
 
-pub(crate) async fn insert_event_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    session: SessionId,
-    event: &Event,
-    fixed: Option<(u64, i64, &str)>,
-) -> Result<(EventSeq, i64), StoreError> {
-    insert_event_in_tx_opts(tx, session, event, fixed, true, None).await
-}
-
 pub(crate) async fn insert_event_in_tx_opts(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: SessionId,
@@ -1403,31 +1420,19 @@ pub(crate) async fn insert_event_in_tx_opts(
             finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
             cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
             ..
-        } => {
-            let base = projection_cache::load_snapshot(tx, session, "")
-                .await?
-                .map(Arc::new);
-            let proj = projection_cache::fold(tx, session, base)
-                .await?
-                .finish()
-                .projection;
-            if proj.session.id.is_some()
-                && proj.session.parent.is_none()
-                && !proj.session.is_archived()
-            {
-                sqlx::query(
-                    "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
-                     ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
-                     prompt_message_id = NULL, created_at = excluded.created_at",
-                )
-                .bind(session.storage_key())
-                .bind(message.to_string())
-                .bind(ts_millis)
-                .execute(&mut **tx)
-                .await?;
-                if let Some(flag) = pending_resume_nonempty {
-                    flag.store(true, Ordering::Release);
-                }
+        } if session_placement::is_unarchived_root(tx, session).await? => {
+            sqlx::query(
+                "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
+                 ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
+                 prompt_message_id = NULL, created_at = excluded.created_at",
+            )
+            .bind(session.storage_key())
+            .bind(message.to_string())
+            .bind(ts_millis)
+            .execute(&mut **tx)
+            .await?;
+            if let Some(flag) = pending_resume_nonempty {
+                flag.store(true, Ordering::Release);
             }
         }
         _ => {}
