@@ -580,28 +580,52 @@ fn format_summarizer_prompt(plan: &Plan<'_>) -> String {
             trunc_mid(&p, 40_000)
         )
     });
-    let mut body = String::new();
-    for r in plan
+    let mut blocks = Vec::new();
+    let mut totals = [0, 0];
+    for (role, parts) in plan
         .earlier_msgs
         .iter()
         .filter(|r| !is_marker(r) && !is_criteria_checkpoint(r))
+        .map(|r| (r.role, sent_parts(r)))
+        .chain(std::iter::once((Role::Assistant, plan.earlier_parts)))
     {
-        render_parts(r.role, sent_parts(r), &mut body);
+        let mut block = String::new();
+        render_parts(role, parts, &mut block);
+        let bucket = usize::from(role == Role::User);
+        let len = block.chars().count();
+        totals[bucket] += len;
+        if len > 0 {
+            blocks.push((bucket, block, len));
+        }
     }
-    if !plan.earlier_parts.is_empty() {
-        render_parts(Role::Assistant, plan.earlier_parts, &mut body);
+    let budget = 160_000usize.saturating_sub(pfx.chars().count());
+    let mut bounded = String::new();
+    if totals.iter().sum::<usize>() > budget {
+        let notice = "[… earlier history shortened …]\n";
+        let remaining = budget.saturating_sub(notice.chars().count());
+        // Reserve half for each kind of history and give unused space to the other.
+        let evidence = totals[0].min(remaining - totals[1].min(remaining / 2));
+        let mut left = [evidence, remaining - evidence];
+        for (bucket, block, len) in blocks.iter_mut().rev() {
+            let available = &mut left[*bucket];
+            if *len <= *available {
+                *available -= *len;
+            } else {
+                // Leave room for trunc_mid's omission notice and keep block delimiters.
+                const NOTICE_ROOM: usize = 48;
+                if *available > NOTICE_ROOM {
+                    *block = trunc_mid(block, *available - NOTICE_ROOM);
+                } else {
+                    block.clear();
+                }
+                *available = 0;
+            }
+        }
+        bounded.push_str(notice);
     }
-    let bud = 160_000usize.saturating_sub(pfx.chars().count());
-    let chars = body.chars().count();
-    let bounded = if chars > bud {
-        format!(
-            "[… {} earlier chars omitted …]\n{}",
-            chars - bud,
-            body.chars().skip(chars - bud).collect::<String>()
-        )
-    } else {
-        body
-    };
+    for (_, block, _) in blocks {
+        bounded.push_str(&block);
+    }
     format!(
         "<history>\n{pfx}{}\n</history>\n\n{SUM_USER}",
         bounded.trim()
@@ -1201,6 +1225,50 @@ mod tests {
         assert!(prompt.contains("User messages may be shortened or omitted"));
         assert!(prompt.contains("Preserve important user constraints"));
         assert!(prompt.contains(constraint));
+    }
+
+    #[test]
+    fn summarizer_keeps_tool_evidence_alongside_a_long_user_prompt() {
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let (_, earlier_assistant) = seed_two_turns(session, &log);
+        let part = PartId::new();
+        log.push(Event::TextStart {
+            session,
+            message: earlier_assistant,
+            part,
+        });
+        log.push(Event::TextDelta {
+            session,
+            message: earlier_assistant,
+            part,
+            delta: "Decision: keep the existing export schema.".into(),
+        });
+        log.push_user(
+            session,
+            format!(
+                "Require offline export. {} Never overwrite the original.",
+                "λ".repeat(170_000)
+            ),
+        );
+        let (_, message) = seed_two_turns(session, &log);
+        // Count both tool results so a newer one cannot mask the loss of the earlier one.
+        let proj = log.snap();
+        let plan = plan_rewrite(&proj, message, Initiator::Harness, false)
+            .unwrap()
+            .unwrap();
+        let prompt = format_summarizer_prompt(&plan);
+        let history = prompt
+            .split("</history>")
+            .next()
+            .unwrap()
+            .trim_start_matches("<history>\n")
+            .trim();
+        assert_eq!(history.matches("[Tool result: read]\nok").count(), 2);
+        assert!(history.contains("Decision: keep the existing export schema."));
+        assert!(history.contains("Require offline export."));
+        assert!(history.contains("Never overwrite the original."));
+        assert!(history.chars().count() <= 160_000);
     }
 
     #[test]
