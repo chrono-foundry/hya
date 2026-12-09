@@ -1,6 +1,6 @@
 // Generic PTY WebUI host + CLI entrypoint (no domain knowledge of the spawned program).
 import type { HTMLBundle, Server, ServerWebSocket, Subprocess } from "bun"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { extname, join, resolve } from "node:path"
@@ -49,21 +49,35 @@ export const sanitizeUploadName = (name: string): string => {
   return (s.length > 120 ? s.slice(-120) : s) || "upload"
 }
 
+function isPrivateUploadRoot(root: string): boolean {
+  const st = lstatSync(root, { throwIfNoEntry: false })
+  return st !== undefined && st.isDirectory() && st.uid === process.getuid!() && (st.mode & 0o077) === 0
+}
+
 export class UploadStore {
   private readonly dir: string
   private count = 0
-  constructor(root: string, connection: number) { this.dir = join(root, String(connection)) }
+  private madeDir = false
+  constructor(private readonly root: string, connection: number) { this.dir = join(root, String(connection)) }
   store(u: Upload): ServerFrame {
     const err = this.count >= maxUploadsPerConnection ? `at most ${maxUploadsPerConnection} files per tab` : u.data.byteLength > maxUploadBytes ? "larger than 20 MiB" : !u.data.byteLength ? "empty file" : null
     if (err) return { uploadFailed: { id: u.id, reason: err } }
     try {
-      mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+      if (!isPrivateUploadRoot(this.root)) throw new Error("the upload directory is no longer private")
+      if (!this.madeDir) {
+        mkdirSync(this.dir, { mode: 0o700 })
+        this.madeDir = true
+      }
       const base = sanitizeUploadName(u.name); let path = join(this.dir, base)
       for (let n = 2; existsSync(path); n++) path = join(this.dir, `${n}-${base}`)
       writeFileSync(path, u.data, { mode: 0o600, flag: "wx" }); this.count++; return { uploaded: { id: u.id, path } }
     } catch (e) { return { uploadFailed: { id: u.id, reason: `could not store it: ${e instanceof Error ? e.message : String(e)}` } } }
   }
-  clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
+  clear(): void {
+    if (!this.madeDir || !isPrivateUploadRoot(this.root)) return
+    rmSync(this.dir, { recursive: true, force: true })
+    this.madeDir = false
+  }
 }
 
 export type HostOptions = {
@@ -325,7 +339,8 @@ export function startHost(options: HostOptions): Host {
         await exited
       }
       if (running.length) await Bun.sleep(100)
-      await server.stop(true); rmSync(uploads, { recursive: true, force: true })
+      await server.stop(true)
+      if (isPrivateUploadRoot(uploads)) rmSync(uploads, { recursive: true, force: true })
     },
   }
 }

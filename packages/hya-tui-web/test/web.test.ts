@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -151,6 +151,41 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
+  test.each(["missing", "shared", "symlink"] as const)("uploads refuse a %s root", (replacement) => {
+    const tmp = mkdtempSync(join(tmpdir(), "uploads-"))
+    try {
+      const root = join(tmp, "root")
+      mkdirSync(root, { mode: 0o700 })
+      const store = new UploadStore(root, 1)
+      rmSync(root, { recursive: true })
+      if (replacement === "shared") {
+        mkdirSync(root)
+        chmodSync(root, 0o770)
+      } else if (replacement === "symlink") {
+        const target = join(tmp, "target")
+        mkdirSync(target, { mode: 0o700 })
+        symlinkSync(target, root)
+      }
+      expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+        .toMatchObject({ uploadFailed: { id: "a" } })
+      expect(existsSync(join(root, "1"))).toBe(false)
+    } finally { rmSync(tmp, { recursive: true, force: true }) }
+  })
+
+  test("uploads refuse a preexisting connection directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "uploads-"))
+    try {
+      const dir = join(root, "1")
+      mkdirSync(dir, { mode: 0o700 })
+      const store = new UploadStore(root, 1)
+      expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+        .toMatchObject({ uploadFailed: { id: "a" } })
+      store.clear()
+      expect(existsSync(dir)).toBe(true)
+      expect(existsSync(join(dir, "notes.txt"))).toBe(false)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
   test("CLI parseArgs and entrypoint startup URL, SIGTERM cleanup, and exit 2 on bad args", async () => {
     expect(parseArgs(["--help"])).toBeNull()
     expect(parseArgs(["-h"])).toBeNull()
@@ -286,6 +321,30 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     await host.stop()
     host = undefined
     expect(existsSync(first.root)).toBe(false)
+  })
+
+  test("host uploads: rechecks root permissions and skips cleanup if the root is shared", async () => {
+    host = startHost({ command: ["cat"], port: 0 })
+    const ws = ptySocket(host, "cols=80&rows=24")
+    const state = collect(ws)
+    const upload = { id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }
+    await new Promise((r) => ws.addEventListener("open", r))
+    ws.send(encodeClientFrame({ upload }))
+    await until(() => state.frames.some((f) => "uploaded" in f))
+    const first = state.frames.find((f) => "uploaded" in f)!
+    const path = first.uploaded.path
+    const root = dirname(dirname(path))
+    try {
+      chmodSync(root, 0o770)
+      ws.send(encodeClientFrame({ upload: { ...upload, id: "b" } }))
+      await until(() => state.frames.some((f) => ("uploaded" in f && f.uploaded.id === "b") || "uploadFailed" in f))
+      expect(state.frames).toContainEqual({
+        uploadFailed: { id: "b", reason: "could not store it: the upload directory is no longer private" },
+      })
+      await host.stop()
+      host = undefined
+      expect(existsSync(path)).toBe(true)
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   test("host reports a failed spawn to the client and closes with 1011", async () => {
