@@ -22,7 +22,8 @@ use hya_backend::provider::{
 };
 use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
-    Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
+    ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -347,6 +348,99 @@ async fn in_stream_error_frames_surface_once_without_replay() {
     assert_eq!(text, "partial");
     assert_eq!(events.iter().filter(|e| e.is_err()).count(), 1);
     assert!(matches!(events.last(), Some(Err(error)) if error.to_string().contains(CONCURRENCY)));
+}
+
+#[tokio::test]
+async fn http_200_sse_with_json_content_type_still_streams() {
+    let body = concat!(
+        "\u{feff}\r\n: keepalive\r\n\r\n",
+        "event: message\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()]).unwrap();
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::TextStart { .. },
+                Event::TextDelta { delta, .. },
+                Event::TextEnd { .. },
+                Event::MessageFinished { finish: FinishReason::Stop, .. },
+            ] if delta == "hello"
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_200_json_error_body_surfaces_the_classified_error() {
+    let body = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(error)] if error.to_string().contains("quota exceeded")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_200_json_error_body_with_blank_line_preserves_error() {
+    let body = r#"{"error":
+
+{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (url, _, _) = start_scripted_server(vec![json_ok(body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "quota exceeded"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_200_json_error_body_limit_counts_across_blank_lines() {
+    let padding = " ".repeat(512 * 1024);
+    let body = format!("{{\"error\":{padding}\n\n{padding}{{\"message\":\"quota exceeded\"}}}}");
+    let (url, _, _) = start_scripted_server(vec![json_ok(&body)]).await;
+    let provider = route("p", "openai", &url, None, ["gpt-5".into()])
+        .unwrap()
+        .with_retry(fast_retry(1));
+    let events: Vec<_> = provider
+        .stream(req("gpt-5"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Http(message))] if message == "JSON response body exceeds 1048576 bytes"),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
@@ -817,6 +911,66 @@ async fn compact_responses_uses_protocol_compact_wire() {
         }
     ));
     assert_eq!(conns.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn compact_responses_bounds_the_body_read() {
+    // A body that stalls after its headers ends at the idle timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n{\"kept\":[")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let provider = HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()])
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(100));
+    let result = timeout(
+        Duration::from_secs(10),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .expect("the stalled body read is bounded");
+    assert!(
+        matches!(result, Err(ProviderError::Transport(_))),
+        "{result:?}"
+    );
+    server.abort();
+
+    // A body over the size cap fails instead of buffering without bound.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
+            .await;
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..=64 {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let provider =
+        HttpProvider::new("wire", Arc::new(WireProtocol), &url, None, ["m".into()]).unwrap();
+    let result = timeout(
+        Duration::from_secs(30),
+        provider.compact_responses(&ModelRef::new("wire/m"), &[], None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result, Err(ProviderError::Http(m)) if m.contains("exceeds")),
+        "{result:?}"
+    );
+    server.abort();
 }
 
 // ---- mock HTTP test servers ----
