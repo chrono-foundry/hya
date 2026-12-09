@@ -46,7 +46,7 @@ impl StopSignal {
 }
 pub(crate) fn exit_stopped(s: StopSignal) -> ! {
     let _ = std::io::stdout().flush();
-    std::process::exit(s.code());
+    crate::plugin::child_io::exit_with_child_cleanup(s.code());
 }
 pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
     if let Some(s) = s {
@@ -269,7 +269,7 @@ impl HeadlessRt {
                 let _ = std::io::stdout().flush();
                 crate::tool::deadline::shutdown_background_jobs().await;
                 st.drain_and_report_exit(Duration::ZERO).await;
-                std::process::exit(StopSignal::Interrupt.code());
+                exit_stopped(StopSignal::Interrupt);
             }
         };
         (out, Some(stop))
@@ -634,7 +634,7 @@ async fn routed_exec(
             sig = sigs.recv() => {
                 if sig == StopSignal::Interrupt && stop.is_some() {
                     eprintln!("hya: interrupted again; exiting (the turn keeps closing on the server)");
-                    std::process::exit(StopSignal::Interrupt.code());
+                    exit_stopped(StopSignal::Interrupt);
                 }
                 if stop.is_none() {
                     stop = Some(sig);
@@ -1163,6 +1163,82 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 mod tests {
     use super::*;
     use hya_native_v3_wire::domain::EventSeq;
+
+    #[tokio::test]
+    async fn second_interrupt_kills_stdio_process_group() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::process::Command;
+
+        const CHILD: &str = "HYA_TEST_SECOND_INTERRUPT";
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        if std::env::var_os(CHILD).is_some() {
+            let store = SessionStore::connect_memory().await.unwrap();
+            let mut sigs = Signals::install().unwrap();
+            // The descendant holds the capture pipe open until the group dies.
+            let command = ["sh", "-c", "sleep 60 & echo mcp-group=$$ >&2; wait"].map(String::from);
+            let _mcp =
+                crate::plugin::child_io::spawn_child::<crate::plugin::mcp::client::McpError>(
+                    &command, None, None, false, true,
+                )
+                .unwrap();
+            assert_eq!(sigs.recv().await, StopSignal::Interrupt);
+            eprintln!("draining");
+            sigs.guard_drain(&store, true, std::future::pending::<()>())
+                .await;
+            unreachable!();
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "headless::tests::second_interrupt_kills_stdio_process_group",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as libc::pid_t;
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let pgid: libc::pid_t = tokio::time::timeout(TIMEOUT, async {
+            let mut line = String::new();
+            while stderr.read_line(&mut line).await.unwrap() != 0 {
+                if let Some(pgid) = line.strip_prefix("mcp-group=") {
+                    return pgid.trim_end().parse().unwrap();
+                }
+                line.clear();
+            }
+            panic!("MCP wrapper did not start");
+        })
+        .await
+        .unwrap();
+
+        let stopped = tokio::time::timeout(TIMEOUT, async {
+            // SAFETY: pid belongs to the test subprocess we just started.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+            let mut log = String::new();
+            stderr.read_line(&mut log).await.unwrap();
+            assert_eq!(log.trim_end(), "draining");
+            // SAFETY: the same subprocess is now waiting for the second interrupt.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+            let status = child.wait().await.unwrap();
+            stderr.read_to_string(&mut log).await.unwrap();
+            (status, log)
+        })
+        .await;
+        let Ok((status, log)) = stopped else {
+            // SAFETY: pgid was reported by the wrapper started for this test.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            panic!("stdio process group survived hard exit");
+        };
+        assert_eq!(status.code(), Some(130), "{log}");
+        assert!(
+            log.contains("interrupted again; exiting without finishing the drain"),
+            "{log}"
+        );
+    }
 
     #[test]
     fn json_printer_filters_and_deduplicates() {
