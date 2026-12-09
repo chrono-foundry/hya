@@ -2115,13 +2115,10 @@ impl TurnToolGate<'_> {
         }
         if checkpoint
             && !ctx.cancel.is_cancelled()
+            && let Some(result) = acc.results.last_mut()
             && let Some(cp) = ctx.engine.permission_budget_checkpoint(ctx.session).await
         {
-            acc.results
-                .last_mut()
-                .unwrap_or_else(|| unreachable!("a completed call"))
-                .staged
-                .extend(cp.events);
+            result.staged.extend(cp.events);
             acc.artifacts.push(cp.on_commit);
         }
         acc.publish(&ctx, comp).await?;

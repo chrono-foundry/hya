@@ -1448,6 +1448,100 @@ async fn a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch() {
     );
 }
 
+async fn a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn() {
+    use hya_backend::tool::permission::batch::{ApprovalScope, ScopedGrant};
+    use sqlx::Connection as _;
+
+    let provider = Arc::new(ScriptProvider::default());
+    let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
+    let dir = support::TestDir::new("budgeted-capture-failure");
+    let db = dir.path().join("sessions.db");
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        support::test_runtime(Arc::new(support::stand_in_registry())),
+        permission,
+        EventBus::default(),
+    )
+    .with_runtime_owner(owner);
+    let mut approvals = engine.attach_step_approvals();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("partial.txt"), "old").unwrap();
+    let agent = support::agent_spec("hya-task", "hya/offline", &work);
+    let session = support::create_root_session(&engine, "hya-task", "hya/offline", &work).await;
+    provider.script(session, Script::Write);
+    engine
+        .admit_user_prompt(session, "write".into())
+        .await
+        .unwrap();
+
+    // Saving the overwritten file's prior contents fails after the write runs.
+    let mut conn = sqlx::sqlite::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE file_blob")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.run_turn(session, &agent, CancellationToken::new()),
+            async {
+                let batch = approvals.recv().await.expect("the write asks for approval");
+                let [ask] = batch.asks.try_into().ok().expect("one approval request");
+                // Match a session-scoped approval with a budget.
+                engine
+                    .issue_scoped_grant(
+                        session,
+                        ScopedGrant::new(ask.key, ApprovalScope::Session, Some(5), 0),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("the session grant is issued");
+                ask.request
+                    .reply
+                    .send(hya_backend::tool::Decision::AllowAlways)
+                    .unwrap();
+                batch.published.send(()).unwrap();
+            },
+        )
+    })
+    .await
+    .expect("the approved turn finishes");
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Store(StoreError::Sqlite(ref error)))
+                if error.to_string().contains("no such table: file_blob")
+        ),
+        "{result:?}"
+    );
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::PermissionGrantBudgetChanged { budget: 4, .. }
+    )));
+    assert!(matches!(
+        tool_event_order(&events).as_slice(),
+        [Event::ToolInputStart { call, .. }, Event::ToolCallRequested { call: req, .. }, Event::StepFinished { .. }, Event::ToolError { call: failed, value: Some(value), .. }]
+            if call == req && call == failed && value["code"] == "TURN_FAILED"
+    ));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::MessageFinished {
+            role: Role::Assistant,
+            finish: FinishReason::Error,
+            ..
+        }
+    )));
+}
+
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
@@ -2084,4 +2178,5 @@ async fn turn_end_and_recovery_suite_4() {
     a_fenced_turn_whose_sidecar_fails_to_start_answers_its_prompt().await;
     a_user_stop_aborts_a_fenced_turn_whose_sidecar_is_starting().await;
     a_failed_capture_keeps_the_results_of_the_other_calls_in_its_batch().await;
+    a_failed_only_call_flushes_its_permission_budget_and_finishes_the_turn().await;
 }
