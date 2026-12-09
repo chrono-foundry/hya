@@ -3,16 +3,20 @@
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use hya_native_v3_wire::domain::JobEndReason;
-use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fs::File, io};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const POLL: Duration = Duration::from_millis(15);
+const CAPTURE_POLL: Duration = Duration::from_millis(20);
+
+type CaptureId = (u64, u64);
 tokio::task_local! {
     static SHELL_JOB_CONTEXT: (Option<Arc<dyn Send + Sync>>, TaskTracker);
     static CAPTURE_JOBS: TaskTracker;
@@ -29,6 +33,7 @@ pub async fn track_capture_job<T>(jobs: TaskTracker, f: impl Future<Output = T>)
 }
 pub enum GroupOutcome {
     Finished(ExitStatus),
+    CaptureLimit,
     Stopped,
 }
 pub struct BudgetGroup(Child, u32, bool);
@@ -49,12 +54,16 @@ impl BudgetGroup {
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
         timer: impl Future<Output = ()> + Send + 'static,
-        capture_limit: impl Future<Output = io::Result<()>> + Send + 'static,
+        capture: Option<(File, u64)>,
     ) -> Result<GroupOutcome, ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let capture_id = capture
+            .as_ref()
+            .map(|(file, _)| file.metadata().map(|meta| (meta.dev(), meta.ino())))
+            .transpose()?;
         let child = cmd.process_group(0).spawn()?;
         let pgid = child
             .id()
@@ -69,44 +78,64 @@ impl BudgetGroup {
         let cap = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
             let tokens = (cap, reg, host);
+            let capture_limit = async {
+                let Some((file, limit)) = &capture else {
+                    return std::future::pending().await;
+                };
+                while file.metadata()?.len() <= *limit {
+                    tokio::time::sleep(CAPTURE_POLL).await;
+                }
+                Ok::<_, io::Error>(())
+            };
             tokio::pin!(capture_limit);
-            let fg: Result<Option<ExitStatus>, ToolError> = tokio::select! {
+            let fg: Result<GroupOutcome, ToolError> = tokio::select! {
                 biased;
-                () = gcancel.cancelled() => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
+                () = gcancel.cancelled() => { let _ = g.stop(true, None).await; Err(ToolError::Cancelled) }
                 () = shutdown.cancelled() => match peek_exit(pgid) {
-                    Ok(Some(s)) => Ok(Some(s)),
-                    Ok(None) => { let _ = g.stop(true).await; Err(ToolError::Cancelled) }
+                    Ok(Some(s)) => Ok(GroupOutcome::Finished(s)),
+                    Ok(None) => { let _ = g.stop(true, None).await; Err(ToolError::Cancelled) }
                     Err(e) => Err(e.into()),
                 },
-                r = &mut capture_limit => r.map(|()| None).map_err(Into::into),
-                s = wait_leader(pgid) => s.map(Some).map_err(Into::into),
-                () = timer => peek_exit(pgid).map_err(Into::into),
+                r = &mut capture_limit => r.map(|()| GroupOutcome::CaptureLimit).map_err(Into::into),
+                s = wait_leader(pgid) => s.map(GroupOutcome::Finished).map_err(Into::into),
+                () = timer => peek_exit(pgid)
+                    .map(|s| s.map_or(GroupOutcome::Stopped, GroupOutcome::Finished))
+                    .map_err(Into::into),
             };
             match fg {
-                Ok(Some(s)) => {
-                    if reply.send(Ok(GroupOutcome::Finished(s))).is_ok() && !gcancel.is_cancelled()
-                    {
+                Ok(outcome @ GroupOutcome::Finished(_)) => {
+                    if reply.send(Ok(outcome)).is_ok() && !gcancel.is_cancelled() {
                         let _ = g.0.wait().await;
                         g.detach();
                         // The tool is done, but descendants can still append to its capture.
                         drop(tokens);
                         let monitor = tokio::select! {
                             biased;
-                            r = capture_limit => r.and_then(|()| signal_group(pgid, libc::SIGKILL).map(|_| ())),
-                            r = wait_detached_group(pgid) => r,
+                            r = &mut capture_limit => match r {
+                                Ok(()) => {
+                                    #[cfg(target_os = "linux")]
+                                    { stop_writers(pgid, capture_id).await }
+                                    #[cfg(not(target_os = "linux"))]
+                                    { signal_group(pgid, libc::SIGKILL).map(|_| ()) }
+                                }
+                                Err(e) => Err(e),
+                            },
+                            r = wait_detached_group(pgid, capture_id) => r,
                         };
                         if let Err(e) = monitor {
                             tracing::warn!(pgid, error = %e, "failed to supervise detached Bash capture");
                         }
                     } else {
-                        let _ = g.stop(true).await;
+                        let _ = g.stop(true, None).await;
                     }
                 }
-                Ok(None) => {
+                Ok(outcome) => {
+                    let capture =
+                        capture_id.filter(|_| matches!(outcome, GroupOutcome::CaptureLimit));
                     let r = g
-                        .stop(false)
+                        .stop(false, capture)
                         .await
-                        .map(|()| GroupOutcome::Stopped)
+                        .map(|()| outcome)
                         .map_err(Into::into);
                     let _ = reply.send(r);
                 }
@@ -176,7 +205,7 @@ impl BudgetGroup {
                     (None, JobEndReason::Lost)
                 }
                 Err(reason) => {
-                    let _ = g.stop(true).await;
+                    let _ = g.stop(true, None).await;
                     (Some(128 + libc::SIGKILL), reason)
                 }
             };
@@ -185,66 +214,153 @@ impl BudgetGroup {
         Ok((pgid, rx))
     }
 
-    async fn stop(&mut self, graceful: bool) -> io::Result<()> {
+    async fn stop(&mut self, graceful: bool, capture: Option<CaptureId>) -> io::Result<()> {
         let pgid = self.1;
         if graceful && signal_group(pgid, libc::SIGTERM)? {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        signal_group(pgid, libc::SIGKILL)?;
-        tokio::task::spawn_blocking(move || {
-            let until = Instant::now() + Duration::from_secs(2);
-            while group_live(pgid) {
-                if Instant::now() >= until {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Bash process group still present after SIGKILL",
-                    ));
-                }
-                // Catch children forked concurrently with the first signal.
-                signal_group(pgid, libc::SIGKILL)?;
-                std::thread::sleep(POLL);
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .map_err(io::Error::other)??;
+        stop_writers(pgid, capture).await?;
         self.0.wait().await?;
         self.detach();
         Ok(())
     }
 }
 
-async fn wait_detached_group(pgid: u32) -> io::Result<()> {
-    while signal_group(pgid, 0)? {
-        #[cfg(target_os = "linux")]
-        if !tokio::task::spawn_blocking(move || group_live(pgid))
-            .await
-            .map_err(io::Error::other)?
-        {
-            break;
+async fn stop_writers(pgid: u32, _capture: Option<CaptureId>) -> io::Result<()> {
+    signal_group(pgid, libc::SIGKILL)?;
+    tokio::task::spawn_blocking(move || {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let in_group = group_live(pgid);
+            #[cfg(target_os = "linux")]
+            let outside_group = match _capture {
+                Some(id) => scan_capture_holders(id, true)?,
+                None => false,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let outside_group = false;
+            if !in_group && !outside_group {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Bash processes still present after SIGKILL",
+                ));
+            }
+            // Catch children forked concurrently with the first signal.
+            if in_group {
+                signal_group(pgid, libc::SIGKILL)?;
+            }
+            std::thread::sleep(POLL);
         }
-        // Capture size is polled separately so group enumeration can run less often.
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn wait_detached_group(pgid: u32, _capture: Option<CaptureId>) -> io::Result<()> {
+    loop {
+        let in_group = signal_group(pgid, 0)?;
+        #[cfg(target_os = "linux")]
+        let live = tokio::task::spawn_blocking(move || {
+            if in_group && group_live(pgid) {
+                return Ok(true);
+            }
+            match _capture {
+                Some(id) => scan_capture_holders(id, false),
+                None => Ok(false),
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        #[cfg(not(target_os = "linux"))]
+        let live = in_group;
+        if !live {
+            return Ok(());
+        }
+        // Capture size is polled separately so /proc scans can run less often.
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scan_capture_holders(capture: CaptureId, kill: bool) -> io::Result<bool> {
+    use std::fs;
+
+    let own_pid = std::process::id();
+    let mut found = false;
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        // Other users' fd tables may be inaccessible, and /proc entries can vanish.
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let holds_capture = |path: &std::path::Path| {
+            fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == capture)
+        };
+        if let Some(fd) = fds.flatten().map(|fd| fd.path()).find(|p| holds_capture(p)) {
+            if !kill {
+                return Ok(true);
+            }
+            kill_capture_holder(pid, || holds_capture(&fd))?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let pidfd = match open_pidfd(pid) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Pin the PID before rechecking the fd so a recycled PID cannot receive the signal.
+    if still_holds_capture()
+        && unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        } < 0
+    {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(e);
+        }
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
     #[cfg(target_os = "linux")]
-    let afd = {
-        use std::os::fd::{FromRawFd as _, OwnedFd};
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::pid_t, 0u32) }
-            as libc::c_int;
-        (fd >= 0)
-            .then(|| {
-                tokio::io::unix::AsyncFd::with_interest(
-                    unsafe { OwnedFd::from_raw_fd(fd) },
-                    tokio::io::Interest::READABLE,
-                )
-                .ok()
-            })
-            .flatten()
-    };
+    let afd = open_pidfd(pgid).ok().and_then(|fd| {
+        tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
+    });
     loop {
         if let Some(s) = peek_exit(pgid)? {
             return Ok(s);
@@ -360,7 +476,7 @@ mod tests {
                 None,
                 &CancellationToken::new(),
                 tokio::time::sleep(Duration::from_secs(5)),
-                std::future::pending(),
+                None,
             ),
         )
         .await
@@ -375,13 +491,7 @@ mod tests {
             .args(["-c", "sleep 60 & echo $$ > pgid; wait"]);
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(30);
-        let group = BudgetGroup::run(
-            cmd,
-            None,
-            &cancel,
-            tokio::time::sleep(timeout),
-            std::future::pending(),
-        );
+        let group = BudgetGroup::run(cmd, None, &cancel, tokio::time::sleep(timeout), None);
         let started = async {
             let pid_file = root.join("pgid");
             let pgid = tokio::time::timeout(Duration::from_secs(5), async {

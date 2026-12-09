@@ -26,7 +26,6 @@ const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 /// Foreground output kept on disk; a command that writes more is stopped.
 const MAX_CAPTURE: u64 = 64 << 20;
-const CAPTURE_POLL: Duration = Duration::from_millis(20);
 /// Spill files older than this are removed when a new one is written.
 const SPILL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 static SHELL: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -132,15 +131,15 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         .stderr(file);
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
-    let capture_limit = async move {
-        while size.metadata()?.len() <= MAX_CAPTURE {
-            tokio::time::sleep(CAPTURE_POLL).await;
-        }
-        Ok(())
-    };
-    let outcome =
-        BudgetGroup::run(proc, dl, &cancel, tokio::time::sleep(limit), capture_limit).await?;
-    let (output, spilled, capped) = tokio::task::spawn_blocking(move || {
+    let outcome = BudgetGroup::run(
+        proc,
+        dl,
+        &cancel,
+        tokio::time::sleep(limit),
+        Some((size, MAX_CAPTURE)),
+    )
+    .await?;
+    let (output, spilled) = tokio::task::spawn_blocking(move || {
         let n = std::fs::metadata(&path)?.len();
         let len = n.min(MAX_CAPTURE);
         let sp = if len > MAX_OUT {
@@ -154,7 +153,6 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         Ok::<_, io::Error>((
             read_output(sp.as_deref().unwrap_or(&path), len, n > len)?,
             sp,
-            n > len,
         ))
     })
     .await
@@ -176,11 +174,11 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             meta["exit"] = code.clone();
             json!({"title": command, "exit_code": code, "output": fmt_out(output, &format!("exit code: {code}")), "metadata": meta})
         }
-        GroupOutcome::Stopped if capped => {
+        GroupOutcome::CaptureLimit => {
             let note = format!(
-                "stopped: The command wrote more than {MAX_CAPTURE} bytes of output, so Bash killed its process group and kept the first {MAX_CAPTURE} bytes. Redirect large output to a file and search it with `grep`."
+                "The command wrote more than {MAX_CAPTURE} bytes of output, so Bash stopped the capture writers and kept the first {MAX_CAPTURE} bytes. Redirect large output to a file and search it with `grep`."
             );
-            json!({"title": command, "exit_code": null, "output": fmt_out(output, &note), "metadata": meta})
+            json!({"title": command, "exit_code": null, "output": format!("[stopped: {note}]\n{output}"), "status": note, "metadata": meta})
         }
         GroupOutcome::Stopped => {
             let note = if limit < requested {

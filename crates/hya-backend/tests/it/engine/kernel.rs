@@ -2083,9 +2083,69 @@ echo started
     );
     // The child starts filling the capture only after the tool has returned.
     std::fs::write(dir.path().join("write"), []).unwrap();
+    assert_capture_writer_stopped(&proc_stat).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_stops_capture_writers_after_the_shell_exits_in_another_group() {
+    bash_stops_separate_group_writer(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_stops_capture_writers_in_foreground_in_another_group() {
+    bash_stops_separate_group_writer(false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn bash_stops_separate_group_writer(background: bool) {
+    let dir = super::support::TestDir::new("kernel-tool");
+    let pid_file = PidFile(dir.path().join("writer.pid"));
+    let bash = builtin_tool("bash");
+    let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    let writer = r#"python3 -c '
+import os, time
+os.setsid()
+with open("writer.tmp", "w") as f:
+    print(os.getpid(), file=f)
+os.rename("writer.tmp", "writer.pid")
+while not os.path.exists("write"):
+    time.sleep(0.01)
+chunk = b"x" * (1 << 20)
+for _ in range(65):
+    os.write(1, chunk)
+time.sleep(30)
+'"#;
+    let command = if background {
+        format!("{writer} & while [ ! -f writer.pid ]; do sleep 0.01; done; echo started")
+    } else {
+        format!("touch write; {writer}; echo finished")
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        bash.execute(&ctx, json!({"command": command, "timeout": 8})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pid = std::fs::read_to_string(&pid_file.0).unwrap();
+    let proc_stat = format!("/proc/{}/stat", pid.trim());
+    if background {
+        assert_eq!(result["output"], "started\n[exit code: 0]");
+        std::fs::write(dir.path().join("write"), []).unwrap();
+    } else {
+        assert_eq!(result["exit_code"], Value::Null);
+        assert!(result.get("timed_out").is_none());
+    }
+    assert_capture_writer_stopped(&proc_stat).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_capture_writer_stopped(proc_stat: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match std::fs::read_to_string(&proc_stat) {
+            match std::fs::read_to_string(proc_stat) {
                 Ok(stat) if stat.contains(") Z ") => break,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 result => {
@@ -2096,7 +2156,7 @@ echo started
         }
     })
     .await
-    .expect("an over-limit capture writer survived the foreground call");
+    .expect("an over-limit capture writer survived");
 }
 
 async fn bash_result_after_timeout(dir: &Path, input: Value, wait: Duration) -> Value {
@@ -3167,13 +3227,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
         let deadline = deadline::install_scoped(Duration::from_secs(180));
         let cancel = CancellationToken::new();
         let run = |command, wait| {
-            BudgetGroup::run(
-                command,
-                deadline::current(),
-                &cancel,
-                sleep(wait),
-                std::future::pending(),
-            )
+            BudgetGroup::run(command, deadline::current(), &cancel, sleep(wait), None)
         };
         let mut sleeper = Command::new("sleep");
         sleeper.arg("60");
@@ -3219,9 +3273,7 @@ async fn bash_unbudgeted_shutdown_child() {
         return;
     }
     let cancel = CancellationToken::new();
-    let run = |command, wait| {
-        BudgetGroup::run(command, None, &cancel, sleep(wait), std::future::pending())
-    };
+    let run = |command, wait| BudgetGroup::run(command, None, &cancel, sleep(wait), None);
     let mut sleeper = Command::new("sleep");
     sleeper.arg("60");
     let mut foreground = std::pin::pin!(run(sleeper, Duration::from_secs(60)));

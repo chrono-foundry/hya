@@ -1372,6 +1372,35 @@ async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
     assert!(recent.exists() && artifact.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_capture_stop_with_nul_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
+    let result = builtin("bash")
+        .execute(
+            &ctx,
+            json!({"command": "head -c 68157440 /dev/zero; sleep 30", "timeout": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["exit_code"], Value::Null);
+    assert!(result.get("timed_out").is_none());
+    assert_eq!(result["metadata"]["outputTruncated"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+    assert!(
+        result["status"]
+            .as_str()
+            .unwrap()
+            .contains("more than 67108864 bytes of output")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Generic HandleRouter: artifact://, skill://, local://, & custom DynamicUriHandler
 // ---------------------------------------------------------------------------
