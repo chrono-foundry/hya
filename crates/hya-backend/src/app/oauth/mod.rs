@@ -898,6 +898,88 @@ base_url = "https://configured.invalid/v1"
         }
     }
 
+    /// Child half of `registration_write_failure_rolls_back_login`, which runs it
+    /// under `RLIMIT_FSIZE=2048`.
+    #[tokio::test]
+    #[ignore = "run by registration_write_failure_rolls_back_login"]
+    async fn registration_write_failure_is_atomic() {
+        use serde_json::{Map, Value, json};
+        use std::fs;
+
+        let models_before = std::env::var("HYA_TEST_MODELS").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // 1629 bytes compact; the remaining registrations pretty-print to 2410.
+        let other: Map<String, Value> = (1..=32)
+            .map(|i| {
+                (
+                    i.to_string(),
+                    json!({"oauth_type":"flow","client_id":"client"}),
+                )
+            })
+            .collect();
+        let regs = json!({"other":other, "oauth-test":{"1":{
+            "oauth_type":"flow","client_id":"client","account_id":"other-account"
+        }}});
+        let before = serde_json::to_vec(&regs).unwrap();
+        let registrations = dir.path().join("auth-registrations.json");
+        fs::write(&registrations, &before).unwrap();
+        let models = dir.path().join("models.toml");
+        fs::write(&models, &models_before).unwrap();
+        let (kinds, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.account = Some(1);
+        let err = login(opts, &kinds).await.unwrap_err();
+        assert!(err.to_string().contains("File too large"), "{err}");
+        assert_eq!(fs::read(&registrations).unwrap(), before);
+        assert_eq!(fs::read_to_string(models).unwrap(), models_before);
+        let auth_path = crate::app::auth::auth_file_in(dir.path());
+        assert!(!auth_path.exists(), "{err}");
+        let store = JsonFileCredentialStore::new(auth_path);
+        let active = store.load("oauth-test").unwrap().unwrap().signed_in();
+        assert!(!active, "{err}; signed_in={active}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_write_failure_rolls_back_login() {
+        use std::os::unix::process::CommandExt as _;
+
+        // A missing provider entry publishes models.toml with the credentials; an existing one does not.
+        for models in [
+            "schema_version = 1\n",
+            "schema_version = 1\n[providers.oauth-test]\nkind = \"test-oauth\"\n",
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "app::oauth::tests::registration_write_failure_is_atomic",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("HYA_TEST_MODELS", models);
+            // Limit only the child: the fixture fits, the rewritten registrations do not.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 2048,
+                        rlim_max: 2048,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{models:?}\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn login_reports_provider_url_and_account_endpoint_separately() {
         let dir = tempfile::tempdir().unwrap();

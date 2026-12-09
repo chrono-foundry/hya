@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::app::agent_model_config::{atomic_replace, lock_for, stage_replace};
+use crate::app::agent_model_config::{lock_for, stage_replace};
 use crate::app::oauth::id_token_email;
 pub(crate) use crate::provider::OAuthCredential;
 use crate::provider::OAuthError;
@@ -506,9 +506,9 @@ fn read_json<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
     })
 }
 
-fn write_json(path: &Path, val: &impl Serialize) -> io::Result<()> {
+fn stage_json(path: &Path, val: &impl Serialize) -> io::Result<tempfile::NamedTempFile> {
     let json = serde_json::to_string_pretty(val).map_err(io::Error::other)?;
-    atomic_replace(path, &json, None).map_err(io::Error::other)
+    stage_replace(path, json.as_bytes(), None).map_err(io::Error::other)
 }
 
 fn stage_credential_backup(path: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
@@ -527,6 +527,33 @@ fn restore_credential_file(path: &Path, backup: Option<tempfile::NamedTempFile>)
         Some(file) => file.persist(path).map(|_| ()).map_err(|e| e.error),
         None => fs::remove_file(path),
     }
+}
+
+/// Publishes staged files in order. If one fails, restores the files already published and
+/// returns the failed path with the error.
+fn publish_staged(
+    files: Vec<(PathBuf, tempfile::NamedTempFile)>,
+) -> Result<(), (PathBuf, io::Error)> {
+    // A failed rename leaves its target unchanged, so the last file needs no backup.
+    let mut backups = Vec::with_capacity(files.len());
+    for (path, _) in files.iter().take(files.len().saturating_sub(1)) {
+        backups.push(stage_credential_backup(path).map_err(|e| (path.clone(), e))?);
+    }
+    let mut backups = backups.into_iter();
+    let mut published: Vec<(PathBuf, _)> = Vec::with_capacity(files.len());
+    for (path, staged) in files {
+        if let Err(e) = staged.persist(&path) {
+            let mut message = format!("publish {}: {}", path.display(), e.error);
+            for (done, backup) in published.into_iter().rev() {
+                if let Err(e) = restore_credential_file(&done, backup) {
+                    message.push_str(&format!("; restore {}: {e}", done.display()));
+                }
+            }
+            return Err((path, io_err(e.error.kind(), message)));
+        }
+        published.push((path, backups.next().flatten()));
+    }
+    Ok(())
 }
 
 pub struct JsonFileCredentialStore {
@@ -631,10 +658,25 @@ impl JsonFileCredentialStore {
         &self,
         p: &str,
         updated: Option<Accts>,
+        raw_creds: BTreeMap<String, serde_json::Value>,
+        old_regs: Regs,
+        regs_first: bool,
+    ) -> io::Result<()> {
+        let files = self.stage_provider(p, updated, raw_creds, old_regs, regs_first)?;
+        let res = publish_staged(files).map_err(|(_, e)| e);
+        self.invalidate_cache();
+        res
+    }
+
+    /// Stages the credential files `updated` changes, in publication order.
+    fn stage_provider(
+        &self,
+        p: &str,
+        updated: Option<Accts>,
         mut raw_creds: BTreeMap<String, serde_json::Value>,
         old_regs: Regs,
         regs_first: bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Vec<(PathBuf, tempfile::NamedTempFile)>> {
         let mut regs = old_regs.clone();
         match updated {
             Some(mut a) => {
@@ -681,22 +723,13 @@ impl JsonFileCredentialStore {
                 regs.remove(p);
             }
         }
-        let regs_changed = regs != old_regs;
-        let wc = || write_json(&self.path, &raw_creds);
-        let wr = || {
-            if regs_changed {
-                write_json(&self.regs_path(), &regs)
-            } else {
-                Ok(())
-            }
-        };
-        let res = if regs_first {
-            wr().and_then(|()| wc())
-        } else {
-            wc().and_then(|()| wr())
-        };
-        self.invalidate_cache();
-        res.map(|()| regs_changed)
+        let mut files = vec![(self.path.clone(), stage_json(&self.path, &raw_creds)?)];
+        if regs != old_regs {
+            let regs_path = self.regs_path();
+            let staged = stage_json(&regs_path, &regs)?;
+            files.insert(usize::from(!regs_first), (regs_path, staged));
+        }
+        Ok(files)
     }
 
     fn invalidate_cache(&self) {
@@ -982,25 +1015,18 @@ impl JsonFileCredentialStore {
             account,
             fallback.as_deref(),
         )?;
-        let Some((models_path, models)) = models else {
-            self.write_provider(p, cur, raw_creds, regs, false)?;
-            return Ok(saved);
-        };
-        let auth_backup = stage_credential_backup(&self.path)?;
-        let regs_path = self.regs_path();
-        let regs_backup = stage_credential_backup(&regs_path)?;
-        let regs_changed = self.write_provider(p, cur, raw_creds, regs, false)?;
-        if let Err(error) = models.persist(models_path) {
-            let mut message = format!("publish {}: {}", models_path.display(), error.error);
-            if let Err(e) = restore_credential_file(&self.path, auth_backup) {
-                message.push_str(&format!("; restore {}: {e}", self.path.display()));
+        let mut files = self.stage_provider(p, cur, raw_creds, regs, false)?;
+        let models_path = models.as_ref().map(|(path, _)| path.to_path_buf());
+        files.extend(models.map(|(path, staged)| (path.to_path_buf(), staged)));
+        let res = publish_staged(files);
+        self.invalidate_cache();
+        res.map_err(|(path, e)| {
+            if models_path.as_ref() == Some(&path) {
+                OAuthError::Config(e.to_string())
+            } else {
+                e.into()
             }
-            if regs_changed && let Err(e) = restore_credential_file(&regs_path, regs_backup) {
-                message.push_str(&format!("; restore {}: {e}", regs_path.display()));
-            }
-            self.invalidate_cache();
-            return Err(OAuthError::Config(message));
-        }
+        })?;
         Ok(saved)
     }
 
