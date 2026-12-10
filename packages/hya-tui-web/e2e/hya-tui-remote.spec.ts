@@ -101,9 +101,9 @@ test("/connect-remote connects through proxy + bridge without leaking secrets, r
   await term.waitForText(/Created remote-project/); await term.press("Enter")
   await expect.poll(() => term.find("Created remote-project"), { intervals: pollIntervals }).toBeNull()
 
-  await prompt(term, "/status")
-  await term.waitForText(`remote: ${remote.relay}`)
-  await prompt(term, "/layout show")
+  // project.switch closes the overlay before its new session opens and resets the view.
+  await statusSessionId(term)
+  await expectStatus(term, "Server", new RegExp(`^remote: ${remote.relay.replaceAll(".", "\\.")}/`))
   await prompt(term, "hello over the relay")
   await term.waitForText("No live provider is available", 20_000)
 
