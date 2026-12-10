@@ -17,10 +17,12 @@ A distribution profile is a curated list of first-party bundles fetched from the
 
 | Profile | Installed bundles |
 | --- | --- |
-| `default` | All **22** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, Hashline, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, workflow, plan, compaction, session title, and direct shell) |
-| `minimal` | Lightweight coding setup (core agents/skills/commands, TUI components, all four model providers + OpenAI OAuth, Hashline, coding extras, and workspace files) |
+| `default` | **21** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, workflow, plan, compaction, session title, and direct shell) |
+| `minimal` | Lightweight coding setup (core agents/skills/commands, TUI components, all four model providers + OpenAI OAuth, coding extras, and workspace files) |
 | `providers` | Model providers only (`hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`) |
 | `tui` | Core agents, skills, commands, and `hya/basic-tui-components` |
+
+No profile includes `hya/hashline`, which replaces the core file tools with `LINE#HASH` anchor tools. Install it on its own with `hya bundle install hya/hashline -y`.
 
 Switch or populate a distribution profile anytime without reinstalling the `hya` binary:
 

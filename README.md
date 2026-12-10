@@ -51,12 +51,12 @@ export PATH="$HOME/.local/bin:$PATH"   # if ~/.local/bin is not already on PATH
 hya                                    # Terminal TUI + browser WebUI at http://127.0.0.1:3250
 ```
 
-Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (22 first-party packages from the [Hya registry] / [Hya bundles repository]) with Sigstore verification.
+Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (21 first-party packages from the [Hya registry] / [Hya bundles repository]) with Sigstore verification.
 
 Choose a smaller profile or the core binary alone:
 
 ```sh
-# Minimal bundle set (TUI, presets, providers, hashline, coding extras)
+# Minimal bundle set (TUI, presets, providers, coding extras)
 curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --profile minimal
 
 # Core runtime only (add the default profile later with `hya bundle install --profile default -y`)
@@ -146,7 +146,7 @@ Adapt Hya to your workflow from lightweight Markdown up to compiled Rust extensi
 - **Zero-code customization:** Project rules in `AGENTS.md`, on-demand domain playbooks in `SKILL.md`, reusable `.hya/commands/<name>.md` slash commands, MCP servers in `config.toml`, and multi-stage `.hya/workflows/*.hya.md` DAGs.
 - **Bundles (`.hyabundle`):** Package agents, tools, hooks, custom `/v2` HTTP/gRPC endpoints (`BundleApi`), CLI subcommands, and sandboxed `@hya/tui-sdk` v2 UI panels into a single verifiable package. Your bundles use the exact same Native ABI v3 and TUI SDK entry points as Hya's own first-party bundles.
 - **Profiles (Distribution & Configuration):**
-  - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (all 22 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
+  - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (21 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
   - **Configuration profiles** (`profiles/*.toml` beside `config.toml`) are standalone, composable presets supporting `extends` inheritance (e.g. `extends = "default"`). Switch models, roles, enabled/disabled bundles, MCP servers, or `permission_preset` per workflow with `--profile <name>` or `HYA_PROFILE`, and inspect the merged result with `hya profile list` or `hya config show --profile <name> --effective` ([Profiles reference](docs/reference/configuration.md#profiles-and-registered-projects)).
 - **Per-run bundle selection (`--bare`, `--pure`, `--bundles`):** Override bundle composition for a single run without editing config — run `--bare` for the minimal 8-tool core (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), `--pure` to ignore external project/user context, or `--bundles <SPEC>` to pick an exact subset:
 
