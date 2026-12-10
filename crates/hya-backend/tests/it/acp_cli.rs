@@ -82,12 +82,6 @@ impl Drop for Acp {
     }
 }
 
-fn closed_port() -> Result<u16, std::io::Error> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
-}
-
 #[test]
 fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
     let scratch = Scratch::new("hya-acp-mcp-startup")?;
@@ -99,13 +93,12 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
     let ok = acp.new_session(cwd, json!([]))?;
     assert!(ok["result"]["sessionId"].is_string(), "{ok}");
 
-    let port = closed_port()?;
     let http = acp.new_session(
         cwd,
         json!([{
             "type": "http",
             "name": "dead-http",
-            "url": format!("http://user:url-pass@127.0.0.1:{port}/mcp?token=url-token"),
+            "url": "http://user:url-pass@127.0.0.1:1/mcp?token=url-token",
             "headers": [{"name": "Authorization", "value": "Bearer header-secret"}],
         }]),
     )?;
