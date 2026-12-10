@@ -43,8 +43,9 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 http-body-util = { workspace = true }
 hya-backend = { workspace = true }
-hya-e2e = { path = "../hya-e2e" }
 hya-native-v3-wire = { workspace = true }
+hya-store = { workspace = true }
+hya-tools = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }

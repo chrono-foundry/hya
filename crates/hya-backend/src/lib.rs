@@ -4,24 +4,18 @@
 extern crate self as hya_backend;
 
 pub mod app;
-pub mod bundle;
 pub mod bundle_tooling;
-pub mod bundle_trust;
-pub mod code_mode;
-pub mod core_kernel;
-pub mod engine;
 pub mod migrate;
-pub mod plugin;
-pub mod provider;
 #[cfg(test)]
-#[path = "../../hya-e2e/src/provider_test_support.rs"]
+#[path = "../tests/it/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
-pub mod relay_net;
 pub mod server;
-pub mod store;
-pub mod tool;
-pub mod tool_loader;
-pub mod version;
+
+pub use hya_engine::{core_kernel, engine, tool_loader};
+pub use hya_relay_net::relay_net;
+pub use hya_store::{bundle, bundle_trust, store};
+pub use hya_tools::{code_mode, plugin, provider, tool};
+pub use hya_version as version;
 
 mod acp;
 mod admin;
@@ -31,8 +25,6 @@ mod daemon;
 mod frontend;
 mod headless;
 mod relay;
-#[cfg(test)]
-mod test_alloc;
 mod update;
 
 use std::io::IsTerminal as _;

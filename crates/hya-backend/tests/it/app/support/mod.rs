@@ -5,13 +5,13 @@ pub(crate) use crate::server::support::fixture_catalogs;
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
+use crate::provider_test_support::FakeProvider;
 use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_backend::engine::RuntimeRegistry;
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError,
 };
 use hya_backend::tool::ToolRegistry;
-use hya_e2e::provider_test_support::FakeProvider;
 use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 

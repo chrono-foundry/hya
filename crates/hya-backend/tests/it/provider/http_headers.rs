@@ -15,12 +15,12 @@ use std::{
 use crate::provider::helpers::{
     captured_request, catalog_headers, credential, fast_retry, json_ok, sse_ok, start_sse_server,
 };
+use crate::provider_test_support::{request as req, start_scripted_server};
 use futures::StreamExt as _;
 use hya_backend::provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
-use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName,
     ToolSchema,

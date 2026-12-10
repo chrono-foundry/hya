@@ -37,13 +37,22 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 
 #[test]
 fn foundation_crates_have_no_feature_splits() {
-    let m = toml_file("crates/hya-backend/Cargo.toml");
-    assert!(
-        m.get("features")
-            .and_then(toml::Value::as_table)
-            .is_none_or(toml::Table::is_empty),
-        "hya-backend must not split features"
-    );
+    for crate_name in [
+        "hya-backend",
+        "hya-engine",
+        "hya-relay-net",
+        "hya-store",
+        "hya-tools",
+        "hya-version",
+    ] {
+        let m = toml_file(&format!("crates/{crate_name}/Cargo.toml"));
+        assert!(
+            m.get("features")
+                .and_then(toml::Value::as_table)
+                .is_none_or(toml::Table::is_empty),
+            "{crate_name} must not split features"
+        );
+    }
 }
 
 #[test]
@@ -54,6 +63,10 @@ fn dev_profile_and_workspace_lints_stay_strict() {
         ("profile.dev.codegen-units", toml::Value::from(32)),
         ("profile.dev.package.\"*\".debug", toml::Value::from(0)),
         ("profile.dev.build-override.debug", toml::Value::from(0)),
+        (
+            "profile.dev.build-override.codegen-units",
+            toml::Value::from(32),
+        ),
         ("profile.dev-full.debug", toml::Value::from(2)),
         (
             "profile.dev-full.split-debuginfo",

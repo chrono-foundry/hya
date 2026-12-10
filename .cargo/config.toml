@@ -2,11 +2,20 @@
 build-core = "build -p hya-backend --bin hya"
 prune-target = "run -p xtask -- prune-target"
 
-# Compress DWARF debug sections in Linux dev binaries (~3x smaller .debug_*).
+# Compress DWARF debug sections in Linux dev binaries (~3x smaller .debug_*)
+# and strip local `.L*` symbols (`--discard-all`) while keeping global symbols
+# and zlib-compressed line tables (`debug = "line-tables-only"`) intact for
+# `RUST_BACKTRACE=1` function + file:line frames without `-Wl,-O2` link stalls.
 # Scoped to Linux targets so macOS ld64 is unaffected, and pinned to zlib
 # because std::backtrace decodes zlib (zstd breaks RUST_BACKTRACE=1 file:line).
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zlib"]
+rustflags = [
+    "-C", "link-arg=-Wl,--compress-debug-sections=zlib",
+    "-C", "link-arg=-Wl,--discard-all",
+]
 
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zlib"]
+rustflags = [
+    "-C", "link-arg=-Wl,--compress-debug-sections=zlib",
+    "-C", "link-arg=-Wl,--discard-all",
+]

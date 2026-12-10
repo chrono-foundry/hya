@@ -3,6 +3,8 @@
 
 #[path = "../../../../tests/fixtures/catalogs.rs"]
 mod fixture_catalogs;
+#[path = "../../../hya-backend/tests/it/provider_test_support.rs"]
+mod provider_test_support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +22,8 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
+use provider_test_support::{FakeProvider, FakeStep};
 
 async fn serve_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

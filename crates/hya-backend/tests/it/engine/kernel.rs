@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use hya_backend::core_kernel::CoreError;
 use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
 use hya_backend::engine::{AgentSpec, SessionEngine};
@@ -24,7 +25,6 @@ use hya_backend::tool::rewrite::{
     ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript,
 };
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,

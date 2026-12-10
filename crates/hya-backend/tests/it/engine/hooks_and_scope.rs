@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use futures::future::BoxFuture;
 use hya_backend::bundle::prepare::prepare_package;
 use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
@@ -31,7 +32,6 @@ use hya_backend::store::SessionStore;
 use hya_backend::tool::{
     Decision, GrantScope, PermissionPlane, PermissionPolicy, Resource, Tool, ToolCtx, ToolError,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
     SessionKind, ToolName, ToolPartState, ToolSchema,

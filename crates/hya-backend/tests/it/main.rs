@@ -29,6 +29,7 @@ mod plugin;
 mod profiles;
 mod provider;
 mod provider_cli;
+pub(crate) mod provider_test_support;
 mod proxy_cli;
 mod relay;
 mod relay_doctor;

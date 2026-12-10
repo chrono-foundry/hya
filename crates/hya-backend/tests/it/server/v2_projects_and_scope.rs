@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use futures::future::BoxFuture;
@@ -22,7 +23,6 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;

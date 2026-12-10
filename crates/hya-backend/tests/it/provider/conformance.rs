@@ -8,13 +8,13 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use async_trait::async_trait;
 use futures::StreamExt;
 use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol, Protocol, Provider,
     ProviderError, ProviderRouter, ReasoningEffort, preflight,
 };
-use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolPartState, ToolSchema,

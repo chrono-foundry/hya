@@ -2,7 +2,10 @@
 
 mod backend;
 mod fake_llm;
-pub mod provider_test_support;
+
+// Feature-unification pins shared with `hya-backend` so `hya-e2e` does not
+// build duplicate hashes of workspace transitive crates.
+use {allocator_api2 as _, async_trait as _, hashbrown as _, log as _, mio as _, zeroize as _};
 
 use hya_api::sdk::Client;
 use hya_api::v2 as pb;

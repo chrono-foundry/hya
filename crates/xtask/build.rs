@@ -1,6 +1,11 @@
 #![allow(clippy::expect_used)]
 use std::{env, fs};
 
+// Pin host/proc-macro `syn` feature sets unified with `hya-backend`.
+#[cfg(feature = "codegen")]
+use syn as _;
+use syn3 as _;
+
 fn main() {
     println!(
         "cargo:rustc-env=HYA_TARGET_TRIPLE={}",

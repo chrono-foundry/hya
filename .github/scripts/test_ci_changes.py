@@ -77,9 +77,9 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_pure_rust_internal_runs_rust_and_tui_but_skips_frontend(self) -> None:
         for paths in [
             ["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"],
-            ["crates/hya-backend/src/store/mod.rs"],
-            ["crates/hya-backend/src/engine/mod.rs"],
-            ["crates/hya-backend/src/provider/anthropic.rs"],
+            ["crates/hya-store/src/store/mod.rs"],
+            ["crates/hya-engine/src/engine/mod.rs"],
+            ["crates/hya-tools/src/provider/anthropic.rs"],
             ["crates/hya-backend/src/main.rs"],
         ]:
             with self.subTest(paths=paths):
@@ -95,8 +95,8 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-api/src/lib.rs",
             "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
-            "crates/hya-backend/src/plugin/messages.rs",
-            "crates/hya-backend/src/tool/permission/mod.rs",
+            "crates/hya-tools/src/plugin/messages.rs",
+            "crates/hya-tools/src/tool/permission/mod.rs",
             "crates/hya-backend/tests/fixtures/plugin/hook-wire.json",
             "crates/hya-plugin-bun/adapter/src/main.ts",
             "crates/hya-plugin-claude/adapter/src/main.ts",
@@ -129,10 +129,11 @@ class ClassifyPathsTests(unittest.TestCase):
         for path in [
             "crates/hya-abi-v3-conformance/src/bin/hya-abi-v3-conformance.rs",
             "crates/hya-abi-v3-conformance/tests/it/main.rs",
-            "crates/hya-backend/src/tool_loader/v3/conduit/abi.rs",
+            "crates/hya-engine/src/tool_loader/v3/conduit/abi.rs",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-backend/src/app/native_v3.rs",
+            "crates/hya-store/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-release-matrix.py",
             ".github/workflows/release.yml",
@@ -144,10 +145,10 @@ class ClassifyPathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(classify_paths([path]).abi_v3)
         self.assertFalse(classify_paths(["docs/extend/native-abi-compatibility.md"]).abi_v3)
-        self.assertFalse(classify_paths(["crates/hya-backend/src/store/mod.rs"]).abi_v3)
+        self.assertFalse(classify_paths(["crates/hya-store/src/store/mod.rs"]).abi_v3)
 
     def test_native_code_mode_triggers_rust_scope(self) -> None:
-        res = classify_paths(["crates/hya-backend/src/code_mode/mod.rs"])
+        res = classify_paths(["crates/hya-tools/src/code_mode/mod.rs"])
         self.assertTrue(res.rust)
 
     def test_generated_protocol_docs_trigger_rust_and_docs(self) -> None:
