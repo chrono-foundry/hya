@@ -82,7 +82,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 (cd packages/hya-tui-sdk && bun install --frozen-lockfile)  # the hya-tui extension tests run the SDK
 cargo build-core
 
-# Optional: install the official 22-bundle default profile into ~/.local/share/hya/bundles/
+# Optional: install the official 21-bundle default profile into ~/.local/share/hya/bundles/
 ./target/debug/hya bundle install --profile default -y
 
 # Run interactive mode (or pass --bare for zero bundles, --bundles <spec> for a subset)
