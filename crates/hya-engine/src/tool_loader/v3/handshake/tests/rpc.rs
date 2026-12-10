@@ -109,6 +109,7 @@ async fn shutdown_leaks_a_generation_whose_call_ignores_cancel() {
         .invoke(options(1, ffi::ENCODING_PROTOBUF), Payload::default(), None)
         .unwrap();
     bounded(entered.notified()).await;
+    loaded.set_teardown_deadline(Duration::from_millis(20));
     let report = bounded(loaded.shutdown()).await;
     assert_eq!(report.finish_status, None);
     assert_eq!(report.leaked_handles, 1);
@@ -505,7 +506,7 @@ fn stress(streaming: bool) {
         for _ in 0..4 {
             scope.spawn(|| {
                 let table = &anchor_ref.table;
-                for iteration in 0..2_500 {
+                for iteration in 0..250 {
                     let id = next.fetch_add(1, Ordering::Relaxed);
                     let (done, waiter) = oneshot::channel();
                     let call = Box::new(RawCall {

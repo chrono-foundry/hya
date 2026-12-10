@@ -1107,70 +1107,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_probe_rejects_initial_connection_close() {
-        assert_non_persistent_probe_error(&[
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ])
-        .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_rejects_http_10_without_keep_alive() {
-        assert_non_persistent_probe_error(&[b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"]).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_rejects_connection_close_after_a_gap() {
-        assert_non_persistent_probe_error(&[
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, ClOsE\r\n\r\n{}",
-        ])
-        .await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_reports_http_503_on_a_persistent_tunnel() {
-        let (client, mut server) = tokio::io::duplex(1024);
-        let serve = async {
-            for status in ["200 OK", "503 Service Unavailable"] {
-                read_health_request(&mut server).await;
-                server
-                    .write_all(
-                        format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-            }
-        };
-
-        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "the remote backend health probe returned HTTP 503 Service Unavailable"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_reports_timeout_on_a_persistent_tunnel() {
-        let (client, mut server) = tokio::io::duplex(1024);
-        let serve = async {
-            read_health_request(&mut server).await;
-            server
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            read_health_request(&mut server).await;
-        };
-
-        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "the remote backend health probe timed out"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_distinguishes_stream_idle_from_other_relay_errors() {
+    async fn idle_probe_rejects_non_persistent_http_and_classifies_tunnel_failures() {
         use crate::relay_net::keys::{Psk, StaticKeypair};
         use crate::relay_net::link::RoomId;
         use crate::relay_net::proto::{Chunk, RelayError, chunk::Frame};
@@ -1178,6 +1115,59 @@ mod tests {
         use tokio::sync::mpsc;
         use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
+        for non_persistent in [
+            &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()][..],
+            &[b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()][..],
+            &[
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, ClOsE\r\n\r\n{}"
+                    .as_slice(),
+            ][..],
+        ] {
+            assert_non_persistent_probe_error(non_persistent).await;
+        }
+
+        // HTTP 503 on a persistent tunnel.
+        {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let serve = async {
+                for status in ["200 OK", "503 Service Unavailable"] {
+                    read_health_request(&mut server).await;
+                    server
+                        .write_all(
+                            format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\n{{}}")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "the remote backend health probe returned HTTP 503 Service Unavailable"
+            );
+        }
+
+        // Health probe timeout on a persistent tunnel.
+        {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let serve = async {
+                read_health_request(&mut server).await;
+                server
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                read_health_request(&mut server).await;
+            };
+            let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "the remote backend health probe timed out"
+            );
+        }
+
+        // Stream idle cutoff vs other relay error frames.
         for (code, message) in [
             (RelayErrorCode::DeadlineExceeded, "stream idle"),
             (RelayErrorCode::Unavailable, "the proxy is shutting down"),
@@ -1233,25 +1223,24 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_probe_reports_unexplained_disconnect_as_inconclusive() {
-        let (client, mut server) = tokio::io::duplex(1024);
-        let serve = async move {
-            read_health_request(&mut server).await;
-            server
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        };
-
-        let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "idle measurement inconclusive: the tunnel closed during the 5s idle gap after surviving 0s"
-        );
+        // Unexplained disconnect during an idle gap is reported as inconclusive.
+        {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let serve = async move {
+                read_health_request(&mut server).await;
+                server
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            let (result, ()) = tokio::join!(probe_idle(client, Duration::from_secs(3)), serve);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "idle measurement inconclusive: the tunnel closed during the 5s idle gap after surviving 0s"
+            );
+        }
     }
 
     #[test]

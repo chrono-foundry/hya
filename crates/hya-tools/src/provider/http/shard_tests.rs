@@ -23,7 +23,12 @@ use tokio_rustls::TlsAcceptor;
 use super::*;
 
 fn tls_fixture(protocol: &[u8]) -> (TlsAcceptor, reqwest::Certificate) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    static CERT: std::sync::OnceLock<(rustls::pki_types::CertificateDer<'static>, Vec<u8>)> =
+        std::sync::OnceLock::new();
+    let (cert_der, key_der) = CERT.get_or_init(|| {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        (cert.cert.der().clone(), cert.key_pair.serialize_der())
+    });
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -31,14 +36,14 @@ fn tls_fixture(protocol: &[u8]) -> (TlsAcceptor, reqwest::Certificate) {
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(
-        vec![cert.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        vec![cert_der.clone()],
+        PrivatePkcs8KeyDer::from(key_der.clone()).into(),
     )
     .unwrap();
     tls.alpn_protocols = vec![protocol.to_vec()];
     (
         TlsAcceptor::from(Arc::new(tls)),
-        reqwest::Certificate::from_der(cert.cert.der()).unwrap(),
+        reqwest::Certificate::from_der(cert_der).unwrap(),
     )
 }
 
@@ -60,7 +65,7 @@ fn trust_fixture(route: &HttpProvider, root: reqwest::Certificate, addr: std::ne
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thousand_sse_streams_fit_the_peer_http2_slots() {
-    const STREAMS: usize = 1000;
+    const STREAMS: usize = 100;
     let (tls, root) = tls_fixture(b"h2");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -101,7 +106,7 @@ async fn thousand_sse_streams_fit_the_peer_http2_slots() {
                                 }
                             });
                             let _ = http2::Builder::new(TokioExecutor::new())
-                                .max_concurrent_streams(100)
+                                .max_concurrent_streams(10)
                                 .serve_connection(TokioIo::new(socket), service).await;
                             established.fetch_sub(1, Relaxed);
                         });

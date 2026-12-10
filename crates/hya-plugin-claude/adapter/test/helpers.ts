@@ -97,47 +97,48 @@ export async function writePluginDir(dir: string, fixture: PluginFixture): Promi
   }
 }
 
+import { runAdapter, VERSION } from "../src/main"
+
 export type RunAdapterOptions = {
   readonly argv?: readonly string[]
+  readonly pluginId?: string
+  readonly pluginDir?: string
+  readonly bundleRuntime?: string
   readonly env?: Readonly<Record<string, string>>
 }
 
-/** Spawn the adapter process, feed it NDJSON requests, and collect replies. */
-export async function runAdapterProcess(
+/** Run `runAdapter` in-process over in-memory streams without spawning an OS subprocess. */
+export async function runAdapterInProcess(
   requests: readonly unknown[],
   options: RunAdapterOptions = {},
 ): Promise<{ readonly responses: readonly AdapterResponse[]; readonly stderr: string; readonly exitCode: number }> {
-  const scriptArgs = options.argv === undefined ? [] : ["--", ...options.argv]
-  const proc = Bun.spawn([process.execPath, "run", "src/main.ts", ...scriptArgs], {
-    cwd: import.meta.dir.replace(/\/test$/, ""),
-    env: {
-      ...process.env,
-      ...options.env,
-    },
-    stdin: "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
+  let pluginId = options.pluginId ?? "claude"
+  let pluginDir = options.pluginDir
+  let bundleRuntime = options.bundleRuntime
+  const argv = options.argv ?? []
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i], val = argv[i + 1]
+    if (flag === "--plugin-id" && val) pluginId = val
+    else if (flag === "--plugin-dir" && val) pluginDir = path.resolve(val)
+    else if (flag === "--bundle-runtime" && val) bundleRuntime = path.resolve(val)
+  }
+  const payload = new TextEncoder().encode(requests.map((r) => `${JSON.stringify(r)}\n`).join(""))
+  const input = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(payload); c.close() },
   })
-  const stdin = proc.stdin
-  if (stdin === undefined) {
-    throw new Error("adapter stdin pipe was not created")
-  }
-  for (const request of requests) {
-    stdin.write(`${JSON.stringify(request)}\n`)
-  }
-  await stdin.flush()
-  stdin.end()
-
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
-  const responses = stdout
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as AdapterResponse)
-  return { responses, stderr, exitCode }
+  const responses: AdapterResponse[] = []
+  let stderr = ""
+  await runAdapter({
+    input,
+    stdout: { write: (line) => { for (const l of line.split("\n")) if (l.trim()) responses.push(JSON.parse(l) as AdapterResponse) } },
+    stderr: { write: (chunk) => { stderr += chunk } },
+    version: VERSION,
+    pluginId,
+    pluginDir,
+    bundleRuntime,
+    env: { ...process.env, ...options.env },
+  })
+  return { responses, stderr, exitCode: 0 }
 }
 
 export type EmitRun = {
@@ -154,25 +155,6 @@ export async function runCli(args: readonly string[]): Promise<EmitRun> {
     stdout: "pipe",
     stderr: "pipe",
   })
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
-  return { stdout, stderr, exitCode }
-}
-
-/** Run `--emit-bundle-manifest` for one plugin directory. */
-export async function runEmitManifest(pluginDir: string): Promise<EmitRun> {
-  const proc = Bun.spawn(
-    [process.execPath, "run", "src/main.ts", "--emit-bundle-manifest", "--plugin-dir", pluginDir],
-    {
-      cwd: import.meta.dir.replace(/\/test$/, ""),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  )
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

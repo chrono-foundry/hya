@@ -240,6 +240,103 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
         &["remove", "--scope", "project", "-y", "hya/schema-cli"],
     )?;
     assert!(!bundle_dir.exists());
+
+    // Confirmation prompts (`[y/N]`) on install and remove without `-y`.
+    let demo_pkg = write_fixture(root)?;
+    let install_args = [OsStr::new("install"), demo_pkg.as_os_str()];
+    for ans in [Some("n\n"), None] {
+        let out = with_stdin(root, &install_args, ans)?;
+        let err = String::from_utf8(out.stderr)?;
+        assert!(
+            !out.status.success()
+                && err.contains(BUNDLE_ID)
+                && err.contains("[y/N]")
+                && err.contains("cancelled")
+        );
+    }
+    let accepted = with_stdin(root, &install_args, Some("y\n"))?;
+    assert_success("confirmed install", &accepted);
+    assert!(String::from_utf8(accepted.stdout)?.contains("scope=user"));
+
+    let declined = with_stdin(
+        root,
+        &[OsStr::new("remove"), OsStr::new(BUNDLE_ID)],
+        Some("no\n"),
+    )?;
+    assert!(!declined.status.success() && String::from_utf8(declined.stderr)?.contains("[y/N]"));
+    let silent = with_stdin(
+        root,
+        &[
+            OsStr::new("remove"),
+            OsStr::new("-y"),
+            OsStr::new(BUNDLE_ID),
+        ],
+        None,
+    )?;
+    assert_success("remove -y", &silent);
+    assert!(!String::from_utf8(silent.stderr)?.contains("[y/N]"));
+
+    // A former preset (`hya/session-title`) installs and mutates with local trust.
+    let preset = write_pkg(
+        root,
+        "preset",
+        vec![(
+            "bundle.yaml",
+            b"schema_version: 2\nkind: Bundle\nidentity: { id: hya/session-title, version: 1.0.0, publisher: fixture }\ntool_plane: full\n",
+        )],
+    )?;
+    let installed_preset = ok(
+        "install preset",
+        root,
+        &["install", "-y", preset.to_str().ok_or("preset")?],
+    )?;
+    assert!(
+        installed_preset.contains("trust_tier=local"),
+        "{installed_preset}"
+    );
+    ok("disable preset", root, &["disable", "hya/session-title"])?;
+    assert!(ok("info preset", root, &["info", "hya/session-title"])?.contains("state=disabled"));
+    ok(
+        "remove preset",
+        root,
+        &["remove", "-y", "hya/session-title"],
+    )?;
+
+    // User-scope content conflict hints `hya bundle remove`, not `--overwrite`.
+    let make_same = |name: &str, body: &str| {
+        let skill = format!("---\nname: s\ndescription: Skill.\n---\n{body}\n");
+        write_pkg(
+            root,
+            name,
+            vec![
+                (
+                    "bundle.yaml",
+                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/same, version: 1.0.0, publisher: acme }\nresources:\n  skills:\n    - { id: s, path: skills/s/SKILL.md }\n",
+                ),
+                ("skills/s/SKILL.md", skill.as_bytes()),
+            ],
+        )
+    };
+    let (same_a, same_b) = (make_same("same-a", "One.")?, make_same("same-b", "Two.")?);
+    let (same_a, same_b) = (
+        same_a.to_str().ok_or("same_a")?,
+        same_b.to_str().ok_or("same_b")?,
+    );
+    ok("install same_a", root, &["install", "-y", same_a])?;
+    let conflict = run(root, &["install", "-y", "--overwrite", same_b])?;
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        !conflict.status.success()
+            && conflict_err.contains("BUNDLE_CONTENT_CONFLICT")
+            && conflict_err.contains("hya bundle remove acme/same")
+            && !conflict_err.contains("--overwrite"),
+        "{conflict_err}"
+    );
+    ok("remove same_a", root, &["remove", "-y", "acme/same"])?;
+    assert!(
+        ok("install same_b", root, &["install", "-y", same_b])?
+            .contains("installed acme/same 1.0.0")
+    );
     Ok(())
 }
 
@@ -341,46 +438,6 @@ async fn bundle_disable_is_per_profile_and_legacy_disables_reach_every_profile()
 }
 
 #[test]
-fn bundle_install_and_remove_confirmation_prompt_wiring() -> TestResult {
-    let scratch = Scratch::new("hya-bundle-confirm")?;
-    let root = &scratch.0;
-    let pkg = write_fixture(root)?;
-    let install_args = [OsStr::new("install"), pkg.as_os_str()];
-    for ans in [Some("n\n"), None] {
-        let out = with_stdin(root, &install_args, ans)?;
-        let err = String::from_utf8(out.stderr)?;
-        assert!(
-            !out.status.success()
-                && err.contains(BUNDLE_ID)
-                && err.contains("[y/N]")
-                && err.contains("cancelled")
-        );
-    }
-    let accepted = with_stdin(root, &install_args, Some("y\n"))?;
-    assert_success("confirmed install", &accepted);
-    assert!(String::from_utf8(accepted.stdout)?.contains("scope=user"));
-
-    let declined = with_stdin(
-        root,
-        &[OsStr::new("remove"), OsStr::new(BUNDLE_ID)],
-        Some("no\n"),
-    )?;
-    assert!(!declined.status.success() && String::from_utf8(declined.stderr)?.contains("[y/N]"));
-    let silent = with_stdin(
-        root,
-        &[
-            OsStr::new("remove"),
-            OsStr::new("-y"),
-            OsStr::new(BUNDLE_ID),
-        ],
-        None,
-    )?;
-    assert_success("remove -y", &silent);
-    assert!(!String::from_utf8(silent.stderr)?.contains("[y/N]"));
-    Ok(())
-}
-
-#[test]
 fn bundle_self_check_passes_and_failing_check_refuses_install() -> TestResult {
     let scratch = Scratch::new("hya-bundle-check")?;
     let root = &scratch.0;
@@ -413,33 +470,6 @@ fn bundle_self_check_passes_and_failing_check_refuses_install() -> TestResult {
     )?;
     assert!(
         stdout.contains("self-check: passed") && stdout.contains("activation: no backend runs")
-    );
-    Ok(())
-}
-
-#[test]
-fn a_former_preset_is_installable_and_mutable_with_local_trust() -> TestResult {
-    let scratch = Scratch::new("hya-bundle-preset")?;
-    let root = &scratch.0;
-    let package = write_pkg(
-        root, "preset",
-        vec![("bundle.yaml", b"schema_version: 2\nkind: Bundle\nidentity: { id: hya/session-title, version: 1.0.0, publisher: fixture }\ntool_plane: full\n")],
-    )?;
-    let installed = ok(
-        "install",
-        root,
-        &["install", "-y", package.to_str().ok_or("package")?],
-    )?;
-    assert!(installed.contains("trust_tier=local"), "{installed}");
-    ok("disable", root, &["disable", "hya/session-title"])?;
-    let info = ok("disabled", root, &["info", "hya/session-title"])?;
-    assert!(info.contains("state=disabled"), "{info}");
-    ok("enable", root, &["enable", "hya/session-title"])?;
-    ok("remove", root, &["remove", "-y", "hya/session-title"])?;
-    assert!(
-        !run(root, &["info", "--scope", "user", "hya/session-title"])?
-            .status
-            .success()
     );
     Ok(())
 }
@@ -700,14 +730,9 @@ for line in sys.stdin:
         "expected undeclared providers rejection: {}",
         String::from_utf8_lossy(&undeclared_out.stderr)
     );
-    Ok(())
-}
 
-#[test]
-fn bundle_verify_warns_and_strict_fails_on_tool_arrays_without_items() -> TestResult {
-    let scratch = Scratch::new("hya-bundle-array-items")?;
-    let root = &scratch.0;
-    let pkg = write_pkg(
+    // 4. Tool arrays without `items` warn under `verify` and fail under `verify --strict`.
+    let arrays_pkg = write_pkg(
         root,
         "arrays",
         vec![
@@ -722,58 +747,17 @@ fn bundle_verify_warns_and_strict_fails_on_tool_arrays_without_items() -> TestRe
             ),
         ],
     )?;
-    let pkg = pkg.to_str().ok_or("pkg")?;
+    let arrays_s = arrays_pkg.to_str().ok_or("arrays")?;
     let finding =
         "tool `tools/search.json`: `parameters.properties.tags` is an array without `items`";
-
-    let lenient = run(root, &["verify", pkg])?;
+    let lenient = run(root, &["verify", arrays_s])?;
     assert_success("verify warns", &lenient);
-    let stderr = String::from_utf8_lossy(&lenient.stderr);
-    assert!(stderr.contains(&format!("warning: {finding}")), "{stderr}");
-
-    let strict = run(root, &["verify", "--strict", pkg])?;
-    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(String::from_utf8_lossy(&lenient.stderr).contains(&format!("warning: {finding}")));
+    let strict = run(root, &["verify", "--strict", arrays_s])?;
     assert!(
-        !strict.status.success() && stderr.contains(&format!("strict check failed: {finding}")),
-        "{stderr}"
-    );
-    Ok(())
-}
-
-#[test]
-fn user_scope_content_conflict_hint_points_to_remove_not_overwrite() -> TestResult {
-    let scratch = Scratch::new("hya-bundle-content-conflict")?;
-    let root = &scratch.0;
-    let pkg = |name: &str, body: &str| {
-        let skill = format!("---\nname: s\ndescription: Skill.\n---\n{body}\n");
-        write_pkg(
-            root,
-            name,
-            vec![
-                (
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/same, version: 1.0.0, publisher: acme }\nresources:\n  skills:\n    - { id: s, path: skills/s/SKILL.md }\n",
-                ),
-                ("skills/s/SKILL.md", skill.as_bytes()),
-            ],
-        )
-    };
-    let (a, b) = (pkg("a", "One.")?, pkg("b", "Two.")?);
-    let (a, b) = (a.to_str().ok_or("a")?, b.to_str().ok_or("b")?);
-    ok("install a", root, &["install", "-y", a])?;
-
-    let out = run(root, &["install", "-y", "--overwrite", b])?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("BUNDLE_CONTENT_CONFLICT"), "{stderr}");
-    assert!(stderr.contains("hya bundle remove acme/same"), "{stderr}");
-    assert!(!stderr.contains("--overwrite"), "{stderr}");
-
-    ok("remove a", root, &["remove", "-y", "acme/same"])?;
-    let installed = ok("install b", root, &["install", "-y", b])?;
-    assert!(
-        installed.contains("installed acme/same 1.0.0"),
-        "{installed}"
+        !strict.status.success()
+            && String::from_utf8_lossy(&strict.stderr)
+                .contains(&format!("strict check failed: {finding}"))
     );
     Ok(())
 }

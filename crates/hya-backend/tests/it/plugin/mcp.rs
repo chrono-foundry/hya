@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -25,15 +24,6 @@ impl Drop for FixtureServer {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// A loopback port with no listener, for the connection-refused cases.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local addr")
-        .port()
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -227,7 +217,8 @@ async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
 }
 
 async fn http_transports_connection_refused_fail_with_io_error() {
-    let port = free_port();
+    // Privileged and below the ephemeral range, so no test listener can take it.
+    let port = 1;
     let streamable_err =
         match hya_backend::plugin::mcp::prepare("http".into(), url_config(port)).await {
             Err(error) => error,
@@ -539,13 +530,17 @@ async fn http_error_body_is_cut_inside_a_multibyte_character_without_panicking()
 async fn streamable_http_reply_over_16_mib_is_oversized() {
     let text = "B".repeat(17 << 20);
     let reply = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":text}]}});
-    // The cap counts the whole SSE response; small events keep the parser linear.
-    let progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
+    // The cap counts the whole SSE response across frames; 64 KiB frames cross
+    // 16 MiB in ~272 events without spending seconds parsing 290k tiny objects.
+    let progress = format!(
+        "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":\"{}\"}}\n\n",
+        "P".repeat(65_536)
+    );
     for (content_type, body) in [
         ("application/json", reply.to_string()),
         (
             "text/event-stream",
-            progress.repeat((17 << 20) / progress.len()),
+            progress.repeat(((17 << 20) / progress.len()) + 1),
         ),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -36,10 +36,8 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
   test.use({
     model: {
       steps: [
-        // Keep 40ms slow cadence on the first reply and 15ms fast cadence on the
-        // second (both end on a lone "." chunk) so both streaming cadences stay covered.
-        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3, delayMs: 40 }),
-        textStep("Unseen reply.", { chunkSize: 4, delayMs: 15 }),
+        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3 }),
+        textStep("Unseen reply.", { chunkSize: 4 }),
         toolStep("bash", { command: "echo notified" }),
         textStep("Ran notified."),
       ],
@@ -122,7 +120,7 @@ test.describe("COLORFGBG auto theme and PTY bracketed paste", () => {
 
 test.describe("WebUI browser Notification and document.title", { tag: "@browser-only" }, () => {
   test.skip(terminalDriver === "pty", "Browser Notification API and document.title require Chromium")
-  test.use({ model: { steps: [textStep("Notify me please.", { chunkSize: 4, delayMs: 30 })] } })
+  test.use({ model: { steps: [textStep("Notify me please.", { chunkSize: 4 })] } })
 
   test("maps OSC 9/777 to one deduplicated browser Notification while hidden and mirrors OSC 0 to document.title", async ({ tui, backend, page }) => {
     await page.addInitScript(() => {

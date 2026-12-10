@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 default-run = "hya"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "hya"
 path = "src/main.rs"

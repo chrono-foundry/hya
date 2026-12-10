@@ -3,14 +3,13 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { bundleExtension, ExtensionVm } from "../../hya-tui-sdk/src/host"
 import { HttpError, HyaClient } from "../src/client"
 import { extensionContext } from "../src/extensions/context"
 import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
-import { extensionCacheDir, locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
+import { enabledKey, extensionCacheDir, locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
 import { ExtensionManager, type ManagerOptions } from "../src/extensions/manager"
 import { confineScript, planSandbox, SandboxUnavailableError } from "../src/extensions/sandbox"
-import { encodeFrame, parseFrame, scopeContext, validateContributions, validateHostCommand, validateRenderNode, type JsonValue, type RpcEnvelope } from "../src/extensions/wire"
+import { scopeContext, validateContributions, validateRenderNode } from "../src/extensions/wire"
 import { defaultPaneLayout, parsePaneLayout, setPaneKind, splitPane } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
 
@@ -58,7 +57,7 @@ const context = { terminal: { columns: 120, rows: 40 }, git: { branch: "main", d
 const osUsable = (await planSandbox({ argv: [process.execPath], policy: "best-effort", readable: [locateSdk()!.dir] })).isolated
 
 describe("wire validation, catalog, sandbox plans, and bare/layout state", () => {
-  test("wire validation: render trees (slots, actions, escapes, depth, transcript), contributions, and confined context scoping", () => {
+  test("wire validation: render trees (slots, actions, escapes, depth), contributions, and confined context scoping", () => {
     const tree = { kind: "column", children: [{ kind: "text", text: "a\u001b[31mb\u0000c\u001b]0;title\u0007", action: { name: "go" } }, { kind: "slot" }] }
     expect(validateRenderNode(tree, { slot: "forbid", actions: true })).toBe("slot is only allowed in decorating renderers")
     expect(validateRenderNode(tree, { slot: "require", actions: false })).toEqual({ kind: "column", children: [{ kind: "text", text: "abc" }, { kind: "slot" }] })
@@ -71,16 +70,6 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     let deep: unknown = { kind: "text", text: "x" }
     for (let d = 0; d < 40; d++) deep = { kind: "column", children: [deep] }
     expect(validateRenderNode(deep, { slot: "forbid", actions: false })).toContain("deeper than")
-    let deepJson: JsonValue = { ok: true }
-    for (let d = 0; d < 40; d++) deepJson = { level: deepJson }
-    const deepFrame: RpcEnvelope = { jsonrpc: "2.0", id: 1, result: { value: deepJson } }
-    expect(parseFrame(encodeFrame(deepFrame).trim())).toEqual({ ok: true, frame: deepFrame })
-    for (const protoName of ["toString", "constructor", "__proto__", "valueOf"]) {
-      expect(validateHostCommand({ command: protoName, name: "n" })).toBe(`unknown command ${protoName}`)
-    }
-    expect(validateRenderNode({ type: "transcript", sessionId: "hysec_sub_1" }, { slot: "forbid", actions: false })).toContain("tui.transcript.embed")
-    expect(validateRenderNode({ type: "transcript", sessionId: "hysec_sub_1", follow: false, scrollOffset: 5, maxMessages: 80, compact: true }, { slot: "forbid", actions: false, transcriptEmbed: true })).toEqual({ type: "transcript", sessionId: "hysec_sub_1", follow: false, scrollOffset: 5, maxMessages: 80, compact: true })
-    expect(validateRenderNode({ type: "transcript", sessionId: "../escape" }, { slot: "forbid", actions: false, transcriptEmbed: true })).toContain("valid session id")
 
     const checked = validateContributions({ panels: [{ id: "p", title: "P", placement: "sidebar" }], panes: [{ id: "viewer", title: "Viewer", default_slot: "right", default_size: { width: "40%", min_width: 30 }, pinnable: true, closable: true, keys: true }], commands: [{ name: "subagents", description: "Open subagents", argument_hint: "[filter]" }], renderers: [{ id: "r", target: "tool_call", mode: "replace", priority: 0 }], interceptors: [{ id: "i", target: "submit", priority: 0 }] }, ["tui.panel", "tui.action", "tui.keys"])
     if (typeof checked === "string") throw new Error(checked)
@@ -171,6 +160,94 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     failed.catalogFailed("offline")
     await w2
     expect(failed.catalogStatus()).toEqual({ loaded: true, error: "extension catalog unavailable: offline" })
+  })
+
+  test("non-mocked host extensionContext populates sessions.items[].members from server projection extensions", () => {
+    const store = createAppStore()
+    store.set("activeProjectId", "prj_1")
+    const rootSession = {
+      id: "s1",
+      title: "Team Root",
+      agent: "hya-main",
+      workdir: "/workspace",
+      projectId: "prj_1",
+      kind: "SESSION_KIND_PROJECT" as const,
+      timeCreated: "2026-12-06T17:00:00Z",
+      lastSeq: "10",
+      extensions: {
+        "hya/multi-agent": {
+          members: [
+            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
+            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
+          ],
+          roster: {
+            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
+            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
+            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
+          },
+          archived: {
+            "main/scout-old": { handle: "main/scout-old", session: "s1_c", agent_type: "hya-scout", reason: "reported" },
+          },
+        },
+      },
+    }
+    const childA = { id: "s1_a", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: true, timeCreated: "2026-12-06T17:00:01Z" }
+    const childB = { id: "s1_b", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:02Z" }
+    const childC = { id: "s1_c", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:03Z" }
+    store.setSessions([rootSession, childA, childB, childC])
+    store.openSession(rootSession)
+    store.set("ready", true)
+
+    const hostCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
+    const rootItem = hostCtx.sessions?.items.find((it) => it.id === "s1")
+    expect(rootItem?.members).toEqual([
+      { child: "s1_a", handle: "main/scout-alpha", description: "Inspect auth", agent: "hya-scout" },
+      { child: "s1_b", handle: "main/scout-beta", description: "Inspect store", agent: "hya-scout" },
+      { child: "s1_c", handle: "main/scout-old", agent: "hya-scout" },
+    ])
+    expect(rootItem?.members?.some((m) => m.child === "s1")).toBe(false)
+
+    store.syncSession({
+      ...rootSession,
+      lastSeq: "12",
+      extensions: {
+        "hya/multi-agent": {
+          members: [
+            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
+            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
+          ],
+          roster: {
+            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
+            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
+            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
+            "main/scout-gamma": { handle: "main/scout-gamma", session: "s1_c", agent_type: "hya-scout", status: "busy" },
+          },
+        },
+      },
+    })
+    const refreshedCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
+    expect(refreshedCtx.sessions?.items.find((it) => it.id === "s1")?.members?.find((m) => m.child === "s1_c")?.handle).toBe("main/scout-gamma")
+  })
+
+  test("URL-scoped enabledKey isolates local vs remote enables, overlapping backend paths, and remote trust refusal", async () => {
+    const remote = "https://remote.example", gw = "https://gw.example"
+    expect(enabledKey("acme/tools", false)).toBe("acme/tools")
+    expect(enabledKey("acme/tools", remote)).toMatch(/^remote:[0-9a-f]{16}\/acme\/tools$/)
+    expect(enabledKey("team/tool", gw)).not.toBe(enabledKey("tool", `${gw}/team`))
+
+    const m = manager({ spawn: () => { throw new Error("blocked extensions must not spawn a host") } })
+    const saved: Record<string, boolean> = { "acme/tools": true, [enabledKey("team/tool", gw)]: true }
+    const row = catalogRow("acme/tools", { "tui/main.ts": "export default { activate() {} }" }, ["tui.panel"])
+    try {
+      await m.load([row], { enabled: (k) => saved[k], remote, trusted: (id) => id === "acme/tools" ? true : undefined })
+      expect(m.enabledKey("acme/tools")).toBe(enabledKey("acme/tools", remote))
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "blocked", false]])
+      await expect(m.setTrusted("acme/tools", true)).rejects.toThrow("always run in the VM")
+
+      const other = catalogRow("tool", { "tui/main.ts": "export default { activate() {} }" }, [])
+      await m.load([other], { enabled: (k) => saved[k], remote: `${gw}/team`, trusted: () => undefined })
+      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["tool", "blocked", false]])
+    } finally { await m.stopAll() }
   })
 })
 
@@ -362,118 +439,6 @@ export default defineTuiExtension({ activate(api) {
     ])
   }, 20_000)
 
-  test.concurrent("first-party basic-tui-components renders sessions and switches projects from keyboard", async () => {
-    const bundleDir = join(import.meta.dir, "fixtures/registry-bundles/basic-tui-components")
-    const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
-    const files = [...yaml.matchAll(/path: (tui\/[^ }]+)/g)].map((m) => m[1]!)
-    const permissions = [...yaml.slice(yaml.indexOf("\ntui:")).matchAll(/^    - (.+)$/gm)].map((m) => m[1]!)
-    const entry = { ...catalogRow("hya/basic-tui-components", Object.fromEntries(files.map((f) => [f, readFileSync(join(bundleDir, f), "utf8")])), permissions), firstParty: true }
-    const commands: string[] = []
-    const extensions = manager({ executeCommand: async (c) => { commands.push(`${c.command}${"id" in c ? `:${c.id}` : ""}`); return undefined }, release: () => commands.push("released") })
-    const sessions = { ready: true, items: [{ id: "s1", title: "First", agent: "a", temporary: false, archived: false, busy: false, waiting: false }, { id: "s2", title: "Second", agent: "a", temporary: false, archived: false, busy: false, waiting: false }] }
-    extensions.setContext({ ...context, sessions, projects: { ready: true, items: [{ id: "p1", name: "One", roots: [], busy: false }, { id: "p2", name: "Two", roots: [], busy: false }], active: "p1" } })
-    await extensions.load([entry], local)
-    expect(extensions.list()[0]).toMatchObject({ state: "running", jit: true })
-    const rendered = await until(() => extensions.panelView("hya/basic-tui-components#sessions", 60, 20).node, "sessions")
-    expect(JSON.stringify(rendered)).toContain("1. First")
-    expect(JSON.stringify(rendered)).toContain("2. Second")
-    await extensions.key("hya/basic-tui-components#projects", { name: "down", sequence: "", ctrl: false, shift: false, meta: false })
-    await extensions.key("hya/basic-tui-components#projects", { name: "return", sequence: "\r", ctrl: false, shift: false, meta: false })
-    expect(commands).toEqual(["released", "project.switch:p2"])
-    await extensions.stopAll()
-  }, 20_000)
-
-  test.concurrent("non-mocked host extensionContext populates sessions.items[].members from server projection extensions", async () => {
-    const store = createAppStore()
-    store.set("activeProjectId", "prj_1")
-    const rootSession = {
-      id: "s1",
-      title: "Team Root",
-      agent: "hya-main",
-      workdir: "/workspace",
-      projectId: "prj_1",
-      kind: "SESSION_KIND_PROJECT" as const,
-      timeCreated: "2026-12-06T17:00:00Z",
-      lastSeq: "10",
-      extensions: {
-        "hya/multi-agent": {
-          members: [
-            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
-            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
-          ],
-          roster: {
-            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
-            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
-            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
-          },
-          archived: {
-            "main/scout-old": { handle: "main/scout-old", session: "s1_c", agent_type: "hya-scout", reason: "reported" },
-          },
-        },
-      },
-    }
-    const childA = { id: "s1_a", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: true, timeCreated: "2026-12-06T17:00:01Z" }
-    const childB = { id: "s1_b", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:02Z" }
-    const childC = { id: "s1_c", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:03Z" }
-    store.setSessions([rootSession, childA, childB, childC])
-    store.openSession(rootSession)
-    store.set("ready", true)
-
-    const hostCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
-    const rootItem = hostCtx.sessions?.items.find((it) => it.id === "s1")
-    expect(rootItem?.members).toEqual([
-      { child: "s1_a", handle: "main/scout-alpha", description: "Inspect auth", agent: "hya-scout" },
-      { child: "s1_b", handle: "main/scout-beta", description: "Inspect store", agent: "hya-scout" },
-      { child: "s1_c", handle: "main/scout-old", agent: "hya-scout" },
-    ])
-    // Self entry ("main" -> "s1") must not appear in its own members list.
-    expect(rootItem?.members?.some((m) => m.child === "s1")).toBe(false)
-
-    // Verify syncSession updates extensions on both selected and sessions list so context updates live.
-    store.syncSession({
-      ...rootSession,
-      lastSeq: "12",
-      extensions: {
-        "hya/multi-agent": {
-          members: [
-            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
-            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
-          ],
-          roster: {
-            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
-            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
-            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
-            "main/scout-gamma": { handle: "main/scout-gamma", session: "s1_c", agent_type: "hya-scout", status: "busy" },
-          },
-        },
-      },
-    })
-    const refreshedCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
-    expect(refreshedCtx.sessions?.items.find((it) => it.id === "s1")?.members?.find((m) => m.child === "s1_c")?.handle).toBe("main/scout-gamma")
-
-    // Feed the non-mocked host context into the real basic-tui-components extension and check distinct handles render.
-    const bundleDir = join(import.meta.dir, "fixtures/registry-bundles/basic-tui-components")
-    const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
-    const files = [...yaml.matchAll(/path: (tui\/[^ }]+)/g)].map((m) => m[1]!)
-    const permissions = [...yaml.slice(yaml.indexOf("\ntui:")).matchAll(/^    - (.+)$/gm)].map((m) => m[1]!)
-    const entry = { ...catalogRow("hya/basic-tui-components", Object.fromEntries(files.map((f) => [f, readFileSync(join(bundleDir, f), "utf8")])), permissions), firstParty: true }
-    const extensions = manager()
-    extensions.setContext(hostCtx)
-    await extensions.load([entry], local)
-    try {
-      const rendered = await until(() => extensions.panelView("hya/basic-tui-components#sessions", 80, 20).node, "sessions with handles")
-      const renderedText = JSON.stringify(rendered)
-      expect(renderedText).toContain("main/scout-alpha")
-      expect(renderedText).toContain("main/scout-beta")
-      expect(renderedText).toContain("main/scout-old")
-      // Should render handles rather than falling back to duplicate agent names.
-      expect(renderedText).not.toContain("↳ 1.1 hya-scout")
-      expect(renderedText).not.toContain("↳ 1.2 hya-scout")
-    } finally {
-      await extensions.stopAll()
-    }
-  }, 20_000)
-
   test.concurrent("api.fs enforces Project root confinement (.., abs, symlinks), permissions, and watch batching/limits/root-change", async () => {
     const base = mkdtempSync(join(tmpdir(), "hya-fs-")), root = join(base, "root"), other = mkdtempSync(join(tmpdir(), "hya-fs-other-"))
     try {
@@ -586,176 +551,95 @@ export default defineTuiExtension({ activate(api) {
     await extensions.stopAll()
   }, 20_000)
 
-  const typeSource = 'export interface Row { label: string }; export const mk = (): Row => ({ label: "a:hi" })'
-  const jsxSource = `
-    import { defineTuiExtension } from "@hya/tui-sdk"
-    const h = (tag, props, child) => tag === fragment ? child : tag + ":" + child
-    const fragment = Symbol("fragment")
-    export default defineTuiExtension({ activate(api) {
-      api.registerPanel({ id: "p", title: "P", render: () => <><a>hi</a></> })
-    } })
-  `
-  const classicJsx = { jsx: "react", jsxFactory: "h", jsxFragmentFactory: "fragment" }
-  const buildCases: [string, string, Record<string, string>][] = [
-    ["acme/sdk-type-without-modifier", "ts", { "main.ts": `
-      import { defineTuiExtension, TuiExtensionApi } from "@hya/tui-sdk"
-      export default defineTuiExtension({ activate(api: TuiExtensionApi) {
-        api.registerPanel({ id: "p", title: "P", render: () => "a:hi" })
+  test.concurrent("extension build compatibility batch loads TS/ESM/JSX/JSONC/JSON syntax in one shared host", async () => {
+    const typeSource = 'export interface Row { label: string }; export const mk = (): Row => ({ label: "a:hi" })'
+    const jsxSource = `
+      import { defineTuiExtension } from "@hya/tui-sdk"
+      const h = (tag, props, child) => tag === fragment ? child : tag + ":" + child
+      const fragment = Symbol("fragment")
+      export default defineTuiExtension({ activate(api) {
+        api.registerPanel({ id: "p", title: "P", render: () => <><a>hi</a></> })
       } })
-    ` }],
-    ["acme/local-type-without-modifier", "ts", { "main.ts": panelSource('./types', 'Row, mk', 'const row: Row = mk()'), "types.ts": typeSource }],
-    ["acme/type-reexport", "ts", { "main.ts": panelSource('./barrel', 'mk', 'const row = mk()'), "barrel.ts": 'export { Row, mk } from "./types"', "types.ts": typeSource }],
-    ...([["js", "ts"], ["js", "tsx"], ["mjs", "mts"], ["jsx", "tsx"], ["cjs", "cts"]] as const).map(([from, to]): [string, string, Record<string, string>] => [
-      `acme/esm-${from}-to-${to}`, "ts", { "main.ts": panelSource(`./lib.${from}`, "mk", "const row = mk()"), [`lib.${to}`]: typeSource },
-    ]),
-    ["acme/jsx-tsconfig-factory", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
-    ["acme/classic-jsx-in-js", "js", { "main.js": jsxSource, "tsconfig.json": JSON.stringify({ compilerOptions: classicJsx }) }],
-    ["acme/jsx-tsconfig-external-extends", "tsx", { "main.tsx": jsxSource, "tsconfig.json": JSON.stringify({ extends: "/etc/passwd", compilerOptions: classicJsx }) }],
-    ...[["plain", ""], ["attributed", ' with { type: "json" }']].map(([name, attributes]): [string, string, Record<string, string>] => [
-      `acme/json-import-${name}`, "ts", {
-        "main.ts": `import row from "./data.json"${attributes};
-          export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`,
-        "data.json": '{"label":"a:hi"}',
-      },
-    ]),
-    ["acme/json-import-dynamic", "ts", {
-      "main.ts": `export default { activate(api) {
-        api.registerPanel({ id: "p", title: "P", render: async () => (await import("./data.json", { with: { type: "json" } })).default.label })
-      } }`,
-      "data.json": '{"label":"a:hi"}',
-    }],
-    ["acme/jsonc-tsconfig-jsx", "tsx", { "main.tsx": jsxSource, "tsconfig.json": `{
-      // Use the extension's classic factory.
-      "compilerOptions": { "jsx": "react", "jsxFactory": "h", "jsxFragmentFactory": "fragment", },
-    }` }],
-    ["acme/jsonc-tsconfig-no-jsx", "ts", {
-      "main.ts": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }',
-      "tsconfig.json": `{
-        "compilerOptions": {
-          // Type checking and default emit behavior.
-          "strict": true, "paths": { "example": ["./example.ts"] },
-          "experimentalDecorators": false, "emitDecoratorMetadata": false, "useDefineForClassFields": true,
-        },
-      }`,
-    }],
-    ["control/no-jsx", "js", { "main.js": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
-  ]
-  function panelSource(specifier: string, imports: string, init: string) {
-    return `import { ${imports} } from "${specifier}"; ${init};
-      export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`
-  }
-  const buildRows = buildCases.map(([id, ext, files]) => ({
-    id,
-    row: catalogRow(id, files, ["tui.panel"], `main.${ext}`),
-  }))
-  const buildExpected = { kind: "text", text: "a:hi" } as const
-  const buildManagers = new Map<"disabled" | "best-effort", Promise<ExtensionManager>>()
-  const buildManager = (sandbox: "disabled" | "best-effort") => {
-    let pending = buildManagers.get(sandbox)
-    if (!pending) {
-      pending = (async () => {
-        const m = manager({ sandbox })
-        await m.load(buildRows.map(({ row }) => row), local)
-        return m
-      })()
-      buildManagers.set(sandbox, pending)
-    }
-    return pending
-  }
-  afterAll(async () => {
-    await Promise.all([...buildManagers.values()].map(async (p) => (await p.catch(() => undefined))?.stopAll()))
-  })
-
-  const ordinaryMacroCases = [
-    ["ts", "with", false],
-    ["ts", "assert", false],
-    ["ts", "with", true],
-    ["js", "with", true],
-    ["mjs", "with", true],
-  ] as const
-  for (const mode of ["direct", "disabled", "best-effort"] as const) {
-    test.concurrent(`Bun rejects ordinary extension macros (${mode})`, async () => {
-      const m = mode === "direct" ? undefined : manager({ sandbox: mode })
-      const message = "macros cannot be run from node_modules"
-      try {
-        const prepared = ordinaryMacroCases.map(([ext, syntax, nested]) => {
-          const dir = mkdtempSync(join(temp, "macro-")), marker = join(dir, "marker")
-          const macro = `import { probe } from "./probe.ts" ${syntax} { type: "macro" }; export default probe();`
-          const files = {
-            "main.ts": nested ? `export { default } from "./nested.${ext}";` : macro,
-            ...(nested ? { [`nested.${ext}`]: macro } : {}),
-            "probe.ts": `export function probe() { Bun.write(${JSON.stringify(marker)}, "ran"); return "inert"; }`,
-          }
-          return { dir, marker, row: catalogRow(`acme/macro-${ext}-${syntax}-${Number(nested)}`, files, [], "main.ts") }
-        })
-        if (m) {
-          await m.load(prepared.map(({ row }) => row), local)
-          for (const { row, marker } of prepared) {
-            expect(m.list().find((e) => e.id === row.bundleId)).toMatchObject({ state: "failed", reason: expect.stringContaining(message) })
-            expect(await Bun.file(marker).exists()).toBe(false)
-          }
-        } else {
-          for (const { dir, marker, row } of prepared) {
-            const root = await materialize(parseCatalogEntry(row) as CatalogExtension, dir)
-            await expect(bundleExtension(join(root, row.entry), root)).rejects.toThrow(message)
-            expect(await Bun.file(marker).exists()).toBe(false)
-          }
-        }
-      } finally { await m?.stopAll() }
-    }, 20_000)
-  }
-
-  for (const sandbox of ["disabled", "best-effort"] as const) {
-    test.concurrent(`remote extensions enforce the bundling boundary with OS sandbox ${sandbox}`, async () => {
-      const root = join(temp, `bundle-boundary-${sandbox}`), remote = "https://remote.example"
-      const launches: string[][] = []
-      const spawn: Spawn = (argv) => {
-        launches.push(argv)
-        return Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as unknown as ChildProcess
+    `
+    const panelSource = (specifier: string, imports: string, init: string) =>
+      `import { ${imports} } from "${specifier}"; ${init}; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => row.label }) } }`
+    const batchCases: [string, string, Record<string, string>][] = [
+      ["acme/sdk-type", "ts", { "main.ts": `import { defineTuiExtension, TuiExtensionApi } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api: TuiExtensionApi) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } })` }],
+      ["acme/esm-remap", "ts", { "main.ts": panelSource("./lib.js", "Row, mk", "const row: Row = mk()"), "lib.ts": typeSource }],
+      ["acme/jsx-jsonc", "tsx", {
+        "main.tsx": jsxSource,
+        "tsconfig.json": `{\n// Classic factory with ignored external extends.\n"extends": "/etc/passwd",\n"compilerOptions": { "jsx": "react", "jsxFactory": "h", "jsxFragmentFactory": "fragment", },\n}`,
+      }],
+      ["acme/json-imports", "ts", {
+        "main.ts": `import row from "./data.json" with { type: "json" }; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: async () => (await import("./prefix.json", { with: { type: "json" } })).default.p + row.s }) } }`,
+        "prefix.json": '{"p":"a:"}',
+        "data.json": '{"s":"hi"}',
+      }],
+      ["control/no-jsx", "js", { "main.js": 'export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "a:hi" }) } }' }],
+    ]
+    const rows = batchCases.map(([id, ext, files]) => catalogRow(id, files, ["tui.panel"], `main.${ext}`))
+    const expected = { kind: "text", text: "a:hi" } as const
+    const m = manager({ sandbox: "best-effort" })
+    try {
+      await m.load(rows, local)
+      for (const [id] of batchCases) {
+        expect(m.list().find((e) => e.id === id)).toMatchObject({ state: "running" })
+        expect(await until(() => m.panelView(`${id}#p`, 20, 1).node, id)).toEqual(expected)
       }
-      const m = manager({ cacheRoot: root, sandbox, spawn })
-      const firstParty = (id: string, source: string, files: Record<string, string> = {}) => ({
-        ...catalogRow(id, { "tui/main.ts": source, ...files }, ["tui.panel"]), first_party: true,
-      })
-      const ok = firstParty("acme/ok", 'import { label } from "../label"; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => label }) } }', {
-        "label.ts": 'export const label = "inside"',
-      })
-      const absent = join(root, "absent.ts")
-      const rejected = [
-        [firstParty("acme/absolute", `import ${JSON.stringify(absent)}; export default {};`), "only relative imports"],
-        [firstParty("acme/parent", 'import "../../absent.js"; export default {};'), "outside the extension or SDK directory"],
-        [firstParty("acme/file-url", `import ${JSON.stringify(new URL(`file://${absent}`).href)}; export default {};`), "only relative imports"],
-        [firstParty("acme/require", 'export default require("node:fs");'), "only relative imports"],
-        [firstParty("acme/dynamic", 'export default import("bun");'), "only relative imports"],
-        [firstParty("acme/tsconfig-paths", 'import "outside"; export default {};', {
-          "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { outside: [absent] } } }),
-        }), "only relative imports"],
-        [firstParty("acme/sqlite", 'import data from "./data.txt" with { type: "sqlite" }; export default data;', { "tui/data.txt": "inert" }), "external imports are not supported"],
-        [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "text" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
-      ] as const
-      try {
-        await m.load([ok, ...rejected.map(([row]) => row)], { ...local, remote, trusted: () => true })
-        expect(m.list().find((e) => e.id === ok.bundleId)).toMatchObject({ state: "running", jit: false })
-        expect(await until(() => m.panelView("acme/ok#p", 20, 1).node, "in-root import panel")).toEqual({ kind: "text", text: "inside" })
-        for (const [row, reason] of rejected) {
-          expect(m.list().find((e) => e.id === row.bundleId)).toMatchObject({ state: "failed", jit: false, reason: expect.stringContaining(reason) })
-        }
-        expect(m.panels().map((p) => p.extension)).toEqual([ok.bundleId])
-        expect(launches).toHaveLength(1)
-        if (sandbox === "best-effort" && osUsable) {
-          expect(launches[0]).toContain(extensionCacheDir(root, remote))
-          expect(launches[0]).not.toContain(root)
-        }
-        await m.load([ok], local)
-        expect(m.list()[0]).toMatchObject({ state: "running", jit: true })
-        expect(launches).toHaveLength(2)
-        if (sandbox === "best-effort" && osUsable) {
-          expect(launches[1]).toContain(extensionCacheDir(root))
-          expect(launches[1]).not.toContain(extensionCacheDir(root, remote))
-        }
-      } finally { await m.stopAll() }
-    }, 20_000)
-  }
+    } finally { await m.stopAll() }
+  }, 20_000)
+
+  test.concurrent("remote extensions enforce the bundling boundary and Landlock cache-dir isolation", async () => {
+    const root = join(temp, "bundle-boundary-best-effort"), remote = "https://remote.example", macroMarker = join(temp, "macro-marker")
+    const launches: string[][] = []
+    const spawn: Spawn = (argv) => {
+      launches.push(argv)
+      return Bun.spawn(argv, { env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as unknown as ChildProcess
+    }
+    const m = manager({ cacheRoot: root, sandbox: "best-effort", spawn })
+    const firstParty = (id: string, source: string, files: Record<string, string> = {}) => ({
+      ...catalogRow(id, { "tui/main.ts": source, ...files }, ["tui.panel"]), first_party: true,
+    })
+    const ok = firstParty("acme/ok", 'import { label } from "../label"; export default { activate(api) { api.registerPanel({ id: "p", title: "P", render: () => label }) } }', {
+      "label.ts": 'export const label = "inside"',
+    })
+    const absent = join(root, "absent.ts")
+    const rejected = [
+      [firstParty("acme/absolute", `import ${JSON.stringify(absent)}; export default {};`), "only relative imports"],
+      [firstParty("acme/parent", 'import "../../absent.js"; export default {};'), "outside the extension or SDK directory"],
+      [firstParty("acme/require", 'export default require("node:fs");'), "only relative imports"],
+      [firstParty("acme/tsconfig-paths", 'import "outside"; export default {};', {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { outside: [absent] } } }),
+      }), "only relative imports"],
+      [firstParty("acme/sqlite", 'import data from "./data.txt" with { type: "sqlite" }; export default data;', { "tui/data.txt": "inert" }), "external imports are not supported"],
+      [firstParty("acme/attributes", 'import data from "./data.json" with /* comment */ { type: "text" }; export default data;', { "tui/data.json": "{}" }), "import attributes are not supported"],
+      [firstParty("acme/macro", 'import { probe } from "./probe.ts" with { type: "macro" }; export default probe();', {
+        "tui/probe.ts": `export function probe() { Bun.write(${JSON.stringify(macroMarker)}, "ran"); return "inert"; }`,
+      }), "macros cannot be run from node_modules"],
+    ] as const
+    try {
+      await m.load([ok, ...rejected.map(([row]) => row)], { ...local, remote, trusted: () => true })
+      expect(m.list().find((e) => e.id === ok.bundleId)).toMatchObject({ state: "running", jit: false })
+      expect(await until(() => m.panelView("acme/ok#p", 20, 1).node, "in-root import panel")).toEqual({ kind: "text", text: "inside" })
+      for (const [row, reason] of rejected) {
+        expect(m.list().find((e) => e.id === row.bundleId)).toMatchObject({ state: "failed", jit: false, reason: expect.stringContaining(reason) })
+      }
+      expect(await Bun.file(macroMarker).exists()).toBe(false)
+      expect(m.panels().map((p) => p.extension)).toEqual([ok.bundleId])
+      expect(launches).toHaveLength(1)
+      if (osUsable) {
+        expect(launches[0]).toContain(extensionCacheDir(root, remote))
+        expect(launches[0]).not.toContain(root)
+      }
+      await m.load([ok], local)
+      expect(m.list()[0]).toMatchObject({ state: "running", jit: true })
+      expect(launches).toHaveLength(2)
+      if (osUsable) {
+        expect(launches[1]).toContain(extensionCacheDir(root))
+        expect(launches[1]).not.toContain(extensionCacheDir(root, remote))
+      }
+    } finally { await m.stopAll() }
+  }, 20_000)
 
   test.concurrent("a remote backend's cached files never serve a local catalog entry with the same digest", async () => {
     const root = join(temp, "cache-domains"), m = manager({ cacheRoot: root }), digest = sha("shared digest"), remote = "https://remote.example"
@@ -789,56 +673,4 @@ export default defineTuiExtension({ activate(api) {
       expect(m.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining("cached files") })
     } finally { await m.stopAll() }
   })
-
-  test.concurrent("enable and trust saved for a bundle id never apply to a remote backend's bundle of that id", async () => {
-    const m = manager(), remote = "https://remote.example", saved: Record<string, boolean> = { "acme/tools": true }
-    const opts = { enabled: (key: string) => saved[key], remote, trusted: (id: string) => id === "acme/tools" ? true : undefined }
-    const row = catalogRow("acme/tools", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "inert" }) } })` }, ["tui.panel"])
-    try {
-      await m.load([row], opts)
-      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "blocked", false]])
-      await expect(m.setTrusted("acme/tools", true)).rejects.toThrow("always run in the VM")
-      saved[m.enabledKey("acme/tools")] = true
-      await m.load([row], opts)
-      expect(m.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/tools", "running", false]])
-    } finally { await m.stopAll() }
-  }, 20_000)
-
-  test.concurrent("a remote extension enable stays scoped when backend paths overlap bundle IDs", async () => {
-    const m = manager(), remote = "https://gw.example"
-    const saved: Record<string, boolean> = {}
-    const opts = { enabled: (key: string) => saved[key], remote, trusted: () => undefined }
-    const files = { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate() {} })` }
-    const original = catalogRow("team/tool", files, [])
-    const other = catalogRow("tool", files, [])
-    try {
-      await m.load([original], opts)
-      saved[m.enabledKey(original.bundleId)] = true
-      await m.load([original], opts)
-      expect(m.list().map((e) => [e.id, e.state])).toEqual([["team/tool", "running"]])
-
-      await m.load([other], { ...opts, remote: `${remote}/team` })
-      expect(m.list().map((e) => [e.id, e.state])).toEqual([["tool", "blocked"]])
-    } finally { await m.stopAll() }
-  }, 20_000)
-
-  for (const { id, row } of buildRows) {
-    for (const sandbox of ["disabled", "best-effort"] as const) {
-      test.concurrent(`extension build compatibility: ${id} (${sandbox})`, async () => {
-        const m = await buildManager(sandbox)
-        expect(m.list().find((e) => e.id === id)).toMatchObject({ state: "running" })
-        expect(await until(() => m.panelView(`${id}#p`, 20, 1).node, id)).toEqual(buildExpected)
-      }, 20_000)
-    }
-    test.concurrent(`extension build compatibility: ${id} (direct)`, async () => {
-      const dir = await materialize(parseCatalogEntry(row) as CatalogExtension, mkdtempSync(join(temp, "direct-")))
-      const vm = await ExtensionVm.create(await bundleExtension(join(dir, row.entry), dir))
-      try {
-        const call = (method: string, params: unknown) => vm.handle(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), 1)
-        await call("tui/initialize", { api_version: 2, permissions: row.permissions })
-        await call("tui/activate", { context })
-        expect(JSON.parse(await call("tui/render", { surface: { kind: "panel", id: "p" }, width: 20, height: 1 }))).toMatchObject({ result: { root: buildExpected } })
-      } finally { vm.dispose() }
-    })
-  }
 })

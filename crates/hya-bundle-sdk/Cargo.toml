@@ -9,6 +9,14 @@ publish = false
 [package.metadata.hya]
 version-reference = "bundle-sdk"
 
+[lib]
+test = false
+doctest = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
 [lints]
 workspace = true
 

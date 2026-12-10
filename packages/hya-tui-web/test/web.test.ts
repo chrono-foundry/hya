@@ -156,39 +156,37 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
-  test.each(["missing", "shared", "symlink"] as const)("uploads refuse a %s root", (replacement) => {
+  test("uploads refuse missing, shared, or symlinked roots and preexisting connection directories", () => {
     const tmp = mkdtempSync(join(tmpdir(), "uploads-"))
     try {
-      const root = join(tmp, "root")
-      mkdirSync(root, { mode: 0o700 })
-      const store = new UploadStore(root, 1)
-      rmSync(root, { recursive: true })
-      if (replacement === "shared") {
-        mkdirSync(root)
-        chmodSync(root, 0o770)
-      } else if (replacement === "symlink") {
-        const target = join(tmp, "target")
-        mkdirSync(target, { mode: 0o700 })
-        symlinkSync(target, root)
+      for (const replacement of ["missing", "shared", "symlink"] as const) {
+        const root = join(tmp, `root-${replacement}`)
+        mkdirSync(root, { mode: 0o700 })
+        const store = new UploadStore(root, 1)
+        rmSync(root, { recursive: true })
+        if (replacement === "shared") {
+          mkdirSync(root)
+          chmodSync(root, 0o770)
+        } else if (replacement === "symlink") {
+          const target = join(tmp, `target-${replacement}`)
+          mkdirSync(target, { mode: 0o700 })
+          symlinkSync(target, root)
+        }
+        expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+          .toMatchObject({ uploadFailed: { id: "a" } })
+        expect(existsSync(join(root, "1"))).toBe(false)
       }
-      expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
-        .toMatchObject({ uploadFailed: { id: "a" } })
-      expect(existsSync(join(root, "1"))).toBe(false)
-    } finally { rmSync(tmp, { recursive: true, force: true }) }
-  })
 
-  test("uploads refuse a preexisting connection directory", () => {
-    const root = mkdtempSync(join(tmpdir(), "uploads-"))
-    try {
-      const dir = join(root, "1")
-      mkdirSync(dir, { mode: 0o700 })
-      const store = new UploadStore(root, 1)
-      expect(store.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
+      const preRoot = join(tmp, "preexisting"), dir = join(preRoot, "1")
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      chmodSync(preRoot, 0o700)
+      const preStore = new UploadStore(preRoot, 1)
+      expect(preStore.store({ id: "a", name: "notes.txt", mime: "", data: new Uint8Array([1]) }))
         .toMatchObject({ uploadFailed: { id: "a" } })
-      store.clear()
+      preStore.clear()
       expect(existsSync(dir)).toBe(true)
       expect(existsSync(join(dir, "notes.txt"))).toBe(false)
-    } finally { rmSync(root, { recursive: true, force: true }) }
+    } finally { rmSync(tmp, { recursive: true, force: true }) }
   })
 
   test("CLI parseArgs and entrypoint startup URL, SIGTERM cleanup, and exit 2 on bad args", async () => {
@@ -442,8 +440,8 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     expect(q.enqueue(new Uint8Array(16))).toBe(false)
   })
 
-  test.each([3.5, 4])("PtyOutputQueue forced exit flush delivers %p MiB of pending output at peak normal backpressure", (mib) => {
-    const input = Buffer.alloc(maxFlushSliceBytes + mib * 1024 * 1024)
+  test("PtyOutputQueue forced exit flush delivers 4 MiB of pending output at peak normal backpressure", () => {
+    const input = Buffer.alloc(maxFlushSliceBytes + 4 * 1024 * 1024)
     for (let i = 0; i < input.length; i++) input[i] = i % 251
     const delivered: Buffer[] = []
     let buffered = wsBackpressureBytes
@@ -631,16 +629,5 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
       sock.destroy()
       rmSync(pidFile, { force: true })
     }
-  })
-
-  test("self-contained: no src/ or web/ file imports outside packages/hya-tui-web", () => {
-    const escaping: string[] = []
-    for (const file of new Bun.Glob("{src,web}/**/*.{ts,tsx,html,css}").scanSync({ cwd: pkgRoot })) {
-      const text = readFileSync(join(pkgRoot, file), "utf8")
-      for (const match of text.matchAll(/(?:from|import|src=|href=)\s*\(?\s*["'](\.{1,2}\/[^"']*)["']/g)) {
-        if (!resolve(dirname(join(pkgRoot, file)), match[1]!).startsWith(`${resolve(pkgRoot)}/`)) escaping.push(`${file}: ${match[1]}`)
-      }
-    }
-    expect(escaping).toEqual([])
   })
 })

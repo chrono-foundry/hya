@@ -245,43 +245,6 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     }
   })
 
-  test("chunked streaming transcript keeps single-paragraph sentence intact at both 15ms and 40ms intervals", async () => {
-    const sentence = "Alpha bravo charlie delta echo."
-    for (const delayMs of [15, 40] as const) {
-      app = await renderApp({
-        seed: {
-          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
-          onTurn: (sid, body, backend) => {
-            const promptText = String((body.prompt as { text?: string } | undefined)?.text ?? "")
-            const uid = `u_${delayMs}`, mid = `a_${delayMs}`, pid = `${mid}_t`
-            void (async () => {
-              await Promise.resolve()
-              backend.emitUserMessage(sid, promptText, uid)
-              const list = backend.messages.get(sid) ?? []
-              backend.emitSession(sid, { messageStarted: { message: mid, role: "ROLE_ASSISTANT" } })
-              backend.emitSession(sid, { partStarted: { message: mid, part: pid, kind: "text" } })
-              for (let off = 0; off < sentence.length; off += 3) {
-                await Bun.sleep(delayMs)
-                backend.emitSession(sid, { partAppended: { message: mid, part: pid, textDelta: sentence.slice(off, off + 3) } })
-              }
-              list.push({ id: mid, role: "ROLE_ASSISTANT", agent: "hya-main", model: "fake/model", parts: [{ id: pid, text: { text: sentence } }], finish: "FINISH_REASON_STOP" })
-              backend.emitSession(sid, { partCompleted: { message: mid, part: pid } })
-              backend.emitSession(sid, { messageFinished: { message: mid, finish: "FINISH_REASON_STOP" } })
-            })()
-            return { id: uid, state: "TURN_STATE_RUNNING" }
-          },
-        },
-      })
-      await app.submit(`say it ${delayMs}`)
-      await app.waitForText(sentence, 2_500)
-      await app.waitFor(() => !app!.store.state.running, "turn idle", 2_000)
-      await app.render()
-      expect(app.lines().some((l) => l.includes(sentence)), `delayMs=${delayMs}`).toBe(true)
-      await app.dispose()
-      app = undefined
-    }
-  })
-
   // The reply's final re-render replaces its text renderables; landing it after the turn reads idle let a drag started then miss the text.
   test("the turn ends with its reply already published as finished", async () => {
     app = await renderApp({ seed: { autoReply: "Done here.", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })

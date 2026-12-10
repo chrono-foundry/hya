@@ -2047,6 +2047,20 @@ impl Drop for BashGroupFile {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn bash_pipe_holder_and_detached_writer_cleanup_suite() {
+    const CAP: u64 = 128 * 1024;
+    hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
+        bash_stops_capture_writers_after_the_shell_exits().await;
+        bash_stops_separate_group_writer(true).await;
+        bash_stops_separate_group_writer(false).await;
+        bash_closes_pipes_passed_to_a_preexisting_daemon().await;
+        bash_stops_detached_writers_on_timeout_and_cancellation().await;
+        bash_closes_pipes_to_nondumpable_writers(CAP).await;
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
 async fn bash_stops_capture_writers_after_the_shell_exits() {
     let dir = super::support::TestDir::new("kernel-tool");
     let pid_file = PidFile(dir.path().join("writer.pid"));
@@ -2061,8 +2075,8 @@ python3 -c '
 import os, time
 while not os.path.exists("write"):
     time.sleep(0.01)
-chunk = b"x" * (1 << 20)
-for _ in range(65):
+chunk = b"x" * 16384
+for _ in range(64):
     os.write(1, chunk)
 time.sleep(30)
 ' & echo $! > writer.pid
@@ -2087,18 +2101,6 @@ echo started
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn bash_stops_capture_writers_after_the_shell_exits_in_another_group() {
-    bash_stops_separate_group_writer(true).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn bash_stops_capture_writers_in_foreground_in_another_group() {
-    bash_stops_separate_group_writer(false).await;
-}
-
-#[cfg(target_os = "linux")]
 async fn bash_stops_separate_group_writer(background: bool) {
     let dir = super::support::TestDir::new("kernel-tool");
     let pid_file = PidFile(dir.path().join("writer.pid"));
@@ -2112,8 +2114,8 @@ with open("writer.tmp", "w") as f:
 os.rename("writer.tmp", "writer.pid")
 while not os.path.exists("write"):
     time.sleep(0.01)
-chunk = b"x" * (1 << 20)
-for _ in range(65):
+chunk = b"x" * 16384
+for _ in range(64):
     os.write(1, chunk)
 time.sleep(30)
 '"#;
@@ -2142,7 +2144,6 @@ time.sleep(30)
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
 async fn bash_closes_pipes_passed_to_a_preexisting_daemon() {
     for stop in ["cap", "timeout"] {
         let dir = super::support::TestDir::new("kernel-tool");
@@ -2164,8 +2165,8 @@ with socket.socket(socket.AF_UNIX) as s:
         while not os.path.exists("probe"):
             time.sleep(0.01)
     try:
-        for _ in range(65 if sys.argv[1] == "cap" else 1):
-            chunk = b"x" * (1 << 20)
+        for _ in range(64 if sys.argv[1] == "cap" else 1):
+            chunk = b"x" * 16384
             while chunk:
                 chunk = chunk[os.write(fd, chunk):]
     except BrokenPipeError:
@@ -2211,7 +2212,6 @@ sleep 30
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
 async fn bash_stops_detached_writers_on_timeout_and_cancellation() {
     for (launcher, cancel_call) in [("timeout 30", false), ("setsid", true)] {
         let dir = super::support::TestDir::new("kernel-tool");
@@ -2249,8 +2249,7 @@ time.sleep(30)
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn bash_closes_pipes_to_nondumpable_writers() {
+async fn bash_closes_pipes_to_nondumpable_writers(cap_bytes: u64) {
     for background in [false, true] {
         let dir = super::support::TestDir::new("kernel-tool");
         let pid_file = PidFile(dir.path().join("writer.pid"));
@@ -2262,8 +2261,8 @@ os.rename("writer.tmp", "writer.pid")
 while not os.path.exists("write"):
     time.sleep(0.01)
 try:
-    for _ in range(65):
-        chunk = b"x" * (1 << 20)
+    for _ in range(64):
+        chunk = b"x" * 16384
         while chunk:
             chunk = chunk[os.write(1, chunk):]
 except BrokenPipeError:
@@ -2287,7 +2286,7 @@ else:
         } else {
             assert!(result["status"].is_string(), "{result}");
             let path = result["metadata"]["outputPath"].as_str().unwrap();
-            assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+            assert_eq!(std::fs::metadata(path).unwrap().len(), cap_bytes);
         }
         wait_for_bash_test_file(&dir.path().join("pipe.closed")).await;
         let pid = std::fs::read_to_string(&pid_file.0).unwrap();
@@ -2354,6 +2353,7 @@ impl Drop for FuseMount {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "nightly OS FUSE fault test"]
 async fn bash_timeout_and_cancellation_ignore_files_on_stalled_fuse() {
     for cancel_call in [false, true] {
         let dir = super::support::TestDir::new("kernel-tool");
@@ -2406,8 +2406,19 @@ async fn bash_timeout_and_cancellation_ignore_files_on_stalled_fuse() {
     }
 }
 
+/// `path` and its parent directory grant no group or other access.
+fn assert_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for p in [path, path.parent().unwrap()] {
+        let mode = std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{} has mode {mode:o}", p.display());
+    }
+}
+
 #[tokio::test]
-async fn bash_does_not_spill_through_symlinked_output_dirs() {
+async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
+    use hya_backend::tool::jobs;
+
     for link in [".hya", ".hya/tool-output"] {
         let dir = super::support::TestDir::new("kernel-tool");
         let target = super::support::TestDir::new("kernel-tool-target");
@@ -2445,20 +2456,7 @@ async fn bash_does_not_spill_through_symlinked_output_dirs() {
         assert_owner_only(&path);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
-}
 
-/// `path` and its parent directory grant no group or other access.
-fn assert_owner_only(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    for p in [path, path.parent().unwrap()] {
-        let mode = std::fs::metadata(p).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "{} has mode {mode:o}", p.display());
-    }
-}
-
-#[tokio::test]
-async fn bash_background_does_not_log_through_symlinked_job_dirs() {
-    use hya_backend::tool::jobs;
     let bash = builtin_tool("bash");
     for link in [None, Some(".hya"), Some(".hya/jobs")] {
         let dir = super::support::TestDir::new("kernel-tool");

@@ -143,7 +143,15 @@ impl PrevRound {
 }
 pub trait Emit: Send + Sync {
     fn emit<'a>(&'a self, session: SessionId, events: Vec<E>) -> Res<'a>;
-    fn emit_before_tools<'a>(&'a self, session: SessionId, events: Vec<E>) -> Res<'a>;
+    /// Durably commit `events` before the round's tool calls run. `cancel` is
+    /// the turn's token; a commit waiting out a transient storage stall stops
+    /// when it fires.
+    fn emit_before_tools<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<E>,
+        cancel: &'a CancellationToken,
+    ) -> Res<'a>;
     fn live(&self, event: E);
 }
 pub trait ToolGate: Send {

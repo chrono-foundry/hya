@@ -463,6 +463,7 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
         );
         let script = vec![
             tool_step("bash", json!({ "command": cmd1 })),
+            tool_step("bash", json!({ "command": "echo step2-ran" })),
             text_step("Done. LOCK_RECOVERED_OK"),
             text_step("Done. LOCK_RECOVERED_OK"),
         ];
@@ -480,9 +481,11 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
         // Acquire an external WAL EXCLUSIVE write lock and release step1.go.
         // Wait for the next model request while holding EXCLUSIVE: that
         // causally proves the tool result append degraded past WRITE_TIMEOUT
-        // (2s) and the run progressed without waiting for COMMIT. A second
-        // tool call would fail the turn: tool dispatch needs a durable
-        // commit, which the degraded store refuses.
+        // (2s) and the run progressed without waiting for COMMIT. That
+        // request answers with a second tool call, whose dispatch needs a
+        // durable commit. Keep the lock a little longer so the commit meets
+        // the degraded store; it must wait for the lock instead of failing
+        // the turn.
         let opts = SqliteConnectOptions::new()
             .filename(&db)
             .create_if_missing(false)
@@ -506,6 +509,15 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
                 "{mode}: timed out waiting for the model request after the tool result"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            fake.state.lock().unwrap().requests.len(),
+            2,
+            "{mode}: the second tool call must not run while its durable commit is blocked"
+        );
+        if let Some(status) = child.try_wait().expect("try_wait child") {
+            panic!("{mode}: hya exited with {status} while the durable commit waited");
         }
         sqlx::query("COMMIT")
             .execute(&mut external)
@@ -533,6 +545,12 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
             "{mode}: expected recovery durability line on stderr, got: {stderr}"
         );
         let disk_envs = assert_disk_replay_complete(&db, "LOCK_RECOVERED_OK", &mode).await;
+        assert!(
+            serde_json::to_string(&disk_envs)
+                .expect("serialize envelopes")
+                .contains("step2-ran"),
+            "{mode}: the second tool call must run after the lock is released"
+        );
         if let Some(stdout_envs) = stdout_envs {
             assert_jsonl_matches_disk(&stdout_envs, &disk_envs, &mode);
         }

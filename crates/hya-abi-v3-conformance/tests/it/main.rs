@@ -5,9 +5,10 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use hya_abi_v3_conformance::conformance::{RUN_TIMEOUT, supervise_with, supervise_with_env};
+use hya_abi_v3_conformance::conformance::{RUN_TIMEOUT, supervise_with_env};
 
 fn runner() -> PathBuf {
     // Nextest remaps the path when it runs the prebuilt CI archive.
@@ -16,49 +17,43 @@ fn runner() -> PathBuf {
         .into()
 }
 
-fn prepare_sources(dir: &Path) -> PathBuf {
-    // Embed the sources so this also runs from the archived CI test binary.
-    let source = dir.join("conformance.c");
-    std::fs::write(&source, include_str!("../fixtures/conformance.c")).unwrap();
-    std::fs::write(
-        dir.join("hya_bundle.h"),
-        include_str!("../../../hya-native-v3-wire/include/hya_bundle.h"),
-    )
-    .unwrap();
-    source
-}
-
-fn compile_from(dir: &Path, source: &Path, fault: &str) -> PathBuf {
-    let path = dir.join(format!("{fault}{}", std::env::consts::DLL_SUFFIX));
-    let output = Command::new("cc")
-        .args([
-            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread",
-        ])
-        .arg(format!("-DCONFORMANCE_FAULT={fault}"))
-        .arg(source)
-        .arg("-o")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    path
-}
-
-fn compile(dir: &Path, fault: &str) -> PathBuf {
-    let source = prepare_sources(dir);
-    compile_from(dir, &source, fault)
-}
-
-fn run_child(path: &Path, timeout: Duration) -> (Output, bool) {
-    // The outer process exercises the runner's real supervision code.
-    supervise_with(&runner(), &["--worker"], path, timeout).unwrap()
+fn c_fixture() -> &'static Path {
+    static FIXTURE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| {
+            // Embed the sources so this also runs from the archived CI test binary.
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("conformance.c");
+            std::fs::write(&source, include_str!("../fixtures/conformance.c")).unwrap();
+            std::fs::write(
+                dir.path().join("hya_bundle.h"),
+                include_str!("../../../hya-native-v3-wire/include/hya_bundle.h"),
+            )
+            .unwrap();
+            let path = dir
+                .path()
+                .join(format!("conformance{}", std::env::consts::DLL_SUFFIX));
+            let output = Command::new("cc")
+                .args([
+                    "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread",
+                ])
+                .arg(&source)
+                .arg("-o")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (dir, path)
+        })
+        .1
 }
 
 fn run_child_with_env(path: &Path, timeout: Duration, envs: &[(&str, &str)]) -> (Output, bool) {
+    // The outer process exercises the runner's real supervision code.
     supervise_with_env(&runner(), &["--worker"], path, timeout, envs).unwrap()
 }
 
@@ -73,14 +68,12 @@ fn assert_conforms(path: &Path) {
 
 #[test]
 fn c_fixture_conforms() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_conforms(&compile(dir.path(), "CLEAN"));
+    assert_conforms(c_fixture());
 }
 
 #[test]
 fn detects_protocol_faults() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = prepare_sources(dir.path());
+    let lib = c_fixture();
     let cases = [
         ("DOUBLE_COMPLETE", "double completion"),
         ("LATE_FRAME", "frame after terminal completion"),
@@ -101,16 +94,16 @@ fn detects_protocol_faults() {
         let handles: Vec<_> = cases
             .into_iter()
             .map(|(fault, expected)| {
-                let dir_path = dir.path();
-                let source_path = source.as_path();
                 scope.spawn(move || {
-                    let lib = compile_from(dir_path, source_path, fault);
                     let envs: &[(&str, &str)] = if fault == "MISSING_TERMINAL" {
-                        &[("HYA_CONFORMANCE_CALLBACK_TIMEOUT_MS", "400")]
+                        &[
+                            ("HYA_CONFORMANCE_FAULT", fault),
+                            ("HYA_CONFORMANCE_CALLBACK_TIMEOUT_MS", "80"),
+                        ]
                     } else {
-                        &[]
+                        &[("HYA_CONFORMANCE_FAULT", fault)]
                     };
-                    let (output, timed_out) = run_child_with_env(&lib, RUN_TIMEOUT, envs);
+                    let (output, timed_out) = run_child_with_env(lib, RUN_TIMEOUT, envs);
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     assert!(
                         !timed_out && output.status.code() == Some(101),
@@ -131,9 +124,11 @@ fn detects_protocol_faults() {
 
 #[test]
 fn blocking_invoke_is_killed_and_reaped() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = compile(dir.path(), "BLOCKING_INVOKE");
-    let (output, timed_out) = run_child(&path, Duration::from_millis(500));
+    let (output, timed_out) = run_child_with_env(
+        c_fixture(),
+        Duration::from_millis(80),
+        &[("HYA_CONFORMANCE_FAULT", "BLOCKING_INVOKE")],
+    );
     assert!(timed_out, "{output:?}");
     assert_eq!(output.status.signal(), Some(libc::SIGKILL));
     assert!(String::from_utf8_lossy(&output.stderr).contains("fixture: blocking inside invoke"));
@@ -141,9 +136,11 @@ fn blocking_invoke_is_killed_and_reaped() {
 
 #[test]
 fn foreign_free_crashes_only_the_child() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = compile(dir.path(), "FOREIGN_FREE");
-    let (output, timed_out) = run_child(&path, RUN_TIMEOUT);
+    let (output, timed_out) = run_child_with_env(
+        c_fixture(),
+        RUN_TIMEOUT,
+        &[("HYA_CONFORMANCE_FAULT", "FOREIGN_FREE")],
+    );
     assert!(!timed_out, "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

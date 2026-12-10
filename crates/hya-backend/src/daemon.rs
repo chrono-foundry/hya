@@ -1159,71 +1159,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_log_preserves_nonregular_sink_permissions() {
+    fn open_log_restricts_regular_and_rotated_logs_while_preserving_fifo_sinks() {
         use std::os::unix::ffi::OsStrExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let sink = dir.path().join("sink");
-        let fifo = std::ffi::CString::new(sink.as_os_str().as_bytes()).unwrap();
-        // SAFETY: fifo is a valid, NUL-terminated path in the test directory.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let _reader = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&sink)
-            .unwrap();
-        let path = dir.path().join("hya.log");
-        std::os::unix::fs::symlink(&sink, &path).unwrap();
+        let root = tempfile::tempdir().unwrap();
 
-        let mut log = open_log(&path).unwrap();
-        log.write_all(b"entry\n").unwrap();
-        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o666);
-    }
-
-    #[test]
-    fn open_log_restricts_previously_rotated_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hya.log");
-        let rotated = dir.path().join("hya.log.1");
-        std::fs::write(&path, b"current").unwrap();
-        std::fs::write(&rotated, b"legacy").unwrap();
-        std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        open_log(&path).unwrap();
-        assert_eq!(
-            std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(std::fs::read(&rotated).unwrap(), b"legacy");
-    }
-
-    #[test]
-    fn open_log_restricts_existing_logs_including_on_rotation() {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, len) in [
-            ("sessions.db.server.log", 20),
-            ("hya.log", 4 * 1024 * 1024 + 1),
-        ] {
-            let path = dir.path().join(name);
-            let original = std::fs::File::create(&path).unwrap();
-            original.set_len(len).unwrap();
-            original
-                .set_permissions(std::fs::Permissions::from_mode(0o644))
+        // 1. Non-regular FIFO sink permissions are preserved.
+        {
+            let dir = root.path().join("fifo");
+            std::fs::create_dir_all(&dir).unwrap();
+            let sink = dir.join("sink");
+            let fifo = std::ffi::CString::new(sink.as_os_str().as_bytes()).unwrap();
+            // SAFETY: fifo is a valid, NUL-terminated path in the test directory.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let _reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&sink)
                 .unwrap();
+            let path = dir.join("hya.log");
+            std::os::unix::fs::symlink(&sink, &path).unwrap();
 
             let mut log = open_log(&path).unwrap();
-            let metadata = log.metadata().unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{name}");
-            if name == "hya.log" {
-                assert_eq!(metadata.len(), 0);
-                let rotated = std::fs::metadata(dir.path().join("hya.log.1")).unwrap();
-                assert_eq!(rotated.len(), len);
-                assert_eq!(rotated.permissions().mode() & 0o777, 0o600);
-            } else {
-                assert_eq!(metadata.len(), len);
+            log.write_all(b"entry\n").unwrap();
+            assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o666);
+        }
+
+        // 2. Previously rotated hya.log.1 permissions are restricted to 0600.
+        {
+            let dir = root.path().join("prev-rotated");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("hya.log");
+            let rotated = dir.join("hya.log.1");
+            std::fs::write(&path, b"current").unwrap();
+            std::fs::write(&rotated, b"legacy").unwrap();
+            std::fs::set_permissions(&rotated, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            open_log(&path).unwrap();
+            assert_eq!(
+                std::fs::metadata(&rotated).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(std::fs::read(&rotated).unwrap(), b"legacy");
+        }
+
+        // 3. Existing regular logs are restricted to 0600, including across >4 MiB rotation.
+        {
+            let dir = root.path().join("rotate");
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, len) in [
+                ("sessions.db.server.log", 20),
+                ("hya.log", 4 * 1024 * 1024 + 1),
+            ] {
+                let path = dir.join(name);
+                let original = std::fs::File::create(&path).unwrap();
+                original.set_len(len).unwrap();
+                original
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+
+                let mut log = open_log(&path).unwrap();
+                let metadata = log.metadata().unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "{name}");
+                if name == "hya.log" {
+                    assert_eq!(metadata.len(), 0);
+                    let rotated = std::fs::metadata(dir.join("hya.log.1")).unwrap();
+                    assert_eq!(rotated.len(), len);
+                    assert_eq!(rotated.permissions().mode() & 0o777, 0o600);
+                } else {
+                    assert_eq!(metadata.len(), len);
+                }
+                log.write_all(b"new entry\n").unwrap();
             }
-            log.write_all(b"new entry\n").unwrap();
         }
     }
 

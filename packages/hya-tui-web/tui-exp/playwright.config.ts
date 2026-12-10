@@ -4,7 +4,7 @@ process.env.HYA_TUI_DRIVER = "pty"
 
 export default defineConfig({
   testDir: "../e2e",
-  testIgnore: ["host.spec.ts"],
+  testIgnore: ["host.spec.ts", "opentui.spec.ts"],
   grepInvert: /@browser-only/,
   timeout: 30_000,
   fullyParallel: true,

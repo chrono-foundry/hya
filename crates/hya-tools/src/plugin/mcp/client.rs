@@ -1045,6 +1045,7 @@ mod tests {
     async fn slower_child_has_bounded_backpressure_and_cancellation_reclaims_pending() {
         use crate::plugin::child_io::rpc::REQUEST_CAPACITY;
 
+        tokio::time::pause();
         let (client_io, peer_io) = duplex(1024);
         let (reader, writer) = tokio::io::split(client_io);
         let (peer_read, mut peer_write) = tokio::io::split(peer_io);
@@ -1114,6 +1115,7 @@ mod tests {
         );
         client.shutdown().await;
         child.await.unwrap();
+        tokio::time::resume();
     }
 
     #[tokio::test(start_paused = true)]

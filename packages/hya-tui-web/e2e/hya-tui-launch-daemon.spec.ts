@@ -77,28 +77,9 @@ test.describe("daemon launch errors", () => {
 })
 
 test.describe("daemon lifecycle, archive/resume, and empty-session reap", () => {
-  test.use({ model: { steps: [textStep("Launched and replying."), textStep("Second reply."), textStep("Spare.")] } })
+  test.use({ model: { steps: [textStep("Launched and replying."), textStep("Spare.")] } })
 
-  test("auto-starts daemon and drops unused empty sessions on /exit while keeping daemon alive", async ({ tui, workspace }) => {
-    const term = await tui(...selfLaunch(workspace))
-    await term.waitForText("Message, !shell, or @file · / commands", 30_000)
-    const id = await statusSessionId(term), pid = await statusPid(term), backend = await backendOf(workspace)
-
-    await prompt(term, "remember this")
-    await term.waitForText("Launched and replying.", 20_000)
-    await term.waitForIdle()
-
-    const empty = await createSession(term, { previousId: id })
-    await term.waitForText("No messages yet")
-    expect(empty).not.toBe(id)
-    expect(await listedIds(backend.url)).toContain(empty)
-    await prompt(term, "/exit")
-    expect(await term.waitForExit(20_000)).toBe(0)
-    expect((await daemonStatus(workspace))?.pid).toBe(pid)
-    await expect.poll(() => listedIds(backend.url), { timeout: 20_000, intervals: pollIntervals }).not.toContain(empty)
-  })
-
-  test("archives used session on /exit, skips archived on --continue, and unarchives on --resume", async ({ tui, workspace }) => {
+  test("auto-starts daemon, archives used session on /exit, skips archived on --continue, reaps unused empty session, and unarchives on --resume", async ({ tui, workspace }) => {
     test.setTimeout(60_000)
     const term = await tui(...selfLaunch(workspace))
     await term.waitForText("Message, !shell, or @file · / commands", 30_000)
@@ -111,11 +92,20 @@ test.describe("daemon lifecycle, archive/resume, and empty-session reap", () => 
     await term.waitForIdle()
     await prompt(term, "/exit")
     expect(await term.waitForExit(20_000)).toBe(0)
+    expect((await daemonStatus(workspace))?.pid).toBe(pid)
     expect((await sessionInfo(backend, id)).archived).toBe(true)
 
     const cont = await tui(...selfLaunch(workspace, ["--continue"]))
     await expectStatus(cont, "Session", "Older work")
     expect(await statusPid(cont)).toBe(pid)
+    const empty = await createSession(cont, { previousId: older.id })
+    await cont.waitForText("No messages yet")
+    expect(empty).not.toBe(id)
+    expect(await listedIds(backend.url)).toContain(empty)
+    await prompt(cont, "/exit")
+    expect(await cont.waitForExit(20_000)).toBe(0)
+    expect((await daemonStatus(workspace))?.pid).toBe(pid)
+    await expect.poll(() => listedIds(backend.url), { timeout: 20_000, intervals: pollIntervals }).not.toContain(empty)
 
     const resumed = await tui(...selfLaunch(workspace, ["--resume", id]))
     await resumed.waitForText("Launched and replying.", 30_000)
@@ -164,24 +154,6 @@ test.describe("SIGKILL orphan cleanup", () => {
   })
 })
 
-test.describe("cold startup trace", () => {
-  test("cold startup via bare hya loads extensions cleanly without connection errors", async ({ tui, workspace }) => {
-    test.setTimeout(60_000)
-    const trace = join(workspace.dir, "cold.jsonl")
-    const cold = await tui(["bun", resolve("e2e/fixtures/startup-launch.ts"), hyaBin, "--web-port", "0"], {
-      cwd: workspace.dir,
-      env: { ...workspace.env, HYA_TUI_DIR: resolve("../hya-tui"), HYA_TUI_WEB_DIR: resolve("."), HYA_STARTUP_TRACE_FILE: trace },
-    })
-    await cold.waitForText("Message, !shell, or @file · / commands", 60_000)
-    await expect.poll(async () => await readFile(trace, "utf8").catch(() => ""), { timeout: 30_000, intervals: pollIntervals }).toMatch(/tui_extensions_(loaded|failed)/)
-    const raw = await readFile(trace, "utf8")
-    expect(raw).not.toContain("tui_extensions_failed")
-    expect(raw).not.toContain("Connection failed")
-    await cold.press("Control+d")
-    expect(await cold.waitForExit(20_000)).toBe(0)
-  })
-})
-
 test.describe("daemon stop and /reconnect", () => {
   test.use({ model: { steps: [textStep("Before the stop."), textStep("After the new server.")] } })
 
@@ -224,6 +196,10 @@ test.describe("daemon restart hot-update", () => {
       env: { ...workspace.env, HYA_TUI_DIR: resolve("../hya-tui"), HYA_TUI_WEB_DIR: resolve("."), HYA_STARTUP_TRACE_FILE: trace },
     })
     await reloaded.waitForText("Message, !shell, or @file · / commands", 30_000)
+    await expect.poll(async () => await readFile(trace, "utf8").catch(() => ""), { timeout: 30_000, intervals: pollIntervals }).toMatch(/tui_extensions_(loaded|failed)/)
+    const coldTrace = await readFile(trace, "utf8")
+    expect(coldTrace).not.toContain("tui_extensions_failed")
+    expect(coldTrace).not.toContain("Connection failed")
     await prompt(reloaded, "before restart")
     await reloaded.waitForText("Before restart.", 20_000)
     await reloaded.waitForIdle()
@@ -234,7 +210,10 @@ test.describe("daemon restart hot-update", () => {
     expect((await daemon(workspace, ["restart", "--json"])).code).toBe(0)
     await expect.poll(async () => (await daemonStatus(workspace))?.pid ?? beforeRestart, { timeout: 30_000, intervals: pollIntervals }).not.toBe(beforeRestart)
     await expect.poll(async () => (await readFile(trace, "utf8")).match(/tui_app_entry/g)?.length, { timeout: 30_000, intervals: pollIntervals }).toBe(2)
-    expect((await readFile(trace, "utf8")).match(/tui_supervisor_entry/g)).toHaveLength(1)
+    const reloadedTrace = await readFile(trace, "utf8")
+    expect(reloadedTrace.match(/tui_supervisor_entry/g)).toHaveLength(1)
+    expect(reloadedTrace).not.toContain("tui_extensions_failed")
+    expect(reloadedTrace).not.toContain("Connection failed")
     await reloaded.waitForText("preserved draft")
     await reloaded.waitForText("Before restart.")
     await reloaded.press("Enter")

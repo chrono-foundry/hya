@@ -34,36 +34,74 @@ fn identifier_findings(
     root: &Path,
     cfg: &Config,
 ) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut findings = BTreeMap::new();
     let deny: Vec<Vec<String>> = cfg.identifiers.deny.iter().map(|d| words(d)).collect();
-    for file in source_files(root, &cfg.scan)? {
-        let path = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = std::fs::read_to_string(&file).with_context(|| format!("read {path}"))?;
-        let idents = if path.ends_with(".rs") {
-            rust_identifiers(&text)?
-        } else {
-            c_like_identifiers(&text)
-        };
-        let mut hits = BTreeSet::new();
-        for (q, ident) in idents {
-            if exempt(&cfg.identifiers.exempt, &path, q.as_deref(), &ident) {
-                continue;
-            }
-            let iw = words(&ident);
-            for (name, seq) in cfg.identifiers.deny.iter().zip(&deny) {
-                if !seq.is_empty() && iw.windows(seq.len()).any(|w| w == seq.as_slice()) {
-                    hits.insert(name.clone());
-                }
+    let files = source_files(root, &cfg.scan)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(files.len().max(1));
+    let chunk_size = files.len().div_ceil(workers).max(1);
+    let mut findings = BTreeMap::new();
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let handles: Vec<_> = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let deny = &deny;
+                scope.spawn(move || -> anyhow::Result<Vec<(String, BTreeSet<String>)>> {
+                    let mut local = Vec::new();
+                    for file in chunk {
+                        let path = file
+                            .strip_prefix(root)
+                            .unwrap_or(file)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let text = std::fs::read_to_string(file)
+                            .with_context(|| format!("read {path}"))?;
+                        // Every word produced by `words(ident)` is a contiguous lowercased slice
+                        // of `ident`, so any matching identifier requires all words of at least
+                        // one deny sequence to appear in the lowercased file text.
+                        let lower = text.to_lowercase();
+                        if !deny.iter().any(|seq| {
+                            !seq.is_empty() && seq.iter().all(|w| lower.contains(w.as_str()))
+                        }) {
+                            continue;
+                        }
+                        let idents = if path.ends_with(".rs") {
+                            rust_identifiers(&text)?
+                        } else {
+                            c_like_identifiers(&text)
+                        };
+                        let mut hits = BTreeSet::new();
+                        for (q, ident) in idents {
+                            if exempt(&cfg.identifiers.exempt, &path, q.as_deref(), &ident) {
+                                continue;
+                            }
+                            let iw = words(&ident);
+                            for (name, seq) in cfg.identifiers.deny.iter().zip(deny) {
+                                if !seq.is_empty()
+                                    && iw.windows(seq.len()).any(|w| w == seq.as_slice())
+                                {
+                                    hits.insert(name.clone());
+                                }
+                            }
+                        }
+                        if !hits.is_empty() {
+                            local.push((path, hits));
+                        }
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (path, hits) in handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("boundary worker panicked"))??
+            {
+                findings.insert(path, hits);
             }
         }
-        if !hits.is_empty() {
-            findings.insert(path, hits);
-        }
-    }
+        Ok(())
+    })?;
     Ok(findings)
 }
 

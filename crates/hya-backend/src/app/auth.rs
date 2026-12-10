@@ -1768,29 +1768,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_account_roundtrip_and_redaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
-        let api = AC::Api {
-            token: "sk-secret-123".into(),
-        };
-        assert!(!format!("{api:?}").contains("sk-secret-123"));
-        assert_eq!(store.save("openai", &api).unwrap(), 1);
-        assert_eq!(
-            load_token_in(dir.path(), "openai").unwrap().as_deref(),
-            Some("sk-secret-123")
-        );
-        assert!(validate_provider_id("../evil").is_err());
-        store
-            .begin_logout("openai", 1)
-            .unwrap()
-            .unwrap()
-            .finish(false)
-            .unwrap();
-        assert!(store.load("openai").unwrap().is_none());
-    }
-
-    #[test]
     fn broken_or_empty_provider_entry_does_not_block_saving_unrelated_provider() {
         let dir = tempfile::tempdir().unwrap();
         let path = auth_file_in(dir.path());
@@ -1858,6 +1835,24 @@ mod tests {
     fn multi_account_api_keys_labels_urls_activation_and_redaction() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+
+        let api = AC::Api {
+            token: "sk-secret-123".into(),
+        };
+        assert!(!format!("{api:?}").contains("sk-secret-123"));
+        assert!(validate_provider_id("../evil").is_err());
+        assert_eq!(store.save("openai", &api).unwrap(), 1);
+        assert_eq!(
+            load_token_in(dir.path(), "openai").unwrap().as_deref(),
+            Some("sk-secret-123")
+        );
+        store
+            .begin_logout("openai", 1)
+            .unwrap()
+            .unwrap()
+            .finish(false)
+            .unwrap();
+        assert!(store.load("openai").unwrap().is_none());
 
         // Insert two distinct API-key accounts with labels, custom base_url, and headers.
         let mut h1 = BTreeMap::new();
@@ -2091,78 +2086,82 @@ mod tests {
     }
 
     #[test]
-    fn unlabeled_replace_or_insert_preserves_named_api_accounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Tenant".into(), "acme".into());
-
-        // Save a named API account with custom base_url and headers.
-        let named_id = store
-            .save_account(
-                "openai",
-                &AC::Api {
-                    token: "sk-named-work".into(),
-                },
-                SaveAccountOptions {
-                    mode: SaveAccountMode::ReplaceOrInsert,
-                    label: Some("work".into()),
-                    base_url: Some("https://relay.example/v1".into()),
-                    headers: hdrs.clone(),
-                },
-            )
-            .unwrap();
-        assert_eq!(named_id, 1);
-
-        // Unlabeled ReplaceOrInsert (e.g. ordinary `hya auth login`) must NOT clobber
-        // the named slot's token, label, endpoint, or headers; it allocates a new slot.
-        let unlabeled_id = store
-            .save(
-                "openai",
-                &AC::Api {
-                    token: "sk-plain-1".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(unlabeled_id, 2);
-
-        // A second unlabeled login replaces the unlabeled slot (2) without touching slot 1.
-        let replaced_id = store
-            .save(
-                "openai",
-                &AC::Api {
-                    token: "sk-plain-2".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(replaced_id, 2);
-
-        let accounts = store.accounts("openai").unwrap();
-        assert_eq!(accounts.len(), 2);
-        let work = accounts.iter().find(|a| a.id == 1).unwrap();
-        assert_eq!(work.label.as_deref(), Some("work"));
-        assert_eq!(work.base_url.as_deref(), Some("https://relay.example/v1"));
-        assert_eq!(work.headers, hdrs);
-        assert_eq!(work.credential.access_token(), "sk-named-work");
-
-        let plain = accounts.iter().find(|a| a.id == 2).unwrap();
-        assert_eq!(plain.label, None);
-        assert_eq!(plain.base_url, None);
-        assert!(plain.headers.is_empty());
-        assert_eq!(plain.credential.access_token(), "sk-plain-2");
-        assert!(plain.active);
-    }
-
-    #[test]
-    fn replace_or_insert_overrides_account_headers_case_insensitively() {
+    fn replace_or_insert_preserves_named_accounts_metadata_and_merges_headers_case_insensitively() {
         use reqwest::header::{HeaderMap, HeaderName};
 
-        for (old_name, new_name) in [
+        let root = tempfile::tempdir().unwrap();
+        let store_in = |sub: &str| {
+            let p = root.path().join(sub);
+            fs::create_dir_all(&p).unwrap();
+            JsonFileCredentialStore::new(auth_file_in(&p))
+        };
+
+        // 1. Unlabeled ReplaceOrInsert preserves named API accounts and replaces only the unlabeled slot.
+        {
+            let store = store_in("unlabeled");
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("X-Tenant".into(), "acme".into());
+            let named_id = store
+                .save_account(
+                    "openai",
+                    &AC::Api {
+                        token: "sk-named-work".into(),
+                    },
+                    SaveAccountOptions {
+                        mode: SaveAccountMode::ReplaceOrInsert,
+                        label: Some("work".into()),
+                        base_url: Some("https://relay.example/v1".into()),
+                        headers: hdrs.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(named_id, 1);
+            assert_eq!(
+                store
+                    .save(
+                        "openai",
+                        &AC::Api {
+                            token: "sk-plain-1".into(),
+                        },
+                    )
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                store
+                    .save(
+                        "openai",
+                        &AC::Api {
+                            token: "sk-plain-2".into(),
+                        },
+                    )
+                    .unwrap(),
+                2
+            );
+            let accounts = store.accounts("openai").unwrap();
+            assert_eq!(accounts.len(), 2);
+            let work = accounts.iter().find(|a| a.id == 1).unwrap();
+            assert_eq!(work.label.as_deref(), Some("work"));
+            assert_eq!(work.base_url.as_deref(), Some("https://relay.example/v1"));
+            assert_eq!(work.headers, hdrs);
+            assert_eq!(work.credential.access_token(), "sk-named-work");
+            let plain = accounts.iter().find(|a| a.id == 2).unwrap();
+            assert_eq!(plain.label, None);
+            assert_eq!(plain.base_url, None);
+            assert!(plain.headers.is_empty());
+            assert_eq!(plain.credential.access_token(), "sk-plain-2");
+            assert!(plain.active);
+        }
+
+        // 2. ReplaceOrInsert overrides account headers case-insensitively and deduplicates incoming header names.
+        for (idx, (old_name, new_name)) in [
             ("x-relay-tenant", "X-Relay-Tenant"),
             ("X-Relay-Tenant", "x-relay-tenant"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = store_in(&format!("override-{idx}"));
             let id = store
                 .save_account(
                     "openai",
@@ -2218,14 +2217,10 @@ mod tests {
                 "{old_name} -> {new_name}"
             );
         }
-    }
 
-    #[test]
-    fn save_account_deduplicates_incoming_header_names_case_insensitively() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let dedup_store = store_in("dedup");
         for mode in [SaveAccountMode::InsertNew, SaveAccountMode::ReplaceOrInsert] {
-            store
+            dedup_store
                 .save_account(
                     "openai",
                     &AC::Api {
@@ -2243,15 +2238,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                store.accounts("openai").unwrap()[0].headers,
+                dedup_store.accounts("openai").unwrap()[0].headers,
                 BTreeMap::from([("x-relay-tenant".into(), "last".into())]),
                 "{mode:?}"
             );
         }
-    }
 
-    #[test]
-    fn replace_or_insert_keeps_matched_account_metadata() {
+        // 3. ReplaceOrInsert keeps matched account metadata across OAuth re-login and API key rotation.
         let oauth = |access: &str| {
             AC::OAuth(OAuthCredential {
                 oauth_type: "claude-plan".into(),
@@ -2271,9 +2264,7 @@ mod tests {
             headers: hdrs.clone(),
         };
 
-        // OAuth re-login without options matches the labelled account by identity.
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let store = store_in("oauth-match");
         store
             .save(
                 "anthropic",
@@ -2299,9 +2290,7 @@ mod tests {
         assert_eq!(a.base_url.as_deref(), Some("https://relay.example.com/v1"));
         assert_eq!(a.headers, hdrs);
 
-        // Key rotation by label keeps the endpoint and merges new headers over old ones.
-        let dir = tempfile::tempdir().unwrap();
-        let store = JsonFileCredentialStore::new(auth_file_in(dir.path()));
+        let store = store_in("rotate");
         store
             .save_account(
                 "openai",

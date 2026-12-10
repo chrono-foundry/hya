@@ -218,21 +218,3 @@ fn error(code: u32, message: String) -> CallError {
 }
 
 hya_bundle_sdk::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "1.0.0");
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registration_matches_the_declared_tool() -> Result<(), serde_json::Error> {
-        let descriptor: Value = serde_json::from_str(include_str!("../../tools/task.json"))?;
-        assert_eq!(descriptor["name"], "task");
-        assert_eq!(descriptor["description"], DESCRIPTION);
-        assert_eq!(descriptor["permission"], "task");
-        assert_eq!(
-            descriptor["parameters"]["required"],
-            json!(["description", "prompt"])
-        );
-        Ok(())
-    }
-}

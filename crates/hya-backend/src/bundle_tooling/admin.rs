@@ -337,12 +337,20 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
     let Some(chk) = b.check() else {
         return Ok(SelfCheck::None);
     };
-    let (prog, args) = chk
+    let (program, args) = chk
         .command
         .split_first()
         .ok_or_else(|| invalid("check.command is empty"))?;
     let shown = chk.command.join(" ");
-    let mut child = tokio::process::Command::new(prog)
+    let prog = match program.as_str() {
+        "bun" => crate::app::plugins::bun_program().map_err(|e| {
+            invalid(format!(
+                "run self-check `{shown}`: resolve BUN against the invoking directory: {e}"
+            ))
+        })?,
+        p => PathBuf::from(p),
+    };
+    let mut child = tokio::process::Command::new(&prog)
         .args(args)
         .current_dir(root)
         .env("HYA_BUNDLE_ID", &b.identity().id)
@@ -353,7 +361,18 @@ pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, Bund
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| invalid(format!("run self-check `{shown}`: {e}")))?;
+        .map_err(|e| match program.as_str() {
+            "bun" if prog == Path::new("bun") && e.kind() == std::io::ErrorKind::NotFound => {
+                invalid(format!(
+                    "run self-check `{shown}`: could not start `bun` from PATH: {e}"
+                ))
+            }
+            "bun" => invalid(format!(
+                "run self-check `{shown}` with `{}`: {e}",
+                prog.display()
+            )),
+            _ => invalid(format!("run self-check `{shown}`: {e}")),
+        })?;
     let (op, ep) = (child.stdout.take(), child.stderr.take());
     let run = async {
         let (s, o, e) = tokio::join!(
@@ -735,6 +754,140 @@ mod tests {
             );
         }
     }
+    #[cfg(unix)]
+    mod bun_self_checks {
+        use super::*;
+        use std::process::Command;
+
+        fn script(path: &Path, contents: &str, mode: u32) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        const WORKING_BUN: &str = "#!/bin/sh\n[ \"$1\" = from-check ]\n";
+        const FAILING_BUN: &str = "#!/bin/sh\nexit 1\n";
+
+        struct Fixture {
+            prefix: tempfile::TempDir,
+            exe: PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let current_exe = std::env::current_exe().unwrap();
+                let prefix = tempfile::tempdir_in(current_exe.parent().unwrap()).unwrap();
+                let exe = prefix.path().join("bin/test");
+                fs::create_dir(exe.parent().unwrap()).unwrap();
+                // Give the test process an isolated installation without copying the binary.
+                fs::hard_link(current_exe, &exe).unwrap();
+                fs::create_dir(prefix.path().join("bundle")).unwrap();
+                Self { prefix, exe }
+            }
+
+            fn path(&self) -> &Path {
+                self.prefix.path()
+            }
+
+            fn check(&self, entries: &[&Path], bun: Option<&Path>) {
+                let (_, module) = module_path!().split_once("::").unwrap();
+                let mut cmd = Command::new(&self.exe);
+                cmd.args([
+                    "--ignored",
+                    "--exact",
+                    &format!("{module}::run_bun_self_check"),
+                ])
+                .current_dir(self.path())
+                .env("PATH", std::env::join_paths(entries).unwrap())
+                .env_remove("BUN");
+                if let Some(bun) = bun {
+                    cmd.env("BUN", bun);
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "run in a subprocess with an isolated Bun installation"]
+        async fn run_bun_self_check() {
+            use crate::bundle::{BundleSource, SourceFile, prepare};
+
+            let manifest = "schema_version: 2\nkind: Bundle\nidentity: { id: acme/bun-check, version: 1.0.0, publisher: acme }\ncheck: { command: [bun, from-check] }\n";
+            let prepared = prepare::prepare_package(BundleSource::new(
+                "bun-check",
+                vec![SourceFile::new("bundle.yaml", manifest.as_bytes())],
+            ))
+            .unwrap();
+            let root = std::env::current_dir().unwrap().join("bundle");
+            let got = run_check(&root, &prepared.bundles()[0]).await.unwrap();
+            assert!(matches!(got, SelfCheck::Passed(s) if s == "bun from-check"));
+        }
+
+        #[test]
+        fn relative_path_uses_bundle_working_directory() {
+            let f = Fixture::new();
+            let second = f.path().join("second");
+            script(&f.path().join("first/bun"), FAILING_BUN, 0o755);
+            script(&second.join("bun"), WORKING_BUN, 0o755);
+            f.check(&[Path::new("first"), &second], None);
+        }
+
+        #[test]
+        fn missing_shebang_interpreter_uses_next_path_entry() {
+            let f = Fixture::new();
+            let first = f.path().join("first");
+            let second = f.path().join("second");
+            script(
+                &first.join("bun"),
+                &format!("#!{}\n", f.path().join("absent").display()),
+                0o755,
+            );
+            script(&second.join("bun"), WORKING_BUN, 0o755);
+            f.check(&[&first, &second], None);
+        }
+
+        #[test]
+        fn skips_path_entries_without_effective_execute_access() {
+            let f = Fixture::new();
+            let first = f.path().join("first");
+            let second = f.path().join("second");
+            script(&second.join("bun"), WORKING_BUN, 0o755);
+            script(&first.join("bun"), FAILING_BUN, 0o644);
+            f.check(&[&first, &second], None);
+
+            // Root can execute a file with any execute bit set.
+            // SAFETY: geteuid has no arguments or preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                script(&first.join("bun"), FAILING_BUN, 0o655);
+                f.check(&[&first, &second], None);
+            }
+        }
+
+        #[test]
+        fn prefers_override_then_managed_bun() {
+            let f = Fixture::new();
+            let managed = f.path().join("lib/hya/bin/bun");
+            let path = f.path().join("path");
+            script(&managed, WORKING_BUN, 0o755);
+            script(&path.join("bun"), FAILING_BUN, 0o755);
+            f.check(&[&path], Some(Path::new("")));
+
+            script(&managed, FAILING_BUN, 0o755);
+            let override_bun = f.path().join("tools/bun");
+            script(&override_bun, WORKING_BUN, 0o755);
+            script(&path.join("bun-alt"), WORKING_BUN, 0o755);
+            f.check(&[&path], Some(&override_bun));
+            f.check(&[&path], Some(Path::new("bun-alt")));
+            f.check(&[&path], Some(Path::new("./tools/bun")));
+        }
+    }
+
     #[test]
     fn stage_and_inspect_in_memory_matches_digest_and_validates() {
         let src = crate::bundle::BundleSource::new(

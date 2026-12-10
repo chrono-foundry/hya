@@ -864,143 +864,139 @@ mod snapshot_tests {
         "/tests/fixtures/build_v3.rs"
     ));
 
-    fn with_cold_fixture(test: &str, run: impl FnOnce(&Path, &Path)) {
+    #[test]
+    fn cold_loads_isolate_tmpdir_readonly_tampering_and_concurrent_dlopen() {
         const ROOT_VAR: &str = "HYA_NATIVE_SNAPSHOT_TEST_ROOT";
+        const CASE_VAR: &str = "HYA_NATIVE_SNAPSHOT_TEST_CASE";
         let filename = format!("bundle{}", std::env::consts::DLL_SUFFIX);
         if let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) {
-            run(&root, &root.join("registry").join(filename));
+            let path = root.join("registry").join(&filename);
+            match std::env::var(CASE_VAR).unwrap().as_str() {
+                "without_tmpdir" => {
+                    let digest = Sha256::digest(fs::read(&path).unwrap());
+                    let loaded = load_from_path(
+                        &path,
+                        &hex::encode(digest),
+                        "acme/v3-demo",
+                        "1.0.0",
+                        false,
+                        HostRpc::default(),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
+                    assert!(cached_handle(digest.into()).is_some());
+                    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+                }
+                "read_only_directory" => {
+                    let digest = hex::encode(Sha256::digest(fs::read(&path).unwrap()));
+                    let parent = path.parent().unwrap();
+                    fs::set_permissions(parent, Permissions::from_mode(0o500)).unwrap();
+                    let loaded = load_from_path(
+                        &path,
+                        &digest,
+                        "acme/v3-demo",
+                        "1.0.0",
+                        false,
+                        HostRpc::default(),
+                        None,
+                    );
+                    fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
+                    assert_eq!(loaded.unwrap().encoding, wire::Encoding::Protobuf);
+                }
+                "cached_tampering" => {
+                    let payload = fs::read(&path).unwrap();
+                    let digest = hex::encode(Sha256::digest(&payload));
+                    let cache = root.join("cache/native-tools");
+                    let legacy_dir = cache.join(&digest);
+                    DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&legacy_dir)
+                        .unwrap();
+                    let legacy = legacy_dir
+                        .join(format!("libhya-native-v3{}", std::env::consts::DLL_SUFFIX));
+                    let tampered = vec![0; payload.len()];
+                    fs::write(&legacy, &tampered).unwrap();
+                    fs::set_permissions(&legacy, Permissions::from_mode(0o600)).unwrap();
+
+                    let loaded = load(
+                        &payload,
+                        &digest,
+                        "acme/v3-demo",
+                        "1.0.0",
+                        false,
+                        HostRpc::default(),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
+                    assert_eq!(fs::read(legacy).unwrap(), tampered);
+                    assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+                }
+                "concurrent_dlopen" => {
+                    let payload = fs::read(&path).unwrap();
+                    let digest = Sha256::digest(&payload).into();
+                    assert!(cached_handle(digest).is_none());
+                    let start = Barrier::new(2);
+                    let (first, second) = std::thread::scope(|scope| {
+                        let load = || {
+                            start.wait();
+                            let handle = pinned_library(&payload, digest).unwrap();
+                            (handle, DLOPEN_CALLS.with(std::cell::Cell::get))
+                        };
+                        let first = scope.spawn(load);
+                        let second = scope.spawn(load);
+                        (first.join().unwrap(), second.join().unwrap())
+                    });
+                    assert_eq!(first.0, second.0);
+                    assert_eq!(first.1 + second.1, 1);
+                }
+                other => panic!("unknown snapshot test case: {other}"),
+            }
             assert!(!root.join("missing-tmp").exists());
             return;
         }
 
-        // Use the test binary's filesystem for the executable registry and cache.
+        // Compile mode = 8 once on the test binary's filesystem and reuse across isolated children.
         let exe = std::env::current_exe().unwrap();
-        let root = tempfile::Builder::new()
+        let build_dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(exe.parent().unwrap())
             .unwrap();
-        let registry = root.path().join("registry");
-        DirBuilder::new().mode(0o700).create(&registry).unwrap();
-        let payload = compile_v3_fixture(root.path(), 8);
-        let path = registry.join(filename);
-        fs::write(&path, payload).unwrap();
-        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
-        // Isolate path overrides and the pinned handles from the rest of the suite.
+        let payload = compile_v3_fixture(build_dir.path(), 8);
         let (_, module) = module_path!().split_once("::").unwrap();
-        let output = Command::new(exe)
-            .args(["--exact", &format!("{module}::{test}")])
-            .env(ROOT_VAR, root.path())
-            .env("HYA_HOME", root.path())
-            .env("TMPDIR", root.path().join("missing-tmp"))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn cold_path_load_succeeds_without_tmpdir() {
-        with_cold_fixture("cold_path_load_succeeds_without_tmpdir", |_, path| {
-            let digest = Sha256::digest(fs::read(path).unwrap());
-            let loaded = load_from_path(
-                path,
-                &hex::encode(digest),
-                "acme/v3-demo",
-                "1.0.0",
-                false,
-                HostRpc::default(),
-                None,
-            )
-            .unwrap();
-            assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
-            assert!(cached_handle(digest.into()).is_some());
-            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-        });
-    }
-
-    #[test]
-    fn cold_path_load_succeeds_from_read_only_directory() {
-        with_cold_fixture(
-            "cold_path_load_succeeds_from_read_only_directory",
-            |_, path| {
-                let digest = hex::encode(Sha256::digest(fs::read(path).unwrap()));
-                let parent = path.parent().unwrap();
-                fs::set_permissions(parent, Permissions::from_mode(0o500)).unwrap();
-                let loaded = load_from_path(
-                    path,
-                    &digest,
-                    "acme/v3-demo",
-                    "1.0.0",
-                    false,
-                    HostRpc::default(),
-                    None,
-                );
-                fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
-                assert_eq!(loaded.unwrap().encoding, wire::Encoding::Protobuf);
-            },
-        );
-    }
-
-    #[test]
-    fn cold_inline_load_ignores_same_size_cached_tampering() {
-        with_cold_fixture(
-            "cold_inline_load_ignores_same_size_cached_tampering",
-            |root, path| {
-                let payload = fs::read(path).unwrap();
-                let digest = hex::encode(Sha256::digest(&payload));
-                let cache = root.join("cache/native-tools");
-                let legacy_dir = cache.join(&digest);
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&legacy_dir)
-                    .unwrap();
-                let legacy =
-                    legacy_dir.join(format!("libhya-native-v3{}", std::env::consts::DLL_SUFFIX));
-                let tampered = vec![0; payload.len()];
-                fs::write(&legacy, &tampered).unwrap();
-                fs::set_permissions(&legacy, Permissions::from_mode(0o600)).unwrap();
-
-                let loaded = load(
-                    &payload,
-                    &digest,
-                    "acme/v3-demo",
-                    "1.0.0",
-                    false,
-                    HostRpc::default(),
-                    None,
-                )
+        let exact =
+            format!("{module}::cold_loads_isolate_tmpdir_readonly_tampering_and_concurrent_dlopen");
+        for case in [
+            "without_tmpdir",
+            "read_only_directory",
+            "cached_tampering",
+            "concurrent_dlopen",
+        ] {
+            let root = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir_in(exe.parent().unwrap())
                 .unwrap();
-                assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
-                assert_eq!(fs::read(legacy).unwrap(), tampered);
-                assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
-            },
-        );
-    }
-
-    #[test]
-    fn concurrent_cold_loads_dlopen_once() {
-        with_cold_fixture("concurrent_cold_loads_dlopen_once", |_, path| {
-            let payload = fs::read(path).unwrap();
-            let digest = Sha256::digest(&payload).into();
-            assert!(cached_handle(digest).is_none());
-            let start = Barrier::new(2);
-            let (first, second) = std::thread::scope(|scope| {
-                let load = || {
-                    start.wait();
-                    let handle = pinned_library(&payload, digest).unwrap();
-                    (handle, DLOPEN_CALLS.with(std::cell::Cell::get))
-                };
-                let first = scope.spawn(load);
-                let second = scope.spawn(load);
-                (first.join().unwrap(), second.join().unwrap())
-            });
-            assert_eq!(first.0, second.0);
-            assert_eq!(first.1 + second.1, 1);
-        });
+            let registry = root.path().join("registry");
+            DirBuilder::new().mode(0o700).create(&registry).unwrap();
+            let path = registry.join(&filename);
+            fs::write(&path, &payload).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+            let output = Command::new(&exe)
+                .args(["--exact", &exact])
+                .env(ROOT_VAR, root.path())
+                .env(CASE_VAR, case)
+                .env("HYA_HOME", root.path())
+                .env("TMPDIR", root.path().join("missing-tmp"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "case {case} failed:\n{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

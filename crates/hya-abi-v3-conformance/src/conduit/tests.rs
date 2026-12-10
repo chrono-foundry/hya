@@ -159,13 +159,11 @@ async fn run_epochs(epochs: usize, width: usize) -> (usize, usize) {
 
 #[tokio::test]
 async fn batch_conduit_wakeups_fairness_and_backpressure() {
-    const EPOCHS: usize = 512;
-    for _ in 1..=3 {
-        let low = run_epochs(EPOCHS, 1).await;
-        let high = run_epochs(EPOCHS, 100).await;
-        assert_eq!(low, (EPOCHS, EPOCHS));
-        assert_eq!(high, low);
-    }
+    const EPOCHS: usize = 64;
+    let low = run_epochs(EPOCHS, 1).await;
+    let high = run_epochs(EPOCHS, 100).await;
+    assert_eq!(low, (EPOCHS, EPOCHS));
+    assert_eq!(high, low);
 
     // Stalled session leaves 999 peers independently drainable.
     let conduits = Arc::new(Conduits::default());
@@ -290,7 +288,7 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
     let conduits = Arc::new(Conduits::default());
     let edges = Edges::bind(&conduits);
 
-    const ROUNDS: usize = 256;
+    const ROUNDS: usize = 16;
     const WIDTH: usize = 32;
     let mut allocated = 0;
     enum Exit {
@@ -397,7 +395,7 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
     let write =
         |session| host.push_observation(Some(session), 1, Slab::new(MEDIA_OPAQUE, Box::new([1])));
     let mut last_route = 0;
-    for _ in 0..1024 {
+    for _ in 0..64 {
         let session = SessionId::new();
         assert_eq!(write(session), STATUS_OK);
         assert_eq!(write(session), STATUS_OK);

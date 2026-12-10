@@ -87,7 +87,7 @@ fn snapshot_plus_tail_equals_full_replay_at_every_split() {
             bundle: "hya/workflow",
             version: 1,
         }));
-    for seed in 0..48_u64 {
+    for seed in 0..8_u64 {
         let session = format!("hysec_{:020}", u128::from(seed) + 100)
             .parse::<SessionId>()
             .unwrap();

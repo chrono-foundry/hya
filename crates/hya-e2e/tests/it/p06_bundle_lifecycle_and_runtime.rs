@@ -74,14 +74,14 @@ fn uninstall(env: &E2eEnv, id: &str) {
 /// T2.7, T2.8, T2.19, T2.21, T2.22, T2.24, T2.29 — bundle lifecycle, runtime processes/MCP/hooks/JS, and HTTP APIs.
 #[tokio::test]
 async fn bundle_lifecycle_runtime_and_apis() {
-    bundle_cli_agent_plugin_schemas_and_claude().await;
-    bundle_process_mcp_hooks_js_and_live_config().await;
-    bundle_apis_session_usage_and_global_state().await;
+    let env = E2eEnvBuilder::new().build().await.expect("e2e env");
+    let env = bundle_cli_agent_plugin_schemas_and_claude(env).await;
+    let env = bundle_process_mcp_hooks_js_and_live_config(env).await;
+    bundle_apis_session_usage_and_global_state(env).await;
 }
 
-async fn bundle_cli_agent_plugin_schemas_and_claude() {
+async fn bundle_cli_agent_plugin_schemas_and_claude(env: E2eEnv) -> E2eEnv {
     let tmp = TempDir::new("bundle-lifecycle");
-    let env = E2eEnvBuilder::new().build().await.expect("e2e env");
 
     // 1. T2.7 + T2.8: public bundle install / list / info / spawn installed agent / uninstall.
     const PUB_ID: &str = "hya/valid-public";
@@ -368,11 +368,11 @@ for line in sys.stdin:
         fake_requests_from(&env.fake.requests().unwrap(), before + 1)
             .contains("skill not found: claude-help")
     );
+    env
 }
 
-async fn bundle_process_mcp_hooks_js_and_live_config() {
+async fn bundle_process_mcp_hooks_js_and_live_config(env: E2eEnv) -> E2eEnv {
     let tmp = TempDir::new("bundle-process");
-    let env = E2eEnvBuilder::new().build().await.unwrap();
     let original_pid = env.backend.pid();
     let running_pid = || {
         let discovery: Value = serde_json::from_slice(
@@ -752,9 +752,10 @@ for line in sys.stdin:
             && !msgs.contains("after config removal CONFIG_HOOK_ACTIVE")
     );
     assert_eq!(running_pid(), original_pid);
+    env
 }
 
-async fn bundle_apis_session_usage_and_global_state() {
+async fn bundle_apis_session_usage_and_global_state(env: E2eEnv) {
     const CHILD_PROMPT: &str = "do the child work for the usage API";
     const PROMPT: u64 = 100;
     const COMPLETION: u64 = 20;
@@ -866,24 +867,20 @@ apis:
         ],
     );
 
-    let env = E2eEnvBuilder::new()
-        .route(
-            "You are hya",
-            vec![
-                tool_step("usage-apis__usage_probe", json!({})),
-                text_step("PARENT_PROBE_DONE"),
-            ],
-        )
-        .build()
-        .await
-        .expect("e2e env");
+    let before = env.fake.requests().unwrap().len();
     env.fake.set_usage(PROMPT, COMPLETION, REASONING).unwrap();
+    env.fake
+        .push_scripts([
+            tool_step("usage-apis__usage_probe", json!({})),
+            text_step("PARENT_PROBE_DONE"),
+        ])
+        .unwrap();
     write_and_install(&env, tmp.path(), "usage-apis.hyabundle", &source);
 
     let session = env.create_session().await.unwrap();
     env.prompt(session, "probe usage").await.unwrap();
 
-    let followup = fake_requests_from(&env.fake.requests().unwrap(), 1);
+    let followup = fake_requests_from(&env.fake.requests().unwrap(), before + 1);
     assert!(followup.contains("USAGE_PROBE_OK") && followup.contains("tool_call"));
 
     env.fake
@@ -909,7 +906,7 @@ apis:
     let usage_path = format!("/v2/sessions/{session}/bundles/{BUNDLE_SEGMENT}/usage");
     let (status, report) = call(&env, reqwest::Method::GET, &usage_path, None).await;
     assert_eq!(status, 200, "{report}");
-    let calls = env.fake.requests().unwrap().len() as u64;
+    let calls = (env.fake.requests().unwrap().len() - before) as u64;
     assert_eq!(report["scope"], "tree");
     let rows = report["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -1089,35 +1086,26 @@ fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
     }
     let staged_lib = src.join("native").join(MINI_AGENTS_LIB);
     std::fs::copy(library, &staged_lib).unwrap();
-    // Strip non-exported/debug symbols from the temporary cdylib copy whenever
-    // `strip` is available so dev builds stay small to pack, base64-encode, and
-    // verify while preserving all exported ABI symbols.
-    let stripped = std::process::Command::new("strip")
-        .args(["--strip-unneeded"])
-        .arg(&staged_lib)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !stripped {
-        let _ = std::process::Command::new("strip")
-            .args(["--strip-debug"])
+    if staged_lib
+        .metadata()
+        .map(|m| m.len() > 4 * 1024 * 1024)
+        .unwrap_or(true)
+    {
+        let stripped = std::process::Command::new("strip")
+            .args(["--strip-unneeded"])
             .arg(&staged_lib)
-            .status();
+            .status()
+            .is_ok_and(|s| s.success());
+        if !stripped {
+            let _ = std::process::Command::new("strip")
+                .args(["--strip-debug"])
+                .arg(&staged_lib)
+                .status();
+        }
     }
     let package = dir.join("mini-agents.hyabundle");
-    let pack = std::process::Command::new(default_backend_bin())
-        .args(["bundle", "pack"])
-        .arg(&src)
-        .arg(&package)
-        .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("data"))
-        .output()
-        .unwrap();
-    assert!(
-        pack.status.success(),
-        "bundle pack failed: {}",
-        String::from_utf8_lossy(&pack.stderr)
-    );
+    let bytes = write_public_package(&BundleSource::read_directory(&src).unwrap()).unwrap();
+    std::fs::write(&package, bytes).unwrap();
     package
 }
 
@@ -1137,15 +1125,11 @@ fn offered_tools(request: &Value) -> Vec<String> {
 async fn example_mini_agents_task_and_code_mode() {
     let tmp = TempDir::new("mini-agents");
     let package = pack_mini_agents(tmp.path(), &mini_agents_library());
-    example_mini_agents_replaces_builtin_task(&package).await;
-    example_mini_agents_works_with_code_mode_agent_call(&package).await;
-}
-
-async fn example_mini_agents_replaces_builtin_task(package: &Path) {
     let env = E2eEnvBuilder::new()
         .builtin_bundles(&["example/mini-agents"])
         .agent("hya-bare")
-        .preinstall_bundle(package.to_path_buf())
+        .code_mode("with_tools")
+        .preinstall_bundle(package)
         .scripts(vec![
             tool_step(
                 "task",
@@ -1153,26 +1137,45 @@ async fn example_mini_agents_replaces_builtin_task(package: &Path) {
             ),
             text_step("CHILD_OK"),
             text_step("PARENT_DONE"),
+            tool_step(
+                "code-mode__run",
+                json!({
+                    "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
+                }),
+            ),
+            text_step("CODE_MODE_CHILD_OK"),
+            text_step("CODE_MODE_PARENT_DONE"),
         ])
         .build()
         .await
-        .expect("bare backend with mini-agents");
+        .expect("bare code-mode backend with mini-agents");
 
-    let session = env.create_session().await.unwrap();
-    let turn = env.prompt(session, "delegate to a child").await.unwrap();
+    // Session 1: direct `task` call replaces `hya/multi-agent`.
+    let session1 = env.create_session().await.unwrap();
+    let turn1 = env.prompt(session1, "delegate to a child").await.unwrap();
     assert!(
-        turn.error_message.is_empty(),
+        turn1.error_message.is_empty(),
         "turn error: {}",
-        turn.error_message
+        turn1.error_message
     );
     let requests = env.fake.requests().unwrap();
     assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
     assert_eq!(
         offered_tools(&requests[0]),
         [
-            "bash", "edit", "grep", "job", "read", "rewrite", "skill", "task", "todo", "write"
+            "bash",
+            "code-mode__run",
+            "edit",
+            "grep",
+            "job",
+            "read",
+            "rewrite",
+            "skill",
+            "task",
+            "todo",
+            "write",
         ],
-        "bare offers the standard tools plus the example's `task`"
+        "bare+with_tools offers the standard tools, code-mode__run, and the example's `task`"
     );
     // requests[1] is the child's turn: its last message is the task prompt.
     let child_messages = requests[1]["messages"].as_array().unwrap();
@@ -1197,61 +1200,36 @@ async fn example_mini_agents_replaces_builtin_task(package: &Path) {
     let sessions = env.list_sessions().await.unwrap().sessions;
     let child = sessions
         .iter()
-        .find(|row| row.id != session.to_string())
+        .find(|row| row.id != session1.to_string())
         .expect("the task call created a child session");
     let info = env
         .get_json(&format!("/v2/sessions/{}", child.id))
         .await
         .unwrap();
-    assert_eq!(info["parent"], session.to_string(), "{info}");
+    assert_eq!(info["parent"], session1.to_string(), "{info}");
     assert_eq!(child_result["child_session_id"], child.id, "{child_result}");
-}
 
-async fn example_mini_agents_works_with_code_mode_agent_call(package: &Path) {
-    let env = E2eEnvBuilder::new()
-        .builtin_bundles(&["example/mini-agents"])
-        .agent("hya-bare")
-        .code_mode("with_tools")
-        .preinstall_bundle(package.to_path_buf())
-        .scripts(vec![
-            tool_step(
-                "code-mode__run",
-                json!({
-                    "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
-                }),
-            ),
-            text_step("CODE_MODE_CHILD_OK"),
-            text_step("CODE_MODE_PARENT_DONE"),
-        ])
-        .build()
-        .await
-        .expect("bare code-mode with mini-agents");
-
-    let session = env.create_session().await.unwrap();
-    let turn = env
-        .prompt(session, "delegate via code-mode agent()")
+    // Session 2: Code Mode `agent()` call on the same server instance.
+    let session2 = env.create_session().await.unwrap();
+    let turn2 = env
+        .prompt(session2, "delegate via code-mode agent()")
         .await
         .unwrap();
     assert!(
-        turn.error_message.is_empty(),
+        turn2.error_message.is_empty(),
         "turn error: {}",
-        turn.error_message
+        turn2.error_message
     );
     let requests = env.fake.requests().unwrap();
-    assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
-    let tools = offered_tools(&requests[0]);
-    assert!(
-        tools.iter().any(|i| i == "code-mode__run") && tools.iter().any(|i| i == "task"),
-        "bare+code-mode+mini-agents tools: {tools:?}"
-    );
-    let child_messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(requests.len(), 6, "{}", fake_requests_from(&requests, 3));
+    let child_messages = requests[4]["messages"].as_array().unwrap();
     let child_prompt = child_messages.last().unwrap();
     assert!(
         child_prompt["role"] == "user" && child_prompt["content"] == "Reply CODE_MODE_CHILD_OK.",
         "child request: {}",
-        requests[1]
+        requests[4]
     );
-    let tool_content = requests[2]["messages"]
+    let tool_content = requests[5]["messages"]
         .as_array()
         .unwrap()
         .iter()

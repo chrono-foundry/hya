@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::sync::OnceLock;
 
 fn read(path: &str) -> String {
     std::fs::read_to_string(crate::root().join(path)).unwrap()
@@ -12,18 +13,25 @@ fn toml_file(path: &str) -> toml::Table {
     toml::from_str(&read(path)).unwrap()
 }
 
-fn tracked_files() -> Vec<String> {
-    let out = Command::new("git")
-        .arg("ls-files")
-        .current_dir(crate::root())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git ls-files failed");
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
+fn tracked_files() -> &'static [String] {
+    static FILES: OnceLock<Vec<String>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let root = crate::root();
+        let out = Command::new("git")
+            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git ls-files failed");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|f| root.join(f).is_file())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    })
 }
 
 fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
@@ -75,11 +83,11 @@ fn dev_profile_and_workspace_lints_stay_strict() {
     ] {
         assert_eq!(get(&cargo, k), Some(&v), "Cargo.toml {k}");
     }
-    for f in tracked_files().into_iter().filter(|f| {
+    for f in tracked_files().iter().filter(|f| {
         f.starts_with("crates/") && f.ends_with("/Cargo.toml") && !f.contains("/tests/fixtures/")
     }) {
         assert_eq!(
-            get(&toml_file(&f), "lints.workspace"),
+            get(&toml_file(f), "lints.workspace"),
             Some(&toml::Value::from(true)),
             "{f}: add `[lints] workspace = true`"
         );
@@ -88,14 +96,9 @@ fn dev_profile_and_workspace_lints_stay_strict() {
 
 #[test]
 fn integration_tests_are_consolidated() {
-    let isolated: BTreeSet<&str> = [
-        "crates/hya-backend/tests/fault_injection.rs",
-        "crates/hya-bundle-sdk/tests/contract.rs",
-        "crates/hya-native-v3-wire/tests/protojson.rs",
-    ]
-    .into();
+    let isolated: BTreeSet<&str> = BTreeSet::new();
     let extra: Vec<_> = tracked_files()
-        .into_iter()
+        .iter()
         .filter(|f| {
             let p: Vec<_> = f.split('/').collect();
             matches!(p.as_slice(), ["crates", _, "tests", file] if file.ends_with(".rs"))
@@ -129,7 +132,7 @@ fn single_frontend_js_toolchain_and_no_pixel_baselines() {
             assert!(!f.ends_with(".png"), "{f}: do not commit screenshots");
             if f.ends_with(".ts") || f.ends_with(".tsx") {
                 assert!(
-                    !read(&f).contains("toHaveScreenshot"),
+                    !read(f).contains("toHaveScreenshot"),
                     "{f}: assert on buffer, not pixels"
                 );
             }

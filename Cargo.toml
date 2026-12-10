@@ -165,12 +165,18 @@ debug = 0
 debug = 0
 codegen-units = 32
 
-# Optimize pure-Rust hashing, base64, 7z/LZMA2 codecs, and the signature
-# verification behind bundle trust in dev/test builds so packing, installing,
-# verifying, and loading multi-megabyte native `.hyabundle` archives stays fast
-# under `cargo-nextest`'s 20s CI per-test limit without slowing incremental
-# workspace compiles. Unoptimized, each installed bundle's signature check took
-# about 3 s at every host start.
+# Optimize `serde_json`, `memchr`, `sha2`, and `base64` in dev/test builds so
+# multi-MB `PreparedCatalog` JSON + Base64 native bundle packaging and SQLite
+# `event_log` replay run at native speed without paying `-O2` cold-compile cost
+# on `libsqlite3-sys` (`sqlite3.c`), 7z (`EncoderMethod::COPY`), or P-256 math.
+[profile.dev.package.serde_json]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug = 0
+
 [profile.dev.package.sha2]
 opt-level = 2
 debug = 0
@@ -179,65 +185,23 @@ debug = 0
 opt-level = 2
 debug = 0
 
-[profile.dev.package.sevenz-rust2]
+[profile.dev.package.crc32fast]
 opt-level = 2
 debug = 0
 
-[profile.dev.package.lzma-rust2]
-opt-level = 2
+# Size-optimize and strip local symbols from native test fixture cdylibs and SDK
+# so `.hyabundle` Base64 preparation and SQLite registry installs move ~10x fewer bytes.
+[profile.dev.package.hya-bundle-sdk]
+opt-level = "s"
 debug = 0
 
-[profile.dev.package.p256]
-opt-level = 2
-debug = 0
+[profile.dev.package.hya-cli-driver-example]
+opt-level = "s"
+strip = "symbols"
 
-[profile.dev.package.p384]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.ecdsa]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.elliptic-curve]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.primeorder]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.crypto-bigint]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.rsa]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.num-bigint-dig]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.ed25519-dalek]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.curve25519-dalek]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.serde_json]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.libsqlite3-sys]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.memchr]
-opt-level = 2
-debug = 0
+[profile.dev.package.hya-mini-agents-example]
+opt-level = "s"
+strip = "symbols"
 
 [profile.dev-full]
 inherits = "dev"

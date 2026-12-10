@@ -10,6 +10,8 @@ version-reference = "hya"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
+test = false
+doctest = false
 
 [lints]
 workspace = true

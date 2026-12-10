@@ -1019,19 +1019,16 @@ async fn read_refuses_special_files_and_bounds_newline_free_files() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn local_read_refuses_fifos() {
     handle_reads_refuse_fifos("local", ".hya/local").await;
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn artifact_reads_refuse_fifos() {
     handle_reads_refuse_fifos("artifact", ".hya/tool-output").await;
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn artifact_read_spills_only_into_plain_roots() {
     use hya_backend::core_kernel::output_cap::cap_tool_output_spilling;
     use hya_backend::tool::handle::ArtifactStore;
@@ -1165,12 +1162,10 @@ async fn handle_reads_refuse_fifos(scheme: &str, directory: &str) {
     }
 }
 
-#[tokio::test]
 async fn local_read_pages_files_above_the_uri_body_limit() {
     handle_read_pages_files_above_the_uri_body_limit("local", ".hya/local", "large.txt").await;
 }
 
-#[tokio::test]
 async fn artifact_read_pages_files_above_the_uri_body_limit() {
     handle_read_pages_files_above_the_uri_body_limit("artifact", ".hya/tool-output", "large").await;
 }
@@ -1385,6 +1380,7 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
 
 #[cfg(unix)]
 async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
+    const CAP: u64 = 128 * 1024;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
@@ -1404,13 +1400,16 @@ async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
     }
 
     let started = std::time::Instant::now();
-    let result = builtin("bash")
-        .execute(
+    let bash = builtin("bash");
+    let result = hya_backend::core_kernel::kernel::tools::with_bash_max_capture(
+        CAP,
+        bash.execute(
             &ctx,
-            json!({"command": "yes | head -c 70000000; sleep 30", "timeout": 20}),
-        )
-        .await
-        .unwrap();
+            json!({"command": "yes | head -c 262144; sleep 30", "timeout": 20}),
+        ),
+    )
+    .await
+    .unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
     assert_eq!(result["exit_code"], Value::Null);
     assert_eq!(result["metadata"]["truncated"], true);
@@ -1418,76 +1417,66 @@ async fn bash_stops_at_the_capture_cap_and_prunes_old_spills() {
         result["output"]
             .as_str()
             .unwrap()
-            .contains("more than 67108864 bytes of output")
+            .contains("more than 131072 bytes of output")
     );
     let path = Path::new(result["metadata"]["outputPath"].as_str().unwrap());
-    assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), CAP);
     assert!(!old.exists());
     assert!(recent.exists() && artifact.exists());
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_reports_capture_stop_with_nul_output() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
-    let result = builtin("bash")
-        .execute(
-            &ctx,
-            json!({"command": "head -c 68157440 /dev/zero; sleep 30", "timeout": 10}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result["exit_code"], Value::Null);
-    assert!(result.get("timed_out").is_none());
-    assert_eq!(result["metadata"]["outputTruncated"], true);
-    assert!(
-        result["output"]
-            .as_str()
-            .unwrap()
-            .contains("more than 67108864 bytes of output")
-    );
-    assert!(
-        result["status"]
-            .as_str()
-            .unwrap()
-            .contains("more than 67108864 bytes of output")
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn bash_reports_capture_cap_even_when_the_shell_exits() {
-    for command in [
-        "head -c 73400320 /dev/zero",
-        "head -c 69206016 /dev/zero",
-        "yes | head -c 73400320",
-    ] {
+async fn bash_reports_capture_stop_with_nul_output_and_when_shell_exits() {
+    const CAP: u64 = 128 * 1024;
+    hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
         let result = builtin("bash")
-            .execute(&ctx, json!({"command": command}))
+            .execute(
+                &ctx,
+                json!({"command": "head -c 262144 /dev/zero; sleep 30", "timeout": 10}),
+            )
             .await
             .unwrap();
-        let notice = "more than 67108864 bytes of output";
-        assert!(
-            result["status"]
-                .as_str()
-                .is_some_and(|s| s.contains(notice)),
-            "{command}"
-        );
-        assert!(
-            result["output"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap()
-                .contains(notice)
-        );
-        let path = result["metadata"]["outputPath"].as_str().unwrap();
-        assert_eq!(std::fs::metadata(path).unwrap().len(), 64 << 20);
-    }
+        assert_eq!(result["exit_code"], Value::Null);
+        assert!(result.get("timed_out").is_none());
+        assert_eq!(result["metadata"]["outputTruncated"], true);
+        let notice = "more than 131072 bytes of output";
+        assert!(result["output"].as_str().unwrap().contains(notice));
+        assert!(result["status"].as_str().unwrap().contains(notice));
+
+        for command in [
+            "head -c 262144 /dev/zero",
+            "head -c 140000 /dev/zero",
+            "yes | head -c 262144",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, _) = ctx_with(dir.path(), vec![], allow_all_rules());
+            let result = builtin("bash")
+                .execute(&ctx, json!({"command": command}))
+                .await
+                .unwrap();
+            assert!(
+                result["status"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(notice)),
+                "{command}"
+            );
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains(notice)
+            );
+            let path = result["metadata"]["outputPath"].as_str().unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().len(), CAP);
+        }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1825,6 +1814,12 @@ async fn standard_tools_suite_3() {
     grep_compiled_filters_preserve_directory_and_anchored_rules().await;
     grep_preserves_line_boundaries_lossy_matching_and_context().await;
     grep_keeps_lf_based_display_after_lone_cr().await;
+    #[cfg(unix)]
+    {
+        local_read_refuses_fifos().await;
+        artifact_reads_refuse_fifos().await;
+        artifact_read_spills_only_into_plain_roots().await;
+    }
 }
 
 #[tokio::test]
@@ -1836,6 +1831,8 @@ async fn standard_tools_suite_4() {
     #[cfg(unix)]
     read_refuses_special_files_and_bounds_newline_free_files().await;
     read_directory_sorts_and_pages_with_directory_suffixes().await;
+    local_read_pages_files_above_the_uri_body_limit().await;
+    artifact_read_pages_files_above_the_uri_body_limit().await;
 }
 
 #[tokio::test]

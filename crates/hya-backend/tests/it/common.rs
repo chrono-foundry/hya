@@ -306,6 +306,7 @@ where
         .args([
             "--exact",
             exact_test_name,
+            "--include-ignored",
             "--test-threads=1",
             "--nocapture",
         ])

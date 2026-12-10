@@ -1,22 +1,14 @@
 // Real-process integration for bundle TUI extensions and `.hyabundle` packages.
 import { execFileSync } from "node:child_process"
-import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 import type { Tui } from "./harness"
 import { basicTuiComponents, expect, hyaBin, hyaTui, pollIntervals, test, textStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
 
-const repo = fileURLToPath(new URL("../../..", import.meta.url))
 const bundleFixture = join(import.meta.dirname, "fixtures", "bundle-panel.hyabundle")
-
-function locateXtask(): string {
-  const beside = join(dirname(hyaBin), process.platform === "win32" ? "xtask.exe" : "xtask")
-  return existsSync(beside) ? beside : join(repo, "target/debug/xtask")
-}
 
 async function cellPoint(term: Tui, row: number, col: number): Promise<{ x: number; y: number }> {
   const box = await term.screenBox()
@@ -156,8 +148,14 @@ test.describe(".hyabundle package lifecycle and JS process + TUI API pane", () =
       ].join("\n"))
       await writeFile(join(srcDir, "tui/main.ts"), 'import { defineTuiExtension } from "@hya/tui-sdk"\nexport default defineTuiExtension({ activate(api) { api.registerPanel({ id: "pane", title: "API pane", placement: "pane", render: () => ({ kind: "text", text: "API_PANE_READY" }) }) } })\n')
 
+      await term.press("Escape")
+      await term.waitForText(/hya\/basic-tui-components/)
+      await term.press("Escape")
+      await expect.poll(() => term.text(), { intervals: pollIntervals }).not.toMatch(/\d+ bundles? · \d+ enabled/)
+
       const archive = join(directory, "api-pane.hyabundle")
-      execFileSync(locateXtask(), ["package-bundle", srcDir, archive])
+      const { HYA_HOME: _hyaHome, ...packEnv } = process.env
+      execFileSync(hyaBin, ["bundle", "pack", srcDir, archive], { env: packEnv })
       const install = await fetch(`${backend.url}/v2/bundles:install`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ directory: backend.dir, path: archive, project: false }),
@@ -172,16 +170,17 @@ test.describe(".hyabundle package lifecycle and JS process + TUI API pane", () =
       expect(info.ok).toBe(true)
       expect(await info.json()).toEqual({ ok: true })
 
-      const paneTerm = await tui(hyaTui(backend), { viewport: { width: 1100, height: 640 }, env: { XDG_CACHE_HOME: join(directory, "cache") } })
-      await paneTerm.waitForText("Message, !shell, or @file")
-      expect(await paneTerm.find("API_PANE_READY")).toBeNull()
-      for (const pane of ["projects", "sessions", "todos", "context"]) { await paneTerm.type(`/layout close ${pane}`); await paneTerm.press("Enter") }
-      await paneTerm.type("/layout split left extension e2e/api-pane#pane"); await paneTerm.press("Enter")
-      await paneTerm.waitForText("API_PANE_READY", 20_000)
-      await paneTerm.resize(690, 640); await paneTerm.waitForText("API pane")
-      await paneTerm.resize(1100, 640)
-      await paneTerm.type("/layout close extension"); await paneTerm.press("Enter")
-      await expect.poll(() => paneTerm.find("API_PANE_READY"), { intervals: pollIntervals }).toBeNull()
+      await term.resize(1100, 640)
+      await term.type("/reload bundles"); await term.press("Enter")
+      await term.waitForText("Reloaded bundles", 20_000)
+      expect(await term.find("API_PANE_READY")).toBeNull()
+      for (const pane of ["projects", "sessions", "todos", "context", "extension"]) { await term.type(`/layout close ${pane}`); await term.press("Enter") }
+      await term.type("/layout split left extension e2e/api-pane#pane"); await term.press("Enter")
+      await term.waitForText("API_PANE_READY", 20_000)
+      await term.resize(690, 640); await term.waitForText("API pane")
+      await term.resize(1100, 640)
+      await term.type("/layout close extension"); await term.press("Enter")
+      await expect.poll(() => term.find("API_PANE_READY"), { intervals: pollIntervals }).toBeNull()
     } finally { await rm(directory, { recursive: true, force: true }) }
   })
 })

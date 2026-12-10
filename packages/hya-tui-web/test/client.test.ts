@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { beforeAll, expect, test } from "bun:test"
 import { join } from "node:path"
 import { runInNewContext } from "node:vm"
 
@@ -11,10 +11,15 @@ class Socket extends EventTarget {
   close(code = 1006) { this.readyState = Socket.CLOSED; this.dispatchEvent(Object.assign(new Event("close"), { code })) }
 }
 
-// Runs the real browser entrypoint in a VM with a fake DOM, terminal, and WebSocket.
-async function loadClient() {
+let clientBundle = ""
+beforeAll(async () => {
   const build = await Bun.build({ entrypoints: [join(import.meta.dir, "../web/client.ts")], target: "browser", format: "iife", external: ["@xterm/xterm", "@xterm/addon-fit"] })
   expect(build.success).toBe(true)
+  clientBundle = await build.outputs[0]!.text()
+})
+
+// Runs the real browser entrypoint in a VM with a fake DOM, terminal, and WebSocket.
+function loadClient() {
   const el = new EventTarget(), socket = new Socket(), notices: string[] = [], written: string[] = []
   const noop = () => {}
   class Terminal {
@@ -24,7 +29,7 @@ async function loadClient() {
     write(t: string) { written.push(t) }
   }
   const window = {} as { hyaTerm?: { connected: boolean } }
-  runInNewContext(await build.outputs[0]!.text(), {
+  runInNewContext(clientBundle, {
     require: (id: string) => id === "@xterm/xterm" ? { Terminal } : { FitAddon: class { fit = noop } },
     location: new URL("http://127.0.0.1/"), window,
     document: { getElementById: () => el, createElement: () => ({}), body: { append: (node: { textContent: string }) => notices.push(node.textContent) } },

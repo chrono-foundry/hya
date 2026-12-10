@@ -7,7 +7,7 @@ pub mod app;
 pub mod bundle_tooling;
 pub mod migrate;
 #[cfg(test)]
-#[path = "../tests/it/provider_test_support.rs"]
+#[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod server;
 

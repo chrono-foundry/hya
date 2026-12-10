@@ -977,6 +977,15 @@ async fn host_git_does_not_run_repo_configured_programs() {
 }
 
 #[tokio::test]
+async fn vcs_index_submodules_promisor_symlinks_and_fsmonitor_edge_cases() {
+    vcs_reads_do_not_refresh_the_index().await;
+    vcs_diff_summarizes_dirty_submodules().await;
+    vcs_diff_does_not_fetch_missing_objects().await;
+    #[cfg(unix)]
+    vcs_diff_includes_untracked_dangling_symlinks().await;
+    vcs_status_preserves_the_fsmonitor_index_extension().await;
+}
+
 async fn vcs_reads_do_not_refresh_the_index() {
     if !support::git_available() {
         return;
@@ -1010,7 +1019,6 @@ async fn vcs_reads_do_not_refresh_the_index() {
     }
 }
 
-#[tokio::test]
 async fn vcs_diff_summarizes_dirty_submodules() {
     if !support::git_available() {
         return;
@@ -1081,7 +1089,6 @@ async fn vcs_diff_sets_transport_deny_sentinel() {
     .await;
 }
 
-#[tokio::test]
 async fn vcs_diff_does_not_fetch_missing_objects() {
     if !support::git_available() {
         return;
@@ -1127,7 +1134,6 @@ async fn vcs_diff_does_not_fetch_missing_objects() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn vcs_diff_includes_untracked_dangling_symlinks() {
     if !support::git_available() {
         return;
@@ -1153,7 +1159,6 @@ async fn vcs_diff_includes_untracked_dangling_symlinks() {
     );
 }
 
-#[tokio::test]
 async fn vcs_status_preserves_the_fsmonitor_index_extension() {
     if !support::git_available() {
         return;
