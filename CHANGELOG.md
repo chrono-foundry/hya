@@ -1,6 +1,6 @@
-# 0.62.1-rc.1
+# 0.62.1
 
-Pre-release to verify the installer fix for #357 with `install-smoke` before the next stable release.
+Fixes the one-line installer on hosts without a global `bun` (#357), verified by `install-smoke` on Linux x86_64, Linux aarch64, and macOS aarch64 with `0.62.1-rc.1`. No code changes since `0.62.1-rc.1`.
 
 ## Fixes
 
