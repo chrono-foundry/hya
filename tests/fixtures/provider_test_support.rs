@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{future::ready, stream};
-use hya_backend::provider::*;
 use hya_native_v3_wire::domain::*;
+use hya_tools::provider::*;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;

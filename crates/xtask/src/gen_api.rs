@@ -105,7 +105,7 @@ pub fn run_relay(_args: Vec<String>) -> Result<()> {
     let root = crate::root();
     let (proto_dir, gen_dir) = (
         root.join("proto"),
-        root.join("crates/hya-backend/src/relay_net/gen"),
+        root.join("crates/hya-relay-net/src/relay_net/gen"),
     );
     let protos = proto_files(&proto_dir.join("hya/relay/v1"))?;
     let scratch = tempfile::tempdir()?;

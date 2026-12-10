@@ -265,8 +265,8 @@ impl Gen {
     fn load(root: &Path) -> Result<Self> {
         let mut g = Self::default();
         let mut paths = vec![
-            root.join("crates/hya-backend/src/plugin/messages.rs"),
-            root.join("crates/hya-backend/src/tool/permission/mod.rs"),
+            root.join("crates/hya-tools/src/plugin/messages.rs"),
+            root.join("crates/hya-tools/src/tool/permission/mod.rs"),
         ];
         paths.extend(crate::files_with_ext(
             &root.join("crates/hya-native-v3-wire/src/domain"),
@@ -474,7 +474,7 @@ impl Gen {
 
 fn outputs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let mut g = Gen::load(root)?;
-    let msg_src = std::fs::read_to_string(root.join("crates/hya-backend/src/plugin/messages.rs"))?;
+    let msg_src = std::fs::read_to_string(root.join("crates/hya-tools/src/plugin/messages.rs"))?;
     let schema = syn::parse_file(&msg_src)?
         .items
         .into_iter()

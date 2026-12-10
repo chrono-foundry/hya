@@ -10,9 +10,9 @@ Welcome to the Hya codebase! This guide explains how Hya fits together, where ea
 
 Four core invariants hold the workspace together:
 
-1. **Event-sourced single source of truth** — Every durable change in a session (prompts, completed model parts, tool calls/results, token usage, permission outcomes, and bundle `Event::Extension` records) appends to the SQLite WAL `event_log` (`crates/hya-backend/src/store`) and folds through one deterministic pure function: `Projection` in `crates/hya-native-v3-wire/src/domain` plus registered bundle `ProjectionReducer`s. Live streaming tokens fly over memory with `seq = 0` for instant UI feedback, while finished blocks commit in atomic batches with `seq > 0`. **Never add a parallel mutable read model** in the backend or TUI that can drift from replay.
-2. **Three-primitive Kernel + modular `.hyabundle` extensions** — At the center of `crates/hya-backend/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) plus built-in bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—hashline editing, LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, workflows, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
-3. **Persistent single-writer daemon + single-port `hya.v2` & blind Relay** — One background `hya server` process owns `sessions.db` via `<db>.runtime-owner.lock` (advertising its local address in `<db>.server.json`) and has **no working directory of its own**. Every session attaches to a client-chosen **Project** (multi-root workspace with lazy catalog loading) or scratch folder, so one daemon can serve many repositories simultaneously. `crates/hya-backend/src/server` serves `/v2` HTTP/JSON+SSE+WebSocket and `V2Grpc` on a single port ([`hya.v2` Protocol](protocol-and-sdk.md)), while `crates/hya-backend/src/relay_net` tunnels remote connections end-to-end with `Noise_NKpsk0` through a stateless, zero-key `hya proxy`.
+1. **Event-sourced single source of truth** — Every durable change in a session (prompts, completed model parts, tool calls/results, token usage, permission outcomes, and bundle `Event::Extension` records) appends to the SQLite WAL `event_log` (`crates/hya-store/src/store`) and folds through one deterministic pure function: `Projection` in `crates/hya-native-v3-wire/src/domain` plus registered bundle `ProjectionReducer`s. Live streaming tokens fly over memory with `seq = 0` for instant UI feedback, while finished blocks commit in atomic batches with `seq > 0`. **Never add a parallel mutable read model** in the backend or TUI that can drift from replay.
+2. **Three-primitive Kernel + modular `.hyabundle` extensions** — At the center of `crates/hya-engine/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) plus built-in bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—hashline editing, LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, workflows, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
+3. **Persistent single-writer daemon + single-port `hya.v2` & blind Relay** — One background `hya server` process owns `sessions.db` via `<db>.runtime-owner.lock` (advertising its local address in `<db>.server.json`) and has **no working directory of its own**. Every session attaches to a client-chosen **Project** (multi-root workspace with lazy catalog loading) or scratch folder, so one daemon can serve many repositories simultaneously. `crates/hya-backend/src/server` serves `/v2` HTTP/JSON+SSE+WebSocket and `V2Grpc` on a single port ([`hya.v2` Protocol](protocol-and-sdk.md)), while `crates/hya-relay-net/src/relay_net` tunnels remote connections end-to-end with `Noise_NKpsk0` through a stateless, zero-key `hya proxy`.
 4. **Single interactive frontend (`packages/hya-tui`)** — Rendering never happens in Rust. `packages/hya-tui` (TypeScript + OpenTUI on Bun) is the sole interactive UI, reading the server projection over `hya.v2` and hosting confined `@hya/tui-sdk` v2 bundle panes (`packages/hya-tui-sdk`). To run in a browser, `packages/hya-tui-web` stays completely generic—spawning the exact same TUI on a real OS PTY and streaming frames to `xterm.js` over WebSocket.
 
 ### Codebase engineering rules
@@ -35,7 +35,12 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-plugin-bun` | Sidecar (`r1`) | Bun JS extension stdio JSON-RPC adapter (`crates/hya-plugin-bun/adapter`). |
 | `crates/hya-plugin-claude` | Sidecar (`r1`) | Claude Code plugin importer and hook adapter (`crates/hya-plugin-claude/adapter`). |
 | `crates/hya-api` | Contract (`r2`) | Generated `proto/hya/v2` types, error table, `tonic` gRPC stubs, and the `hya_api::sdk` Rust HTTP/SSE client + `SessionMirror`. |
-| `crates/hya-backend` | Host (`entry`) | Unified `hya` binary and host subsystems: `core_kernel`, `engine`, `store` (SQLite WAL v2), `tool` (permissions & `ProjectScope`), `tool_loader` (ABI v3 loader), `provider`, `bundle` / `bundle_tooling` / `bundle_trust`, `plugin` (MCP & JSON-RPC), `code_mode` (QuickJS-NG), `relay_net` (`Noise_NKpsk0`), `acp`, `app`, and `server`. |
+| `crates/hya-version` | Host (`entry`) | Build-time host/ABI version constants and XDG path resolution (`crates/hya-version/build.rs`). |
+| `crates/hya-relay-net` | Host (`entry`) | End-to-end `Noise_NKpsk0` relay tunnel, proxy, and bridge transport (`crates/hya-relay-net/src/relay_net`). |
+| `crates/hya-store` | Host (`entry`) | SQLite WAL v2 `store`, `.hyabundle` preparation (`bundle`), and Sigstore verification (`bundle_trust`). |
+| `crates/hya-tools` | Host (`entry`) | LLM `provider` codecs/router, `tool` permissions & `ProjectScope`, `plugin` (MCP & JSON-RPC), and `code_mode` (QuickJS-NG). |
+| `crates/hya-engine` | Host (`entry`) | Three-primitive `core_kernel`, turn orchestration `engine`, and Native ABI v3 `tool_loader`. |
+| `crates/hya-backend` | Host (`entry`) | Unified `hya` binary, CLI, daemon, `acp`, `app`, `bundle_tooling`, `migrate`, and `/v2` `server` (re-exporting the split host crates). |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
 | `crates/xtask` | Tooling | Workspace automation: `gen-api`, `gen-native`, `gen-relay`, `gen-plugin`, `check-abi-v3`, `check-native`, `matrix-check`, `package-abi-v3-sdk`, and `prune-target`. |
@@ -50,12 +55,12 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | --- | --- |
 | Wire `Event` / `Event::Extension`, ID types, or `Projection` folding | `crates/hya-native-v3-wire/src/domain` and `crates/hya-native-v3-wire/src/codec.rs` |
 | `/v2` HTTP routes, gRPC methods, or wire error codes | `proto/hya/v2` → `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
-| Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-backend/src/core_kernel` |
-| Turn orchestration, hooks, or catalog overlays | `crates/hya-backend/src/engine` and `crates/hya-backend/src/app` |
-| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-backend/src/tool` and `crates/hya-backend/src/tool_loader` |
-| SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-backend/src/store` |
-| Provider router, OpenAI-compatible transport, or Code Mode | `crates/hya-backend/src/provider` and `crates/hya-backend/src/code_mode` |
-| `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-backend/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-backend/src/bundle_trust` |
+| Kernel loop, 80% `Rewrite` trigger, or bare-mode tools | `crates/hya-engine/src/core_kernel` |
+| Turn orchestration, hooks, or catalog overlays | `crates/hya-engine/src/engine` and `crates/hya-backend/src/app` |
+| Permissions, `ProjectScope`, URI handles, or ABI v3 loader | `crates/hya-tools/src/tool` and `crates/hya-engine/src/tool_loader` |
+| SQLite WAL schema, `bundle_state` / `bundle_claim`, or single-writer locks | `crates/hya-store/src/store` |
+| Provider router, OpenAI-compatible transport, or Code Mode | `crates/hya-tools/src/provider` and `crates/hya-tools/src/code_mode` |
+| `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-store/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-store/src/bundle_trust` |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 
 ---
@@ -84,7 +89,7 @@ cargo build-core
 ./target/debug/hya
 ```
 
-`cargo build-core` is a Cargo alias for `cargo build -p hya-backend --bin hya` using line-table debuginfo (`RUST_BACKTRACE=1` resolves `file:line` frames while keeping links fast). When you need full DWARF variable inspection in `gdb` or `lldb`, build with `cargo build --profile dev-full -p hya-backend --bin hya`.
+`cargo build-core` is a Cargo alias for `cargo build -p hya-backend --bin hya` using line-table debuginfo (`debug = "line-tables-only"`, zlib-compressed on Linux alongside `--discard-all` so `RUST_BACKTRACE=1` resolves workspace function + `file:line` frames while keeping binaries small and links fast). When you need full DWARF variable inspection in `gdb` or `lldb`, build with `cargo build --profile dev-full -p hya-backend --bin hya`.
 
 To sweep stale Cargo build hashes and orphaned artifacts under `target/` without cooling your active incremental cache:
 

@@ -51,7 +51,7 @@ async function until<T>(read: () => T | undefined | Promise<T | undefined>, what
   }
 }
 let cacheSeq = 0
-const manager = (options: Partial<ManagerOptions> = {}) => new ExtensionManager({ cacheRoot: join(temp, `cache-${++cacheSeq}`), sdk: locateSdk()!, sandbox: "disabled", contextIntervalMs: 10, ...options })
+const manager = (options: Partial<ManagerOptions> = {}) => new ExtensionManager({ cacheRoot: join(temp, `cache-${++cacheSeq}`), sdk: locateSdk()!, sandbox: "disabled", contextIntervalMs: 10, timeoutMs: 15_000, ...options })
 const local = { enabled: () => undefined, remote: false as const, trusted: () => undefined }
 const context = { terminal: { columns: 120, rows: 40 }, git: { branch: "main", dirty: 1, ahead: 0, behind: 0 }, session: { id: "hysec_1", busy: false } }
 const osUsable = (await planSandbox({ argv: [process.execPath], policy: "best-effort", readable: [locateSdk()!.dir] })).isolated
@@ -656,7 +656,7 @@ export default defineTuiExtension({ activate(api) {
     } finally { await m.stopAll() }
   }, 20_000)
 
-  test("local extension discovery and loading ignore the legacy cache layout", async () => {
+  test.concurrent("local extension discovery and loading ignore the legacy cache layout", async () => {
     const root = join(temp, "legacy-cache")
     const row = catalogRow("acme/legacy", { "tui/main.ts": "export default { activate() {} }" }, [])
     const legacy = join(root, row.preparedDigest)

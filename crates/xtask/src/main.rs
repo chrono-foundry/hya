@@ -23,6 +23,10 @@ mod repo_rules;
 #[cfg(test)]
 mod rings;
 
+// Pin `futures-util` feature set unified with `hya-backend` under `codegen`.
+#[cfg(feature = "codegen")]
+use futures as _;
+
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;

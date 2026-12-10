@@ -17,18 +17,23 @@ doctest = false
 workspace = true
 
 [dependencies]
+allocator-api2 = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
-futures = { workspace = true }
+hashbrown = { workspace = true }
 hya-api = { path = "../hya-api", features = ["client"] }
-hya-native-v3-wire = { workspace = true }
+hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 libc = { workspace = true }
+log = { workspace = true }
+mio = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 hya-backend = { workspace = true }
 # p43 hostile-storage E2E: external SQLite lock setup and read-only disk replay
 sqlx = { workspace = true }

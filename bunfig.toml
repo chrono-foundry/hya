@@ -1,0 +1,4 @@
+[install]
+# Prevent `bun run` / `bun test` from silently auto-installing missing packages
+# into ~/.bun/install/cache when invoked from the repo root.
+auto = "disable"

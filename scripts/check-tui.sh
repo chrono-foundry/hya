@@ -11,10 +11,10 @@ export HYA_TUI_EXP_WORKERS="${HYA_TUI_TEST_WORKERS:-6}"
 export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$check_dir/bun-cache}"
 
 # Install hya-tui first to populate shared Bun cache entries cleanly, then the rest in parallel.
-(cd "$repo_root/packages/hya-tui" && bun install --frozen-lockfile)
+(cd "$repo_root/packages/hya-tui" && bun install --frozen-lockfile --network-concurrency=16)
 install_pids=()
 for package in packages/hya-tui-web crates/hya-plugin-bun/adapter packages/hya-tui-sdk; do
-  (cd "$repo_root/$package" && bun install --frozen-lockfile) &
+  (cd "$repo_root/$package" && bun install --frozen-lockfile --network-concurrency=16) &
   install_pids+=($!)
 done
 for pid in "${install_pids[@]}"; do wait "$pid"; done

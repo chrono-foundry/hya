@@ -309,10 +309,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd packages/hya-tui && bun install --frozen-lockfile)
+          (cd packages/hya-tui && bun install --frozen-lockfile --network-concurrency=16)
           pids=()
           for pkg in packages/hya-tui-web packages/hya-tui-sdk crates/hya-plugin-bun/adapter; do
-            (cd "$pkg" && bun install --frozen-lockfile) &
+            (cd "$pkg" && bun install --frozen-lockfile --network-concurrency=16) &
             pids+=($!)
           done
           rc=0
@@ -365,10 +365,10 @@ jobs:
           set -euo pipefail
           # Populate shared Bun cache via hya-tui first, then install the
           # remaining packages in parallel without cache contention.
-          (cd packages/hya-tui && bun install --frozen-lockfile)
+          (cd packages/hya-tui && bun install --frozen-lockfile --network-concurrency=16)
           pids=()
           for pkg in packages/hya-tui-web packages/hya-tui-sdk crates/hya-plugin-bun/adapter crates/hya-plugin-claude/adapter; do
-            (cd "$pkg" && bun install --frozen-lockfile) &
+            (cd "$pkg" && bun install --frozen-lockfile --network-concurrency=16) &
             pids+=($!)
           done
           rc=0
@@ -447,10 +447,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd packages/hya-tui && bun install --frozen-lockfile)
+          (cd packages/hya-tui && bun install --frozen-lockfile --network-concurrency=16)
           pids=()
           for pkg in packages/hya-tui-web packages/hya-tui-sdk crates/hya-plugin-bun/adapter; do
-            (cd "$pkg" && bun install --frozen-lockfile) &
+            (cd "$pkg" && bun install --frozen-lockfile --network-concurrency=16) &
             pids+=($!)
           done
           rc=0
