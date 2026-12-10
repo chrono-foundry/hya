@@ -235,8 +235,11 @@ impl SessionStore {
     /// SQLite write lock held past the write timeout), it waits for the queue
     /// to recover and resubmits, up to the queue's durable barrier wait
     /// (`DURABLE_BARRIER_WAIT_FACTOR` times the write timeout). It fails with
-    /// the store error when the writer halts permanently, the wait expires, or
-    /// `cancel` fires. It returns only once the events are committed to SQLite.
+    /// [`StoreError::StoreDegraded`] when the writer halts permanently, the
+    /// wait expires, or `cancel` fires. An attempt already executing against a
+    /// locked database is not abandoned (it could still commit), so expiry and
+    /// cancellation take effect when that attempt returns, within one write
+    /// timeout. It returns only once the events are committed to SQLite.
     pub async fn append_durable_barrier(
         &self,
         events: Vec<(SessionId, Event)>,
@@ -268,15 +271,22 @@ impl SessionStore {
             // group in writer-assigned sequence mode, where an ambiguous COMMIT
             // failure halts the writer, which the halt check below catches. An
             // empty barrier has nothing to duplicate.
-            if !error.is_transient_write_fault()
-                || queue.is_halted()
-                || std::time::Instant::now() >= deadline
-            {
+            if !error.is_transient_write_fault() || queue.is_halted() {
                 return Err(error);
+            }
+            // Report a lock error from the last attempt as the degradation it is.
+            let give_up = || match &error {
+                StoreError::Sqlite(_) => StoreError::StoreDegraded {
+                    reason: error.to_string(),
+                },
+                _ => error.clone(),
+            };
+            if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+                return Err(give_up());
             }
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(error),
+                () = cancel.cancelled() => return Err(give_up()),
                 ready = queue.wait_writable(deadline) => ready?,
             }
         }

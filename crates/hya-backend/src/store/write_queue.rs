@@ -520,6 +520,40 @@ impl Inner {
         Ok(admission)
     }
 
+    /// Like [`Self::reserve_admission`], for a durable submission. The queue
+    /// refuses durable writes while it is degraded, so stop waiting for
+    /// admission as soon as it degrades or halts instead of holding the caller
+    /// until the stall ends. The admission wait keeps its place in line.
+    async fn reserve_durable_admission(
+        &self,
+        permits: &Arc<Semaphore>,
+        count: u32,
+    ) -> Result<AdmissionPermit<'_>, StoreError> {
+        let admission = self.reserve_admission(permits, count);
+        tokio::pin!(admission);
+        loop {
+            let notified = self.queue_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.state();
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if let Some(reason) = &st.degraded {
+                    return Err(StoreError::StoreDegraded {
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            tokio::select! {
+                biased;
+                admitted = &mut admission => return admitted,
+                () = &mut notified => {}
+            }
+        }
+    }
+
     fn session_epoch(&self, session: SessionId) -> u64 {
         self.session_epochs[session_stripe(session)].load(Ordering::Acquire)
     }
@@ -1467,7 +1501,11 @@ impl WriteQueue {
         } else {
             &inner.bulk_budget
         };
-        let op_budget = inner.reserve_admission(&budget.ops, 1).await?;
+        let op_budget = if durable.is_some() {
+            inner.reserve_durable_admission(&budget.ops, 1).await?
+        } else {
+            inner.reserve_admission(&budget.ops, 1).await?
+        };
         // Serialize each event once while measuring payload bytes under op admission.
         let mut bytes = auxiliary_bytes
             + blobs
@@ -1489,7 +1527,13 @@ impl WriteQueue {
         let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
         self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
         let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
-        let byte_budget = inner.reserve_admission(&budget.bytes, charge).await?;
+        let byte_budget = if durable.is_some() {
+            inner
+                .reserve_durable_admission(&budget.bytes, charge)
+                .await?
+        } else {
+            inner.reserve_admission(&budget.bytes, charge).await?
+        };
 
         let (tx, rx) = oneshot::channel();
         let mut op = Some(Arc::new(QueuedOp {

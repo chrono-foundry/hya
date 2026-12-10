@@ -31,7 +31,7 @@ One writer task commits every session write to SQLite. If a write makes no commi
 | Write | Behaviour |
 | --- | --- |
 | Ordinary appends: streamed messages, plain tool results, usage records | Acknowledged from memory, so the turn continues. Hya flushes them to disk in order after the stall. |
-| Commit of a round's tool calls before the tools run, in turns without a bundle session fence | Waits until the stall clears, then commits. Tools never run before their calls are on disk. The wait ends at **10 s** (5 × the 2 s write timeout) or when you cancel the turn. If the store has not recovered by then, the turn fails with `store is degraded: <reason>`. |
+| Commit of a round's tool calls before the tools run, in turns without a bundle session fence | Waits until the stall clears, then commits. Tools never run before their calls are on disk. The wait ends **10 s** after it starts (5 × the 2 s write timeout) or when you cancel the turn. If the store has not recovered by then, the turn fails with `store is degraded: <reason>`. A commit attempt already blocked on the lock is never abandoned, because it could still commit. Hya waits for it to give up first, so the turn can fail or stop up to one more write timeout (2 s) later. |
 | Every other durable write: fenced commits from turns a bundle drives under a session fence, permission decisions and authorized tool results, bundle claim and state changes, administrative transactions | Fails at once with `store is degraded: <reason>`. |
 
 A permanent fault halts the writer instead. Permanent faults are a database file that was moved, replaced, or deleted, and a `COMMIT` whose outcome is unknown. After a halt, every write fails at once with `store is degraded: <reason>`, and nothing waits.
