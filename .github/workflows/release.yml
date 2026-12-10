@@ -43,7 +43,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-26' }}
     env:
       TARGET: ${{ matrix.target }}
     permissions:
@@ -308,7 +308,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-26' }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

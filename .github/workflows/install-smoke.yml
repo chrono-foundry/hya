@@ -33,7 +33,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: ${{ vars.CI_MAC_RUNNER || 'macos-15' }}
+            runner: ${{ vars.CI_MAC_RUNNER || 'macos-26' }}
     env:
       TAG: ${{ inputs.version }}
       INSTALL_URL: https://hya.ed-aisys.com/install.sh
