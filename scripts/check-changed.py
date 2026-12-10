@@ -42,9 +42,9 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for pkg, cmd in BUN.items():
         if any(f.startswith(pkg + "/") for f in files):
-            deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile) && "
+            deps = "".join(f"(cd {os.path.relpath(d, pkg)} && bun install --frozen-lockfile --network-concurrency=16) && "
                            for d in BUN_TEST_DEPS.get(pkg, []))
-            out.append((pkg, f"{deps}bun install --frozen-lockfile && {cmd}"))
+            out.append((pkg, f"{deps}bun install --frozen-lockfile --network-concurrency=16 && {cmd}"))
     if any(f.startswith("proto/hya/v2/") for f in files):
         out.append((".", "cargo run -p xtask -- gen-api"))
     if "crates/hya-e2e/matrix.toml" in files:
