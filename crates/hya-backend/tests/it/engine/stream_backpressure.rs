@@ -51,10 +51,13 @@ impl Emit for StoreEmit {
         &'a self,
         session: SessionId,
         events: Vec<Event>,
+        cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.live.committing.notify_one();
-            self.store.commit_durable(None, session, events).await?;
+            self.store
+                .commit_before_tools(None, session, events, cancel)
+                .await?;
             Ok(())
         })
     }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
+use tokio_util::sync::CancellationToken;
 
 use super::{SessionEngine, events::CachedObserverChains};
 use crate::core_kernel::{CoreError, kernel::Emit};
@@ -35,9 +36,14 @@ impl Emit for TurnEmit<'_> {
         &'a self,
         s: SessionId,
         evs: Vec<Event>,
+        cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            let envs = self.e.store.commit_durable(self.claim, s, evs).await?;
+            let envs = self
+                .e
+                .store
+                .commit_before_tools(self.claim, s, evs, cancel)
+                .await?;
             self.e.emit_committed(envs).await;
             Ok(())
         })

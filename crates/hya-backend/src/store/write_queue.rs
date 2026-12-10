@@ -35,6 +35,10 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time with an active write and no SQLite commit progress before degrading.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a durability barrier waits out a transient degradation, as a
+/// multiple of the write timeout (10 s with the default [`WRITE_TIMEOUT`]).
+pub const DURABLE_BARRIER_WAIT_FACTOR: u32 = 5;
+
 /// Maximum wait for bounded store reads regardless of write health.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -516,6 +520,40 @@ impl Inner {
         Ok(admission)
     }
 
+    /// Like [`Self::reserve_admission`], for a durable submission. The queue
+    /// refuses durable writes while it is degraded, so stop waiting for
+    /// admission as soon as it degrades or halts instead of holding the caller
+    /// until the stall ends. The admission wait keeps its place in line.
+    async fn reserve_durable_admission(
+        &self,
+        permits: &Arc<Semaphore>,
+        count: u32,
+    ) -> Result<AdmissionPermit<'_>, StoreError> {
+        let admission = self.reserve_admission(permits, count);
+        tokio::pin!(admission);
+        loop {
+            let notified = self.queue_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.state();
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if let Some(reason) = &st.degraded {
+                    return Err(StoreError::StoreDegraded {
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            tokio::select! {
+                biased;
+                admitted = &mut admission => return admitted,
+                () = &mut notified => {}
+            }
+        }
+    }
+
     fn session_epoch(&self, session: SessionId) -> u64 {
         self.session_epochs[session_stripe(session)].load(Ordering::Acquire)
     }
@@ -884,6 +922,10 @@ impl WriteQueue {
         self.0.0.write_timeout
     }
 
+    pub(crate) fn durable_barrier_wait(&self) -> Duration {
+        self.0.0.write_timeout * DURABLE_BARRIER_WAIT_FACTOR
+    }
+
     pub(crate) fn health(&self) -> StoreHealth {
         match &self.0.0.state().degraded {
             Some(reason) => StoreHealth::Degraded {
@@ -977,6 +1019,46 @@ impl WriteQueue {
 
     pub(crate) fn is_degraded(&self) -> bool {
         self.0.0.state().degraded.is_some()
+    }
+
+    /// Whether the writer stopped for good: a flush halt or a file identity halt.
+    pub(crate) fn is_halted(&self) -> bool {
+        let inner = &self.0.0;
+        inner.identity_halted.load(Ordering::Acquire) || inner.state().flush_halted.is_some()
+    }
+
+    /// Wait until the queue accepts durable writes again, that is, until a
+    /// transient degradation clears. Fails at once on a permanent halt and
+    /// with the degradation reason when `deadline` passes first.
+    pub(crate) async fn wait_writable(&self, deadline: Instant) -> Result<(), StoreError> {
+        let inner = &self.0.0;
+        loop {
+            let notified = inner.queue_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let reason = {
+                let st = inner.state();
+                if let Some(error) = st.halt_error() {
+                    return Err(error);
+                }
+                if let Some(reason) = &st.identity_halted {
+                    return Err(StoreError::StoreDegraded {
+                        reason: reason.clone(),
+                    });
+                }
+                match &st.degraded {
+                    None => return Ok(()),
+                    Some(reason) => reason.clone(),
+                }
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(StoreError::StoreDegraded { reason });
+            }
+            // Not every transition that clears `degraded` notifies waiters, so
+            // poll at the writer's retry cadence as well.
+            let _ = tokio::time::timeout((deadline - now).min(RETRY_MAX), notified).await;
+        }
     }
 
     /// Fast O(1) atomic check for RAM-backed index queries (`list_sessions`,
@@ -1419,7 +1501,11 @@ impl WriteQueue {
         } else {
             &inner.bulk_budget
         };
-        let op_budget = inner.reserve_admission(&budget.ops, 1).await?;
+        let op_budget = if durable.is_some() {
+            inner.reserve_durable_admission(&budget.ops, 1).await?
+        } else {
+            inner.reserve_admission(&budget.ops, 1).await?
+        };
         // Serialize each event once while measuring payload bytes under op admission.
         let mut bytes = auxiliary_bytes
             + blobs
@@ -1441,7 +1527,13 @@ impl WriteQueue {
         let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
         self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
         let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
-        let byte_budget = inner.reserve_admission(&budget.bytes, charge).await?;
+        let byte_budget = if durable.is_some() {
+            inner
+                .reserve_durable_admission(&budget.bytes, charge)
+                .await?
+        } else {
+            inner.reserve_admission(&budget.bytes, charge).await?
+        };
 
         let (tx, rx) = oneshot::channel();
         let mut op = Some(Arc::new(QueuedOp {

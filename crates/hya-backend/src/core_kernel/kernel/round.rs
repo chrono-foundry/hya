@@ -539,7 +539,7 @@ async fn drain(
         }));
     }
     if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) {
-        emit.emit_before_tools(s, batch).await?;
+        emit.emit_before_tools(s, batch, cancel).await?;
     } else if !batch.is_empty() {
         emit.emit(s, batch).await?;
     }
@@ -608,6 +608,7 @@ mod tests {
             &'a self,
             _: SessionId,
             evs: Vec<Event>,
+            _: &'a CancellationToken,
         ) -> BoxFuture<'a, Result<(), CoreError>> {
             Box::pin(async move {
                 self.durable.lock().unwrap().extend(evs);

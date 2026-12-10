@@ -202,6 +202,23 @@ impl StoreError {
             _ => false,
         }
     }
+
+    /// Whether a rejected write can succeed if resubmitted once the writer
+    /// recovers: a degraded queue, a storage timeout, or SQLite lock
+    /// contention (`SQLITE_BUSY` / `SQLITE_LOCKED`).
+    pub(crate) fn is_transient_write_fault(&self) -> bool {
+        match self {
+            Self::StorageTimeout { .. } | Self::StoreDegraded { .. } => true,
+            Self::Sqlite(err) => match err.as_ref() {
+                sqlx::Error::Database(db) => db
+                    .code()
+                    .and_then(|c| c.parse::<u32>().ok())
+                    .is_some_and(|c| matches!(c & 0xff, 5 | 6)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
 }
 
 impl From<sqlx::Error> for StoreError {

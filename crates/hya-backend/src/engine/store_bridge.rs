@@ -46,6 +46,17 @@ pub trait SessionStoreExt {
         s: SessionId,
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, CoreError>;
+    /// Commit a round's events before its tool calls run. Without a claim this
+    /// is a plain durability barrier that waits out a transient storage stall
+    /// (see [`SessionStore::append_durable_barrier`]); a fenced commit still
+    /// fails closed while the store is degraded.
+    async fn commit_before_tools(
+        &self,
+        claim: Option<&ActorClaim>,
+        s: SessionId,
+        events: Vec<Event>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<Envelope>, CoreError>;
     async fn validate_actor_claim(&self, claim: &ActorClaim) -> Result<(), CoreError>;
     async fn release_claim(&self, claim: &ActorClaim) -> Result<(), CoreError>;
     async fn commit_fenced(
@@ -125,6 +136,20 @@ impl SessionStoreExt for SessionStore {
             events.into_iter().map(|e| (s, e)).collect(),
         )
         .await
+    }
+    async fn commit_before_tools(
+        &self,
+        claim: Option<&ActorClaim>,
+        s: SessionId,
+        events: Vec<Event>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<Envelope>, CoreError> {
+        if claim.is_some() {
+            return self.commit_durable(claim, s, events).await;
+        }
+        Ok(self
+            .append_durable_barrier(events.into_iter().map(|e| (s, e)).collect(), cancel)
+            .await?)
     }
     async fn validate_actor_claim(&self, claim: &ActorClaim) -> Result<(), CoreError> {
         Ok(self.validate_bundle_claim(&claim_to_bundle(claim)).await?)

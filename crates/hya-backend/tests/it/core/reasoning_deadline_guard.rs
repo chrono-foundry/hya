@@ -211,6 +211,7 @@ impl Emit for Log {
         &'a self,
         session: SessionId,
         events: Vec<Event>,
+        _cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move { self.emit(session, events).await })
     }
