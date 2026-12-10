@@ -3145,6 +3145,15 @@ async fn bash_background_job_tty_input_and_notify() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("background: true"), "{err}");
+    // Empty or false optional fields are the same as absent ones (#381).
+    let out = bash
+        .execute(
+            &ctx,
+            json!({"command": "echo fg-ok", "background": false, "notify": "", "tty": false}),
+        )
+        .await
+        .unwrap();
+    assert!(out.to_string().contains("fg-ok"), "{out}");
     let err = bash
         .execute(
             &ctx,
