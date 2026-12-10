@@ -73,6 +73,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         tty,
         notify,
     } = args(input)?;
+    // An empty `notify` means none: models that fill every tool property send
+    // `"notify": ""` with a foreground command.
+    let notify = notify.filter(|n| !n.is_empty());
     ensure!(
         timeout.is_none_or(|s| (1..=86_400).contains(&s)),
         "timeout must be between 1 and 86400 seconds"
@@ -81,7 +84,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         background || (!tty && notify.is_none()),
         "`tty` and `notify` apply only with `background: true`"
     );
-    let notify = match notify.as_deref().filter(|n| !n.is_empty()) {
+    let notify = match notify.as_deref() {
         Some(n) => Some(
             regex::RegexBuilder::new(n)
                 .size_limit(1 << 20)
