@@ -144,6 +144,9 @@ impl BackendProcess {
             .envs([
                 ("HYA_DISABLE_LOCAL_DISCOVERY", "1"),
                 ("HYA_DISABLE_MODELS_FETCH", "1"),
+                // The startup sweep of orphaned tool processes (debug builds)
+                // touches no process on this machine unless a test names it.
+                ("HYA_TEST_SWEEP_OWNERS", ""),
             ]);
         for pair in "HOME=home XDG_CONFIG_HOME=config XDG_DATA_HOME=data XDG_STATE_HOME=state XDG_CACHE_HOME=cache".split(' ') {
             if let Some((k, d)) = pair.split_once('=') { cmd.env(k, self.root.join(d)); }

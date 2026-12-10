@@ -460,6 +460,9 @@ pub(crate) async fn open_runtime_store_or_memory(
 }
 
 async fn open_store_inner(db: &str, fallback: bool) -> Result<SessionStore, RuntimeStoreOpenError> {
+    // This process can run tools: stop those that hya processes which died
+    // without cleaning up left behind.
+    crate::core_kernel::kernel::tools::tool_owner::sweep_orphans_in_background();
     let res = match (db, fallback) {
         ("", _) => SessionStore::connect_memory().await,
         (_, true) => SessionStore::connect_runtime_or_memory(db).await,

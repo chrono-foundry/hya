@@ -115,6 +115,41 @@ The environment variable `HYA_JOB_ID` holds the job id.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging terminal jobs and `notify` patterns.
 
+### When the hya process dies
+
+On Linux, `bash` commands do not outlive the hya process that runs them (`hya server`, or
+`hya exec` and `hya -p` when no server owns the database), even when it dies without cleaning
+up: `kill -9`, the OOM killer, or a crash. This covers foreground commands, background jobs,
+`tty` jobs, and every process they start, including processes that left the process group
+with `setsid` or a double fork.
+
+Every process a `bash` call starts carries `HYA_TOOL_OWNER=<pid namespace>:<pid>:<start time>`,
+which names the hya process that owns it; child processes inherit it. Two mechanisms use it:
+
+- **Watchdog.** Before its first `bash` command, a hya process starts a small helper,
+  `hya __reap-tools <owner>`, in its own session. The helper waits for the owner to exit and
+  then kills every process of the same user whose `HYA_TOOL_OWNER` names that owner. While
+  the owner runs, the helper only waits.
+- **Startup sweep.** When a hya command opens a session database (for example `hya server`,
+  `hya exec`, or `hya -p`), it kills, in the background, processes of the same user whose
+  `HYA_TOOL_OWNER` names a hya process that is no longer running. This catches tool processes
+  whose watchdog was killed too.
+
+A process is signalled only if it belongs to the same user and PID namespace and carries a
+`HYA_TOOL_OWNER` whose owner is no longer running. The owner's PID and start time are both
+compared, so a reused PID does not keep orphans alive or protect a dead owner's processes.
+Several hya processes on one machine (profiles, servers, `hya exec` next to a server) never
+stop each other's tool processes while their owner runs. A process that removes
+`HYA_TOOL_OWNER` from its environment, for example `env -u HYA_TOOL_OWNER cmd &`, opts out
+and survives hya. `hya server start` run from a `bash` command also starts the server
+without the marker, so the server outlives the hya process that ran the command.
+
+Hya does not use `PR_SET_PDEATHSIG`: Linux sends that signal when the *thread* that started
+the child exits, not the process, so it would kill healthy commands when a runtime worker
+thread retires, and it does not reach grandchildren. Other platforms have no watchdog or
+sweep; there, tool processes are stopped only when hya stops them (timeout, cancellation,
+`job` `stop`, or shutdown).
+
 ---
 
 ## Full-mode tools from official bundles
