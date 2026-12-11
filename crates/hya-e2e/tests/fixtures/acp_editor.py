@@ -596,10 +596,12 @@ async def system_prompts(binary, db, daemon):
                 assert failed["error"]["code"] == -32602, failed
                 assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
                 assert await mode() == stored, failed
-            # A setup that fails keeps the stored instructions: the next turn still gets the original.
-            failed = await editor.response(editor.request(method, **unstartable, systemPrompt=replacement))
+            # A setup that fails keeps the stored mode and instructions: the next turn still gets the original.
+            parts = dict(systemPrompt=replacement, configOptions=[accept])
+            failed = await editor.response(editor.request(method, **unstartable, **parts))
             assert failed["error"]["code"] == -32012, failed
             assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+            assert await mode() == stored, failed
         await editor.result("session/load", **params)
         await editor.commands(session)
         await editor.turn(session, "load retained instructions", "ACP_OK")
