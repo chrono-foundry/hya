@@ -931,17 +931,6 @@ impl Agent {
         };
         let res = async {
             let mut info = sok(&id, sdk.get_session(&id).await)?;
-            if let Some(text) = instructions
-                && info.instructions.as_deref() != Some(text.as_str())
-            {
-                info = ok(sdk
-                    .update_session(pb::UpdateSessionRequest {
-                        session: id.clone(),
-                        instructions: Some(pb::SessionInstructionsPatch { text }),
-                        ..Default::default()
-                    })
-                    .await)?;
-            }
             let mut cfg = Config::read(&sdk, &info).await?;
             for option in initial {
                 if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
@@ -997,6 +986,18 @@ impl Agent {
             } else {
                 None
             };
+            // The last step that can fail: a failed load or resume keeps the stored instructions.
+            if let Some(text) = instructions
+                && info.instructions.as_deref() != Some(text.as_str())
+            {
+                ok(sdk
+                    .update_session(pb::UpdateSessionRequest {
+                        session: id.clone(),
+                        instructions: Some(pb::SessionInstructionsPatch { text }),
+                        ..Default::default()
+                    })
+                    .await)?;
+            }
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,

@@ -560,11 +560,16 @@ async def system_prompts(binary, db, daemon):
         await editor.result("session/close", sessionId=session)
 
         params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
+        unstartable = dict(params, mcpServers=[dict(peer("unused"), command="/missing/acp-fixture")])
         for method in ("session/load", "session/resume"):
             for prompt in invalid:
                 failed = await editor.response(editor.request(method, **params, systemPrompt=prompt))
                 assert failed["error"]["code"] == -32602, failed
                 assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+            # A setup that fails keeps the stored instructions: the next turn still gets the original.
+            failed = await editor.response(editor.request(method, **unstartable, systemPrompt=replacement))
+            assert failed["error"]["code"] == -32012, failed
+            assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
         await editor.result("session/load", **params)
         await editor.commands(session)
         await editor.turn(session, "load retained instructions", "ACP_OK")
