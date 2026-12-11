@@ -1,31 +1,21 @@
-# 0.63.0
+# 0.63.1
 
-Adds native ABI v3 interfaces for runtime context, pending interactions, turn identity, and tool-aware permission reviews; bundle prerequisites and dedicated profiles; and Bash service jobs that outlive headless runs. Tool scheduling is now per session, so one pending prompt no longer blocks other sessions on the daemon.
+Brings `hya acp` to ACP schema 1.24: editors can rename, archive, and inspect sessions, sign in from a terminal, add per-session instructions and workspace roots, follow live compaction, and receive model refusals as `stopReason: "refusal"`. Sessions now record their cost, with LiteLLM as a last-resort price source.
+
+## Breaking changes
+
+- **`SummarizeSession` removed (#414, #422).** The `hya.v2` RPC `SummarizeSession` (`POST /v2/sessions/{session}/summarize`) is gone; use `CompactSession`.
 
 ## Features
 
-- **Bundle prerequisites (#375, #395).** Archive, Git, Claude, and registry targets install in one batch with their prerequisites resolved against installed bundles, overrides, and configured registries. `hya bundle install` accepts several targets and `--no-deps`. The CLI, `hya.v2`, TUI, and doctor report inactive bundles and why their commands are unavailable.
-- **Dedicated bundle profiles and server-only services (#374, #400).** Bundle manifests can declare dedicated profile defaults; per-profile enable and disable overrides are stored in the registry. `hya bundle install --profile-setup` creates a missing profile. `services.run_in: server` limits a service to the server lifecycle.
-- **Bash service jobs (#391, #404).** `bash {background: true, service: true}` runs in its own process session and survives headless exit and subagent completion; job stop, session archive, and graceful server shutdown still stop it. Headless exec waits for the lead's finite background jobs and delivers their notices as continuation turns. `job list` and the TUI show the service flag.
-- **Headless tool-free fallback (#392, #402).** When a headless run stops after a plain-text reply with no tool run and no continuation notice, the model gets one notice to start work. This can add one model call.
-- **Native runtime context (#373, #394).** `CatalogReader.GetRuntimeContext` (revision 2) reports the host's resolved profile, paths, and process kind; the Rust SDK exposes it as `ctx.host().runtime_context()`.
-- **Native pending interactions (#370, #397).** Bundles can observe `interaction.requested` / `interaction.resolved`, list and answer pending permission and question prompts, filter `permission.ask` by `agents`, and let deferred approvals expire.
-- **Tool input on `permission.ask` (#372, #403).** Intercepts receive the tool call and a truncation flag (`Hook` revision 3). `TURN`/`SESSION` approvals are keyed on the full call, so allowing one `write` no longer allows a different `write` to the same path.
-- **Turn identity and targeted cancellation (#376, #405).** `TurnRunner` revision 2 assigns each turn a UUIDv7 ID, reports it in status and outcomes, and can cancel a specific turn. Omitting the ID keeps session-wide cancellation.
-
-## Fixes
-
-- **Per-session tool scheduling (#390, #398).** The daemon-wide workspace reservation is gone: an unanswered `ask_user` or `plan_exit` blocks only its own session. Calls in one batch are ordered by their resolved effects, and disjoint file writes can overlap. Bash no longer takes Git snapshots; MCP `readOnlyHint` is honored.
-- **Orphaned tool processes (#385, #387).** On Linux, `bash` processes carry an owner marker; a watchdog and a startup sweep kill them when their hya process dies without cleanup.
-- **Unanalyzable Bash in bypass mode (#393, #399).** Commands static analysis cannot classify follow the active permission mode instead of always asking, so headless exec no longer rejects them. A Bash deny rule still fails closed and the error names it.
-- **ACP question batches (#386, #396).** The ACP bridge sends a whole question batch as one form, offers per-question choosers to clients without forms, and returns a capability error when a batch cannot be shown.
-- **Empty `notify` on foreground Bash (#381, #382).** `"notify": ""` is treated as unset instead of being refused.
-
-## Docs
-
-- **Hashline is opt-in (#388).** `hya/hashline` is no longer in the `default` and `minimal` profiles; install it on its own.
+- **ACP schema 1.24 (#411, #418).** `hya acp` pins ACP 5.8.0. Editors can rename, archive, and inspect sessions, check provider authentication without receiving credentials, preview and set initial session options, and read the billed token usage of a completed prompt.
+- **Model refusals (#415, #419).** A refused reply finishes the turn instead of failing it. Native ABI v3 adds `FINISH_REASON_REFUSAL = 6`; the built-in chat-completions provider keeps `delta.refusal` text and maps `content_filter` to a refusal, pending tool calls of the refused round do not run, and refused turns stay out of model context. ACP answers with `stopReason: "refusal"`, and the TUI shows a ready status with a refusal notice.
+- **Per-session instructions (#417, #420).** Editors can append instructions to the system prompt of one session. They are stored as a session event, apply from the next turn, survive load, resume, and fork, and are not inherited by subagents. `/status` shows their size and first line.
+- **Per-session workspace roots (#416, #423).** ACP `additionalDirectories` become durable session roots (`Event::SessionRootsSet`). Tools and permissions see them after the workdir and Project roots; child sessions inherit them from their root session. An "always" grant under a session-only root stays in that session. Session roots never load project bundles, `AGENTS.md`, or project config.
+- **Live compaction progress (#414, #422).** Automatic, manual, and bundle-driven compactions publish one live start and end frame. `hya acp` reports them as `compaction_update` to clients that advertise `session.compaction`, and the TUI shows "Compacting context…".
+- **ACP terminal sign-in and editor gaps (#412, #421).** Editors that advertise `auth.terminal` get a sign-in method per configured provider without credentials, backed by the new `hya acp --login <PROVIDER>`. Clients that advertise `plan` receive `plan_update` and `plan_removed` with a stable plan id. Built-in tools map to more specific ACP tool kinds, requests that address subagent child sessions are rejected, and a pending permission request or question is withdrawn when it is resolved elsewhere or the turn ends.
+- **Session cost (#413, #424).** Each provider call, side calls included, is priced when its usage is recorded and the USD cost is stored in the event, so replay never re-prices history. Sessions report their own cost and a total that includes descendants; an unknown price stays unknown and marks the total partial. LiteLLM's price file is the last price source (`catalog.litellm`, default `true`). The cost appears in `hya.v2` (`TokensRecorded.cost`, `SessionInfo.own_cost` / `total_cost`), ACP `usage_update.cost`, the TUI status bar, and `/status`.
 
 ## Internal
 
-- **Release signatures use Rekor v2.** `release.yml` signs `SHA256SUMS` and the ABI SDK and kit archives with cosign v3 against Sigstore's Rekor v2 log and timestamp authority, retrying each file. hya 0.61 and later already verify these bundles. GitHub build attestations no longer block a release when Rekor v1 is down.
-- **CI (#384, #401, #406).** macOS jobs run on `macos-26`; watchdog, shell-timing, foreground Bash leftover, and SQLite read-timeout tests are stabilized.
+- **Faster release publishing (#409).** Same-repo `release`-labelled PRs and unreleased `main` commits pre-stage verified platform archives, ABI v3 SDKs, and conformance kits, so a tag push restores, signs, and publishes them, with a full build as fallback. Release staging runs in parallel and skips `bun install` for runtimes without dependencies.
