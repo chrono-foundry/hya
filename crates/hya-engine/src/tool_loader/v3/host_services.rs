@@ -2168,8 +2168,7 @@ mod tests {
         let mut stream = engine.bus().subscribe_session_arc(session);
 
         // One compaction: its start frame, then its end frame.
-        CompactionHooks::before(&engine, session, 0, false).await;
-        CompactionHooks::after(&engine, session, 0, false).await;
+        drop(CompactionHooks::before(&engine, session, 0, false).await);
         engine.publish_envelope(p::Envelope {
             seq: p::EventSeq(1),
             ts_millis: 0,

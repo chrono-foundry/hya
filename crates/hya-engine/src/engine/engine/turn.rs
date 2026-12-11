@@ -496,8 +496,8 @@ pub(super) mod rewrite_host {
         CompletionRequest, ProviderError, ProviderRouter, router::ResolvedRoute,
     };
     use crate::tool::rewrite::{
-        CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError, Transcript,
-        effective_compact_window,
+        CompactionEnd, CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError,
+        Transcript, effective_compact_window,
     };
 
     const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -574,19 +574,33 @@ pub(super) mod rewrite_host {
         }
     }
 
+    /// Publishes the end frame of a compaction when dropped, so every start
+    /// frame is paired even if the rewrite fails or its future is dropped.
+    struct ProgressEnd<'a>(&'a SessionEngine, CompactionProgress);
+    impl Drop for ProgressEnd<'_> {
+        fn drop(&mut self) {
+            self.0.bus.publish_compaction(CompactionProgress {
+                active: false,
+                ..self.1
+            });
+        }
+    }
+
     impl CompactionHooks for SessionEngine {
         fn before<'a>(
             &'a self,
             session: SessionId,
             tokens: usize,
             manual: bool,
-        ) -> BoxFuture<'a, ()> {
+        ) -> BoxFuture<'a, CompactionEnd<'a>> {
             Box::pin(async move {
-                self.bus.publish_compaction(CompactionProgress {
+                let progress = CompactionProgress {
                     session,
                     active: true,
                     manual,
-                });
+                };
+                self.bus.publish_compaction(progress);
+                let end: CompactionEnd<'a> = Box::new(ProgressEnd(self, progress));
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_before(NativeCompactionBeforeInput {
                         session,
@@ -595,20 +609,11 @@ pub(super) mod rewrite_host {
                     })
                     .await;
                 }
+                end
             })
         }
-        fn after<'a>(
-            &'a self,
-            session: SessionId,
-            summary_tokens: usize,
-            manual: bool,
-        ) -> BoxFuture<'a, ()> {
+        fn after<'a>(&'a self, session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                self.bus.publish_compaction(CompactionProgress {
-                    session,
-                    active: false,
-                    manual,
-                });
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_after(NativeCompactionAfterInput {
                         session,

@@ -78,9 +78,17 @@ pub trait ModelHost: Send + Sync {
         Box::pin(async { Ok((None, None)) })
     }
 }
+/// Dropped when the compaction that `CompactionHooks::before` announced ends:
+/// before `after` runs, or when the rewrite fails or its future is dropped.
+pub type CompactionEnd<'a> = Box<dyn Send + 'a>;
 pub trait CompactionHooks: Send + Sync {
-    fn before<'a>(&'a self, s: SessionId, tokens: usize, manual: bool) -> BoxFuture<'a, ()>;
-    fn after<'a>(&'a self, s: SessionId, summary_tokens: usize, manual: bool) -> BoxFuture<'a, ()>;
+    fn before<'a>(
+        &'a self,
+        s: SessionId,
+        tokens: usize,
+        manual: bool,
+    ) -> BoxFuture<'a, CompactionEnd<'a>>;
+    fn after<'a>(&'a self, s: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()>;
 }
 pub trait Rewriter: Send + Sync {
     fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>>;

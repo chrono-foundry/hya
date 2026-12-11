@@ -1511,7 +1511,7 @@ struct Output<'a>(
     Option<Usage>,
     Option<String>,       // Assistant message that owns this turn’s usage.
     Option<CompactionId>, // Active ACP compaction, if any.
-    bool,                 // Manual compaction's closing progress frame has arrived.
+    bool,                 // A compaction ended without a fold; its outcome is still open.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -1651,6 +1651,14 @@ impl<'a> Output<'a> {
         }
         let own = ev.session.is_empty() || ev.session == self.0.id;
         let manual = self.2.is_empty();
+        if self.13 && !manual && own {
+            // The turn went on, so there was nothing to fold. After an error
+            // report the rewrite failed, and the end of the turn says how.
+            self.13 = false;
+            if !matches!(&ev.payload, Some(P::ErrorReported(_))) {
+                self.finish_compaction(CompactionStatus::Cancelled, None)?;
+            }
+        }
         match &ev.payload {
             Some(P::CompactionProgress(progress))
                 if own && (manual || self.3) && self.6 & 2 != 0 && progress.manual == manual =>
@@ -1667,11 +1675,10 @@ impl<'a> Output<'a> {
                         )?;
                         self.12 = Some(id);
                     }
-                } else if manual {
-                    // The POST response distinguishes no fold from a failed rewrite.
-                    self.13 = true;
                 } else {
-                    self.finish_compaction(CompactionStatus::Cancelled, None)?;
+                    // The end frame also follows a failed rewrite. The POST
+                    // response (manual) or the turn's next event tells which.
+                    self.13 = manual || self.12.is_some();
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,

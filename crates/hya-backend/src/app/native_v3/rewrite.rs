@@ -10,7 +10,7 @@ use crate::tool::{
     ToolError,
     handle::ArtifactPlane,
     post_write::{PostWriteNormalizer, PostWriteOutcome},
-    rewrite::{RewriteCtx, Rewriter},
+    rewrite::{CompactionEnd, RewriteCtx, Rewriter},
 };
 use crate::tool_loader::{
     Attachment, HostRpc, Incoming, PACKET_INLINE_TEXT_BUDGET, Payload, Reply, decode_v3_event,
@@ -185,7 +185,8 @@ impl NativeRewriter {
         if changed {
             cx.log.append(cx.session, data.events).await?;
             if let (Some(h), Some(t)) = (cx.hooks, data.after_tokens) {
-                h.after(cx.session, t, manual).await;
+                drop(data.end);
+                h.after(cx.session, t).await;
             }
         }
         Ok(changed)
@@ -197,10 +198,11 @@ struct RewriteState<'a> {
     token: u64,
     bundle: &'a str,
     manual: bool,
-    data: tokio::sync::Mutex<RewriteData>,
+    data: tokio::sync::Mutex<RewriteData<'a>>,
 }
 #[derive(Default)]
-struct RewriteData {
+struct RewriteData<'a> {
+    end: Option<CompactionEnd<'a>>,
     messages: Option<Vec<Message>>,
     events: Vec<Event>,
     completed: bool,
@@ -208,7 +210,10 @@ struct RewriteData {
 }
 
 impl RewriteState<'_> {
-    async fn messages<'a>(&self, data: &'a mut RewriteData) -> Result<&'a [Message], CallError> {
+    async fn messages<'a>(
+        &self,
+        data: &'a mut RewriteData<'_>,
+    ) -> Result<&'a [Message], CallError> {
         if data.messages.is_none() {
             let msgs = self
                 .cx
@@ -367,7 +372,10 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
         }
         before_compaction(input: h::BeforeCompactionRequest) -> w::Empty {
             self.check_session(&input.message.session)?;
-            if let Some(h) = self.cx.hooks { h.before(self.cx.session, input.message.tokens as usize, self.manual).await; }
+            if let Some(h) = self.cx.hooks {
+                let end = h.before(self.cx.session, input.message.tokens as usize, self.manual).await;
+                self.data.lock().await.end = Some(end);
+            }
             Ok(Packet::default())
         }
         after_compaction(input: h::AfterCompactionRequest) -> w::Empty {

@@ -73,9 +73,10 @@ async fn run_rewrite(
         pressure = pressure.map(|p| Pressure { threshold: 0, ..p });
     }
     let fired = force || pressure.is_some_and(Pressure::over);
+    let mut end = None;
     if fired && let Some(h) = cx.hooks {
         let used = pressure.map_or(0, |p| usize::try_from(p.used).unwrap_or(usize::MAX));
-        h.before(cx.session, used, force).await;
+        end = Some(h.before(cx.session, used, force).await);
     }
     let mut reread: Option<Arc<Projection>> = None;
     let mut ext_changed = false;
@@ -120,8 +121,8 @@ async fn run_rewrite(
                 .as_deref()
                 .map_or(0, |a| new_marker_tokens(cx.projection, a))
         };
-        h.after(cx.session, tokens.unwrap_or_else(marker), force)
-            .await;
+        drop(end);
+        h.after(cx.session, tokens.unwrap_or_else(marker)).await;
     }
     if tokens.is_some() || ext_changed {
         return Ok(true);
@@ -674,7 +675,9 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::rewrite::{CompactionHooks, ModelHost, SessionLog, Summary, Transcript};
+    use crate::tool::rewrite::{
+        CompactionEnd, CompactionHooks, ModelHost, SessionLog, Summary, Transcript,
+    };
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
@@ -779,12 +782,18 @@ mod tests {
     #[derive(Default)]
     struct HookLog(Mutex<Vec<&'static str>>);
     impl CompactionHooks for HookLog {
-        fn before<'a>(&'a self, _: SessionId, _: usize, _: bool) -> BoxFuture<'a, ()> {
+        fn before<'a>(
+            &'a self,
+            _: SessionId,
+            _: usize,
+            _: bool,
+        ) -> BoxFuture<'a, CompactionEnd<'a>> {
             Box::pin(async move {
                 self.0.lock().unwrap().push("before");
+                Box::new(()) as CompactionEnd<'a>
             })
         }
-        fn after<'a>(&'a self, _: SessionId, _: usize, _: bool) -> BoxFuture<'a, ()> {
+        fn after<'a>(&'a self, _: SessionId, _: usize) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 self.0.lock().unwrap().push("after");
             })
@@ -941,6 +950,112 @@ mod tests {
                 cx.log.append(cx.session, events).await?;
                 Ok(true)
             })
+        }
+    }
+
+    struct StalledSummarizer;
+    impl ModelHost for StalledSummarizer {
+        fn compact_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            Box::pin(std::future::pending())
+        }
+        fn summarize_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct FailingLog<'a>(StoredLog<'a>);
+    impl SessionLog for FailingLog<'_> {
+        fn projection<'a>(
+            &'a self,
+            session: SessionId,
+        ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+            self.0.projection(session)
+        }
+
+        fn append<'a>(
+            &'a self,
+            _: SessionId,
+            _: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            Box::pin(async { Err(ToolError::Other("append failed".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_or_failed_manual_compaction_still_ends_progress_for_stream_clients() {
+        use crate::engine::bus::BusFrame;
+        use crate::engine::engine::read_in_code_tests::engine;
+
+        let engine = engine().await;
+        let model = ModelRef::new("p/m");
+        let transcript = MemTranscript(model.clone());
+        for aborted in [true, false] {
+            let session = SessionId::new();
+            let mut events = vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new("main"),
+                model: model.clone(),
+                workdir: "/w".into(),
+                project: None,
+                kind: Default::default(),
+            }];
+            let message = seed_two_turns_with(session, |e| events.push(e)).1;
+            let seeded = StoredLog(&engine);
+            seeded.append(session, events).await.unwrap();
+            let proj = seeded.projection(session).await.unwrap();
+            let failing = FailingLog(StoredLog(&engine));
+            let (stalled, summarizer) = (StalledSummarizer, FakeSummarizer(None));
+            let models: &dyn ModelHost = if aborted { &stalled } else { &summarizer };
+            let cx = RewriteCtx {
+                session,
+                message,
+                model: &model,
+                projection: &proj,
+                window: Some(ModelWindow {
+                    max_context: 100,
+                    usage_reporting: false,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                pressure: None,
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Estimate,
+                log: &failing,
+                transcript: &transcript,
+                models: Some(models),
+                hooks: Some(&engine),
+                todo_offered: false,
+                workdir: Path::new("/w"),
+            };
+            // A stream client other than the caller of the compaction.
+            let mut stream = engine.bus().subscribe_session_arc(session);
+            let run = rewrite_now(cx, &[]);
+            if aborted {
+                // The caller went away while the summarizer was running.
+                let timeout = std::time::Duration::from_millis(50);
+                assert!(tokio::time::timeout(timeout, run).await.is_err());
+            } else {
+                assert!(run.await.is_err());
+            }
+
+            let mut seen = Vec::new();
+            while let Ok(row) = stream.try_recv() {
+                if let BusFrame::Compaction(progress) = &row.frame {
+                    assert_eq!((progress.session, progress.manual), (session, true));
+                    seen.push(progress.active);
+                }
+            }
+            assert_eq!(seen, [true, false], "aborted: {aborted}");
         }
     }
 

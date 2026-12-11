@@ -1986,7 +1986,9 @@ session, which carry no `message`.
 
 Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
 Delivered on the session stream and on ancestor streams with
-`include_descendants`. Pair frames in order within each session.
+`include_descendants`. Pair frames in order within each session: every
+`active = true` is followed by exactly one `active = false`, also when the
+compaction fails or its caller goes away.
 
 | Field | Type | Description |
 |---|---|---|

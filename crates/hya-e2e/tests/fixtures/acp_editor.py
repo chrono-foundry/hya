@@ -4,10 +4,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import sys
 import tempfile
 import threading
+import urllib.request
 
 
 def mcp_result(req, name):
@@ -469,6 +471,19 @@ async def auth_status(binary, base_url):
             await hya(offline_db, "server", "stop")
 
 
+def progress_frames(url, session, ready):
+    """The `active` values of one compaction, as a second stream client of `session` sees them."""
+    frames = []
+    with urllib.request.urlopen(f"{url}/v2/sessions/{session}/events/stream", timeout=8) as stream:
+        ready.set()
+        for line in stream:
+            if line.startswith(b"data: ") and b"compactionProgress" in line:
+                frames.append(json.loads(line[6:])["event"]["compactionProgress"].get("active", False))
+                if len(frames) == 2:
+                    break
+    return frames
+
+
 async def compaction_updates(binary):
     """Observe a real manual and automatic rewrite through ACP stdio."""
     started, release = threading.Event(), threading.Event()
@@ -545,6 +560,26 @@ async def compaction_updates(binary):
                 assert not await turn(editor, session, text)
             return session
 
+        async def cancel_mid_summarizer(editor, session, text):
+            """Cancel `text` while its summarizer call runs; returns its compaction updates."""
+            started.clear()
+            release.clear()
+            block.set()
+            req = prompt(editor, session, text)
+            updates = []
+            while not updates:
+                frame = await editor.read()
+                assert frame.get("method") == "session/update", frame
+                updates = updates_only([frame["params"]["update"]])
+            assert updates[0]["status"] == "in_progress", updates
+            assert await asyncio.to_thread(started.wait, 6), "summarizer never began"
+            editor.send(method="session/cancel", params={"sessionId": session})
+            cancelled = await editor.response(req, updates)
+            assert cancelled.get("result", {}).get("stopReason") == "cancelled", cancelled
+            release.set()
+            block.clear()
+            return updates_only(updates)
+
         try:
             a = await launch(binary, db, env=env, compaction=True)
             editors.append(a)
@@ -573,21 +608,7 @@ async def compaction_updates(binary):
             assert not updates_only(updates), updates
 
             interrupted = await seeded(a)
-            block.set()
-            req = prompt(a, interrupted, long_prompt)
-            updates = []
-            while not updates:
-                frame = await a.read()
-                assert frame.get("method") == "session/update", frame
-                updates = updates_only([frame["params"]["update"]])
-            assert updates[0]["status"] == "in_progress", updates
-            assert await asyncio.to_thread(started.wait, 6), "summarizer never began"
-            a.send(method="session/cancel", params={"sessionId": interrupted})
-            cancelled = await a.response(req, updates)
-            assert cancelled.get("result", {}).get("stopReason") == "cancelled", cancelled
-            lifecycle(updates_only(updates), "cancelled")
-            release.set()
-            block.clear()
+            lifecycle(await cancel_mid_summarizer(a, interrupted, long_prompt), "cancelled")
             await a.result("session/close", sessionId=interrupted)
             updates = []
             loaded = await a.response(a.request("session/load", sessionId=interrupted, cwd=str(cwd),
@@ -595,6 +616,17 @@ async def compaction_updates(binary):
             assert "result" in loaded, loaded
             await a.commands(interrupted)
             assert not updates_only(updates), updates
+
+            # A manual compaction whose caller goes away still ends for other stream clients.
+            aborted = await seeded(a)
+            status = await asyncio.create_subprocess_exec(binary, "--db", db, "server", "status", env=env,
+                                                          stdout=asyncio.subprocess.PIPE)
+            url = re.search(r"http://[0-9.:]+", (await status.communicate())[0].decode()).group(0)
+            ready = threading.Event()
+            watcher = asyncio.create_task(asyncio.to_thread(progress_frames, url, aborted, ready))
+            assert await asyncio.to_thread(ready.wait, 6), "second stream client never connected"
+            lifecycle(await cancel_mid_summarizer(a, aborted, "/compact"), "cancelled")
+            assert await asyncio.wait_for(watcher, 8) == [True, False]
             await a.result("session/close", sessionId=manual)
 
             b = await launch(binary, db, env=env)
