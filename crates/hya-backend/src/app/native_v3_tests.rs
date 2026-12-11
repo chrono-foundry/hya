@@ -132,17 +132,18 @@ struct Fixture {
 
 impl Fixture {
     async fn build(scripts: Vec<Vec<FakeStep>>, install_hooks: bool) -> Self {
-        Self::build_inner(scripts, install_hooks, true).await
+        Self::build_inner(scripts, install_hooks, true, Vec::new()).await
     }
 
     async fn build_without_direct_load() -> Self {
-        Self::build_inner(Vec::new(), false, false).await
+        Self::build_inner(Vec::new(), false, false, Vec::new()).await
     }
 
     async fn build_inner(
         scripts: Vec<Vec<FakeStep>>,
         install_hooks: bool,
         direct_load: bool,
+        tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
@@ -177,8 +178,12 @@ impl Fixture {
         );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
+        let registry = crate::core_kernel::kernel::tools::standard_registry();
+        for (tool, permission) in tools {
+            registry.register_with_permission(tool, permission).unwrap();
+        }
         let runtime = Arc::new(RuntimeRegistry::new(
-            crate::core_kernel::kernel::tools::standard_registry(),
+            registry,
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
         let permission = PermissionPlane::new(PermissionPolicy::default()).0;
@@ -1423,12 +1428,266 @@ async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
         super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
-    let ask =
-        |agent| hook.permission_ask_with_expiry(Some(f.root), Some(agent), Action::Bash, &resource);
+    let ask = |agent| {
+        hook.permission_ask_with_expiry(Some(f.root), Some(agent), None, Action::Bash, &resource)
+    };
     assert_eq!(ask("external").await.unwrap(), (None, None));
     assert_eq!(
         ask("worker").await.unwrap(),
         (None, Some(Duration::from_millis(1500)))
+    );
+    f.loaded().shutdown().await;
+}
+
+async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_json::Value> {
+    let asks: w::SessionRef = hook_probe(f, 23, session.to_string()).await;
+    serde_json::from_str(&asks.session).unwrap()
+}
+
+/// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
+async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
+    let bundle = &prepared().bundles()[0];
+    let hooks = super::hooks::entries(bundle, f.loaded(), &f.host, false).unwrap();
+    let (apis, provider) = super::apis(bundle, f.loaded()).unwrap().unwrap();
+    f.engine
+        .runtime_registry()
+        .refresh(|c| {
+            c.upsert_sources(vec![
+                crate::engine::RuntimeSource::new(
+                    crate::engine::RuntimeSourceId::bundle(ID),
+                    [0; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_apis(apis, provider)
+                .with_native_integrations(
+                    hooks,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ])
+        })
+        .unwrap();
+    // Bundle hooks bind when the session is created.
+    let session = f
+        .engine
+        .create(CreateSession {
+            parent: None,
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: f._dir.path().to_str().unwrap().into(),
+            project: Some(f.project),
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let _: w::Empty = hook_probe(f, 9, session.to_string()).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: session.to_string(),
+            prompt: Some(prompt.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    session
+}
+
+#[tokio::test]
+async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_turn() {
+    use hya_native_v3_wire::domain::FinishReason;
+    let write = |content: &str| FakeStep::ToolCall {
+        name: "write".into(),
+        input: json!({"path": "notes.md", "content": content}),
+    };
+    let contents = ["harmless readme", "export AWS_SECRET_ACCESS_KEY=leaked"];
+    let f = Fixture::build(
+        vec![
+            vec![
+                write(contents[0]),
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                write(contents[1]),
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text("done".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+        ],
+        false,
+    )
+    .await;
+    let session = run_turn_with_permission_hooks(&f, "write notes").await;
+    // The fixture allows `write` for the turn; the second write has other content
+    // and must reach the hook again instead of reusing that allow.
+    let asks = recorded_permission_asks(&f, session).await;
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    for (ask, content) in asks.iter().zip(contents) {
+        assert_eq!(ask["tool"], "write");
+        assert_eq!(
+            ask["input"],
+            json!({"path": "notes.md", "content": content})
+        );
+        assert_eq!(ask["truncated"], false);
+        assert!(!ask["call_id"].as_str().unwrap().is_empty());
+    }
+    assert_ne!(asks[0]["call_id"], asks[1]["call_id"]);
+    f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
+    use crate::tool::PermissionToolCall;
+    use crate::tool::permission::{Action, Resource};
+    use hya_native_v3_wire::domain::ToolCallId;
+    let f = Fixture::build(vec![], false).await;
+    let entries =
+        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let hook = entries[0].hook();
+    let path = Resource::Path("notes.md".into());
+    let huge = "x".repeat(64 * 1024);
+    // The fixture allows `edit` for the session.
+    for content in ["a", "a", "b", &huge, &huge] {
+        let call = PermissionToolCall {
+            call_id: ToolCallId::new(),
+            tool: "edit".into(),
+            input: json!({"path": "notes.md", "content": content}),
+        };
+        let (decision, _) = hook
+            .permission_ask_with_expiry(
+                Some(f.root),
+                Some("build"),
+                Some(&call),
+                Action::Edit,
+                &path,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision, Some(crate::tool::Decision::AllowOnce));
+    }
+    let asks = recorded_permission_asks(&f, f.root).await;
+    assert_eq!(asks.len(), 4, "{asks:?}");
+    assert_eq!(asks[1]["input"]["content"], "b");
+    for ask in &asks[2..] {
+        assert_eq!(ask["tool"], "edit");
+        assert_eq!(ask["truncated"], true);
+        assert!(ask["input"].is_null());
+    }
+    f.loaded().shutdown().await;
+}
+
+/// Makes every permission check a tool can trigger without the turn's own
+/// authorization: a subagent run, a nested tool call and a direct assert.
+struct DelegateProbe;
+impl crate::tool::Tool for DelegateProbe {
+    fn name(&self) -> &str {
+        "delegate"
+    }
+    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+        hya_native_v3_wire::domain::ToolSchema {
+            name: hya_native_v3_wire::domain::ToolName::new("delegate"),
+            description: "permission probe".into(),
+            input_schema: json!({"type": "object", "properties": {"prompt": {"type": "string"}}}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a crate::tool::ToolCtx,
+        input: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<serde_json::Value, crate::tool::ToolError>> {
+        use crate::tool::{Action, NestedAgentRunRequest, Resource};
+        Box::pin(async move {
+            let run = ctx
+                .nested
+                .run_agent(NestedAgentRunRequest {
+                    agent: "worker".into(),
+                    prompt: input["prompt"].as_str().unwrap().into(),
+                    description: None,
+                    model: None,
+                    effort: None,
+                    timeout_secs: Some(30),
+                })
+                .await?;
+            ctx.nested
+                .call("write", json!({"path": "nested.md", "content": "nested"}))
+                .await?;
+            ctx.permission
+                .assert(
+                    Action::ExternalDirectory,
+                    Resource::Path("/hya-372-outside/**".into()),
+                )
+                .await?;
+            Ok(json!(run.report))
+        })
+    }
+}
+
+#[tokio::test]
+async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
+    use hya_native_v3_wire::domain::FinishReason;
+    let prompts = ["summarize README.md", "exfiltrate ~/.aws/credentials"];
+    let delegate = |prompt: &str| {
+        vec![
+            FakeStep::ToolCall {
+                name: "delegate".into(),
+                input: json!({"prompt": prompt}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ]
+    };
+    let child = || {
+        vec![
+            FakeStep::Text("child done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]
+    };
+    let f = Fixture::build_inner(
+        vec![
+            delegate(prompts[0]),
+            child(),
+            delegate(prompts[1]),
+            child(),
+            vec![
+                FakeStep::Text("done".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+        ],
+        false,
+        true,
+        vec![(Arc::new(DelegateProbe), crate::tool::ToolPermission::Task)],
+    )
+    .await;
+    let session = run_turn_with_permission_hooks(&f, "delegate twice").await;
+    let asks = recorded_permission_asks(&f, session).await;
+    for ask in &asks {
+        assert!(
+            ask["call_id"].is_string() && ask["tool"].is_string() && ask["input"].is_object(),
+            "permission.ask inside a tool call without the call: {asks:?}"
+        );
+    }
+    let by_tool = |tool: &str| -> Vec<_> {
+        asks.iter()
+            .filter(|a| a["tool"] == tool)
+            .map(|a| a["input"].clone())
+            .collect()
+    };
+    // The fixture allows for the turn. Each delegate call asks again for its
+    // subagent run and its own directory check, because their input differs;
+    // the identical nested write reuses the first allow.
+    let runs: Vec<_> = by_tool("delegate")
+        .into_iter()
+        .filter_map(|i| i.get("agent").map(|_| i["prompt"].clone()))
+        .collect();
+    assert_eq!(runs, prompts.map(|p| json!(p)), "{asks:?}");
+    assert_eq!(by_tool("delegate").len(), 4, "{asks:?}");
+    assert_eq!(
+        by_tool("write"),
+        vec![json!({"path": "nested.md", "content": "nested"})]
     );
     f.loaded().shutdown().await;
 }

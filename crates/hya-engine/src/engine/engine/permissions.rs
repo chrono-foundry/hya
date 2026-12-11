@@ -12,7 +12,7 @@ use crate::tool::permission_batch::{
 };
 use crate::tool::{
     Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
-    PermissionModel, PermissionPlane, ProjectScope, Resource,
+    PermissionModel, PermissionPlane, PermissionToolCall, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
@@ -344,20 +344,22 @@ impl PermissionInterceptor for LivePermissionAsk {
     fn intercept<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
-        Box::pin(async move { self.interceptor()?.intercept(s, a, r).await })
+        Box::pin(async move { self.interceptor()?.intercept(s, c, a, r).await })
     }
     fn intercept_with_expiry<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, AskOutcome> {
         Box::pin(async move {
             match self.interceptor() {
-                Some(i) => i.intercept_with_expiry(s, a, r).await,
+                Some(i) => i.intercept_with_expiry(s, c, a, r).await,
                 None => (None, None),
             }
         })
@@ -375,6 +377,7 @@ impl PermissionInterceptor for LiveModeApprover {
     fn intercept<'a>(
         &'a self,
         _: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
@@ -388,7 +391,7 @@ impl PermissionInterceptor for LiveModeApprover {
                 .binding
                 .permission_mode_hooks(&bundle, &mode)?;
             ModeApprover::new(hooks, self.root, Some(self.agent.clone()), bundle, mode)
-                .intercept(Some(self.session), a, r)
+                .intercept(Some(self.session), c, a, r)
                 .await
         })
     }

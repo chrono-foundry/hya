@@ -84,22 +84,19 @@ async fn authorize_tool_call(
     call: ToolCallId,
     own: bool,
 ) -> Result<(PermissionPlane, u64), ToolError> {
-    authorize_invocation(&r.invocation(input)?, perm, msg, call, own).await
-}
-async fn authorize_invocation(
-    inv: &crate::tool::Invocation,
-    perm: &permissions::ToolPermission,
-    msg: MessageId,
-    call: ToolCallId,
-    own: bool,
-) -> Result<(PermissionPlane, u64), ToolError> {
+    let inv = r.invocation(input)?;
+    let call = Arc::new(crate::tool::PermissionToolCall {
+        call_id: call,
+        tool: r.tool.name().into(),
+        input: input.clone(),
+    });
     loop {
         let (g, plane) = perm.view();
-        let mut plane = plane.for_tool_call(msg, call);
+        let mut plane = plane.for_tool_call(msg, call.clone());
         if own {
             plane = plane.approving_own_call();
         }
-        let auth = plane.authorize(inv).await?;
+        let auth = plane.authorize(&inv).await?;
         if perm.generation() == g {
             return Ok((perm.follow_approval(auth, g), g));
         }

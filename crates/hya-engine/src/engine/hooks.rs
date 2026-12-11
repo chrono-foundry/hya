@@ -13,7 +13,8 @@ pub use crate::tool::host_runtime::{
 };
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use crate::tool::{
-    Action, AskOutcome, Decision, Resource, effects::EffectClass, project_scope::resolve_path,
+    Action, AskOutcome, Decision, PermissionToolCall, Resource, effects::EffectClass,
+    project_scope::resolve_path,
 };
 use futures::future::BoxFuture;
 pub use hya_native_v3_wire::domain::hook_matcher::{HookMatcher, HookMode};
@@ -850,13 +851,14 @@ impl HookChain {
         &self,
         session: Option<SessionId>,
         agent: Option<&str>,
+        call: Option<&PermissionToolCall>,
         action: Action,
         resource: &Resource,
     ) -> AskOutcome {
         let mut expires_after = None;
         for hook in self.matching(HookPoint::PermissionAsk) {
             match hook
-                .permission_ask_with_expiry(session, agent, action.clone(), resource)
+                .permission_ask_with_expiry(session, agent, call, action.clone(), resource)
                 .await
             {
                 Ok((Some(decision), _)) => return (Some(decision), None),

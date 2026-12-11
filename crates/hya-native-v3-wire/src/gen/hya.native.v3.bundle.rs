@@ -496,6 +496,16 @@ pub struct PermissionAskInput {
     #[prost(message, optional, tag = "2")]
     #[serde(rename = "resource", skip_serializing_if = "Option::is_none")]
     pub resource: ::core::option::Option<super::PermissionResource>,
+    /// The tool call that needs the permission, absent for checks outside a tool call. `arguments` is the effective JSON input (untrusted model output, after tool.execute.before rewrites), omitted above 64 KiB.
+    #[prost(message, optional, tag = "3")]
+    #[serde(rename = "call", skip_serializing_if = "Option::is_none")]
+    pub call: ::core::option::Option<super::ToolInvocation>,
+    #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "toolInputTruncated",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub tool_input_truncated: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

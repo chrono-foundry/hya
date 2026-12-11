@@ -317,6 +317,7 @@ for line in sys.stdin:
         mode: mode.into(),
         action,
         resource,
+        tool_call: None,
     };
 
     assert_eq!(

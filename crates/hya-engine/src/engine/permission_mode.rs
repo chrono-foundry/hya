@@ -1,6 +1,7 @@
 use crate::engine::hooks::{HookChain, NativePermissionApproveInput};
 use crate::tool::{
-    Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, Resource,
+    Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionToolCall,
+    Resource,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{AgentName, SessionId};
@@ -149,6 +150,7 @@ impl PermissionInterceptor for ModeApprover {
     fn intercept<'a>(
         &'a self,
         session: Option<SessionId>,
+        call: Option<&'a Arc<PermissionToolCall>>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
@@ -161,6 +163,7 @@ impl PermissionInterceptor for ModeApprover {
                     mode: self.mode.clone(),
                     action,
                     resource: resource.clone(),
+                    tool_call: call.cloned(),
                 })
                 .await
         })

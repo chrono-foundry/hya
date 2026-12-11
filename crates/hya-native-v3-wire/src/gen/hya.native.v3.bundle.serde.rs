@@ -265,6 +265,8 @@ crate::protojson::impl_de_msg!(
     fields: [
         (action, "action", opt_plain),
         (resource, "resource", opt_plain),
+        (call, "call", opt_plain),
+        (tool_input_truncated, "toolInputTruncated" | "tool_input_truncated", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
