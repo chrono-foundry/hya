@@ -8,6 +8,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import urllib.request
 
 
 def mcp_result(req, name):
@@ -524,7 +525,14 @@ async def editor_main(binary, db, base_url):
                 await editor.proc.wait()
 
 
-async def system_prompts(binary, db):
+def stored_sessions(daemon):
+    """IDs of the daemon's sessions, including the unused ones that `session/list` hides."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{daemon}/v2/sessions?page.limit=500&includeArchived=true") as response:
+        return {s["id"] for s in json.load(response).get("sessions", [])}
+
+
+async def system_prompts(binary, db, daemon):
     """Drive the ACP lifecycle; Rust checks what the fake model actually received."""
     cwd = Path.cwd()
 
@@ -539,13 +547,15 @@ async def system_prompts(binary, db):
     editor = await launch(binary, db)
     try:
         assert editor.capabilities["sessionCapabilities"]["systemPrompt"] == {}
-        before = await editor.listed(cwd)
+        before = stored_sessions(daemon)
         for prompt in invalid:
             failed = await editor.new(cwd, [], systemPrompt=prompt)
             assert failed["error"]["code"] == -32602, failed
-            assert await editor.listed(cwd) == before
+            assert stored_sessions(daemon) == before, failed
         opened = await editor.new(cwd, [], systemPrompt=original)
         session = opened["result"]["sessionId"]
+        # The same query sees a session that `session/new` creates.
+        assert stored_sessions(daemon) == before | {session}
         await editor.turn(session, "new instructions", "ACP_OK")
         await editor.result("session/close", sessionId=session)
 

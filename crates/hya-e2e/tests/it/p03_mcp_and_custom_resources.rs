@@ -925,6 +925,7 @@ async fn acp_session_system_prompts() {
         .arg("--system-prompts")
         .arg(&env.backend.spec.binary)
         .arg(env.backend.db())
+        .arg(&env.backend.url)
         .current_dir(env.backend.project())
         .env_remove("HYA_HOME")
         .env_remove("HYA_MODEL")
