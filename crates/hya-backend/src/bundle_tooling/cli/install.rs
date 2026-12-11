@@ -436,6 +436,11 @@ async fn remove_profile(
 ) -> anyhow::Result<()> {
     let path = profile_path(&active_config_path(), &profile.name)?;
     let shown = path.display();
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspect profile {shown}")),
+    };
     let (catalogs, _) = reg
         .listing_catalogs()
         .await
@@ -452,19 +457,12 @@ async fn remove_profile(
         println!("profile: kept {shown} (still declared by a user bundle)");
         return Ok(());
     }
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            if fs::read(&path)? == profile_contents(id, profile)?.as_bytes() {
-                fs::remove_file(&path)?;
-                println!("profile: removed {shown}");
-                return Ok(());
-            }
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("inspect profile {shown}")),
+    if metadata.is_file() && fs::read(&path)? == profile_contents(id, profile)?.as_bytes() {
+        fs::remove_file(&path)?;
+        println!("profile: removed {shown}");
+    } else {
+        println!("profile: kept modified {shown}");
     }
-    println!("profile: kept modified {shown}");
     Ok(())
 }
 

@@ -1048,3 +1048,19 @@ fn bundle_profile_files_are_managed_by_user_scope() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn bundle_profile_remove_reports_only_existing_files() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-uncreated")?;
+    for name in ["first-bot", "second-bot"] {
+        install_profile_fixture(&scratch, name, "1.0.0", Some("uncreated"), &[])?;
+    }
+    let out = scratch
+        .hya()
+        .args(["bundle", "remove", "-y", "local/first-bot"])
+        .output()?;
+    assert_success("remove the bundle without a profile file", &out);
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(!stdout.contains("profile: kept"), "{stdout}");
+    Ok(())
+}
