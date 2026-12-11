@@ -50,6 +50,12 @@ You don't need to throw away a session when the `ctx` bar fills up. Whenever a c
 2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
 3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your most recent prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Hya keeps the newest prompts that fit within the user-message section's 48,000-character limit, which includes headings, separators, and the omission notice. A prompt longer than 8,000 characters keeps its start and end. Every raw message and tool call remains saved in your local session log.
 
+## Refused replies leave model context
+
+When a model refuses to answer, the turn ends with a refusal notice instead of an error. Hya then leaves that whole turn out of what it sends to the model next: your refused prompt, the refusal text, and any tool calls from that turn. Later prompts start from the conversation as it was before the refused turn, so one refusal does not keep steering the replies that follow.
+
+The refused exchange stays in your transcript and in the session log. It is only excluded from model context, and compaction leaves it out of the summary and of the kept prompts in the same way.
+
 ## Manual `/compact` & `/summarize`
 
 Wrapping up one milestone and starting a related follow-up in the same chat? You can tidy the context window anytime without waiting for the 80% threshold:

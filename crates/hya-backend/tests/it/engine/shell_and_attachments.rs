@@ -882,6 +882,76 @@ async fn chat_refusal_finishes_without_reporting_an_error() {
     assert_eq!(text, "I cannot answer.");
 }
 
+/// Runs one prompt per script and returns each turn's finish.
+async fn run_scripted_turns(
+    engine: &SessionEngine,
+    session: SessionId,
+    dir: &Path,
+    prompts: &[&str],
+) -> Vec<FinishReason> {
+    let agent = support::agent_spec("hya-main", "fake", dir);
+    let mut finishes = Vec::new();
+    for prompt in prompts {
+        engine
+            .admit_user_prompt(session, (*prompt).into())
+            .await
+            .unwrap();
+        let turn = engine.run_turn(session, &agent, CancellationToken::new());
+        finishes.push(turn.await.unwrap());
+    }
+    finishes
+}
+
+#[tokio::test]
+async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
+    let dir = support::TestDir::new("refusal-context");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::Text("FIRST-REPLY".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("REFUSAL-TEXT".into()),
+            FakeStep::Finish(FinishReason::Refusal),
+        ],
+        vec![
+            FakeStep::Text("THIRD-REPLY".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let prompts = ["FIRST-PROMPT", "REFUSED-PROMPT", "THIRD-PROMPT"];
+    assert_eq!(
+        run_scripted_turns(&engine, session, dir.path(), &prompts).await,
+        [
+            FinishReason::Stop,
+            FinishReason::Refusal,
+            FinishReason::Stop
+        ]
+    );
+
+    let sent: Vec<String> = provider
+        .requests()
+        .iter()
+        .map(|r| serde_json::to_string(&r.messages).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 3);
+    // The turn after a normal turn still carries that turn.
+    assert!(sent[1].contains("FIRST-PROMPT") && sent[1].contains("FIRST-REPLY"));
+    assert!(sent[1].contains("REFUSED-PROMPT"));
+    for kept in ["FIRST-PROMPT", "FIRST-REPLY", "THIRD-PROMPT"] {
+        assert!(sent[2].contains(kept), "{kept} missing from {}", sent[2]);
+    }
+    for refused in ["REFUSED-PROMPT", "REFUSAL-TEXT"] {
+        assert!(!sent[2].contains(refused), "{refused} sent in {}", sent[2]);
+    }
+
+    let projection = engine.store().read_projection(session).await.unwrap();
+    let transcript = serde_json::to_string(&projection.session.messages).unwrap();
+    assert!(transcript.contains("REFUSED-PROMPT") && transcript.contains("REFUSAL-TEXT"));
+}
+
 async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let dir = support::TestDir::new("attach-chat");
     let (base_url, requests) = start_chat_capture_server(
