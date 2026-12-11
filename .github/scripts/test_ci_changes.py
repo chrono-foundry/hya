@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import os
@@ -12,9 +13,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import tomllib
 import unittest
 from unittest import mock
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
 
 from check_repo_text import package_ring_violations
 from check_web import collect_ids, iter_html_refs
@@ -472,23 +479,523 @@ def job_block(workflow: str, job: str) -> str:
 
 class WorkflowTests(unittest.TestCase):
     def test_release_calls_install_smoke_after_publishing(self) -> None:
-        # A release published with GITHUB_TOKEN fires no `release` event, so
-        # release.yml calls the smoke itself.
+        # install-smoke.yml remains a standalone workflow_call/workflow_dispatch
+        # verification workflow without a `release:` trigger, and release.yml
+        # does not block on it.
         smoke = repo_text(".github/workflows/install-smoke.yml")
         self.assertRegex(smoke, r"(?m)^  workflow_call:$")
+        self.assertRegex(smoke, r"(?m)^  workflow_dispatch:$")
         self.assertNotRegex(smoke, r"(?m)^  release:")
         # Release archives ship no bundles; the profile lands in the registry.
         self.assertIn('test ! -d "$prefix/bundles"', smoke)
-        job = job_block(repo_text(".github/workflows/release.yml"), "install-smoke")
-        self.assertIn("needs: release\n", job)
-        self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
+        self.assertIn("runner: macos-26\n", smoke)
+        self.assertNotIn("CI_MAC_RUNNER", smoke)
+        release = repo_text(".github/workflows/release.yml")
+        self.assertNotRegex(release, r"(?m)^  install-smoke:$")
+        self.assertNotIn("uses: ./.github/workflows/install-smoke.yml", release)
 
     def test_release_build_requires_tag_on_main_with_green_ci_gate(self) -> None:
-        build = job_block(repo_text(".github/workflows/release.yml"), "build")
-        self.assertIn("      checks: read\n", build)
-        validate = build.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
-        self.assertIn('compare/$GITHUB_SHA...main', validate)
+        release = repo_text(".github/workflows/release.yml")
+        fast_release = job_block(release, "fast-release")
+        self.assertIn("      checks: read\n", fast_release)
+        self.assertIn("      contents: write\n", fast_release)
+        self.assertIn("      actions: read\n", fast_release)
+        self.assertIn("      id-token: write\n", fast_release)
+        self.assertIn("    runs-on: ubuntu-22.04\n", fast_release)
+        self.assertIn("    environment: release\n", fast_release)
+        validate = fast_release.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("compare/$GITHUB_SHA...main", validate)
         self.assertIn("check_name=ci-gate", validate)
+
+        # Fallback tag build and fallback publish are strictly gated on fast-release
+        # succeeding (meaning tag/main/ci-gate/version checks passed) with published=false.
+        build = job_block(release, "build")
+        self.assertIn("needs: [fast-release, plan]\n", build)
+        self.assertIn("needs.fast-release.result == 'success'", build)
+        self.assertIn("needs.fast-release.outputs.published == 'false'", build)
+        fallback = job_block(release, "fallback-release")
+        self.assertIn("needs: [fast-release, build]\n", fallback)
+        self.assertIn("needs.fast-release.result == 'success'", fallback)
+        self.assertIn("needs.fast-release.outputs.published == 'false'", fallback)
+        self.assertIn("needs.build.result == 'success'", fallback)
+
+    def test_release_and_install_smoke_yaml_and_architecture(self) -> None:
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        release_text = repo_text(".github/workflows/release.yml")
+        smoke_text = repo_text(".github/workflows/install-smoke.yml")
+        release_doc = yaml.safe_load(release_text)
+        smoke_doc = yaml.safe_load(smoke_text)
+
+        # Triggers & concurrency
+        triggers = release_doc[True]
+        self.assertIn("v[0-9]*.[0-9]*.[0-9]*", triggers["push"]["tags"])
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertNotIn("paths", triggers["push"])
+        self.assertEqual(
+            triggers["pull_request"]["types"],
+            ["opened", "synchronize", "reopened", "labeled"],
+        )
+        self.assertIn("schedule", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(
+            release_doc["concurrency"]["group"],
+            "release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}",
+        )
+        self.assertEqual(
+            release_doc["concurrency"]["cancel-in-progress"],
+            "${{ github.ref_type != 'tag' }}",
+        )
+
+        # Jobs & fast-release invariants (Fulcio OfficialPolicy + zero checkout)
+        jobs = release_doc["jobs"]
+        self.assertEqual(list(jobs.keys()), ["fast-release", "plan", "build", "fallback-release"])
+        fast = jobs["fast-release"]
+        self.assertEqual(fast["if"], "github.ref_type == 'tag'")
+        self.assertEqual(fast["runs-on"], "ubuntu-22.04")
+        self.assertEqual(fast["environment"], "release")
+        self.assertNotIn("needs", fast)
+        fast_uses = [step["uses"] for step in fast["steps"] if "uses" in step]
+        self.assertEqual(fast_uses, ["sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"])
+        self.assertNotIn("actions/attest-build-provenance", release_text)
+
+        # plan restricts pull_request to same-repo PRs labelled `release`.
+        plan = jobs["plan"]
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", plan["if"])
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'release')", plan["if"])
+        self.assertEqual(set(plan["outputs"].keys()), {"mode", "version"})
+
+        # build checks out pull_request.head.sha when triggered by pull_request
+        # and guards always() with !cancelled().
+        build = jobs["build"]
+        self.assertIn("!cancelled()", build["if"])
+        checkout_step = next(s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+        self.assertEqual(checkout_step["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
+        self.assertTrue(any(s.get("uses") == "./.github/actions/setup-rust" for s in build["steps"]))
+        upload_step = next(s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertEqual(upload_step["with"]["retention-days"], 14)
+
+        # fallback-release signs on GitHub-hosted ubuntu-22.04 directly in release.yml
+        # and guards always() with !cancelled().
+        fallback = jobs["fallback-release"]
+        self.assertIn("!cancelled()", fallback["if"])
+        self.assertEqual(fallback["runs-on"], "ubuntu-22.04")
+        self.assertEqual(fallback["environment"], "release")
+        self.assertEqual(
+            fallback["permissions"],
+            {"contents": "write", "checks": "read", "id-token": "write"},
+        )
+
+        # install-smoke pins macOS to macos-26.
+        smoke_matrix = smoke_doc["jobs"]["install"]["strategy"]["matrix"]["include"]
+        mac_entry = next(m for m in smoke_matrix if m["target"] == "aarch64-apple-darwin")
+        self.assertEqual(mac_entry["runner"], "macos-26")
+
+    def test_release_inline_python_scripts_compile_and_execute(self) -> None:
+        release_text = repo_text(".github/workflows/release.yml")
+        scripts = [
+            textwrap.dedent(m.group(1))
+            for m in re.finditer(r"python3 -[^\n]*<<'PY'\n(.*?)\n[ \t]+PY\b", release_text, re.S)
+        ]
+        self.assertGreaterEqual(len(scripts), 5)
+        for idx, src in enumerate(scripts):
+            with self.subTest(script_index=idx):
+                # ubuntu-22.04 ships Python 3.10 (no tomllib in stdlib).
+                self.assertNotIn("import tomllib", src)
+                compile(src, f"release.yml#script-{idx}", "exec")
+
+        fast_validate_script = scripts[0]
+        donor_lookup_script = scripts[1]
+        plan_script = scripts[3]
+
+        routes: dict[str, tuple[int, str]] = {}
+
+        class MockGitHubHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                status, body = routes.get(self.path, (404, '{"message":"Not Found"}'))
+                data = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGitHubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            sha = "a" * 40
+            tree = "b" * 40
+            repo = "chrono-foundry/hya"
+
+            def seed_common(version: str = "0.64.0") -> None:
+                routes.clear()
+                routes[f"/repos/{repo}/compare/{sha}...main?per_page=1"] = (200, json.dumps({"status": "identical"}))
+                routes[f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"] = (
+                    200,
+                    json.dumps({"check_runs": [{"conclusion": "success"}]}),
+                )
+                routes[f"/repos/{repo}/commits/{sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
+                routes[f"/repos/{repo}/contents/versions.toml?ref={sha}"] = (
+                    200,
+                    f'version = "{version}"\nminimum_backend_version = "0.56.0"\nabi_version = "3.0.0"\n',
+                )
+                routes[f"/repos/{repo}/contents/Cargo.toml?ref={sha}"] = (
+                    200,
+                    f'[workspace.package]\nversion = "{version}"\n',
+                )
+                routes[f"/repos/{repo}/contents/crates/hya-backend/Cargo.toml?ref={sha}"] = (
+                    200,
+                    '[package]\nname = "hya-backend"\nversion.workspace = true\n',
+                )
+                routes[f"/repos/{repo}/contents/packages/hya-tui/frontend-version.ts?ref={sha}"] = (
+                    200,
+                    f'export const frontendVersion = "{version}"\nexport const minimumBackendVersion = "0.56.0"\n',
+                )
+                routes[f"/repos/{repo}/contents/CHANGELOG.md?ref={sha}"] = (
+                    200,
+                    f"# {version}\n\nRelease notes body.\n",
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                env_file = tmp_path / "github_env.txt"
+                out_file = tmp_path / "github_output.txt"
+
+                # 1. fast-release validation succeeds on aligned tag on main with green ci-gate.
+                seed_common("0.64.0")
+                env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_SHA": sha,
+                    "GITHUB_REF_NAME": "v0.64.0",
+                    "GH_TOKEN": "tok",
+                    "GITHUB_ENV": str(env_file),
+                }
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        fast_validate_script,
+                        "0.64.0",
+                        f"compare/{sha}...main?per_page=1",
+                        f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    ],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("VERSION=0.64.0", env_file.read_text(encoding="utf-8"))
+                self.assertIn(f"TAG_TREE_SHA={tree}", env_file.read_text(encoding="utf-8"))
+                notes = (tmp_path / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+                self.assertIn("# 0.64.0", notes)
+                self.assertIn("--version 0.64.0", notes)
+
+                # 2. fast-release validation rejects red ci-gate.
+                routes[f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"] = (
+                    200,
+                    json.dumps({"check_runs": [{"conclusion": "failure"}]}),
+                )
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        fast_validate_script,
+                        "0.64.0",
+                        f"compare/{sha}...main?per_page=1",
+                        f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    ],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("ci-gate", res.stderr)
+
+                # 3. plan classifies unreleased version as `prebuild` even when a `-rc.1`
+                # prefix-matching tag exists in GitHub's git/ref/tags response.
+                seed_common("0.64.0")
+                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (
+                    200,
+                    json.dumps([{"ref": "refs/tags/v0.64.0-rc.1"}]),
+                )
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30"] = (
+                    200,
+                    json.dumps({"workflow_runs": []}),
+                )
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
+                    200,
+                    json.dumps({"workflow_runs": []}),
+                )
+                out_file.write_text("", encoding="utf-8")
+                plan_env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_RUN_ID": "999",
+                    "CHECK_SHA": sha,
+                    "EVENT_NAME": "push",
+                    "PUSH_BEFORE": "c" * 40,
+                    "GH_TOKEN": "tok",
+                    "GITHUB_OUTPUT": str(out_file),
+                }
+                res = subprocess.run(
+                    [sys.executable, "-c", plan_script],
+                    cwd=tmp,
+                    env=plan_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
+
+                # 4. plan returns `skip` when a completed same-repo run already has all 3
+                # non-expired artifacts for the exact tree.sha (e.g. PR prebuild merged to main).
+                pr_sha = "d" * 40
+                routes[f"/repos/{repo}/commits/{pr_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 500,
+                                    "head_sha": pr_sha,
+                                    "head_repository": {"full_name": repo},
+                                    "event": "pull_request",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                }
+                            ]
+                        }
+                    ),
+                )
+                routes[f"/repos/{repo}/actions/runs/500/artifacts?per_page=30"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "artifacts": [
+                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False},
+                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False},
+                                {"name": "release-assets-aarch64-apple-darwin", "expired": False},
+                            ]
+                        }
+                    ),
+                )
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", plan_script],
+                    cwd=tmp,
+                    env=plan_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+
+                # 5. When tag exists: main push touching Cargo.lock -> warm-cache; docs-only -> skip.
+                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (
+                    200,
+                    json.dumps({"ref": "refs/tags/v0.64.0"}),
+                )
+                routes[f"/repos/{repo}/compare/{'c' * 40}...{sha}"] = (
+                    200,
+                    json.dumps({"files": [{"filename": "Cargo.lock"}]}),
+                )
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", plan_script],
+                    cwd=tmp,
+                    env=plan_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=warm-cache", out_file.read_text(encoding="utf-8"))
+
+                routes[f"/repos/{repo}/compare/{'c' * 40}...{sha}"] = (
+                    200,
+                    json.dumps({"files": [{"filename": "docs/guide/intro.md"}]}),
+                )
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", plan_script],
+                    cwd=tmp,
+                    env=plan_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+
+                # 6. fast-release donor lookup rejects fork runs and expired artifacts,
+                # and accepts a same-repo completed run matching TAG_TREE_SHA.
+                seed_common("0.64.0")
+                donor_out = tmp_path / "donor.json"
+                fork_sha = "e" * 40
+                pr_sha = "d" * 40
+                routes[f"/repos/{repo}/commits/{fork_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
+                routes[f"/repos/{repo}/commits/{pr_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30"] = (
+                    200,
+                    json.dumps({"workflow_runs": []}),
+                )
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 601,
+                                    "head_sha": fork_sha,
+                                    "head_repository": {"full_name": "evil-fork/hya"},
+                                    "event": "pull_request",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                },
+                                {
+                                    "id": 602,
+                                    "head_sha": pr_sha,
+                                    "head_repository": {"full_name": repo},
+                                    "event": "pull_request",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                },
+                            ]
+                        }
+                    ),
+                )
+                routes[f"/repos/{repo}/actions/runs/602/artifacts?per_page=30"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "artifacts": [
+                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": True, "archive_download_url": "http://x/1"},
+                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
+                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
+                            ]
+                        }
+                    ),
+                )
+                donor_env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_SHA": sha,
+                    "TAG_TREE_SHA": tree,
+                    "GITHUB_RUN_ID": "999",
+                    "GH_TOKEN": "tok",
+                }
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_out.exists(), "expired artifact run or fork run must not be accepted")
+
+                # Unexpire run 602's first artifact -> donor hit!
+                routes[f"/repos/{repo}/actions/runs/602/artifacts?per_page=30"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "artifacts": [
+                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/1"},
+                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
+                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
+                            ]
+                        }
+                    ),
+                )
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                donor_data = json.loads(donor_out.read_text(encoding="utf-8"))
+                self.assertEqual(donor_data["run_id"], 602)
+                self.assertEqual(len(donor_data["artifacts"]), 3)
+
+                # 7. fast-release and plan accept completed `schedule` donors on main.
+                donor_out.unlink()
+                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 777,
+                                    "head_sha": sha,
+                                    "head_repository": {"full_name": repo},
+                                    "event": "schedule",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                }
+                            ]
+                        }
+                    ),
+                )
+                routes[f"/repos/{repo}/actions/runs/777/artifacts?per_page=30"] = (
+                    200,
+                    json.dumps(
+                        {
+                            "artifacts": [
+                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/1"},
+                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
+                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
+                            ]
+                        }
+                    ),
+                )
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                donor_data = json.loads(donor_out.read_text(encoding="utf-8"))
+                self.assertEqual(donor_data["run_id"], 777)
+
+                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (404, '{"message":"Not Found"}')
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", plan_script],
+                    cwd=tmp,
+                    env=plan_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_ci_bun_is_checksum_pinned_like_the_release_installer(self) -> None:
         for path in [*REPO.glob(".github/workflows/*.yml"), *REPO.glob(".github/actions/*/action.yml")]:
