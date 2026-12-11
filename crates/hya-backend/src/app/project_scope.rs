@@ -10,7 +10,8 @@ use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust}
 use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 use crate::app::file_changes::{FileChanges, WatchPath};
 use crate::app::installed_bundle_refresh::{
-    BaseCatalogs, InstalledBundleRefresh, SourceKey, Unsatisfied, compose, retain_satisfied,
+    BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
+    bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
@@ -674,8 +675,7 @@ impl ProjectScopeRefresh {
                 state.bundles[d]
                     .published
                     .as_ref()
-                    .filter(|b| b.enabled)
-                    .map(|b| &b.catalog)
+                    .map(|b| (&b.catalog, b.enabled))
             });
             let (bundles, proj_cats, unsat) = compose_scope_catalog(
                 proj_iter,
@@ -889,45 +889,55 @@ fn claim_bundle(
     ids: &mut BTreeSet<String>,
     nss: &mut BTreeSet<String>,
 ) -> bool {
+    if disabled.contains(id) {
+        return true;
+    }
     if ids.contains(id) || nss.contains(ns) {
         return false;
     }
-    if !disabled.contains(id) {
-        ids.insert(id.into());
-        nss.insert(ns.into());
-    }
+    ids.insert(id.into());
+    nss.insert(ns.into());
     true
 }
 
 fn compose_scope_catalog<'a>(
-    project: impl Iterator<Item = &'a PreparedCatalog>,
+    project: impl Iterator<Item = (&'a PreparedCatalog, bool)>,
     installed: impl Iterator<Item = &'a PreparedCatalog>,
     disabled: &BTreeSet<String>,
     selection: &BuiltinBundleSelection,
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
-    let en = |c: &&PreparedCatalog| !disabled.contains(&c.bundles()[0].identity().id);
-    let (inst, _) = retain_satisfied(
-        installed
-            .filter(en)
-            .filter(|c| selection.is_enabled(&c.bundles()[0].identity().id))
-            .collect(),
-    );
-    let proj: Vec<_> = project
-        .filter(en)
+    let (installed, off) = partition_catalog_selection(installed, selection, disabled);
+    let mut blocked = PrerequisiteFailures::default();
+    let req = |c: &'a PreparedCatalog| bundle_requirements(&c.bundles()[0]);
+    blocked.add_disabled(off, req);
+    let (installed, _) = retain_satisfied(installed, &mut blocked);
+    let (project, off): (Vec<_>, Vec<_>) = project
         .filter(|_| !selection.is_bare())
-        .collect();
-    let (kept, unsat) =
-        retain_satisfied(proj.iter().copied().chain(inst.iter().copied()).collect());
-    let is_kept = |c: &&PreparedCatalog| kept.iter().any(|k| std::ptr::eq(*k, *c));
+        .partition(|(_, enabled)| *enabled);
+    blocked.add_disabled(
+        off.into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| disabled.contains(&c.bundles()[0].identity().id)),
+        req,
+    );
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
-    let mut sel = |c: &&PreparedCatalog| {
+    let mut claim = |c: &&PreparedCatalog| {
         let b = &c.bundles()[0];
         let id = &b.identity().id;
         !disabled.contains(id) && claim_bundle(id, b.namespace(), disabled, &mut ids, &mut nss)
     };
-    let mut cats: Vec<_> = proj.into_iter().filter(is_kept).filter(&mut sel).collect();
-    let proj_cats = cats.clone();
-    cats.extend(inst.into_iter().filter(is_kept).filter(&mut sel));
+    let proj: Vec<_> = project
+        .into_iter()
+        .map(|(c, _)| c)
+        .filter(&mut claim)
+        .collect();
+    let inst = installed.into_iter().filter(&mut claim);
+    let (cats, unsat) = retain_satisfied(proj.iter().copied().chain(inst).collect(), &mut blocked);
+    let proj_cats = cats
+        .iter()
+        .copied()
+        .filter(|c| proj.iter().any(|p| std::ptr::eq(*p, *c)))
+        .collect();
     Ok((
         BundleCatalog::from_verified_catalogs(&cats).map_err(CoreError::bundle)?,
         proj_cats,

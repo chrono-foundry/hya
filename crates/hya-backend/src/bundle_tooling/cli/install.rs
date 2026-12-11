@@ -12,15 +12,20 @@ use crate::app::bundle_registry::{
     VerifiedInstallCandidate, trust_tier_label,
 };
 use crate::app::config::state_profile;
+use crate::app::installed_bundle_refresh::{
+    PrerequisiteFailures, bundle_requirements, capabilities, partition_prerequisites,
+};
 use crate::bundle::{PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
-use crate::bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
+use crate::bundle_tooling::admin::{self as bundle_admin, Removed, SelfCheck};
 use crate::bundle_tooling::project_install::{
-    ProjectBundle, find_project_bundle, plan_project_install, try_project_bundles,
+    ProjectBundle, find_project_bundle, install_project_batch, plan_project_batch,
+    plan_project_install, try_project_bundles,
 };
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, BundleSpec, RegistryClient, RegistryConfig, RegistryEntry, RegistryError,
-    SelectedBundle, find_bundle, find_profile, parse_sha256, resolve_selected, select,
+    ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
+    RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, SelectedBundle, find_bundle,
+    find_profile, parse_sha256, pin_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::server::BundleListing;
@@ -49,6 +54,7 @@ struct Row {
     version: String,
     agents: String,
     state: String,
+    error: String,
     kind: String,
     scope: &'static str,
     hay: String,
@@ -60,16 +66,15 @@ struct InfoMeta<'a> {
     format: &'a str,
     path: Option<String>,
     state: &'a str,
+    error: &'a str,
     src_dig: Option<String>,
     prep_dig: &'a str,
 }
 enum Scoped {
     Project(Box<ProjectBundle>),
-    User(
-        Box<crate::app::bundle_registry::LoadedBundleRegistryRecord>,
-        bool,
-    ),
+    User(Box<crate::app::bundle_registry::LoadedBundleRegistryRecord>),
 }
+#[derive(Clone, Copy)]
 pub(super) struct RegOpts<'a> {
     pub(super) policy: NamespaceInstallPolicy,
     pub(super) scope: WriteScope,
@@ -165,6 +170,7 @@ fn to_row(l: BundleListing) -> Row {
         },
         kind: if un { "-".into() } else { l.kind },
         state,
+        error: l.error,
         scope,
         name: l.id,
         version: l.version,
@@ -172,15 +178,31 @@ fn to_row(l: BundleListing) -> Row {
     }
 }
 fn row_json(r: &Row) -> Value {
-    json!({ "name": r.name, "version": r.version, "agents": r.agents, "state": r.state, "kind": r.kind, "scope": r.scope })
+    let mut doc = json!({ "name": r.name, "version": r.version, "agents": r.agents, "state": r.state, "kind": r.kind, "scope": r.scope });
+    if r.state == "inactive" {
+        doc["error"] = json!(r.error);
+    }
+    doc
 }
 fn print_rows<'a>(rows: impl Iterator<Item = &'a Row>) {
     println!("NAME VERSION AGENT STATE KIND SCOPE");
     for r in rows {
         println!(
             "{} {} {} {} {} {}",
-            r.name, r.version, r.agents, r.state, r.kind, r.scope
+            r.name,
+            r.version,
+            r.agents,
+            display_state(&r.state, &r.error),
+            r.kind,
+            r.scope
         );
+    }
+}
+fn display_state<'a>(state: &'a str, error: &str) -> std::borrow::Cow<'a, str> {
+    if state == "inactive" {
+        format!("inactive ({error})").into()
+    } else {
+        state.into()
     }
 }
 fn print_info(cat: &PreparedCatalog, m: InfoMeta<'_>, is_json: bool) -> anyhow::Result<()> {
@@ -191,7 +213,7 @@ fn print_info(cat: &PreparedCatalog, m: InfoMeta<'_>, is_json: bool) -> anyhow::
     let id = &b.identity().id;
     let doc = json!({
         "name": id, "version": b.identity().version, "publisher": b.identity().publisher, "origin": m.origin, "scope": m.scope, "format": m.format, "path": m.path,
-        "state": m.state, "immutable": false, "source_digest": m.src_dig, "prepared_digest": m.prep_dig, "kind": b.kind().as_str(),
+        "state": m.state, "error": m.error, "requires": b.requires(), "overrides": b.overrides(), "immutable": false, "source_digest": m.src_dig, "prepared_digest": m.prep_dig, "kind": b.kind().as_str(),
         "agents": b.agents().iter().map(|a| &a.id).collect::<Vec<_>>(), "skills": rids(b.skills()), "commands": rids(b.commands()), "tools": rids(b.tools()),
         "mcp": rids(b.mcp()), "hooks": rids(b.hooks()), "extensions": rids(b.extensions()),
         "schemas": cat.bundle_schemas(id).iter().map(|s| json!({"scheme": s.scheme, "tool": s.tool, "writable": s.writable})).collect::<Vec<_>>(),
@@ -231,7 +253,13 @@ fn print_info(cat: &PreparedCatalog, m: InfoMeta<'_>, is_json: bool) -> anyhow::
     if let Some(p) = &m.path {
         kv("path", p);
     }
-    kv("state", m.state);
+    kv("state", &display_state(m.state, m.error));
+    if !b.requires().is_empty() {
+        kv("requires", &b.requires().join(", "));
+    }
+    if let Some(id) = b.overrides() {
+        kv("overrides", id);
+    }
     kv("immutable", "false");
     if let Some(d) = &m.src_dig {
         kv("source_digest", d);
@@ -304,6 +332,7 @@ pub(super) fn info_file(pkg: &Path, json: bool) -> anyhow::Result<()> {
             format: "public-v1",
             path: None,
             state: "inspected",
+            error: "",
             src_dig: Some(hex::encode(ins.source_digest)),
             prep_dig: ins.prepared.digest(),
         },
@@ -318,49 +347,6 @@ pub(super) fn format_schema_rows(schemas: &[crate::bundle::PreparedSchema]) -> S
     out
 }
 
-pub(super) async fn install_dispatch(
-    package: Option<PathBuf>,
-    claude: Option<PathBuf>,
-    sigstore: Option<PathBuf>,
-    opts: &RegOpts<'_>,
-) -> anyhow::Result<()> {
-    check(
-        sigstore.is_none()
-            || (opts.scope == WriteScope::User && package.is_some() && claude.is_none()),
-        "--sigstore requires a user-scope .hyabundle install",
-    )?;
-    match (package, claude) {
-        (Some(pkg), None) => {
-            let public = bundle_admin::inspect_installable(&pkg)?;
-            let prov = sigstore
-                .as_deref()
-                .map(|s| bundle_admin::verify_install_provenance(&pkg, s, &public))
-                .transpose()?;
-            install_inspected(public, prov, opts).await
-        }
-        (None, Some(src)) => {
-            let staged = stage_claude_source(&src).await?;
-            let res = match bundle_admin::inspect_installable(&staged) {
-                Ok(pub_) => install_inspected(pub_, None, opts).await,
-                Err(e) => Err(e.into()),
-            };
-            let _ = fs::remove_file(&staged);
-            res
-        }
-        (Some(_), Some(_)) => bail!("install accepts either a package or --claude, not both"),
-        (None, None) => bail!("install requires a bundle package or --claude"),
-    }
-}
-async fn prove_activation(
-    db: &str,
-    scope: WriteScope,
-    id: &str,
-    digest: &str,
-    reg: Option<&BundleRegistry>,
-    fb: &FindBackend,
-) -> anyhow::Result<()> {
-    prove_activation_many(db, scope, &[(id.to_owned(), digest.to_owned())], reg, fb).await
-}
 async fn prove_activation_many(
     db: &str,
     scope: WriteScope,
@@ -396,15 +382,41 @@ async fn prove_activation_here(
         Some(r) => r.disabled_bundle_ids(&state_profile()?).await?,
         None => BTreeSet::new(),
     };
-    let all_disabled = items.iter().all(|(id, _)| disabled.contains(id));
+    let selection = crate::bundle::BuiltinBundleSelection::full();
+    let directory = (scope == WriteScope::Project)
+        .then(project_dir)
+        .transpose()?;
+    let inventory =
+        bundle_admin::inventory(&state_profile()?, directory.as_deref(), Some(&selection)).await?;
+    let mut expected: BTreeSet<&str> = BTreeSet::new();
+    for (id, _) in items {
+        if let Some(unmet) = inventory
+            .inactive
+            .get(&(scope.as_str().to_owned(), id.clone()))
+        {
+            eprint!("warning: {id} installed but inactive ({unmet})");
+            for prerequisite in &unmet.disabled {
+                eprint!("; run 'hya bundle enable {prerequisite}'");
+            }
+            eprintln!();
+        } else if !disabled.contains(id) {
+            expected.insert(id.as_str());
+        }
+    }
+    let inactive = expected.is_empty().then(|| {
+        if items.iter().all(|(id, _)| disabled.contains(id)) {
+            "installed, disabled"
+        } else {
+            "installed, inactive"
+        }
+    });
     let Some(found) = fb(db).await else {
         println!(
             "activation: {}",
-            if all_disabled {
-                "installed, disabled".into()
-            } else {
-                format!("no backend runs for {db}; it loads when one starts")
-            }
+            inactive.map_or_else(
+                || format!("no backend runs for {db}; it loads when one starts"),
+                str::to_owned
+            )
         );
         return Ok(());
     };
@@ -412,18 +424,26 @@ async fn prove_activation_here(
         WriteScope::User => String::new(),
         WriteScope::Project => std::env::current_dir()?.to_string_lossy().into_owned(),
     };
-    let body = post_refresh(&found.url, &dir)
+    let mut body = post_refresh(&found.url, &dir)
         .await
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
-    let ids: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
-    report_refresh_errors_for(Some(&ids), &body.errors)
+    body.errors.retain(|error| {
+        !inventory
+            .inactive
+            .contains_key(&(scope.as_str().to_owned(), error.bundle_id.clone()))
+            || !error
+                .message
+                .starts_with(&format!("bundle `{}` is not loaded: ", error.bundle_id))
+    });
+    let installed: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+    report_refresh_errors_for(Some(&installed), &body.errors)
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
-    if all_disabled {
-        println!("activation: installed, disabled");
+    if let Some(status) = inactive {
+        println!("activation: {status}");
         return Ok(());
     }
     let missing = items.iter().find_map(|(id, digest)| {
-        (!disabled.contains(id)
+        (expected.contains(id.as_str())
             && !body
                 .bundles
                 .iter()
@@ -499,121 +519,6 @@ pub(super) async fn preview_install(
             })
         }
     }
-}
-async fn confirm_and_run_self_check(
-    public: &PublicPackageInspection,
-    sum: &str,
-    yes: bool,
-    r: impl std::io::BufRead,
-    w: impl std::io::Write,
-) -> anyhow::Result<SelfCheck> {
-    confirm_from(sum, "install", yes, r, w)?;
-    bundle_admin::run_install_check(public).await
-}
-async fn install_inspected(
-    public: PublicPackageInspection,
-    prov: Option<BundleInstallProvenance>,
-    o: &RegOpts<'_>,
-) -> anyhow::Result<()> {
-    let (policy, scope, yes, db, fb) = (o.policy, o.scope, o.yes, o.db, o.fb);
-    let tier = trust_tier_label(
-        prov.as_ref()
-            .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
-    );
-    let [b] = public.prepared.bundles() else {
-        bail!("package must contain one bundle");
-    };
-    let (id, digest) = (b.identity().clone(), b.digest().to_string());
-    let mut reg = if scope == WriteScope::User {
-        bundle_admin::existing_registry().await?
-    } else {
-        None
-    };
-    let prev = preview_install(&public, policy, scope, reg.as_ref()).await?;
-    if prev.action == BundleInstallAction::Unchanged && prov.is_none() {
-        crate::tool_loader::check_bundle_v3_compatibility(b)?;
-        let cur = match &reg {
-            Some(r) => r
-                .installed_summaries()
-                .await
-                .map_err(bundle_admin::store_error)?
-                .1
-                .get(&id.id)
-                .map_or("local", |s| trust_tier_label(s.trust_tier)),
-            None => "local",
-        };
-        println!(
-            "unchanged {} {} scope={} trust_tier={cur}",
-            id.id,
-            id.version,
-            scope.as_str()
-        );
-        return prove_activation(db, scope, &id.id, &digest, reg.as_ref(), fb).await;
-    }
-    let act = if prev.action == BundleInstallAction::Unchanged {
-        "verify and record provenance".into()
-    } else {
-        action_label(&prev.action)
-    };
-    let mut sum = format!(
-        "Install {} {} ({}) into {} scope\n  target: {}\n  action: {act}\n  trust_tier: {tier}\n",
-        id.id,
-        id.version,
-        b.kind().as_str(),
-        scope.as_str(),
-        prev.target
-    );
-    let agents: Vec<_> = b.agents().iter().map(|a| a.id.as_str()).collect();
-    if !agents.is_empty() {
-        let _ = writeln!(sum, "  agents: {}", agents.join(","));
-    }
-    if let Some(c) = b.check() {
-        let _ = writeln!(sum, "  check: {}", c.command.join(" "));
-    }
-    for d in &prev.displaced {
-        let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
-    }
-    report_self_check(
-        confirm_and_run_self_check(
-            &public,
-            &sum,
-            yes,
-            std::io::stdin().lock(),
-            std::io::stderr().lock(),
-        )
-        .await?,
-    );
-    if scope == WriteScope::User && reg.is_none() {
-        reg = Some(bundle_admin::open_registry().await?);
-    }
-    let proj = (scope == WriteScope::Project)
-        .then(project_dir)
-        .transpose()?;
-    let target = match (&reg, &proj) {
-        (Some(r), _) => InstallTarget::User(r),
-        (None, Some(d)) => InstallTarget::Project(d),
-        _ => bail!("user registry handle missing"),
-    };
-    let inst = bundle_admin::install_with_provenance(public, policy, target, prov).await?;
-    let verb = match inst.action {
-        BundleInstallAction::Install => "installed",
-        BundleInstallAction::Replace { .. } => "replaced",
-        BundleInstallAction::Unchanged => "unchanged",
-    };
-    match (inst.generation, inst.path) {
-        (Some(g), _) => println!(
-            "{verb} {} {} scope=user generation={g} trust_tier={tier}",
-            id.id, id.version
-        ),
-        (None, Some(p)) => println!(
-            "{verb} {} {} scope=project path={} trust_tier={tier}",
-            id.id,
-            id.version,
-            p.display()
-        ),
-        (None, None) => println!("{verb} {} {}", id.id, id.version),
-    }
-    prove_activation(db, scope, &id.id, &digest, reg.as_ref(), fb).await
 }
 pub(super) async fn remove(
     id: &str,
@@ -737,7 +642,7 @@ async fn resolve_scoped(id: &str, scope: ReadScope) -> anyhow::Result<Scoped> {
         )?))),
         ReadScope::User => installed_record_if_exists(id)
             .await?
-            .map(|(l, e)| Scoped::User(Box::new(l), e))
+            .map(|(l, _)| Scoped::User(Box::new(l)))
             .ok_or_else(nf),
         ReadScope::All => {
             if let Ok(b) = find_project_bundle(&project_dir()?, id) {
@@ -745,13 +650,29 @@ async fn resolve_scoped(id: &str, scope: ReadScope) -> anyhow::Result<Scoped> {
             }
             installed_record_if_exists(id)
                 .await?
-                .map(|(l, e)| Scoped::User(Box::new(l), e))
+                .map(|(l, _)| Scoped::User(Box::new(l)))
                 .ok_or_else(nf)
         }
     }
 }
-pub(super) async fn info(id: &str, scope: ReadScope, json: bool) -> anyhow::Result<()> {
-    match resolve_scoped(id, scope).await? {
+pub(super) async fn info(
+    id: &str,
+    scope: ReadScope,
+    sel: Option<&crate::bundle::BuiltinBundleSelection>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let bundle = resolve_scoped(id, scope).await?;
+    let scope_name = match &bundle {
+        Scoped::Project(_) => bundle_admin::SCOPE_PROJECT,
+        Scoped::User(..) => bundle_admin::SCOPE_USER,
+    };
+    let pdir = project_bundles_dir();
+    let listing = bundle_admin::listings(&state_profile()?, pdir.as_deref(), sel)
+        .await?
+        .into_iter()
+        .find(|row| row.id == id && row.scope == scope_name)
+        .context("bundle disappeared from the inventory")?;
+    match bundle {
         Scoped::Project(b) => print_info(
             b.prepared(),
             InfoMeta {
@@ -760,13 +681,14 @@ pub(super) async fn info(id: &str, scope: ReadScope, json: bool) -> anyhow::Resu
                 tier: "local",
                 format: "source",
                 path: Some(b.dir().display().to_string()),
-                state: "active",
+                state: &listing.state,
+                error: &listing.error,
                 src_dig: None,
                 prep_dig: b.prepared().digest(),
             },
             json,
         ),
-        Scoped::User(l, en) => print_info(
+        Scoped::User(l) => print_info(
             &l.prepared,
             InfoMeta {
                 origin: "installed",
@@ -774,7 +696,8 @@ pub(super) async fn info(id: &str, scope: ReadScope, json: bool) -> anyhow::Resu
                 tier: trust_tier_label(l.trust_tier),
                 format: "public-v1",
                 path: None,
-                state: if en { "active" } else { "disabled" },
+                state: &listing.state,
+                error: &listing.error,
                 src_dig: Some(hex::encode(l.record.source_digest)),
                 prep_dig: &l.record.prepared_digest,
             },
@@ -792,7 +715,7 @@ pub(super) async fn schema(name: &str, scope: ReadScope, is_json: bool) -> anyho
     } else {
         match resolve_scoped(name, scope).await? {
             Scoped::Project(b) => b.prepared().bundle_schemas(name).to_vec(),
-            Scoped::User(l, _) => l.prepared.bundle_schemas(name).to_vec(),
+            Scoped::User(l) => l.prepared.bundle_schemas(name).to_vec(),
         }
     };
     if is_json {
@@ -903,29 +826,10 @@ pub(super) async fn reg_info(id: &str, reg: Option<&str>) -> anyhow::Result<()> 
             .1,
     )
 }
-pub(super) async fn install_git(
-    git: &str,
-    reg: Option<&str>,
-    auto_tc: bool,
-    o: &RegOpts<'_>,
-) -> anyhow::Result<()> {
-    let target = ArtifactTarget::current()?;
-    let bytes = source_build::build(
-        &source_build::git_recipe(git)?,
-        &RegistryConfig::load()?.clients(reg)?,
-        &BuildOptions {
-            target: &target,
-            rustc: crate::version::RUSTC,
-            yes: o.yes,
-            auto_toolchain: auto_tc,
-            abi_sdk_override: None,
-        },
-    )
-    .await?;
-    install_inspected(bundle_admin::stage_and_inspect(&bytes)?, None, o).await
-}
 struct BundleMeta {
     id: String,
+    namespace: String,
+    overrides: Option<String>,
     version: String,
     kind: &'static str,
     digest: String,
@@ -952,22 +856,76 @@ enum AcquiredBundle {
     Project(Box<ReadyProjectBundle>),
 }
 
+struct RegistryClaim {
+    id: String,
+    namespace: String,
+    overrides: Option<String>,
+    version: Version,
+}
+
+impl AcquiredBundle {
+    fn registry_claim(
+        &self,
+        installed: &BTreeMap<String, InstalledBundleSummary>,
+    ) -> anyhow::Result<RegistryClaim> {
+        let meta = match self {
+            Self::User(item) => &item.meta,
+            Self::Project(item) => &item.meta,
+            Self::Unchanged {
+                required, version, ..
+            } => {
+                let b = &installed[&required.bundle_id].bundle;
+                return Ok(RegistryClaim {
+                    id: required.bundle_id.clone(),
+                    namespace: b.namespace().to_owned(),
+                    overrides: b.overrides().map(str::to_owned),
+                    version: version.parse()?,
+                });
+            }
+        };
+        Ok(RegistryClaim {
+            id: meta.id.clone(),
+            namespace: meta.namespace.clone(),
+            overrides: meta.overrides.clone(),
+            version: meta.version.parse()?,
+        })
+    }
+}
+
 fn prepare_inspected_bundle(
     mut public: PublicPackageInspection,
-    selected: &SelectedBundle,
+    selected: Option<&SelectedBundle>,
     scope: WriteScope,
     provenance: Option<BundleInstallProvenance>,
 ) -> anyhow::Result<AcquiredBundle> {
     let [b] = public.prepared.bundles() else {
         bail!("package must contain one bundle");
     };
-    if selected.artifact.is_some() {
-        selected.check_bundle_identity(b)?;
+    if let Some(selected) = selected {
+        if selected.artifact.is_some() {
+            selected.check_bundle_identity(b)?;
+        } else {
+            for req in b.requires() {
+                ensure!(
+                    selected
+                        .version
+                        .requires
+                        .iter()
+                        .any(
+                            |spec| spec.split_once('@').map_or(spec.as_str(), |(id, _)| id) == req
+                        ),
+                    "registry release for {} omits source prerequisite {req}",
+                    selected.manifest.id
+                );
+            }
+        }
     }
     crate::tool_loader::check_bundle_v3_compatibility(b)?;
     crate::app::bundle_registry::check_reserved_agents(b, &bundle_admin::reserved_agent_ids())?;
     let meta = BundleMeta {
         id: b.identity().id.clone(),
+        namespace: b.namespace().to_owned(),
+        overrides: b.overrides().map(str::to_owned),
         version: b.identity().version.clone(),
         kind: b.kind().as_str(),
         digest: b.digest().to_string(),
@@ -1010,7 +968,7 @@ fn format_user_install_summary(items: &[ReadyUserBundle], plans: &[BundleInstall
                 .as_ref()
                 .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
         );
-        let act = if plan.action == BundleInstallAction::Unchanged {
+        let act = if plan.action == BundleInstallAction::Unchanged && item.provenance.is_some() {
             "verify and record provenance".into()
         } else {
             action_label(&plan.action)
@@ -1040,7 +998,7 @@ fn format_user_install_summary(items: &[ReadyUserBundle], plans: &[BundleInstall
                 .as_ref()
                 .map_or(TrustTier::Local, BundleInstallProvenance::trust_tier),
         );
-        let act = if plan.action == BundleInstallAction::Unchanged {
+        let act = if plan.action == BundleInstallAction::Unchanged && item.provenance.is_some() {
             "verify and record provenance".into()
         } else {
             action_label(&plan.action)
@@ -1070,80 +1028,71 @@ async fn install_project_ready_list(
     if ready.is_empty() {
         return Ok(());
     }
-    let mut activation_items = Vec::with_capacity(ready.len());
-    let install_result = async {
-        for item in ready {
-            let (meta, public) = (item.meta, item.public);
-            let prev = preview_install(&public, o.policy, WriteScope::Project, None).await?;
-            if prev.action == BundleInstallAction::Unchanged {
-                println!(
-                    "unchanged {} {} scope=project trust_tier=local",
-                    meta.id, meta.version
-                );
-                activation_items.push((meta.id, meta.digest));
-                continue;
-            }
-            let act = action_label(&prev.action);
-            let mut sum = format!(
-                "Install {} {} ({}) into project scope\n  target: {}\n  action: {act}\n  trust_tier: local\n",
-                meta.id, meta.version, meta.kind, prev.target
+    let dir = project_dir()?;
+    let files: Vec<_> = ready
+        .iter()
+        .map(|item| item.public.files.as_slice())
+        .collect();
+    let reserved = bundle_admin::reserved_agent_ids();
+    let plans = plan_project_batch(&dir, &files, &reserved, o.policy)
+        .map_err(bundle_admin::project_error)?;
+    if plans
+        .iter()
+        .any(|p| p.action != BundleInstallAction::Unchanged)
+    {
+        let mut summary = format!("Install {} bundles into project scope\n", ready.len());
+        for (item, plan) in ready.iter().zip(&plans) {
+            let _ = writeln!(
+                summary,
+                "  - {} {} ({}) action={} trust_tier=local\n    target: {}",
+                item.meta.id,
+                item.meta.version,
+                item.meta.kind,
+                action_label(&plan.action),
+                plan.target.display()
             );
-            if !meta.agents.is_empty() {
-                let _ = writeln!(sum, "  agents: {}", meta.agents.join(","));
+            if !item.meta.agents.is_empty() {
+                let _ = writeln!(summary, "    agents: {}", item.meta.agents.join(","));
             }
-            if let Some(c) = &meta.check_cmd {
-                let _ = writeln!(sum, "  check: {}", c.join(" "));
+            if let Some(cmd) = &item.meta.check_cmd {
+                let _ = writeln!(summary, "    check: {}", cmd.join(" "));
             }
-            for d in &prev.displaced {
-                let _ = writeln!(sum, "  removes: {d} (namespace takeover)");
-            }
-            report_self_check(
-                confirm_and_run_self_check(
-                    &public,
-                    &sum,
-                    o.yes,
-                    std::io::stdin().lock(),
-                    std::io::stderr().lock(),
-                )
-                .await?,
-            );
-            let proj = project_dir()?;
-            let inst = bundle_admin::install_with_provenance(
-                public,
-                o.policy,
-                InstallTarget::Project(&proj),
-                None,
-            )
-            .await?;
-            let verb = match inst.action {
-                BundleInstallAction::Install => "installed",
-                BundleInstallAction::Replace { .. } => "replaced",
-                BundleInstallAction::Unchanged => "unchanged",
-            };
-            if let Some(p) = inst.path {
-                println!(
-                    "{verb} {} {} scope=project path={} trust_tier=local",
-                    meta.id,
-                    meta.version,
-                    p.display()
+            for displaced in &plan.displaced {
+                let _ = writeln!(
+                    summary,
+                    "    removes: {} (namespace takeover)",
+                    displaced.bundle_id()
                 );
-            } else {
-                println!("{verb} {} {}", meta.id, meta.version);
             }
-            activation_items.push((meta.id, meta.digest));
         }
-        Ok(())
-    }
-    .await;
-    let activation_result =
-        prove_activation_many(o.db, WriteScope::Project, &activation_items, None, o.fb).await;
-    if install_result.is_err() {
-        if let Err(error) = activation_result {
-            eprintln!("activation of the installed project bundles failed: {error:#}");
+        confirm(&summary, "install", o.yes)?;
+        for (item, plan) in ready.iter().zip(&plans) {
+            if plan.action != BundleInstallAction::Unchanged {
+                report_self_check(bundle_admin::run_install_check(&item.public).await?);
+            }
         }
-        return install_result;
     }
-    activation_result
+    let plans = install_project_batch(&dir, &files, &reserved, o.policy)
+        .map_err(bundle_admin::project_error)?;
+    let mut activation = Vec::with_capacity(ready.len());
+    for (item, plan) in ready.into_iter().zip(plans) {
+        let verb = match plan.action {
+            BundleInstallAction::Install => "installed",
+            BundleInstallAction::Replace { .. } => "replaced",
+            BundleInstallAction::Unchanged => "unchanged",
+        };
+        for warning in plan.cleanup_warnings {
+            eprintln!("warning: {warning}");
+        }
+        println!(
+            "{verb} {} {} scope=project path={} trust_tier=local",
+            item.meta.id,
+            item.meta.version,
+            plan.target.display()
+        );
+        activation.push((item.meta.id, item.meta.digest));
+    }
+    prove_activation_many(o.db, WriteScope::Project, &activation, None, o.fb).await
 }
 
 async fn install_user_ready_list(
@@ -1179,7 +1128,11 @@ async fn install_user_ready_list(
         )
     }
     .map_err(bundle_admin::store_error)?;
-    if !o.yes && !ready.is_empty() {
+    if !o.yes
+        && ready.iter().zip(&plans).any(|(item, plan)| {
+            plan.action != BundleInstallAction::Unchanged || item.provenance.is_some()
+        })
+    {
         let sum = format_user_install_summary(&ready, &plans);
         confirm_from(
             &sum,
@@ -1189,7 +1142,10 @@ async fn install_user_ready_list(
             std::io::stderr().lock(),
         )?;
     }
-    for item in &mut ready {
+    for (item, plan) in ready.iter_mut().zip(&plans) {
+        if plan.action == BundleInstallAction::Unchanged && item.provenance.is_none() {
+            continue;
+        }
         if let Some(pub_) = item.self_check_pkg.take() {
             report_self_check(bundle_admin::run_install_check(&pub_).await?);
         } else {
@@ -1202,7 +1158,10 @@ async fn install_user_ready_list(
     };
     let mut metas_and_tiers = Vec::with_capacity(ready.len());
     let mut batch_items = Vec::with_capacity(ready.len());
-    for item in ready {
+    for mut item in ready {
+        if let (Some(proof), Some(dir)) = (&mut item.provenance, reg.archive_cache_dir()) {
+            proof.externalize_into(dir);
+        }
         let tier = trust_tier_label(
             item.provenance
                 .as_ref()
@@ -1219,39 +1178,35 @@ async fn install_user_ready_list(
             BundleInstallAction::Replace { .. } => "replaced",
             BundleInstallAction::Unchanged => "unchanged",
         };
-        if let Some(g) = inst.generation {
-            println!(
-                "{verb} {} {} scope=user generation={g} trust_tier={tier}",
-                meta.id, meta.version
-            );
-        } else {
-            println!("{verb} {} {}", meta.id, meta.version);
-        }
+        println!(
+            "{verb} {} {} scope=user generation={} trust_tier={tier}",
+            meta.id, meta.version, inst.generation
+        );
     }
     Ok(Some(reg))
 }
 
-async fn install_selected_list(
+async fn acquire_selected(
     bundles: Vec<SelectedBundle>,
     installed: &BTreeMap<String, InstalledBundleSummary>,
-    reg: Option<BundleRegistry>,
-    req_off: bool,
+    reg: Option<&BundleRegistry>,
     target: &ArtifactTarget,
     auto_tc: bool,
     o: &RegOpts<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<AcquiredBundle>> {
     // Pre-fetch advisories once per unique registry before fanning out concurrent downloads.
     let mut advisory_regs: Vec<(RegistryClient, bool)> = Vec::new();
     for b in &bundles {
         let Some(art) = &b.artifact else {
             continue;
         };
-        let strict = req_off
+        let strict = o.require_official
             || b.registry.is_official()
             || b.manifest.trust_tier == "official"
-            || installed
-                .get(&b.manifest.id)
-                .is_some_and(|r| r.requires_official_replacement);
+            || (o.scope == WriteScope::User
+                && installed
+                    .get(&b.manifest.id)
+                    .is_some_and(|r| r.requires_official_replacement));
         let need_signed = strict || art.sigstore_bundle_url.is_some();
         if let Some((_, existing_signed)) = advisory_regs
             .iter_mut()
@@ -1266,16 +1221,17 @@ async fn install_selected_list(
         client.prefetch_advisories(*need_signed).await?;
     }
 
-    let mut slots: Vec<(usize, AcquiredBundle)> = Vec::with_capacity(bundles.len());
+    let mut slots = Vec::with_capacity(bundles.len());
     let mut prebuilt_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
     let mut source_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
 
     for (idx, b) in bundles.into_iter().enumerate() {
-        let strict = req_off
+        let strict = o.require_official
             || b.registry.is_official()
-            || installed
-                .get(&b.manifest.id)
-                .is_some_and(|r| r.requires_official_replacement);
+            || (o.scope == WriteScope::User
+                && installed
+                    .get(&b.manifest.id)
+                    .is_some_and(|r| r.requires_official_replacement));
         let strict_eff = strict || b.manifest.trust_tier == "official";
         if o.scope == WriteScope::User
             && let Some(art) = &b.artifact
@@ -1322,7 +1278,7 @@ async fn install_selected_list(
     // Stage archives during confirmed user installs to bound memory. Staged
     // archives are removed on drop, including when a batch fails before commit.
     let pre_archive_dir = if o.scope == WriteScope::User && o.yes {
-        if let Some(r) = reg.as_ref() {
+        if let Some(r) = reg {
             r.archive_cache_dir().map(|p| Arc::new(p.to_path_buf()))
         } else {
             crate::app::bundle_registry::user_registry_cache_dirs()
@@ -1387,7 +1343,7 @@ async fn install_selected_list(
                                 {
                                     p.externalize_into(dir);
                                 }
-                                prepare_inspected_bundle(pub_, &b, scope, provenance)
+                                prepare_inspected_bundle(pub_, Some(&b), scope, provenance)
                             },
                         )
                         .await?;
@@ -1418,18 +1374,39 @@ async fn install_selected_list(
             if let (Some(p), Some(dir)) = (prov.as_mut(), pre_archive_dir.as_deref()) {
                 p.externalize_into(dir);
             }
-            let item = prepare_inspected_bundle(pub_, &b, o.scope, prov)?;
+            let item = prepare_inspected_bundle(pub_, Some(&b), o.scope, prov)?;
             slots.push((idx, item));
         }
     }
 
     slots.sort_by_key(|(idx, _)| *idx);
+    Ok(slots.into_iter().map(|(_, item)| item).collect())
+}
 
+async fn install_acquired(
+    items: Vec<AcquiredBundle>,
+    installed_prerequisites: BTreeSet<String>,
+    installed: &BTreeMap<String, InstalledBundleSummary>,
+    reg: Option<BundleRegistry>,
+    o: &RegOpts<'_>,
+) -> anyhow::Result<()> {
     let mut ready_user = Vec::new();
     let mut ready_project = Vec::new();
-    let mut required_unchanged = Vec::new();
+    let mut required_unchanged: Vec<_> = installed_prerequisites
+        .into_iter()
+        .filter(|_| o.scope == WriteScope::User)
+        .map(|id| {
+            let r = &installed[&id];
+            RequiredUnchangedBundle {
+                bundle_id: id,
+                prepared_digest: r.prepared_digest.clone(),
+                source_digest: r.source_digest,
+                require_official_archive_sha256: o.require_official.then_some(r.source_digest),
+            }
+        })
+        .collect();
     let mut activation_items = Vec::new();
-    for (_, item) in slots {
+    for item in items {
         match item {
             AcquiredBundle::Unchanged {
                 required,
@@ -1457,61 +1434,330 @@ async fn install_selected_list(
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
 }
-pub(super) async fn reg_install(
-    spec: Option<BundleSpec>,
-    profile: Option<&str>,
-    reg: Option<&str>,
-    from_src: bool,
-    auto_tc: bool,
+pub(super) struct TargetOpts {
+    pub(super) claude: Option<PathBuf>,
+    pub(super) profile: Option<String>,
+    pub(super) registry: Option<String>,
+    pub(super) sigstore: Option<PathBuf>,
+    pub(super) from_source: bool,
+    pub(super) auto_toolchain: bool,
+    pub(super) no_deps: bool,
+}
+
+pub(super) async fn install_targets(
+    targets: Vec<PathBuf>,
+    t: TargetOpts,
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
-    let (mut clients, mut req_off) = (RegistryConfig::load()?.clients(reg)?, o.require_official);
-    let roots = if let Some(name) = profile {
+    ensure!(
+        !targets.is_empty() || t.claude.is_some() || t.profile.is_some(),
+        "install requires one or more bundle targets, --claude, or --profile"
+    );
+    let is_git = |path: &Path| path.to_str().is_some_and(|s| s.starts_with("git:"));
+    let is_archive = |path: &Path| {
+        path.extension().is_some_and(|ext| ext == "hyabundle")
+            || (t.registry.is_none() && !o.require_official && path.is_file())
+    };
+    ensure!(
+        t.sigstore.is_none()
+            || (o.scope == WriteScope::User
+                && matches!(targets.as_slice(), [p] if !is_git(p) && p.extension().is_some_and(|ext| ext == "hyabundle"))),
+        "--sigstore requires a user-scope install of a single local .hyabundle archive"
+    );
+    ensure!(
+        !o.require_official || targets.iter().all(|p| !is_git(p) && !is_archive(p)),
+        "--require-official requires registry archive targets"
+    );
+
+    let target = ArtifactTarget::current()?;
+    let needs_registry = t.profile.is_some()
+        || t.registry.is_some()
+        || targets.iter().any(|p| is_git(p) || !is_archive(p));
+    let mut clients = if needs_registry {
+        RegistryConfig::load()?.clients(t.registry.as_deref())?
+    } else {
+        Vec::new()
+    };
+    let mut req_off = o.require_official;
+    let mut roots = Vec::new();
+    let mut local = Vec::new();
+    if let Some(name) = t.profile.as_deref() {
         let (pos, prof) = find_profile(&clients, name).await?;
         let origin = clients.remove(pos);
         req_off |= origin.is_official();
         clients.insert(0, origin);
-        prof.bundles
-            .iter()
-            .map(|s| s.parse())
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        vec![spec.context("expected a bundle ID")?]
-    };
-    let ((existing_reg, installed), target) = (
-        if o.scope == WriteScope::User {
-            open_existing_user_state().await?
+        for spec in prof.bundles {
+            roots.push(spec.parse()?);
+        }
+    }
+    if let Some(src) = t.claude {
+        let staged = stage_claude_source(&src).await?;
+        let inspected = bundle_admin::inspect_installable(&staged);
+        let _ = fs::remove_file(staged);
+        local.push((inspected?, None));
+    }
+    for path in targets {
+        if let Some(spec) = path.to_str().filter(|s| s.starts_with("git:")) {
+            let bytes = source_build::build(
+                &source_build::git_recipe(spec)?,
+                &clients,
+                &BuildOptions {
+                    target: &target,
+                    rustc: crate::version::RUSTC,
+                    yes: o.yes,
+                    auto_toolchain: t.auto_toolchain,
+                    abi_sdk_override: None,
+                },
+            )
+            .await?;
+            local.push((bundle_admin::stage_and_inspect(&bytes)?, None));
+        } else if is_archive(&path) {
+            let public = bundle_admin::inspect_installable(&path)?;
+            let provenance = t
+                .sigstore
+                .as_deref()
+                .map(|s| bundle_admin::verify_install_provenance(&path, s, &public))
+                .transpose()?;
+            local.push((public, provenance));
         } else {
-            (None, BTreeMap::new())
-        },
-        ArtifactTarget::current()?,
-    );
-    let bundles = resolve_selected(&clients, &roots, &target, from_src)
+            roots.push(
+                path.to_str()
+                    .with_context(|| format!("invalid bundle target {}", path.display()))?
+                    .parse()
+                    .with_context(|| format!("invalid bundle target {}", path.display()))?,
+            );
+        }
+    }
+
+    if !needs_registry
+        && !t.no_deps
+        && local
+            .iter()
+            .any(|(pkg, _)| !pkg.prepared.bundles()[0].requires().is_empty())
+    {
+        clients = RegistryConfig::load()?.clients(None)?;
+    }
+
+    let (reg, installed) = open_existing_user_state().await?;
+    let project = if o.scope == WriteScope::Project {
+        try_project_bundles(&project_dir()?)?
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let local_bundles: Vec<_> = local
+        .iter()
+        .map(|(pkg, _)| &pkg.prepared.bundles()[0])
+        .collect();
+    let disabled = if !t.no_deps
+        && o.scope == WriteScope::Project
+        && let Some(reg) = &reg
+    {
+        reg.disabled_bundle_ids(&state_profile()?).await?
+    } else {
+        BTreeSet::new()
+    };
+    // Project overlays can only reuse bundles from the user catalog that its
+    // own scope can satisfy. Disabled bundles still count for installation.
+    let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {
+        partition_prerequisites(
+            installed.values().map(|r| &r.bundle).collect(),
+            &PrerequisiteFailures::default(),
+            bundle_requirements,
+        )
+        .0
+        .into_iter()
+        .map(|b| b.identity().id.as_str())
+        .collect::<BTreeSet<_>>()
+    });
+    let opts = RegOpts {
+        require_official: req_off,
+        ..*o
+    };
+    // Targets are installed whatever the plan is, and only their archives
+    // carry the `overrides` and namespace claims the plan needs. Only a
+    // sibling target can pin a target's version.
+    let targets_only = ResolveOptions {
+        no_deps: true,
+        ..ResolveOptions::default()
+    };
+    let pinned = if roots.len() > 1 && !t.no_deps {
+        pin_roots(&clients, &roots, &target, t.from_source).await?
+    } else {
+        roots.clone()
+    };
+    let selected = resolve_selected(&clients, &pinned, &target, t.from_source, &targets_only)
         .await
-        .map_err(|e| {
-            if let Some(RegistryError::NoMatchingNativeArtifact {
-                bundle_id,
-                version,
-                has_source_recipe: true,
-                ..
-            }) = e.downcast_ref()
-            {
-                let h = format!("{e}; try hya bundle install {bundle_id}@{version} --from-source");
-                return e.context(h);
-            }
-            e
-        })?;
-    install_selected_list(
-        bundles,
+        .map_err(install_resolution_error)?
+        .bundles;
+    let fetched = acquire_selected(
+        selected.clone(),
         &installed,
-        existing_reg,
-        req_off,
+        reg.as_ref(),
         &target,
-        auto_tc,
-        o,
+        t.auto_toolchain,
+        &opts,
     )
-    .await
+    .await?;
+    let mut acquired: Vec<_> = selected.into_iter().zip(fetched).collect();
+    let mut used = BTreeSet::new();
+    if !t.no_deps {
+        let claims = acquired
+            .iter()
+            .map(|(_, item)| item.registry_claim(&installed))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut options = ResolveOptions::default();
+        let mut ids = BTreeSet::new();
+        let mut namespaces = BTreeSet::new();
+        let mut project_shadows = BTreeSet::new();
+        let candidates = local_bundles
+            .iter()
+            .copied()
+            .map(|b| (b, false, None))
+            .chain(project.iter().map(|p| (p.bundle(), true, None)))
+            .chain(
+                installed
+                    .values()
+                    .filter(|r| {
+                        user_catalog
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(r.bundle_id.as_str()))
+                    })
+                    .map(|r| (&r.bundle, true, Some(r))),
+            );
+        for (bundle, reused, installed_record) in candidates {
+            let scope = installed_record.map_or(o.scope, |_| WriteScope::User);
+            let id = &bundle.identity().id;
+            let ns = bundle.namespace();
+            if reused
+                && claims.iter().any(|c| {
+                    let shadows_user = o.scope == WriteScope::Project && scope == WriteScope::User;
+                    let claims_namespace = if shadows_user {
+                        !disabled.contains(&c.id)
+                    } else {
+                        o.policy == NamespaceInstallPolicy::OverwriteConflicts
+                    };
+                    c.id == *id || (claims_namespace && c.namespace == ns)
+                })
+            {
+                continue;
+            }
+            if ids.contains(id.as_str())
+                || namespaces.contains(&(scope.as_str(), ns))
+                || (scope == WriteScope::User && project_shadows.contains(ns))
+            {
+                continue;
+            }
+            ids.insert(id.as_str());
+            namespaces.insert((scope.as_str(), ns));
+            if scope == WriteScope::Project && !disabled.contains(id) {
+                project_shadows.insert(ns);
+            }
+            if roots.iter().any(|spec: &BundleSpec| spec.id == *id)
+                || (req_off
+                    && !installed_record.is_some_and(|r| r.trust_tier == TrustTier::Official))
+            {
+                continue;
+            }
+            let version = Version::parse(&bundle.identity().version)?;
+            for key in capabilities(bundle_requirements(bundle)) {
+                options
+                    .provided
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(PrerequisiteProvider {
+                        id: id.clone(),
+                        version: version.clone(),
+                        requires: bundle.requires().to_vec(),
+                        source: if reused {
+                            ProviderSource::Installed
+                        } else {
+                            ProviderSource::Local
+                        },
+                    });
+            }
+        }
+        for claim in claims {
+            if let Some(alias) = &claim.overrides {
+                options
+                    .provided
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(PrerequisiteProvider {
+                        id: claim.id.clone(),
+                        version: claim.version.clone(),
+                        requires: Vec::new(),
+                        source: ProviderSource::Registry,
+                    });
+            }
+        }
+        for bundle in &local_bundles {
+            for req in bundle.requires() {
+                options
+                    .requires
+                    .push((bundle.identity().id.clone(), req.parse()?));
+            }
+        }
+        // One plan from the claims known before acquiring prerequisites.
+        // Registry metadata does not carry a prerequisite's own claims.
+        let plan = resolve_selected(&clients, &roots, &target, t.from_source, &options)
+            .await
+            .map_err(install_resolution_error)?;
+        let mut targets = std::mem::take(&mut acquired);
+        let needed: Vec<_> = plan
+            .bundles
+            .iter()
+            .filter(|b| !targets.iter().any(|(a, _)| a.same_release(b)))
+            .cloned()
+            .collect();
+        let mut fetched = acquire_selected(
+            needed,
+            &installed,
+            reg.as_ref(),
+            &target,
+            t.auto_toolchain,
+            &opts,
+        )
+        .await?
+        .into_iter();
+        for b in plan.bundles {
+            let item = match targets.iter().position(|(a, _)| a.same_release(&b)) {
+                Some(i) => targets.swap_remove(i).1,
+                None => fetched
+                    .next()
+                    .context("acquired fewer releases than planned")?,
+            };
+            acquired.push((b, item));
+        }
+        used = plan.installed_prerequisites;
+    }
+    let mut items = local
+        .into_iter()
+        .map(|(public, provenance)| prepare_inspected_bundle(public, None, o.scope, provenance))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    items.extend(acquired.into_iter().map(|(_, item)| item));
+    install_acquired(items, used, &installed, reg, &opts).await
 }
+
+fn install_resolution_error(e: anyhow::Error) -> anyhow::Error {
+    if let Some(RegistryError::NoMatchingNativeArtifact {
+        bundle_id,
+        version,
+        has_source_recipe: true,
+        ..
+    }) = e.downcast_ref()
+    {
+        let hint = format!("{e}; try hya bundle install {bundle_id}@{version} --from-source");
+        return e.context(hint);
+    }
+    if e.chain().count() > 1 && matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))) {
+        return e.context("cannot resolve prerequisite; configure a registry that provides it, install the bundle that provides it through `overrides` first, or retry with --no-deps");
+    }
+    e
+}
+
 pub(super) async fn reg_upgrade(
     id: Option<&str>,
     reg: Option<&str>,
@@ -1587,14 +1833,22 @@ pub(super) async fn reg_upgrade(
         println!("no bundle upgrades available");
         return Ok(());
     }
-    let bundles = resolve_selected(&clients, &roots, &target, false).await?;
-    install_selected_list(
-        bundles,
+    let resolved =
+        resolve_selected(&clients, &roots, &target, false, &ResolveOptions::default()).await?;
+    let items = acquire_selected(
+        resolved.bundles,
         &installed,
-        existing_reg,
-        o.require_official,
+        existing_reg.as_ref(),
         &target,
         false,
+        o,
+    )
+    .await?;
+    install_acquired(
+        items,
+        resolved.installed_prerequisites,
+        &installed,
+        existing_reg,
         o,
     )
     .await

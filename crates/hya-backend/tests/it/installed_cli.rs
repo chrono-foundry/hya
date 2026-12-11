@@ -683,3 +683,863 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     assert!(err.to_string().contains("reserved by hya core"), "{err}");
     Ok(())
 }
+
+fn prerequisite_package(
+    scratch: &Scratch,
+    name: &str,
+    manifest: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    prerequisite_package_version(scratch, name, "1.0.0", manifest)
+}
+
+fn prerequisite_package_version(
+    scratch: &Scratch,
+    name: &str,
+    version: &str,
+    manifest: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    use hya_backend::bundle::{BundleSource, SourceFile};
+    let yaml = format!(
+        "schema_version: 2\nkind: Bundle\nidentity: {{ id: local/{name}, version: {version}, publisher: local }}\n{manifest}"
+    );
+    let bytes = hya_backend::bundle_tooling::write_public_package(&BundleSource::new(
+        name,
+        vec![
+            SourceFile::new("bundle.yaml", yaml),
+            SourceFile::new("server.sh", "exit 0\n"),
+        ],
+    ))?;
+    let path = scratch.0.join(format!("{name}.hyabundle"));
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn write_prerequisite_release(
+    scratch: &Scratch,
+    name: &str,
+    requires: &[&str],
+    manifest: &str,
+) -> TestResult {
+    write_prerequisite_version(scratch, name, "1.0.0", requires, manifest)
+}
+
+fn write_prerequisite_version(
+    scratch: &Scratch,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    manifest: &str,
+) -> TestResult {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let ids = requires
+        .iter()
+        .map(|req| req.split_once('@').map_or(*req, |(id, _)| id))
+        .collect::<Vec<_>>();
+    let bytes = std::fs::read(prerequisite_package_version(
+        scratch,
+        name,
+        version,
+        &format!("requires: {}\n{manifest}", json!(ids)),
+    )?)?;
+    let root = scratch.0.join("registry");
+    let filename = format!("{name}.hyabundle");
+    std::fs::write(root.join(&filename), &bytes)?;
+    let manifests = root.join("v2/bundles/local");
+    std::fs::create_dir_all(&manifests)?;
+    std::fs::write(
+        manifests.join(format!("{name}.json")),
+        serde_json::to_vec(&json!({
+            "schema_version": 2, "id": format!("local/{name}"), "publisher": "local", "trust_tier": "local",
+            "versions": [{
+                "version": version, "published_at": "", "requires": requires, "runtime_kind": "static",
+                "artifacts": [{ "target": "any", "filename": filename, "download_url": filename,
+                    "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len() }],
+            }],
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn prerequisite_registry(scratch: &Scratch, releases: &[(&str, &[&str])]) -> TestResult {
+    let root = scratch.0.join("registry");
+    let well_known = root.join(".well-known");
+    std::fs::create_dir_all(&well_known)?;
+    std::fs::write(
+        well_known.join("hya-registry-v2.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "protocol_version": 2, "name": "fixture", "index_url": "v2/index.json",
+            "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+        }))?,
+    )?;
+    for &(name, requires) in releases {
+        write_prerequisite_release(scratch, name, requires, "")?;
+    }
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "disable official registry",
+        &run(&["bundle", "registry", "remove", "official"])?,
+    );
+    let url = url::Url::from_directory_path(root).expect("fixture registry URL");
+    assert_success(
+        "add file registry",
+        &run(&["bundle", "registry", "add", "fixture", url.as_str()])?,
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_install_resolves_mixed_targets_in_one_batch() -> TestResult {
+    let scratch = Scratch::new("bundle-batch")?;
+    prerequisite_registry(&scratch, &[("network", &[]), ("other", &[])])?;
+    prerequisite_package(
+        &scratch,
+        "app",
+        "requires: [local/network, local/local-only]\n",
+    )?;
+    prerequisite_package(&scratch, "local-only", "")?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    let out = run(&[
+        "bundle",
+        "install",
+        "-y",
+        "app.hyabundle",
+        "local-only.hyabundle",
+        "local/other",
+    ])?;
+    assert_success("install mixed targets", &out);
+    let installed = String::from_utf8(out.stdout)?;
+    for id in ["app", "local-only", "network", "other"] {
+        assert!(
+            installed.contains(&format!(
+                "installed local/{id} 1.0.0 scope=user generation=1"
+            )),
+            "{installed}"
+        );
+    }
+    let out = run(&["bundle", "install", "-y", "local/network", "local/other"])?;
+    assert_success("install multiple registry IDs", &out);
+
+    prerequisite_package(&scratch, "scope-dep", "namespace: shared\n")?;
+    prerequisite_package(&scratch, "scope-mask", "namespace: shared\n")?;
+    assert_success(
+        "install user dependency",
+        &run(&["bundle", "install", "-y", "scope-dep.hyabundle"])?,
+    );
+    assert_success(
+        "install project bundle sharing a namespace",
+        &run(&[
+            "bundle",
+            "install",
+            "--scope",
+            "project",
+            "-y",
+            "scope-mask.hyabundle",
+        ])?,
+    );
+    assert_success(
+        "disable project bundle sharing a namespace",
+        &run(&["bundle", "disable", "local/scope-mask"])?,
+    );
+
+    prerequisite_package(
+        &scratch,
+        "project-app",
+        "requires: [local/project-dep, local/network, local/scope-dep]\n",
+    )?;
+    prerequisite_package(&scratch, "project-dep", "")?;
+    let out = run(&[
+        "bundle",
+        "install",
+        "--scope",
+        "project",
+        "-y",
+        "project-app.hyabundle",
+        "project-dep.hyabundle",
+    ])?;
+    assert_success("install local project batch with a user prerequisite", &out);
+    let out = run(&["bundle", "list", "--scope", "project"])?;
+    assert_success("list project bundles", &out);
+    assert!(
+        String::from_utf8(out.stdout)?.contains("local/project-app 1.0.0  active Bundle project")
+    );
+    prerequisite_package(&scratch, "network", "requires: [local/unpublished]\n")?;
+    let out = run(&[
+        "bundle",
+        "install",
+        "--scope",
+        "project",
+        "--no-deps",
+        "-y",
+        "network.hyabundle",
+    ])?;
+    assert_success(
+        "install inactive project bundle shadowing user prerequisite",
+        &out,
+    );
+    let out = run(&["bundle", "list", "--json"])?;
+    assert_success("list shadowed prerequisite", &out);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)?;
+    let row = |id: &str, scope: &str| {
+        rows.iter()
+            .find(|r| r["name"] == id && r["scope"] == scope)
+            .expect("bundle listing")
+    };
+    assert_eq!(row("local/network", "user")["state"], "shadowed");
+    assert_eq!(
+        row("local/network", "project")["error"],
+        "missing local/unpublished"
+    );
+    assert_eq!(
+        row("local/project-app", "project")["error"],
+        "missing local/unpublished"
+    );
+    let out = run(&["bundle", "info", "--scope", "user", "local/network"])?;
+    assert_success("inspect shadowed user bundle", &out);
+    assert!(String::from_utf8(out.stdout)?.contains("state=shadowed"));
+    Ok(())
+}
+
+#[test]
+fn bundle_install_uses_installed_overrides_and_no_deps() -> TestResult {
+    let scratch = Scratch::new("bundle-installed-deps")?;
+    prerequisite_registry(
+        &scratch,
+        &[
+            ("remote-app", &["local/capability@1.0.0"]),
+            ("direct-app", &["local/replacement"]),
+            ("pinned-app", &["local/capability@2.0.0"]),
+            ("missing-app", &["local/unpublished"]),
+        ],
+    )?;
+    prerequisite_package(&scratch, "replacement", "overrides: local/capability\n")?;
+    prerequisite_package(&scratch, "local-app", "requires: [local/unpublished]\n")?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install local replacement",
+        &run(&["bundle", "install", "-y", "replacement.hyabundle"])?,
+    );
+    assert_success(
+        "install against local override",
+        &run(&["bundle", "install", "-y", "local/remote-app"])?,
+    );
+    assert_success(
+        "install against local ID",
+        &run(&["bundle", "install", "-y", "local/direct-app"])?,
+    );
+
+    let out = run(&["bundle", "install", "-y", "local/pinned-app"])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(combined_text(&out).contains("local/pinned-app requires local/capability"));
+    let before = run(&["bundle", "list", "--json"])?;
+    let out = run(&[
+        "bundle",
+        "install",
+        "-y",
+        "local-app.hyabundle",
+        "local/missing-app",
+    ])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(combined_text(&out).contains("local/missing-app requires local/unpublished"));
+    assert_eq!(run(&["bundle", "list", "--json"])?.stdout, before.stdout);
+    let out = run(&["bundle", "install", "-y", "local-app.hyabundle"])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(combined_text(&out).contains("local/local-app requires local/unpublished"));
+    let out = run(&[
+        "bundle",
+        "install",
+        "-y",
+        "--no-deps",
+        "local-app.hyabundle",
+        "local/missing-app",
+    ])?;
+    assert_success("skip both local and registry prerequisites", &out);
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(
+        stderr
+            .matches("installed but inactive (missing local/unpublished)")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    let out = run(&["bundle", "list"])?;
+    assert_success("list inactive bundles", &out);
+    assert!(String::from_utf8(out.stdout)?.contains("inactive (missing local/unpublished)"));
+    let marker = scratch.0.join("check-ran");
+    prerequisite_package(
+        &scratch,
+        "confirm",
+        &format!(
+            "check: {{ command: [sh, -c, 'touch {}'] }}\n",
+            marker.display()
+        ),
+    )?;
+    let out = run(&["bundle", "install", "confirm.hyabundle"])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(
+        combined_text(&out).contains("cancelled"),
+        "{}",
+        combined_text(&out)
+    );
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn bundle_prerequisite_diagnostics_explain_disabled_cli_commands() -> TestResult {
+    let scratch = Scratch::new("bundle-inactive-cli")?;
+    prerequisite_registry(&scratch, &[])?;
+    prerequisite_package(&scratch, "network", "")?;
+    prerequisite_package(
+        &scratch,
+        "bot",
+        r#"requires: [local/network]
+assets: [{ id: server, path: server.sh }]
+runtime: { kind: js, mode: process, command: [sh, server.sh] }
+apis:
+  - { id: init, method: POST, scope: global, path: /init, description: Initialize }
+cli:
+  - name: bot
+    about: Assistant bot commands
+    subcommands:
+      - { name: init, about: Initialize, api: init }
+  - { parent: [session], name: bot-init, about: Initialize, api: init }
+"#,
+    )?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install prerequisite",
+        &run(&["bundle", "install", "-y", "network.hyabundle"])?,
+    );
+    assert_success(
+        "install dependent",
+        &run(&["bundle", "install", "-y", "bot.hyabundle"])?,
+    );
+    assert_success("dependent command is mounted", &run(&["bot", "--help"])?);
+    assert_success(
+        "disable prerequisite",
+        &run(&["bundle", "disable", "local/network"])?,
+    );
+    for cmd in [&["bot", "init"][..], &["session", "bot-init"]] {
+        let out = run(cmd)?;
+        assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+        let diag = format!(
+            "subcommand '{}' is provided by bundle 'local/bot', which is not loaded (disabled local/network)",
+            if cmd[0] == "bot" {
+                "bot"
+            } else {
+                "session bot-init"
+            }
+        );
+        assert!(
+            combined_text(&out).contains(&diag),
+            "{}",
+            combined_text(&out)
+        );
+    }
+    let out = run(&["bundle", "install", "-y", "bot.hyabundle"])?;
+    assert_success("install with disabled prerequisite", &out);
+    assert!(String::from_utf8(out.stderr)?.contains("hya bundle enable local/network"));
+    let out = run(&["bundle", "list", "--json"])?;
+    assert_success("list bundles", &out);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)?;
+    let bot = rows
+        .iter()
+        .find(|row| row["name"] == "local/bot")
+        .expect("bot listing");
+    assert_eq!(bot["state"], "inactive");
+    assert_eq!(bot["error"], "disabled local/network");
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "local/network" && row["state"] == "disabled")
+    );
+    let out = run(&["bundle", "info", "local/bot"])?;
+    assert_success("show bundle info", &out);
+    let info = String::from_utf8(out.stdout)?;
+    assert!(
+        info.contains("state=inactive (disabled local/network)"),
+        "{info}"
+    );
+    assert!(info.contains("requires=local/network"), "{info}");
+    let out = run(&["doctor", "--json"])?;
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let checks = doc["checks"].as_array().expect("doctor checks");
+    let bundles = checks
+        .iter()
+        .find(|check| check["name"] == "bundles")
+        .expect("bundles check");
+    assert_eq!(bundles["ok"], true);
+    assert!(
+        bundles["detail"]
+            .as_str()
+            .expect("check detail")
+            .contains("local/bot: disabled local/network")
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_review_resolves_requirements_of_installed_prerequisites() -> TestResult {
+    for available in [true, false] {
+        let scratch = Scratch::new("bundle-transitive-install")?;
+        prerequisite_registry(&scratch, if available { &[("leaf", &[])] } else { &[] })?;
+        prerequisite_package(&scratch, "mid", "requires: [local/leaf]\n")?;
+        prerequisite_package(&scratch, "app", "requires: [local/mid]\n")?;
+        let run = |args: &[&str]| scratch.hya().args(args).output();
+        assert_success(
+            "install middle alone",
+            &run(&["bundle", "install", "-y", "--no-deps", "mid.hyabundle"])?,
+        );
+        let before = run(&["bundle", "list", "--json"])?;
+        let out = run(&["bundle", "install", "-y", "app.hyabundle"])?;
+        if available {
+            assert_success("install app and missing leaf", &out);
+            let installed = String::from_utf8(out.stdout)?;
+            for id in ["app", "leaf"] {
+                assert!(
+                    installed.contains(&format!(
+                        "installed local/{id} 1.0.0 scope=user generation=2"
+                    )),
+                    "{installed}"
+                );
+            }
+            let list = run(&["bundle", "list"])?;
+            assert_success("list restored chain", &list);
+            assert!(!String::from_utf8(list.stdout)?.contains("inactive"));
+        } else {
+            assert!(!out.status.success(), "{}", combined_text(&out));
+            assert!(
+                combined_text(&out).contains("local/mid requires local/leaf"),
+                "{}",
+                combined_text(&out)
+            );
+            assert_eq!(run(&["bundle", "list", "--json"])?.stdout, before.stdout);
+            prerequisite_package(&scratch, "leaf", "")?;
+            let out = run(&[
+                "bundle",
+                "install",
+                "--scope",
+                "project",
+                "-y",
+                "app.hyabundle",
+                "leaf.hyabundle",
+            ])?;
+            assert!(!out.status.success(), "{}", combined_text(&out));
+            assert!(
+                combined_text(&out).contains("local/app requires local/mid"),
+                "{}",
+                combined_text(&out)
+            );
+            assert!(!scratch.0.join(".hya/bundles").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_review_reports_transitive_disabled_override() -> TestResult {
+    let scratch = Scratch::new("bundle-transitive-disabled")?;
+    prerequisite_registry(&scratch, &[])?;
+    prerequisite_package(&scratch, "replacement", "overrides: local/leaf\n")?;
+    prerequisite_package(&scratch, "mid", "requires: [local/leaf]\n")?;
+    prerequisite_package(&scratch, "app", "requires: [local/mid]\n")?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install middle and override",
+        &run(&[
+            "bundle",
+            "install",
+            "-y",
+            "mid.hyabundle",
+            "replacement.hyabundle",
+        ])?,
+    );
+    assert_success(
+        "disable leaf provider",
+        &run(&["bundle", "disable", "local/replacement"])?,
+    );
+    let out = run(&["bundle", "install", "-y", "app.hyabundle"])?;
+    assert_success("install with disabled transitive prerequisite", &out);
+    let warnings = String::from_utf8(out.stderr)?;
+    assert!(
+        warnings.contains("local/app installed but inactive (disabled local/replacement)"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("hya bundle enable local/replacement"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("local/mid installed"), "{warnings}");
+    let out = run(&["bundle", "list", "--json"])?;
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)?;
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "local/app" && row["error"] == "disabled local/replacement"),
+        "{rows:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_review_refresh_names_disabled_prerequisite() -> TestResult {
+    let scratch = Scratch::new("bundle-refresh-disabled")?;
+    prerequisite_package(&scratch, "leaf", "")?;
+    prerequisite_package(&scratch, "app", "requires: [local/leaf]\n")?;
+    let run = |args: &[&str]| {
+        scratch
+            .hya()
+            .arg("--db")
+            .arg(scratch.db())
+            .args(args)
+            .output()
+    };
+    assert_success(
+        "install active pair",
+        &run(&["bundle", "install", "-y", "leaf.hyabundle", "app.hyabundle"])?,
+    );
+    std::fs::create_dir_all(scratch.0.join("state"))?;
+    let _server = start_server(&scratch)?;
+    let out = run(&["bundle", "disable", "local/leaf"])?;
+    assert_success("disable prerequisite while daemon is running", &out);
+    assert!(
+        combined_text(&out).contains("bundle `local/app` is not loaded: disabled local/leaf"),
+        "{}",
+        combined_text(&out)
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_review_resolves_prerequisite_displaced_by_registry_target() -> TestResult {
+    let scratch = Scratch::new("bundle-replace-provider")?;
+    prerequisite_registry(&scratch, &[("net-cap", &[]), ("app", &["local/net-cap"])])?;
+    write_prerequisite_release(&scratch, "new-owner", &[], "namespace: shared-net\n")?;
+    prerequisite_package(
+        &scratch,
+        "old-owner",
+        "namespace: shared-net\noverrides: local/net-cap\n",
+    )?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install old namespace owner",
+        &run(&["bundle", "install", "-y", "old-owner.hyabundle"])?,
+    );
+    let out = run(&[
+        "bundle",
+        "install",
+        "--overwrite",
+        "-y",
+        "local/new-owner",
+        "local/app",
+    ])?;
+    assert_success(
+        "install replacement and its dependent with a new provider",
+        &out,
+    );
+    let installed = String::from_utf8(out.stdout)?;
+    for id in ["new-owner", "app", "net-cap"] {
+        assert!(
+            installed.contains(&format!(
+                "installed local/{id} 1.0.0 scope=user generation=2"
+            )),
+            "{installed}"
+        );
+    }
+    let out = run(&["bundle", "list"])?;
+    let listed = String::from_utf8(out.stdout)?;
+    assert!(
+        !listed.contains("local/old-owner") && !listed.contains("inactive"),
+        "{listed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_review_registry_id_takes_precedence_over_same_named_directory() -> TestResult {
+    let scratch = Scratch::new("bundle-registry-id")?;
+    prerequisite_registry(&scratch, &[("network", &[])])?;
+    std::fs::create_dir_all(scratch.0.join("local/network"))?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install registry ID from source checkout",
+        &run(&[
+            "bundle",
+            "install",
+            "--registry",
+            "fixture",
+            "-y",
+            "local/network",
+        ])?,
+    );
+    let out = run(&[
+        "bundle",
+        "install",
+        "--require-official",
+        "-y",
+        "local/network",
+    ])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(
+        combined_text(&out).contains("advisories_url"),
+        "{}",
+        combined_text(&out)
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_round2_activation_reports_only_requested_targets() -> TestResult {
+    let scratch = Scratch::new("bundle-inactive-selection")?;
+    prerequisite_registry(&scratch, &[])?;
+    prerequisite_package(&scratch, "leaf", "")?;
+    prerequisite_package(&scratch, "gate", "")?;
+    prerequisite_package(&scratch, "app", "requires: [local/leaf, local/gate]\n")?;
+    let run = |args: &[&str]| {
+        scratch
+            .hya()
+            .arg("--db")
+            .arg(scratch.db())
+            .args(args)
+            .output()
+    };
+    assert_success(
+        "install prerequisites",
+        &run(&[
+            "bundle",
+            "install",
+            "-y",
+            "leaf.hyabundle",
+            "gate.hyabundle",
+        ])?,
+    );
+    assert_success("disable gate", &run(&["bundle", "disable", "local/gate"])?);
+    let assert_inactive = |out: std::process::Output| {
+        assert_success("install app with inactive gate", &out);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("activation: installed, inactive"),
+            "{}",
+            combined_text(&out)
+        );
+    };
+    assert_inactive(run(&["bundle", "install", "-y", "app.hyabundle"])?);
+    assert_success(
+        "remove app for live test",
+        &run(&["bundle", "remove", "-y", "local/app"])?,
+    );
+    std::fs::create_dir_all(scratch.0.join("state"))?;
+    let _server = start_server(&scratch)?;
+    assert_inactive(run(&["bundle", "install", "-y", "app.hyabundle"])?);
+    Ok(())
+}
+
+#[test]
+fn bundle_install_refuses_alias_from_pinned_provider_upgrade() -> TestResult {
+    let scratch = Scratch::new("bundle-upgrade-provider")?;
+    prerequisite_registry(
+        &scratch,
+        &[
+            ("app", &["local/net-cap"]),
+            ("suite", &["local/app", "local/provider@2.0.0"]),
+        ],
+    )?;
+    let provides = "namespace: shared-net\noverrides: local/net-cap\n";
+    write_prerequisite_version(&scratch, "provider", "2.0.0", &[], provides)?;
+    prerequisite_package(&scratch, "provider", provides)?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install initial provider",
+        &run(&["bundle", "install", "-y", "provider.hyabundle"])?,
+    );
+    // The 2.0.0 archive's aliases are unknown until it is acquired, so the
+    // plan cannot keep using 1.0.0's alias.
+    let out = run(&["bundle", "install", "-y", "local/suite"])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(
+        String::from_utf8(out.stderr.clone())?.contains(
+            "local/net-cap is provided by local/provider 1.0.0, which this install replaces with 2.0.0; install local/provider@2.0.0 first, then retry"
+        ),
+        "{}",
+        combined_text(&out)
+    );
+    let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+    assert!(
+        listed.contains("local/provider 1.0.0") && !listed.contains("local/app"),
+        "{listed}"
+    );
+    assert_success(
+        "follow the advice",
+        &run(&["bundle", "install", "-y", "local/provider@2.0.0"])?,
+    );
+    assert_success("retry", &run(&["bundle", "install", "-y", "local/suite"])?);
+    Ok(())
+}
+
+#[test]
+fn bundle_install_uses_target_alias_over_unusable_registry_bundle() -> TestResult {
+    let mut results = Vec::new();
+    for targets in [
+        ["local/new-owner", "local/mid-app"],
+        ["local/mid-app", "local/new-owner"],
+    ] {
+        let scratch = Scratch::new("bundle-target-alias")?;
+        prerequisite_registry(&scratch, &[])?;
+        write_prerequisite_version(&scratch, "common", "2.0.0", &[], "")?;
+        // The overridden bundle conflicts on a pin and cannot be downloaded.
+        write_prerequisite_release(&scratch, "net-cap", &["local/common@1.0.0"], "")?;
+        std::fs::write(scratch.0.join("registry/net-cap.hyabundle"), "corrupt")?;
+        write_prerequisite_release(
+            &scratch,
+            "new-owner",
+            &["local/common@2.0.0"],
+            "overrides: local/net-cap\n",
+        )?;
+        write_prerequisite_release(
+            &scratch,
+            "mid-app",
+            &["local/net-cap", "local/common@2.0.0"],
+            "",
+        )?;
+        let run = |args: &[&str]| scratch.hya().args(args).output();
+        let mut args = vec!["bundle", "install", "-y"];
+        args.extend_from_slice(&targets);
+        assert_success(&format!("install {targets:?}"), &run(&args)?);
+        let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+        assert!(
+            !listed.contains("local/net-cap") && !listed.contains("inactive"),
+            "{listed}"
+        );
+        results.push(listed);
+    }
+    assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+#[test]
+fn bundle_install_selects_target_version_pinned_by_sibling() -> TestResult {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let scratch = Scratch::new("bundle-sibling-pin")?;
+    prerequisite_registry(
+        &scratch,
+        &[
+            ("consumer", &["local/cap"]),
+            ("suite", &["local/a@1.0.0", "local/consumer"]),
+        ],
+    )?;
+    let root = scratch.0.join("registry");
+    let mut versions = Vec::new();
+    for version in ["1.0.0", "2.0.0"] {
+        let package =
+            prerequisite_package_version(&scratch, "a", version, "overrides: local/cap\n")?;
+        let bytes = std::fs::read(package)?;
+        let filename = format!("a-{version}.hyabundle");
+        // The newest release cannot be downloaded; the sibling pin avoids it.
+        let stored: &[u8] = if version == "2.0.0" {
+            b"corrupt"
+        } else {
+            &bytes
+        };
+        std::fs::write(root.join(&filename), stored)?;
+        versions.push(json!({
+            "version": version, "published_at": "", "requires": [], "runtime_kind": "static",
+            "artifacts": [{ "target": "any", "filename": filename, "download_url": filename,
+                "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len() }],
+        }));
+    }
+    std::fs::write(
+        root.join("v2/bundles/local/a.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 2, "id": "local/a", "publisher": "local", "trust_tier": "local",
+            "versions": versions,
+        }))?,
+    )?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install an unpinned target pinned by its sibling",
+        &run(&["bundle", "install", "-y", "local/a", "local/suite"])?,
+    );
+    let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+    assert!(
+        listed.contains("local/a 1.0.0  active") && !listed.contains("inactive"),
+        "{listed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_round2_uses_replacement_archive_alias() -> TestResult {
+    for has_old_provider in [true, false] {
+        let scratch = Scratch::new("bundle-replacement-alias")?;
+        prerequisite_registry(&scratch, &[("app", &["local/net-cap"])])?;
+        let provides = "namespace: shared-net\noverrides: local/net-cap\n";
+        write_prerequisite_release(&scratch, "new-owner", &[], provides)?;
+        let run = |args: &[&str]| scratch.hya().args(args).output();
+        if has_old_provider {
+            prerequisite_package(&scratch, "old-owner", provides)?;
+            assert_success(
+                "install original namespace owner",
+                &run(&["bundle", "install", "-y", "old-owner.hyabundle"])?,
+            );
+        }
+        let out = run(&[
+            "bundle",
+            "install",
+            "--overwrite",
+            "-y",
+            "local/new-owner",
+            "local/app",
+        ])?;
+        assert_success("reuse the replacement's alias in the same batch", &out);
+        let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+        assert!(
+            listed.contains("local/new-owner")
+                && !listed.contains("local/old-owner")
+                && !listed.contains("inactive"),
+            "{listed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_round2_converges_on_pins_in_either_target_order() -> TestResult {
+    let mut results = Vec::new();
+    for targets in [
+        &["local/suite"][..],
+        &["local/a", "local/b"],
+        &["local/b", "local/a"],
+    ] {
+        let scratch = Scratch::new("bundle-order-independent-pins")?;
+        prerequisite_registry(
+            &scratch,
+            &[
+                ("a", &["local/dep"]),
+                ("b", &["local/dep@2.0.0"]),
+                ("suite", &["local/a", "local/b"]),
+            ],
+        )?;
+        write_prerequisite_version(&scratch, "dep", "2.0.0", &[], "")?;
+        prerequisite_package(&scratch, "dep", "requires: [local/legacy-only]\n")?;
+        let run = |args: &[&str]| scratch.hya().args(args).output();
+        assert_success(
+            "install v1 with a legacy requirement",
+            &run(&["bundle", "install", "-y", "--no-deps", "dep.hyabundle"])?,
+        );
+        let mut args = vec!["bundle", "install", "-y"];
+        args.extend_from_slice(targets);
+        let out = run(&args)?;
+        assert_success(&format!("install {targets:?}"), &out);
+        let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+        assert!(
+            listed.contains("local/dep 2.0.0  active") && !listed.contains("legacy-only"),
+            "{listed}"
+        );
+        if targets.len() == 2 {
+            results.push(listed);
+        }
+    }
+    assert_eq!(results[0], results[1]);
+    Ok(())
+}

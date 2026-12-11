@@ -275,10 +275,6 @@ pub enum BundleError {
     #[error("PACKAGE_LIMIT_EXCEEDED: {limit}")]
     PackageLimitExceeded { limit: &'static str },
     #[error(
-        "bundle `{bundle_id}` requires bundle `{requires}`, which is not enabled (enable it under `bundles.builtin.enable`, or disable `{bundle_id}`)"
-    )]
-    MissingPrerequisite { bundle_id: String, requires: String },
-    #[error(
         "bundles `{first}` and `{second}` both declare `default_agent`; enable only one of them"
     )]
     DuplicateDefaultAgent { first: String, second: String },

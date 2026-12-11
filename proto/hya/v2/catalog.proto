@@ -397,8 +397,8 @@ message BundleSummary {
   string scope = 4;
   // Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`.
   string kind = 5;
-  // `active`, `shadowed` (a same-id bundle of a higher scope wins: project
-  // over user over first-party), `disabled`, or `unreadable`.
+  // `active`, `shadowed` (a bundle in a higher scope claims the id or namespace),
+  // `disabled`, `inactive` (unmet prerequisites), or `unreadable`.
   string state = 6;
   // False after `SetBundleEnabled(false)` in this backend's profile.
   bool enabled = 7;
@@ -408,7 +408,7 @@ message BundleSummary {
   string description = 9;
   // Prepared bundle digest; empty when unreadable.
   string prepared_digest = 10;
-  // Why it is unreadable; empty otherwise.
+  // Why the bundle is unreadable or inactive. Empty otherwise.
   string error = 11;
   BundleComponents components = 12;
 }

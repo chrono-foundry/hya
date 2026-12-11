@@ -105,6 +105,7 @@ pub(crate) struct FlagScan {
     ambiguous: bool,
     /// Subcommands named before any `-h`/`--help`: the command a help request targets.
     path: Vec<String>,
+    unknown_command: Option<(Vec<String>, String)>,
     /// A `-h`/`--help` flag or a `help` subcommand was given.
     help: bool,
 }
@@ -261,6 +262,8 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 act.push(sub);
             } else if tok == "help" && act.last().is_some_and(|c| c.has_subcommands()) {
                 s.help = true;
+            } else if !path_done && s.unknown_command.is_none() {
+                s.unknown_command = Some((s.path.clone(), tok.to_owned()));
             }
             i += 1;
         }
@@ -347,10 +350,10 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
     let loaded = async {
         apply(&init, false)?;
         anyhow::Ok(if init.ambiguous {
-            let cand = crate::app::cli_contributions_for(false, None, init.pure)
+            let cand = crate::app::cli_resolution_for(false, None, init.pure)
                 .await
                 .context("load bundle CLI contributions")?;
-            let r = build_command(&cand)
+            let r = build_command(&cand.active)
                 .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
             apply(&r, true)?;
             if r.config != init.config
@@ -359,7 +362,7 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
                 || r.bundles.is_some()
                 || (r.pure && !init.pure)
             {
-                let c = crate::app::cli_contributions_for(r.bare, r.bundles.as_deref(), r.pure)
+                let c = crate::app::cli_resolution_for(r.bare, r.bundles.as_deref(), r.pure)
                     .await
                     .context("load bundle CLI contributions")?;
                 (c, (r.bare, r.bundles, r.pure))
@@ -367,10 +370,9 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
                 (cand, (false, None, init.pure))
             }
         } else {
-            let c =
-                crate::app::cli_contributions_for(init.bare, init.bundles.as_deref(), init.pure)
-                    .await
-                    .context("load bundle CLI contributions")?;
+            let c = crate::app::cli_resolution_for(init.bare, init.bundles.as_deref(), init.pure)
+                .await
+                .context("load bundle CLI contributions")?;
             (c, (init.bare, init.bundles.clone(), init.pure))
         })
     }
@@ -379,7 +381,7 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
         e.downcast_ref::<clap::Error>()
             .is_some_and(|c| c.kind() == clap::error::ErrorKind::DisplayHelp)
     };
-    let (contribs, (bare, bundles, pure)) = match loaded {
+    let (resolution, (bare, bundles, pure)) = match loaded {
         Ok(v) => v,
         // A bad selection flag must not hide the core help the user asked for.
         Err(e) => match Cli::try_parse_from(&argv) {
@@ -390,23 +392,43 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
             _ => return Err(e),
         },
     };
-    let mut res = parse_with(argv.clone(), &contribs, None);
+    let contribs = &resolution.active;
+    let mut res = parse_with(argv.clone(), contribs, None);
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
     // The full command tree decides the help target: bundle options can look like `auth login`.
     if matches!(&res, Err(e) if is_help(e))
-        && scan_global_flags(&argv, &build_command(&contribs)?.0).login_help()
+        && scan_global_flags(&argv, &build_command(contribs)?.0).login_help()
     {
         // A bundle that fails to load must not hide the help itself.
         match crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await {
             Ok(kinds) => {
                 let types: Vec<_> = kinds.oauth_types().collect();
-                res = parse_with(argv, &contribs, Some(&types));
+                res = parse_with(argv.clone(), contribs, Some(&types));
             }
             Err(e) => eprintln!("hya: cannot list OAuth types: {e:#}"),
         }
     }
     res.map_err(|e| match e.downcast::<clap::Error>() {
-        Ok(c) => c.exit(),
+        Ok(c) => {
+            use clap::error::{ContextKind, ContextValue, ErrorKind};
+            if c.kind() == ErrorKind::InvalidSubcommand
+                && let Some(ContextValue::String(invalid)) = c.get(ContextKind::InvalidSubcommand)
+                && let Ok((mut command, _)) = build_command(contribs)
+            {
+                command.build();
+                if let Some((parent, name)) = scan_global_flags(&argv, &command).unknown_command
+                    && name == *invalid
+                {
+                    for (entry, unmet) in &resolution.inactive {
+                        if entry.cli.iter().any(|cmd| cmd.parent == parent && cmd.name == name) {
+                            let path = parent.iter().chain([&name]).cloned().collect::<Vec<_>>().join(" ");
+                            eprintln!("note: subcommand '{path}' is provided by bundle '{}', which is not loaded ({unmet})", entry.bundle_id);
+                        }
+                    }
+                }
+            }
+            c.exit()
+        }
         Err(e) => e,
     })
 }

@@ -60,9 +60,9 @@ pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
 pub(crate) use bundle_cli::CliContribution;
-pub(crate) use bundle_cli::cli_contributions_for;
 pub(crate) use bundle_cli::invoke_read_only_bundle_api_for;
 pub(crate) use bundle_cli::invoke_stateless_bundle_api_for;
+pub(crate) use bundle_cli::{cli_contributions_for, cli_resolution_for};
 pub(crate) use headless::prepare_driver;
 pub(crate) use headless_run::run_headless_lead;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
