@@ -379,7 +379,7 @@ async def reopen(binary, db, first):
         missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
         assert missing["error"]["code"] == -32002, missing
 
-        # Fork, resume, and load apply `configOptions` like `session/new`; a duplicate changes nothing.
+        # Fork, resume, and load apply `configOptions` like `session/new`; a request that fails changes nothing.
         plan = {"configId": "mode", "type": "select", "value": "plan"}
         forked = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd), mcpServers=[],
                                             configOptions=[plan]))
@@ -396,20 +396,23 @@ async def reopen(binary, db, first):
                                          configOptions=[plan]))
         assert bad["error"]["code"] == -32602 and set(await c.listed(cwd)) == set(listed), bad
         setup = dict(sessionId=fork, cwd=str(cwd), mcpServers=[], additionalDirectories=roots)
+        broken = dict(peer("broken"), command="/missing/acp-fixture")
         for method, mode in (("session/resume", "accept_edits"), ("session/load", "default")):
             await c.result("session/close", sessionId=fork)
             before = option(await c.result("session/options", cwd=str(cwd), sessionId=fork), "mode")["currentValue"]
             entry = {**plan, "value": mode}
-            # A duplicate option, a rejected root, or a rejected `cwd` changes neither the mode nor the roots.
-            for args in ({"configOptions": [entry, entry]},
-                         {"configOptions": [entry], "additionalDirectories": ["relative"]},
-                         {"configOptions": [entry], "additionalDirectories": [], "cwd": str(cwd / "second")}):
-                bad = await c.response(c.request(method, **{**setup, **args}))
-                assert bad["error"]["code"] == -32602, (method, bad)
+            # A duplicate option, a rejected root, a rejected `cwd`, or an MCP server that cannot start
+            # changes neither the mode nor the roots.
+            for code, args in ((-32602, {"configOptions": [entry, entry]}),
+                               (-32602, {"additionalDirectories": ["relative"]}),
+                               (-32602, {"additionalDirectories": [], "cwd": str(cwd / "second")}),
+                               (-32012, {"mcpServers": [broken]})):
+                bad = await c.response(c.request(method, **{"configOptions": [entry], **setup, **args}))
+                assert bad["error"]["code"] == code, (method, bad)
                 assert (await c.result("session/status", sessionId=fork))["status"] == "saved"
                 kept = await c.result("session/options", cwd=str(cwd), sessionId=fork)
-                assert before != mode and option(kept, "mode")["currentValue"] == before, (method, kept)
-                assert (await c.listed(cwd))[fork]["additionalDirectories"] == roots, (method, args)
+                assert before != mode and option(kept, "mode")["currentValue"] == before, (method, code, kept)
+                assert (await c.listed(cwd))[fork].get("additionalDirectories") == roots, (method, args)
             opened = await c.response(c.request(method, **setup, configOptions=[entry]))
             assert option(opened["result"], "mode")["currentValue"] == mode, (method, opened)
             await c.commands(fork)

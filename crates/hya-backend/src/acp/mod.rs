@@ -981,12 +981,6 @@ impl Agent {
                 )?;
             }
             let mut cfg = Config::read(&sdk, &info).await?;
-            for option in initial {
-                if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
-                    info = ok(sdk.update_session(req).await)?;
-                    cfg.follow(&info);
-                }
-            }
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
             let raw = paginate(
@@ -1001,7 +995,7 @@ impl Agent {
                 names.push(c.name.clone());
                 cmds.push(AvailableCommand::new(c.name, c.description).input(i));
             }
-            let ((modes, opts), workdir) = (cfg.views(), PathBuf::from(info.workdir));
+            let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             if do_replay {
                 let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
@@ -1035,6 +1029,14 @@ impl Agent {
             } else {
                 None
             };
+            // Keep this after every fallible setup step: a request that fails changes no option.
+            for option in initial {
+                if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
+                    info = ok(sdk.update_session(req).await)?;
+                    cfg.follow(&info);
+                }
+            }
+            let (modes, opts) = cfg.views();
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
