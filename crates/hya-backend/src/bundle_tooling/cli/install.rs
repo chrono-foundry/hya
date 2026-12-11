@@ -1414,8 +1414,10 @@ pub(super) async fn install_targets(
         "install requires one or more bundle targets, --claude, or --profile"
     );
     let is_git = |path: &Path| path.to_str().is_some_and(|s| s.starts_with("git:"));
-    let is_archive =
-        |path: &Path| path.extension().is_some_and(|ext| ext == "hyabundle") || path.exists();
+    let is_archive = |path: &Path| {
+        path.extension().is_some_and(|ext| ext == "hyabundle")
+            || (t.registry.is_none() && !o.require_official && path.is_file())
+    };
     ensure!(
         t.sigstore.is_none()
             || (o.scope == WriteScope::User

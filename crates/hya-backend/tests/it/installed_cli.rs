@@ -1050,3 +1050,36 @@ cli:
     );
     Ok(())
 }
+
+#[test]
+fn bundle_review_registry_id_takes_precedence_over_same_named_directory() -> TestResult {
+    let scratch = Scratch::new("bundle-registry-id")?;
+    prerequisite_registry(&scratch, &[("network", &[])])?;
+    std::fs::create_dir_all(scratch.0.join("local/network"))?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install registry ID from source checkout",
+        &run(&[
+            "bundle",
+            "install",
+            "--registry",
+            "fixture",
+            "-y",
+            "local/network",
+        ])?,
+    );
+    let out = run(&[
+        "bundle",
+        "install",
+        "--require-official",
+        "-y",
+        "local/network",
+    ])?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
+    assert!(
+        combined_text(&out).contains("advisories_url"),
+        "{}",
+        combined_text(&out)
+    );
+    Ok(())
+}
