@@ -83,7 +83,7 @@ pub(crate) enum BundleCommand {
         overwrite: bool,
         #[arg(long, value_enum, default_value_t = WriteScope::User)]
         scope: WriteScope,
-        /// Create the bundle's configuration profile if it is missing.
+        /// Create the bundle's configuration profile on user-scope installs if it is missing.
         #[arg(long)]
         profile_setup: bool,
         #[arg(short = 'y', long)]

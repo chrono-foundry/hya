@@ -49,7 +49,6 @@ pub(crate) enum Removed {
     },
     Project {
         path: PathBuf,
-        profile: Option<crate::bundle::PreparedBundleProfile>,
     },
 }
 #[derive(Clone, Debug)]
@@ -470,7 +469,6 @@ pub(crate) async fn remove(
         let removed = remove_project_bundle(dir, id).map_err(project_error)?;
         return Ok(Removed::Project {
             path: removed.dir().into(),
-            profile: removed.bundle().profile().cloned(),
         });
     }
     let reg = match existing_registry().await? {

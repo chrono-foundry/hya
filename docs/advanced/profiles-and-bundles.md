@@ -91,10 +91,9 @@ services:
 ```
 
 Run `hya bundle install ./bot.hyabundle --profile-setup -y` to create
-`profiles/bot.toml` beside the active `config.toml`. The installer also offers
-profile setup after an interactive install. With `-y` alone, it prints a hint
-for `--profile-setup`. It preserves any existing profile file, including when
-you reinstall or upgrade the bundle.
+`profiles/bot.toml` beside the active `config.toml`. Interactive user-scope
+installs also offer profile setup. With `-y` alone, a user-scope install prints
+a hint for `--profile-setup`. Setup preserves existing profile files.
 
 The generated file uses the optional `description` and `default_agent` at the
 top level and writes `config` under `[bundles."<bundle id>"]`. The profile name
@@ -103,9 +102,15 @@ to enabled in `bot`, including when you create that profile yourself. To enable
 it in another profile, run `hya --profile work bundle enable <bundle-id>`.
 To run its server, use `hya --profile bot server start`.
 
-`hya bundle remove <bundle-id>` removes the profile file when it exactly matches
-the contents generated from the installed manifest. It keeps a modified file
-and preserves the profile's state directory and session history.
+Project-scope installs and removals leave the user's profile files alone.
+Create a project bundle's dedicated profile with `hya profile create <name>`
+if you need it.
+
+When a user-scope bundle is removed or an upgrade drops or renames its
+dedicated profile, Hya removes the old profile file only if it exactly matches
+the contents generated from the old manifest and no installed user-scope
+bundle still declares the profile. The profile's state directory and session
+history are preserved.
 
 For native bundles with the `services` capability, `services.run_in: server`
 limits service startup to the server. The default is `all`, which also allows

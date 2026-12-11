@@ -714,32 +714,63 @@ impl BundleRegistry {
     ) -> Result<u64, BundleRegistryError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let cur = Self::generation_in(&mut tx).await?;
-        let statements = if enabled {
-            [
-                "DELETE FROM bundle_profile_disabled WHERE profile = ?1 AND bundle_id = ?2",
-                "INSERT OR IGNORE INTO bundle_profile_enabled(profile, bundle_id) VALUES (?1, ?2)",
-            ]
+        let record = sqlx::query(LISTING_MISS_ROW)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .as_ref()
+            .map(record_from_row_without_archive)
+            .transpose()?;
+        let default = record
+            .as_ref()
+            .and_then(|record| decode_record(record).ok())
+            .map(|prepared| {
+                prepared.bundles()[0]
+                    .profile()
+                    .is_none_or(|p| p.name == profile)
+            });
+        let (opted_in, opted_out): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM bundle_profile_enabled WHERE profile = ?1 AND bundle_id = ?2),
+                    EXISTS (SELECT 1 FROM bundle_profile_disabled WHERE profile = ?1 AND bundle_id = ?2)",
+        )
+        .bind(profile)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        // Project bundles and unreadable user bundles have no known registry default.
+        // Keep an explicit choice for them, including disabling a corrupt bundle.
+        let unchanged = if let Some(default) = default {
+            enabled == (!opted_out && (default || opted_in))
         } else {
-            [
-                "DELETE FROM bundle_profile_enabled WHERE profile = ?1 AND bundle_id = ?2",
-                "INSERT OR IGNORE INTO bundle_profile_disabled(profile, bundle_id) VALUES (?1, ?2)",
-            ]
+            (opted_in, opted_out) == (enabled, !enabled)
         };
-        let mut changed = false;
-        for sql in statements {
-            changed |= sqlx::query(sql)
+        if unchanged {
+            tx.commit().await?;
+            return Ok(cur);
+        }
+        for sql in [
+            "DELETE FROM bundle_profile_enabled WHERE profile = ?1 AND bundle_id = ?2",
+            "DELETE FROM bundle_profile_disabled WHERE profile = ?1 AND bundle_id = ?2",
+        ] {
+            sqlx::query(sql)
                 .bind(profile)
                 .bind(id)
                 .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                != 0;
+                .await?;
         }
-        let g = if changed {
-            advance_generation(&mut tx, cur).await?
-        } else {
-            cur
-        };
+        if default != Some(enabled) {
+            let sql = if enabled {
+                "INSERT INTO bundle_profile_enabled(profile, bundle_id) VALUES (?1, ?2)"
+            } else {
+                "INSERT INTO bundle_profile_disabled(profile, bundle_id) VALUES (?1, ?2)"
+            };
+            sqlx::query(sql)
+                .bind(profile)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let g = advance_generation(&mut tx, cur).await?;
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
         Ok(g)
@@ -1265,6 +1296,22 @@ impl BundleRegistry {
                 state.bundles.remove(loser);
             }
             if needs_write {
+                if let Some(previous) = state.bundles.get(bid) {
+                    let previous_profile = previous.bundle.profile().map(|p| p.name.as_str());
+                    if previous_profile != item.stripped.profile().map(|p| p.name.as_str()) {
+                        // Discard overrides that repeated the previous manifest default.
+                        sqlx::query("DELETE FROM bundle_profile_enabled WHERE bundle_id = ?1 AND (?2 IS NULL OR profile = ?2)")
+                            .bind(bid)
+                            .bind(previous_profile)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("DELETE FROM bundle_profile_disabled WHERE bundle_id = ?1 AND profile <> ?2")
+                            .bind(bid)
+                            .bind(previous_profile)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
                 write_count += 1;
                 let id = item.stripped.identity();
                 let (trust_tier, archive_sha256, sigstore_bundle_json) = match &item.prov {

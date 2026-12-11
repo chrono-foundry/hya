@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::app::bundle_config::BundleConfigResolver;
+use crate::app::bundle_registry::BundleProfileOverrides;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};

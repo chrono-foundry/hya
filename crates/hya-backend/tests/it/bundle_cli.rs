@@ -898,3 +898,153 @@ profile:
     assert_eq!(fs::read_to_string(&state)?, "profile state");
     Ok(())
 }
+
+fn install_profile_fixture(
+    scratch: &Scratch,
+    name: &str,
+    version: &str,
+    profile: Option<&str>,
+    args: &[&str],
+) -> TestResult {
+    let mut manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity: {{ id: local/{name}, version: {version}, publisher: local }}\nagents: [{{ id: {name}, role: main }}]\n"
+    );
+    if let Some(profile) = profile {
+        manifest.push_str(&format!("profile: {{ name: {profile} }}\n"));
+    }
+    let pkg = write_pkg(&scratch.0, name, vec![("bundle.yaml", manifest.as_bytes())])?;
+    let out = scratch
+        .hya()
+        .args(["bundle", "install", "-y"])
+        .args(args)
+        .arg(pkg)
+        .output()?;
+    assert_success("install profile fixture", &out);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_profile_defaults_and_generation_across_upgrades() -> TestResult {
+    use sqlx::Connection as _;
+
+    let scratch = Scratch::new("bundle-profile-upgrade")?;
+    let name = "evolving-bot";
+    let id = "local/evolving-bot";
+    let mut conn = {
+        install_profile_fixture(&scratch, name, "1.0.0", None, &[])?;
+        let path = scratch.0.join("data/hya/bundles/registry.sqlite3");
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display())).await?
+    };
+    let toggle = |profile: &str, action: &str| -> TestResult {
+        let out = scratch
+            .hya()
+            .args(["--profile", profile, "bundle", action, id])
+            .output()?;
+        assert_success(action, &out);
+        Ok(())
+    };
+    let generation =
+        || sqlx::query_scalar::<_, i64>("SELECT generation FROM bundle_registry_generation");
+    let initial = generation().fetch_one(&mut conn).await?;
+    toggle("default", "enable")?;
+    assert_eq!(generation().fetch_one(&mut conn).await?, initial);
+    toggle("default", "disable")?;
+    toggle("default", "enable")?;
+    assert_eq!(generation().fetch_one(&mut conn).await?, initial + 2);
+
+    let assert_disabled_in_default = || -> TestResult {
+        let out = scratch
+            .hya()
+            .args(["bundle", "list", "--scope", "user", "--json"])
+            .output()?;
+        assert_success("list bundles after upgrade", &out);
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(rows[0]["state"], "disabled");
+        Ok(())
+    };
+    install_profile_fixture(
+        &scratch,
+        name,
+        "2.0.0",
+        Some("old-bot"),
+        &["--overwrite", "--profile-setup"],
+    )?;
+    assert_disabled_in_default()?;
+    let installed = generation().fetch_one(&mut conn).await?;
+    toggle("default", "disable")?;
+    toggle("old-bot", "enable")?;
+    assert_eq!(generation().fetch_one(&mut conn).await?, installed);
+
+    let profiles = scratch.0.join("config/hya/profiles");
+    let old = profiles.join("old-bot.toml");
+    assert!(old.is_file());
+    toggle("old-bot", "disable")?;
+    toggle("old-bot", "enable")?;
+    // Refresh activation while the profile selected for the command still exists.
+    let config = scratch.0.join("config/hya/config.toml");
+    fs::write(&config, "schema_version = 3\nprofile = \"old-bot\"\n")?;
+    install_profile_fixture(
+        &scratch,
+        name,
+        "3.0.0",
+        Some("new-bot"),
+        &["--overwrite", "--profile-setup"],
+    )?;
+    fs::remove_file(config)?;
+    assert_disabled_in_default()?;
+    assert!(
+        !old.exists(),
+        "obsolete generated profile survived a rename"
+    );
+    let new = profiles.join("new-bot.toml");
+    assert!(new.is_file());
+    fs::write(&new, "# customized\n")?;
+    install_profile_fixture(&scratch, name, "4.0.0", None, &["--overwrite"])?;
+    assert_eq!(fs::read_to_string(new)?, "# customized\n");
+    Ok(())
+}
+
+#[test]
+fn bundle_profile_files_are_managed_by_user_scope() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-scope")?;
+    let profile = scratch.0.join("config/hya/profiles/bot.toml");
+    let remove = |scope: &str, id: &str| -> TestResult {
+        let out = scratch
+            .hya()
+            .args(["bundle", "remove", "--scope", scope, "-y", id])
+            .output()?;
+        assert_success("remove bundle", &out);
+        Ok(())
+    };
+    install_profile_fixture(
+        &scratch,
+        "first-bot",
+        "1.0.0",
+        Some("bot"),
+        &["--scope", "project", "--profile-setup"],
+    )?;
+    assert!(!profile.exists(), "project install created a user profile");
+    install_profile_fixture(
+        &scratch,
+        "first-bot",
+        "1.0.0",
+        Some("bot"),
+        &["--profile-setup"],
+    )?;
+    assert!(profile.is_file());
+    remove("project", "local/first-bot")?;
+    assert!(profile.is_file(), "project removal deleted a user profile");
+
+    install_profile_fixture(&scratch, "second-bot", "1.0.0", Some("bot"), &[])?;
+    remove("user", "local/first-bot")?;
+    assert!(
+        profile.is_file(),
+        "another user bundle still declares the profile"
+    );
+    remove("user", "local/second-bot")?;
+    assert!(
+        !profile.exists(),
+        "the last removal left an unmodified profile"
+    );
+    Ok(())
+}

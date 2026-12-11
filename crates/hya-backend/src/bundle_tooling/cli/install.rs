@@ -378,7 +378,8 @@ fn setup_profile(
     profile: Option<&PreparedBundleProfile>,
     o: &RegOpts<'_>,
 ) -> anyhow::Result<()> {
-    let (Some(profile), Some(explicit)) = (profile, o.profile_setup) else {
+    let (WriteScope::User, Some(profile), Some(explicit)) = (o.scope, profile, o.profile_setup)
+    else {
         return Ok(());
     };
     let path = profile_path(&active_config_path(), &profile.name)?;
@@ -428,9 +429,29 @@ fn setup_profile(
     Ok(())
 }
 
-fn remove_profile(id: &str, profile: &PreparedBundleProfile) -> anyhow::Result<()> {
+async fn remove_profile(
+    reg: &BundleRegistry,
+    id: &str,
+    profile: &PreparedBundleProfile,
+) -> anyhow::Result<()> {
     let path = profile_path(&active_config_path(), &profile.name)?;
     let shown = path.display();
+    let (catalogs, _) = reg
+        .listing_catalogs()
+        .await
+        .map_err(bundle_admin::store_error)?;
+    if catalogs
+        .iter()
+        .flat_map(PreparedCatalog::bundles)
+        .any(|bundle| {
+            bundle
+                .profile()
+                .is_some_and(|declared| declared.name == profile.name)
+        })
+    {
+        println!("profile: kept {shown} (still declared by a user bundle)");
+        return Ok(());
+    }
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {
             if fs::read(&path)? == profile_contents(id, profile)?.as_bytes() {
@@ -673,9 +694,9 @@ pub(super) async fn remove(
             println!("removed {id} scope=user generation={generation}");
             profile
         }
-        Removed::Project { path, profile } => {
+        Removed::Project { path } => {
             println!("removed {id} scope=project path={}", path.display());
-            profile
+            None
         }
     };
     let here = refresh_daemon(db, Some(id), fb).await;
@@ -683,7 +704,8 @@ pub(super) async fn remove(
         refresh_other_profiles(db, fb).await;
     }
     if let Some(profile) = &profile {
-        remove_profile(id, profile)?;
+        let reg = bundle_admin::open_registry().await?;
+        remove_profile(&reg, id, profile).await?;
     }
     here
 }
@@ -998,15 +1020,13 @@ impl AcquiredBundle {
         let meta = match self {
             Self::User(item) => &item.meta,
             Self::Project(item) => &item.meta,
-            Self::Unchanged {
-                required, version, ..
-            } => {
+            Self::Unchanged(required) => {
                 let b = &installed[&required.bundle_id].bundle;
                 return Ok(RegistryClaim {
                     id: required.bundle_id.clone(),
                     namespace: b.namespace().to_owned(),
                     overrides: b.overrides().map(str::to_owned),
-                    version: version.parse()?,
+                    version: b.identity().version.parse()?,
                 });
             }
         };
@@ -1562,7 +1582,18 @@ async fn install_acquired(
             for (id, profile) in unchanged_profiles {
                 setup_profile(&id, Some(profile), o)?;
             }
-            prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
+            let activated =
+                prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await;
+            if let Some(reg) = &reg {
+                for item in activation_items {
+                    if let Some(old) = installed.get(&item.id).and_then(|old| old.bundle.profile())
+                        && item.profile.as_deref() != Some(old.name.as_str())
+                    {
+                        remove_profile(reg, &item.id, old).await?;
+                    }
+                }
+            }
+            activated
         }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
