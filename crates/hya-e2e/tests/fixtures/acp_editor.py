@@ -175,8 +175,8 @@ class Editor:
                     statuses[update["toolCallId"]] = update.get("status")
             else:
                 assert frame.get("id") == req, frame
-                reason = "cancelled" if action == "cancel" else "end_turn"
-                assert frame.get("result", {}).get("stopReason") == reason, frame
+                reason = {"cancel": "cancelled", "refuse": "refusal"}.get(action, "end_turn")
+                assert "error" not in frame and frame.get("result", {}).get("stopReason") == reason, frame
                 assert asked == (action in ("allow", "deny", "cancel")), (action, statuses)
                 if expected:
                     assert "".join(chunks) == expected, chunks
@@ -519,6 +519,7 @@ async def editor_main(binary, db, base_url):
         await a.turn(first, "eof", None)
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")
+        await b.turn(survivor, "refuse", "I can’t answer that.")
         req = b.prompt(survivor, "credential error")
         while True:
             frame = await b.read()

@@ -498,7 +498,8 @@ export type FinishReason = ("stop") |
 ("tool_calls") |
 ("length") |
 ("cancelled") |
-("error")
+("error") |
+("refusal")
 
 export type HookId = HookName | `${string}:${string}`
 
@@ -1275,7 +1276,8 @@ export function isFinishReason(value: unknown): value is FinishReason {
     (value === "tool_calls") ||
     (value === "length") ||
     (value === "cancelled") ||
-    (value === "error")
+    (value === "error") ||
+    (value === "refusal")
 }
 
 export function isHookId(value: unknown): value is HookId { return typeof value === "string" && (isHookName(value) || /^[^:]+:[^:]+$/.test(value)) }

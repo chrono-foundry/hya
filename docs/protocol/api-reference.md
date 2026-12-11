@@ -3587,6 +3587,7 @@ Terminal reason of an assistant message.
 | `FINISH_REASON_LENGTH` | 3 | Hit an output length limit. |
 | `FINISH_REASON_CANCELLED` | 4 | Cancel token, sidecar loss, or client abort. |
 | `FINISH_REASON_ERROR` | 5 | Hard provider/tool failure after the assistant message started. |
+| `FINISH_REASON_REFUSAL` | 6 | The model refused to answer. The turn finished normally, not with an error. |
 
 ### `FinishCause`
 

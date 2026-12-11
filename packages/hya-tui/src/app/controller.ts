@@ -563,7 +563,7 @@ export function useApp(): AppContextValue { const v = useContext(AppContext); if
 
 export const defaultBackoffMs = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000]
 const isSessionBusy = (e: unknown) => e instanceof HttpError && e.status === 409 && /^session_busy(?::|$)/.test(e.detail)
-export const turnEndStatus = (end: FinishedInfo, error: { code: string; message: string } | undefined) => error ? `Error · ${error.code ? `${error.code}: ` : ""}${error.message}` : end.finish === "FINISH_REASON_ERROR" ? "Error · turn failed" : end.finish === "FINISH_REASON_CANCELLED" ? "Cancelled · Ready" : end.finish === "FINISH_REASON_LENGTH" ? "Ready · reply stopped at the length limit" : "Ready"
+export const turnEndStatus = (end: FinishedInfo, error: { code: string; message: string } | undefined) => error ? `Error · ${error.code ? `${error.code}: ` : ""}${error.message}` : end.finish === "FINISH_REASON_ERROR" ? "Error · turn failed" : end.finish === "FINISH_REASON_CANCELLED" ? "Cancelled · Ready" : end.finish === "FINISH_REASON_LENGTH" ? "Ready · reply stopped at the length limit" : end.finish === "FINISH_REASON_REFUSAL" ? "Ready · the model refused to answer" : "Ready"
 export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms), backoffMs = defaultBackoffMs, onEnd }: { store: AppStore; client: Pick<HyaClient, "createTurn" | "createShellTurn" | "cancelTurn">; sleep?: (ms: number) => Promise<void>; backoffMs?: number[]; onEnd?: (o: { ok: boolean; detail: string }) => void }) {
   let draining: Promise<void> = Promise.resolve(), active = false, cancelRequested = false, wake: (() => void) | undefined
   const status = (t: string) => store.set("status", t), waiting = () => store.state.queued.filter((i) => i.state === "queued")

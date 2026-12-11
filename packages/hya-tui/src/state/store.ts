@@ -611,11 +611,11 @@ export class ScrollFollow {
 export const compactedMarker = "HYA_COMPACTED_CONTEXT", shellMarker = "The following tool was executed by the user", transcriptLimit = 200
 export type Role = "user" | "assistant" | "system" | "tool" | "unknown" | "divider"
 export type Block = { kind: "text"; id: string; text: string } | { kind: "reasoning"; id: string; text: string; words: number; active: boolean } | { kind: "tool"; id: string; callId?: string; card: ToolCardView; shell?: boolean } | { kind: "attachment"; id: string; name: string; mime?: string; size?: string }
-export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
+export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length" | "refusal"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
 const roleMap: Record<string, Role> = { ROLE_USER: "user", ROLE_ASSISTANT: "assistant", ROLE_SYSTEM: "system", ROLE_TOOL: "tool" }
 const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>()
 
-export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : undefined
+export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : m.finish === "FINISH_REASON_REFUSAL" ? { kind: "refusal" as const, text: "! The model refused to answer" } : undefined
 function countWords(text: string): number {
   let words = 0, inWord = false
   for (let i = 0; i < text.length; i++) {

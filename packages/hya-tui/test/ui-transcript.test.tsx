@@ -59,6 +59,19 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(frame).toContain("Streamed hello back")
   })
 
+  test("shows the refusal text, notice, and ready status after a refused turn", async () => {
+    app = await renderApp({
+      seed: {
+        autoReply: () => ({ text: "I can't help with that request.", finish: "FINISH_REASON_REFUSAL" }),
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+      },
+    })
+    await app.submit("example prompt")
+    const frame = await app.waitForText("! The model refused to answer")
+    await app.waitFor(() => app!.store.state.status === "Ready · the model refused to answer", "refusal ready status")
+    expect(frame).toContain("I can't help with that request.")
+  })
+
   test("renders tool cards and toggles expansion with /tools", async () => {
     app = await renderApp({
       seed: {

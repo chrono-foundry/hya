@@ -317,16 +317,16 @@ impl SessionEngine {
                 }),
             None => Vec::new(),
         };
-        let (reason, code) = if finish == FinishReason::Error {
-            (
+        let (reason, code) = match finish {
+            FinishReason::Error => (
                 "the turn failed before this tool call finished",
                 "TURN_FAILED",
-            )
-        } else {
-            (
+            ),
+            FinishReason::Refusal => ("not run: the model refused", "REFUSED"),
+            _ => (
                 "cancelled: the turn stopped before this tool call finished",
                 "CANCELLED",
-            )
+            ),
         };
         let mut evs: Vec<_> = entry
             .parts

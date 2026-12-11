@@ -124,6 +124,19 @@ For example, if these values are offered, a `session/new` request can send:
 }
 ```
 
+If the model refuses to answer, `session/prompt` succeeds with
+`stopReason: "refusal"` rather than a JSON-RPC error. For built-in
+OpenAI-compatible Chat Completions, Hya maps `finish_reason: "content_filter"`
+to a refusal and streams any `delta.refusal` text as assistant reply text.
+The TUI shows `Ready · the model refused to answer` and marks the reply with
+a refusal notice.
+
+As ACP defines `refusal`, the refused prompt and everything after it in that
+turn are not part of the next prompt: Hya leaves the turn out of later model
+requests. An editor may remove that turn from its thread to match, as Zed
+does. The turn stays in Hya's own transcript; see
+[Refused replies leave model context](context-and-memory.md#refused-replies-leave-model-context).
+
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,
 `outputTokens`, `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens`.

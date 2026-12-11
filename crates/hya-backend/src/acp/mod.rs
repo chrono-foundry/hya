@@ -1481,11 +1481,10 @@ impl Output<'_> {
                 if info.state == TurnState::Failed as i32 {
                     return Err(failed_turn(info.error_code, info.error_message));
                 }
-                let len = info.finish == FinishReason::Length as i32;
-                return Ok(if len {
-                    StopReason::MaxTokens
-                } else {
-                    StopReason::EndTurn
+                return Ok(match FinishReason::try_from(info.finish) {
+                    Ok(FinishReason::Length) => StopReason::MaxTokens,
+                    Ok(FinishReason::Refusal) => StopReason::Refusal,
+                    _ => StopReason::EndTurn,
                 });
             }
             if reconn {

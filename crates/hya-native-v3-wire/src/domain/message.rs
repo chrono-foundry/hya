@@ -31,6 +31,8 @@ pub enum FinishReason {
     Cancelled,
     /// Hard provider/tool failure.
     Error,
+    /// The model refused to answer.
+    Refusal,
 }
 
 /// Why an assistant message was ended by the harness rather than the model.
