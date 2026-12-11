@@ -952,6 +952,56 @@ async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
     assert!(transcript.contains("REFUSED-PROMPT") && transcript.contains("REFUSAL-TEXT"));
 }
 
+#[tokio::test]
+async fn refused_round_closes_its_tool_calls_as_refused() {
+    let dir = support::TestDir::new("refusal-tool");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({ "path": "REFUSED-PATH" }),
+            },
+            FakeStep::Finish(FinishReason::Refusal),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    assert_eq!(
+        run_scripted_turns(&engine, session, dir.path(), &["first", "second"]).await,
+        [FinishReason::Refusal, FinishReason::Stop]
+    );
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
+    );
+    let closed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolError {
+                message_text,
+                value,
+                ..
+            } => Some((message_text.as_str(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closed,
+        [(
+            "not run: the model refused",
+            Some(json!({ "code": "REFUSED" }))
+        )]
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let second = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(!second.contains("REFUSED-PATH"), "{second}");
+}
+
 async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let dir = support::TestDir::new("attach-chat");
     let (base_url, requests) = start_chat_capture_server(

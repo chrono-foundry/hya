@@ -54,7 +54,7 @@ You don't need to throw away a session when the `ctx` bar fills up. Whenever a c
 
 When a model refuses to answer, the turn ends with a refusal notice instead of an error. Hya then leaves that whole turn out of what it sends to the model next: your refused prompt, the refusal text, and any tool calls from that turn. Later prompts start from the conversation as it was before the refused turn, so one refusal does not keep steering the replies that follow.
 
-The refused exchange stays in your transcript and in the session log. It is only excluded from model context, and compaction leaves it out of the summary and of the kept prompts in the same way.
+The refused exchange stays in your transcript and in the session log. It is only excluded from model context, and compaction leaves it out of the summary and of the kept prompts in the same way. A tool call the model requested in the refused round does not run; it is closed with `not run: the model refused` (code `REFUSED`).
 
 ## Manual `/compact` & `/summarize`
 
