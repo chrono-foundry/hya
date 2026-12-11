@@ -37,7 +37,7 @@ use crate::server::{ServerState, rlock, wlock};
 
 pub(crate) fn finish_reason(f: FinishReason) -> i32 {
     use pb::FinishReason as R;
-    enum_i32!(f; FinishReason::Stop => R::Stop, FinishReason::ToolCalls => R::ToolCalls, FinishReason::Length => R::Length, FinishReason::Cancelled => R::Cancelled, FinishReason::Error => R::Error)
+    enum_i32!(f; FinishReason::Stop => R::Stop, FinishReason::ToolCalls => R::ToolCalls, FinishReason::Length => R::Length, FinishReason::Cancelled => R::Cancelled, FinishReason::Error => R::Error, FinishReason::Refusal => R::Refusal)
 }
 pub(crate) fn finish_cause(c: Option<FinishCause>) -> i32 {
     use {FinishCause as F, pb::FinishCause as C};
@@ -157,6 +157,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
         effort_source: pb::EffortSource::None as i32,
         jobs: background_jobs(s),
+        instructions: s.instructions.clone(),
         ..Default::default()
     }
 }

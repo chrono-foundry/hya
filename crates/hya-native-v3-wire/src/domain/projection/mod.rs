@@ -146,6 +146,7 @@ pub_struct! {
     SessionProjection {
         id: Option<SessionId>, parent: Option<SessionId>, agent: Option<AgentName>, model: Option<ModelRef>, workdir: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] initial_context: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] instructions: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<ProjectId>,
         #[serde(default)] kind: SessionKind,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] agent_model_overrides: BTreeMap<String, ModelRef>,
@@ -505,6 +506,7 @@ impl Projection {
                     .get_or_insert_with(|| text.clone());
             }
             E::InitialContextInvalidated { .. } => self.session.initial_context = None,
+            E::SessionInstructionsSet { text, .. } => self.session.instructions.clone_from(text),
             E::SessionAgentModelOverrideSet { agent, model, .. } => match model {
                 Some(m) => {
                     self.session

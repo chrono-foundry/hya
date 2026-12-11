@@ -5257,6 +5257,9 @@
             "items": {
               "$ref": "#/components/schemas/BackgroundJob"
             }
+          },
+          "instructions": {
+            "type": "string"
           }
         }
       },
@@ -5327,6 +5330,9 @@
           },
           "temp_chat": {
             "type": "boolean"
+          },
+          "instructions": {
+            "type": "string"
           }
         }
       },
@@ -5408,6 +5414,18 @@
           },
           "archived": {
             "type": "boolean"
+          },
+          "instructions": {
+            "$ref": "#/components/schemas/SessionInstructionsPatch"
+          }
+        }
+      },
+      "SessionInstructionsPatch": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },
@@ -5804,7 +5822,8 @@
           "FINISH_REASON_TOOL_CALLS",
           "FINISH_REASON_LENGTH",
           "FINISH_REASON_CANCELLED",
-          "FINISH_REASON_ERROR"
+          "FINISH_REASON_ERROR",
+          "FINISH_REASON_REFUSAL"
         ]
       },
       "FinishCause": {

@@ -4379,6 +4379,8 @@ pub enum FinishReason {
     Cancelled = 4,
     /// Hard provider/tool failure after the assistant message started.
     Error = 5,
+    /// The model refused to answer. The turn finished normally, not with an error.
+    Refusal = 6,
 }
 impl FinishReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -4393,6 +4395,7 @@ impl FinishReason {
             Self::Length => "FINISH_REASON_LENGTH",
             Self::Cancelled => "FINISH_REASON_CANCELLED",
             Self::Error => "FINISH_REASON_ERROR",
+            Self::Refusal => "FINISH_REASON_REFUSAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4404,6 +4407,7 @@ impl FinishReason {
             "FINISH_REASON_LENGTH" => Some(Self::Length),
             "FINISH_REASON_CANCELLED" => Some(Self::Cancelled),
             "FINISH_REASON_ERROR" => Some(Self::Error),
+            "FINISH_REASON_REFUSAL" => Some(Self::Refusal),
             _ => None,
         }
     }
@@ -7629,6 +7633,10 @@ pub struct SessionInfo {
     #[prost(message, repeated, tag = "26")]
     #[serde(rename = "jobs", skip_serializing_if = "Vec::is_empty")]
     pub jobs: ::prost::alloc::vec::Vec<BackgroundJob>,
+    /// Client instructions appended to the agent's system prompt. Unset when none.
+    #[prost(string, optional, tag = "28")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]
@@ -7749,6 +7757,11 @@ pub struct CreateSessionRequest {
     #[prost(bool, tag = "10")]
     #[serde(rename = "tempChat", skip_serializing_if = "crate::protojson::is_default")]
     pub temp_chat: bool,
+    /// Append client instructions to the system prompt. If set, must be
+    /// nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents.
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7850,6 +7863,19 @@ pub struct UpdateSessionRequest {
     #[prost(bool, optional, tag = "7")]
     #[serde(rename = "archived", skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
+    /// Replace client instructions starting with the next turn.
+    /// Unset leaves them unchanged.
+    #[prost(message, optional, tag = "9")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<SessionInstructionsPatch>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionInstructionsPatch {
+    /// New instructions (at most 64 KiB in UTF-8 bytes); empty clears them.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "text", skip_serializing_if = "String::is_empty")]
+    pub text: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

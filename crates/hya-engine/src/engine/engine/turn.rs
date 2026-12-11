@@ -289,6 +289,7 @@ pub(super) mod messages {
     pub(super) fn system_prompt(
         agent: &AgentSpec,
         wd: &Path,
+        instructions: Option<&str>,
         init: Option<&str>,
         tools: &[ToolSchema],
         reg: &ToolRegistrySnapshot,
@@ -312,6 +313,7 @@ pub(super) mod messages {
         [
             Some(kernel.as_str()),
             Some(agent.system_prompt.trim_end()),
+            instructions,
             init,
         ]
         .into_iter()
@@ -2110,6 +2112,10 @@ impl SessionEngine {
                     &tc.agent,
                 );
                 let projected_model = proj.session.model.clone();
+                let prompt_context = PromptContext {
+                    initial: Some(init_ctx),
+                    instructions: proj.session.instructions.clone(),
+                };
                 drop(proj);
                 let tools = self
                     .offered_tools(session, Some(&tc.agent.name), &tc.resources, depth, &model)
@@ -2117,7 +2123,8 @@ impl SessionEngine {
                 let system = messages::system_prompt(
                     &tc.agent,
                     &workdir,
-                    Some(&init_ctx),
+                    prompt_context.instructions.as_deref(),
+                    prompt_context.initial.as_deref(),
                     &tools,
                     tc.binding.tools(),
                 );
@@ -2125,7 +2132,7 @@ impl SessionEngine {
                     tc.binding.generation(),
                     model.clone(),
                     workdir,
-                    Some(init_ctx),
+                    prompt_context,
                     system,
                     tools,
                     &self.token_accounting,
@@ -2210,7 +2217,10 @@ impl SessionEngine {
             post_ack.await
         };
         if let Some(mut h) = sc_handle.take() {
-            if matches!(&outcome, Ok(FinishReason::Stop | FinishReason::Length)) {
+            if matches!(
+                &outcome,
+                Ok(FinishReason::Stop | FinishReason::Length | FinishReason::Refusal)
+            ) {
                 // The answer is already finished, so a teardown failure cannot change the outcome.
                 if let Err(e) = h.shutdown().await {
                     tracing::warn!(%session, %e, "sidecar did not shut down cleanly; terminating it");
@@ -2458,11 +2468,17 @@ fn cached_bound_agent_resources(
     Ok((eff, roster, res))
 }
 
+struct PromptContext {
+    initial: Option<String>,
+    // Client instruction changes apply on the next turn, even if this turn rebinds.
+    instructions: Option<String>,
+}
+
 struct RoundPrompt {
     generation: ConfigGeneration,
     model: ModelRef,
     workdir: PathBuf,
-    initial_context: Option<String>,
+    context: PromptContext,
     system: String,
     tools: Option<Vec<ToolSchema>>,
     digests: (String, String),
@@ -2505,7 +2521,7 @@ impl RoundPrompt {
         generation: ConfigGeneration,
         model: ModelRef,
         workdir: PathBuf,
-        initial_context: Option<String>,
+        context: PromptContext,
         system: String,
         tools: Vec<ToolSchema>,
         acc: &TokenAccounting,
@@ -2553,7 +2569,7 @@ impl RoundPrompt {
             generation,
             model,
             workdir,
-            initial_context,
+            context,
             system,
             tools: Some(tools),
             digests,
@@ -2958,7 +2974,7 @@ impl EngineHarness<'_> {
         let key_ok = self.prompt.generation == gen_id
             && self.prompt.model == self.model
             && self.prompt.workdir == wd
-            && self.prompt.initial_context.as_deref() == init;
+            && self.prompt.context.initial.as_deref() == init;
         if key_ok
             && !self
                 .tc
@@ -2984,14 +3000,24 @@ impl EngineHarness<'_> {
         if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
             return Ok(());
         }
-        let sys =
-            messages::system_prompt(&self.tc.agent, wd, init, &tools, self.tc.binding.tools());
+        let context = PromptContext {
+            initial: init.map(str::to_owned),
+            instructions: self.prompt.context.instructions.clone(),
+        };
+        let sys = messages::system_prompt(
+            &self.tc.agent,
+            wd,
+            context.instructions.as_deref(),
+            init,
+            &tools,
+            self.tc.binding.tools(),
+        );
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
             gen_id,
             self.model.clone(),
             wd.to_owned(),
-            init.map(str::to_owned),
+            context,
             sys,
             tools,
             &self.tc.engine.token_accounting,

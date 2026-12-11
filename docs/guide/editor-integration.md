@@ -36,7 +36,13 @@ Want a separate entry pinned to a specific starting model? Pass `--model` before
 }
 ```
 
-### Connecting ACP orchestrators (Paseo, T3 Code)
+## Sign in from your editor
+
+If your editor supports ACP terminal sign-in, Hya offers **Sign in to `<provider>`** for each configured provider without usable credentials. The editor opens a terminal and appends `--login <PROVIDER>` to its configured Hya command. Follow the API-key prompt or the provider's default OAuth flow. The sign-in process exits when finished; it does not start an ACP server.
+
+If your editor does not offer terminal sign-in, run [`hya auth login <PROVIDER>`](../reference/cli.md#hya-auth) yourself. Hya does not offer editor logout: credentials are shared with the TUI and other clients of the daemon, so editor logout would sign those clients out too. Use `hya auth logout <PROVIDER>` to sign out of a specific provider.
+
+## Connecting ACP orchestrators (Paseo, T3 Code)
 
 Desktop orchestrators connect via `hya acp` the same way, and often open short-lived background sessions to generate thread titles, branch names, or commit messages. Give metadata generation its own `--temp` entry so throwaway threads clean themselves up automatically without cluttering `/sessions`:
 
@@ -60,6 +66,34 @@ was nothing to fold or the turn was cancelled, and `failed` with an `error` if
 compaction is interrupted by an error. Loading a saved session replays only
 completed compactions. Hya sends no compaction updates to clients without this
 capability.
+
+### Adding instructions to a session
+
+ACP clients can pass `systemPrompt` to `session/new`, `session/load`, or
+`session/resume`. Hya supports `append` only, for example:
+
+```json
+{
+  "mode": "append",
+  "content": [{ "type": "text", "text": "Explain the tests you run." }]
+}
+```
+
+Hya joins the text blocks with blank lines and puts the result in its own
+system-level block after the kernel tool rules and the agent's configured
+prompt, before the recorded environment and `AGENTS.md` context. `override`
+is not supported; the kernel rules and agent prompt remain in place.
+
+Loading or resuming without `systemPrompt` keeps the saved instructions.
+Supplying different text replaces that block on the next turn, without changing
+the other blocks. `session/fork` copies the saved instructions unless the
+client supplies a replacement for the fork. Subagents do not inherit them.
+The TUI's `/status` shows the instructions' byte length and a preview of
+their first line, but does not edit them.
+
+Requests with empty content, non-text blocks, an unsupported mode, or joined
+text over 64 KiB (UTF-8, including separators) fail with `-32602` without
+creating, loading, or resuming a session.
 
 ### Answering the agent's questions
 
@@ -106,6 +140,7 @@ controls in your editor depends on your ACP client.
 
 | Capability | Methods and behavior |
 | --- | --- |
+| `sessionCapabilities.systemPrompt` | [Append system-level instructions](#adding-instructions-to-a-session) on `session/new`, `session/load`, or `session/resume`. Hya advertises `{}` with no `mode.override`. |
 | `sessionCapabilities.title` | `session/set_title` takes `sessionId` and `title`, and returns the stored `title`. The change is shared with the TUI, appears in `session/list`, and is sent as a `session_info_update` in `session/update`. |
 | `sessionCapabilities.archive` (unstable) | `session/archive` and `session/unarchive` take `sessionId` and toggle whether the session is archived. `session/list` reports each result's `archived` flag. Set `archived` to `"exclude"` (the default), `"include"` (both), or `"only"` (archived sessions only). |
 | `sessionCapabilities.status` (unstable) | `session/status` takes `sessionId` and returns `status: "open"` if the session is attached in this `hya acp` process, or `status: "saved"` if the daemon knows it but it is not attached here. An unknown ID returns `-32002` with the `sessionId`. The lookup does not attach or modify the session. |
@@ -115,6 +150,30 @@ controls in your editor depends on your ACP client.
 Auth state is `authenticated` if a usable model has credentials, `not_required`
 if usable models exist and none require credentials (for example, with
 `hya --model hya/offline acp`), or `unauthenticated` if no models are usable.
+
+Hya also adapts to these client capabilities:
+
+| Client capability | Behavior |
+| --- | --- |
+| `auth.terminal` | `initialize` returns `authMethods` with one `terminal` method for each provider declared in `models.toml` that lacks a usable credential. Its `id` is `login:<provider>`, its `name` is `Sign in to <provider>`, and its `args` are `["--login", "<provider>"]`. Providers that need no credential are not listed, including the local runtimes `ollama` and `lmstudio`. Without this capability, `authMethods` is empty. |
+| `plan` | The todo list is sent as `plan_update` with `plan.type` set to `"items"`. `plan.planId` is the session ID, so it stays the same for the whole session. Clearing the list sends `plan_removed` with that `planId`. Clients without this capability receive whole `plan` updates, with empty `entries` after the list is cleared. |
+
+Hya advertises no `agent` sign-in method, so `authenticate` returns `-32602` for
+every `methodId`.
+
+Subagent child sessions are not available over ACP. `session/list` leaves them
+out, and `session/cancel` for a child session ID is ignored. These methods
+return `-32602` for a child session ID and leave the session unchanged:
+`session/load`, `session/resume`, `session/fork`, `session/prompt`,
+`session/close`, `session/delete`, `session/set_mode`,
+`session/set_config_option`, `session/set_title`, `session/archive`, and
+`session/unarchive`.
+
+A pending `session/request_permission` or `elicitation/create` request can be
+resolved outside the editor, for example when the question is answered in the
+TUI or the turn stops. Hya then sends `$/cancel_request` with the `requestId`
+of that request. Hya ignores a response that arrives afterwards, so the
+recorded decision does not change.
 
 Clients can also set initial options in `session/new`, `session/load`,
 `session/resume`, and `session/fork`. Use the IDs and values returned by
@@ -134,6 +193,19 @@ For example, if these values are offered, a `session/new` request can send:
   ]
 }
 ```
+
+If the model refuses to answer, `session/prompt` succeeds with
+`stopReason: "refusal"` rather than a JSON-RPC error. For built-in
+OpenAI-compatible Chat Completions, Hya maps `finish_reason: "content_filter"`
+to a refusal and streams any `delta.refusal` text as assistant reply text.
+The TUI shows `Ready · the model refused to answer` and marks the reply with
+a refusal notice.
+
+As ACP defines `refusal`, the refused prompt and everything after it in that
+turn are not part of the next prompt: Hya leaves the turn out of later model
+requests. An editor may remove that turn from its thread to match, as Zed
+does. The turn stays in Hya's own transcript; see
+[Refused replies leave model context](context-and-memory.md#refused-replies-leave-model-context).
 
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,

@@ -468,8 +468,18 @@ fn check_enums(
             .iter()
             .find(|i| before.name == i.name)
             .with_context(|| format!("removed enum {name}"))?;
+        // Refusal is an additive terminal outcome; keep all other v3 enum
+        // assignments frozen and allow only this exact append to FinishReason.
+        let added_refusal = name == "hya.native.v3.FinishReason"
+            && after
+                .value
+                .strip_prefix(before.value.as_slice())
+                .is_some_and(|added| {
+                    matches!(added, [value] if value.name() == "FINISH_REASON_REFUSAL"
+                    && value.number() == 6 && value.options.is_none())
+                });
         ensure!(
-            before.value == after.value,
+            before.value == after.value || added_refusal,
             "changed enum values for {name}"
         );
         let ok = before.options == after.options
@@ -518,6 +528,29 @@ mod tests {
             manifest["package"]["metadata"]["hya"]["version-reference"].as_str(),
             Some("abi")
         );
+    }
+
+    #[test]
+    fn finish_reason_refusal_is_the_only_allowed_enum_append() {
+        let t = fixture();
+        let d = t.path();
+        let contract = d.join(SOURCE).join("contract.proto");
+        let current = fs::read_to_string(&contract).unwrap();
+        let baseline = current.replace("  FINISH_REASON_REFUSAL = 6;\n", "");
+        assert_ne!(current, baseline);
+        fs::write(&contract, &baseline).unwrap();
+        let old = compile_descriptor(d, d).unwrap();
+
+        fs::write(&contract, &current).unwrap();
+        let new = compile_descriptor(d, d).unwrap();
+        let policy = Policy::load(d).unwrap();
+        check_compat(&old, &new, &interfaces(&new).unwrap(), &policy).unwrap();
+        assert!(check_compat(&new, &old, &interfaces(&old).unwrap(), &policy).is_err());
+
+        let other = current.replace("  FINISH_REASON_REFUSAL = 6;", "  FINISH_REASON_OTHER = 6;");
+        fs::write(&contract, other).unwrap();
+        let changed = compile_descriptor(d, d).unwrap();
+        assert!(check_compat(&old, &changed, &interfaces(&changed).unwrap(), &policy).is_err());
     }
 
     #[test]

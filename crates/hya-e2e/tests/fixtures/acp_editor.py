@@ -9,7 +9,9 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
+from urllib.request import Request, urlopen
 
 
 def mcp_result(req, name):
@@ -23,6 +25,12 @@ def mcp_result(req, name):
                            "inputSchema": {"type": "object", "properties": {}}}]}
     if method == "tools/call":
         assert req["params"]["name"] == name
+        if name == "stale":
+            # Keep this turn live until the editor sees withdrawal and sends its late decision.
+            deadline = time.monotonic() + 10
+            while not Path("stale.release").exists():
+                assert time.monotonic() < deadline, "stale interaction was not withdrawn"
+                time.sleep(0.01)
         Path(name + ".called").touch()
         return {"content": [{"type": "text", "text": name}]}
     if method == "resources/list":
@@ -77,6 +85,8 @@ class Editor:
         self.proc = proc
         self.seq = 0
         self.auth_updates = []
+        self.initialize_result = {}
+        self.capabilities = {}
 
     def send(self, **frame):
         self.proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
@@ -177,8 +187,8 @@ class Editor:
                     statuses[update["toolCallId"]] = update.get("status")
             else:
                 assert frame.get("id") == req, frame
-                reason = "cancelled" if action == "cancel" else "end_turn"
-                assert frame.get("result", {}).get("stopReason") == reason, frame
+                reason = {"cancel": "cancelled", "refuse": "refusal"}.get(action, "end_turn")
+                assert "error" not in frame and frame.get("result", {}).get("stopReason") == reason, frame
                 assert asked == (action in ("allow", "deny", "cancel")), (action, statuses)
                 if expected:
                     assert "".join(chunks) == expected, chunks
@@ -204,17 +214,24 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db, version=1, *flags, env=None, model=None, compaction=False):
+async def launch(binary, db, version=1, *flags, env=None, model=None, compaction=False,
+                 client_capabilities=None):
     model_flags = ("--model", model) if model else ()
     proc = await asyncio.create_subprocess_exec(binary, "--db", db, *model_flags, "acp", *flags,
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                 env=env, limit=1024 * 1024)
     editor = Editor(proc)
-    client = {"session": {"compaction": {}}} if compaction else {}
+    client = dict(client_capabilities or {})
+    if compaction:
+        client["session"] = {**client.get("session", {}), "compaction": {}}
     req = editor.request("initialize", protocolVersion=version, clientCapabilities=client)
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
-    capabilities = result["agentCapabilities"]
+    editor.initialize_result = result
+    capabilities = editor.capabilities = result["agentCapabilities"]
+    assert "logout" not in capabilities.get("auth", {}), result
+    if not (client_capabilities or {}).get("auth", {}).get("terminal"):
+        assert result["authMethods"] == [], result
     assert capabilities["loadSession"] is True, result
     assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
@@ -433,6 +450,38 @@ async def exited(pidfile):
     raise AssertionError(f"MCP peer {pid} survived its session")
 
 
+async def plan_updates(binary, db):
+    for supported in (True, False):
+        editor = await launch(binary, db, client_capabilities={"plan": {}} if supported else {})
+        try:
+            session = (await editor.new(Path.cwd(), []))["result"]["sessionId"]
+            updates = []
+            frame = await editor.response(editor.prompt(session, "write, update, and clear todos"), updates)
+            assert frame["result"]["stopReason"] == "end_turn", frame
+            assert "".join(u["content"]["text"] for u in updates
+                           if u["sessionUpdate"] == "agent_message_chunk") == "PLAN_DONE", updates
+            plans = [u for u in updates if u["sessionUpdate"].startswith("plan")]
+            pending = {"content": "Check plans", "priority": "medium", "status": "pending"}
+            completed = dict(pending, status="completed")
+            if supported:
+                assert [p["sessionUpdate"] for p in plans] == [
+                    "plan_update", "plan_update", "plan_removed"], plans
+                first, second, removed = plans
+                plan_id = first["plan"]["planId"]
+                assert plan_id and plan_id == second["plan"]["planId"] == removed["planId"], plans
+                assert first["plan"]["type"] == second["plan"]["type"] == "items", plans
+                assert [first["plan"]["entries"], second["plan"]["entries"]] == [
+                    [pending], [completed]], plans
+            else:
+                assert plans == [{"sessionUpdate": "plan", "entries": entries}
+                                 for entries in ([pending], [completed], [])], plans
+            await editor.result("session/delete", sessionId=session)
+        finally:
+            assert editor.proc.stdin is not None
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+
+
 async def auth_status(binary, base_url):
     """Use fresh XDG roots so no user's credentials can satisfy the probe."""
     cwd = Path.cwd()
@@ -447,23 +496,48 @@ async def auth_status(binary, base_url):
         (cfg / "permissions.toml").write_text(
             f'schema_version = 1\n[projects.{json.dumps(str(cwd))}]\ntrust = "all"\n')
 
-        async def hya(db, *args, data=None):
+        async def hya(db, *args, data=None, succeeds=True):
             proc = await asyncio.create_subprocess_exec(
                 binary, "--db", db, *args, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await asyncio.wait_for(proc.communicate(data), 15)
-            assert proc.returncode == 0, (args, out, err)
+            assert (proc.returncode == 0) == succeeds, (args, out, err)
+            return out, err
 
-        (cfg / "models.toml").write_text(
-            f'schema_version = 1\n[providers.acp_fixture]\nkind = "openai-compatible"\n'
-            f'base_url = {json.dumps(base_url)}\n[[providers.acp_fixture.models]]\nid = "model"\n')
+        providers = ("acp_fixture", "other_fixture")
+        (cfg / "models.toml").write_text('schema_version = 1\n' + ''.join(
+            f'[providers.{provider}]\nkind = "openai-compatible"\n'
+            f'base_url = {json.dumps(base_url)}\n[[providers.{provider}.models]]\nid = "model"\n'
+            for provider in providers))
         db = root / "login.db"
-        editor = await launch(binary, db, env=env)
+        terminal = {"auth": {"terminal": True}}
+        editor = await launch(binary, db, env=env, client_capabilities=terminal)
         try:
+            methods = editor.initialize_result["authMethods"]
+            assert len(methods) == len(providers), methods
+            by_id = {method["id"]: method for method in methods}
+            for provider in providers:
+                method = by_id[f"login:{provider}"]
+                assert method["type"] == "terminal", method
+                assert method["name"] == f"Sign in to {provider}", method
+                assert method["args"] == ["--login", provider], method
+            for method_id in ("login:acp_fixture", "not-advertised"):
+                rejected = await editor.response(editor.request("authenticate", methodId=method_id))
+                assert rejected["error"]["code"] == -32602, rejected
+
             status = await editor.result("auth/status")
             assert status["state"] == "unauthenticated" and not status.get("accounts"), status
+            args = by_id["login:acp_fixture"]["args"]
+            out, err = await hya(db, "acp", *args, data=b"", succeeds=False)
+            assert not out and b"no API key on stdin" in err, (out, err)
+            # The flag that message names is accepted by `hya acp --login`.
+            assert b"`--api-key-stdin`" in err, err
+            out, err = await hya(db, "acp", *args, "--api-key-stdin", data=b"", succeeds=False)
+            assert not out and b"empty API key on stdin" in err, (out, err)
             key = "acp-fixture-secret"
-            await hya(db, "auth", "login", "acp_fixture", "--api-key-stdin", data=(key + "\n").encode())
+            out, _ = await hya(db, "--model", "acp_fixture/model", "acp", "--temp", *args,
+                               data=(key + "\n").encode())
+            assert b"Saved auth token for provider 'acp_fixture'" in out, out
             opened = (await editor.new(cwd, []))["result"]
             changed = await editor.result("auth/status")
             assert changed["state"] == "authenticated", changed
@@ -471,6 +545,14 @@ async def auth_status(binary, base_url):
             assert key not in json.dumps(changed["accounts"]), changed
             assert editor.auth_updates == [changed], editor.auth_updates
             await editor.result("session/close", sessionId=opened["sessionId"])
+            # The running daemon has the new credential: only the other provider is offered.
+            second = await launch(binary, db, env=env, client_capabilities=terminal)
+            try:
+                methods = second.initialize_result["authMethods"]
+                assert [method["id"] for method in methods] == ["login:other_fixture"], methods
+            finally:
+                second.proc.stdin.close()
+                assert await asyncio.wait_for(second.proc.wait(), 6) == 0
         finally:
             editor.proc.stdin.close()
             assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
@@ -478,8 +560,11 @@ async def auth_status(binary, base_url):
 
         # Explicit offline selection needs no auth even with a saved account.
         offline_db = root / "offline.db"
-        editor = await launch(binary, offline_db, env=env, model="hya/offline")
+        editor = await launch(binary, offline_db, env=env, model="hya/offline",
+                              client_capabilities=terminal)
         try:
+            methods = editor.initialize_result["authMethods"]
+            assert [method["id"] for method in methods] == ["login:other_fixture"], methods
             status = await editor.result("auth/status")
             assert status["state"] == "not_required", status
             assert status["accounts"] == changed["accounts"], status
@@ -670,7 +755,71 @@ async def compaction_updates(binary):
             model.shutdown()
 
 
+
+
+async def stale_decision(binary, db, session):
+    """Resolve a live editor request through the TUI's interaction API instead."""
+    def tui(path, body=None):
+        request = Request(os.environ["HYA_ACP_FIXTURE_BACKEND"] + path,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    editor = await launch(binary, db)
+    cwd = Path.cwd()
+    try:
+        await editor.result("session/resume", sessionId=session, cwd=str(cwd), mcpServers=[peer("stale")])
+        await editor.commands(session)
+        prompt_id = editor.prompt(session, "stale permission")
+        asked = None
+        reject = None
+        withdrawn = False
+        statuses = {}
+        chunks = []
+        while True:
+            frame = await editor.read()
+            method = frame.get("method")
+            if method == "session/request_permission":
+                assert asked is None and frame["params"]["sessionId"] == session, frame
+                asked = frame["id"]
+                calls = await asyncio.to_thread(tui, f"/v2/interactions?session={session}")
+                interaction, = calls["interactions"]
+                assert interaction["session"] == session, interaction
+                if interaction.get("group"):
+                    response = {"permissionGroup": {"decision": "PERMISSION_GROUP_DECISION_ALLOW",
+                                                    "scope": "APPROVAL_SCOPE_STEP"}}
+                else:
+                    response = {"permission": {"allowed": True, "persist": False}}
+                result = await asyncio.to_thread(tui, f"/v2/interactions/{interaction['id']}/respond", response)
+                assert result["applied"] is True, result
+                reject = next(o["optionId"] for o in frame["params"]["options"] if o["kind"] == "reject_once")
+            elif method == "$/cancel_request":
+                assert asked is not None and not withdrawn and frame["params"]["requestId"] == asked, frame
+                withdrawn = True
+                editor.send(id=asked, result={"outcome": {"outcome": "selected", "optionId": reject}})
+                await editor.proc.stdin.drain()
+                (cwd / "stale.release").touch()
+            elif method == "session/update":
+                update = frame["params"]["update"]
+                if update["sessionUpdate"] in ("tool_call", "tool_call_update") and "status" in update:
+                    statuses[update["toolCallId"]] = update["status"]
+                elif update["sessionUpdate"] == "agent_message_chunk":
+                    chunks.append(update["content"]["text"])
+            else:
+                assert frame.get("id") == prompt_id and frame["result"]["stopReason"] == "end_turn", frame
+                assert withdrawn and (cwd / "stale.called").exists(), frame
+                assert set(statuses.values()) == {"completed"}, statuses
+                assert "".join(chunks) == "STALE_DECISION", chunks
+                break
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+
+
 async def editor_main(binary, db, base_url):
+    await auth_status(binary, base_url)
     a = await launch(binary, db)
     b = await launch(binary, db)
     try:
@@ -703,6 +852,7 @@ async def editor_main(binary, db, base_url):
         await a.turn(first, "eof", None)
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")
+        await b.turn(survivor, "refuse", "I can’t answer that.")
         req = b.prompt(survivor, "credential error")
         while True:
             frame = await b.read()
@@ -717,7 +867,8 @@ async def editor_main(binary, db, base_url):
             await exited(pidfile)
         await reopen(binary, db, first)
         await temp_chat(binary, db)
-        await auth_status(binary, base_url)
+        await plan_updates(binary, db)
+        await stale_decision(binary, db, first)
         await compaction_updates(binary)
     finally:
         for editor in (a, b):
@@ -726,10 +877,92 @@ async def editor_main(binary, db, base_url):
                 await editor.proc.wait()
 
 
+def stored_sessions(daemon):
+    """IDs of the daemon's sessions, including the unused ones that `session/list` hides."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{daemon}/v2/sessions?page.limit=500&includeArchived=true") as response:
+        return {s["id"] for s in json.load(response).get("sessions", [])}
+
+
+async def system_prompts(binary, db, daemon):
+    """Drive the ACP lifecycle; Rust checks what the fake model actually received."""
+    cwd = Path.cwd()
+
+    def append(*texts):
+        return {"mode": "append", "content": [{"type": "text", "text": text} for text in texts]}
+
+    original = append("ACP fixture first instruction.", "ACP fixture second instruction.")
+    replacement = append("ACP fixture replacement instruction.")
+    invalid = [dict(original, mode="override"), append(),
+               {"mode": "append", "content": [{"type": "image", "mimeType": "image/png", "data": "AA=="}]},
+               append("x" * (64 * 1024 + 1))]
+    editor = await launch(binary, db)
+    try:
+        assert editor.capabilities["sessionCapabilities"]["systemPrompt"] == {}
+        before = stored_sessions(daemon)
+        for prompt in invalid:
+            failed = await editor.new(cwd, [], systemPrompt=prompt)
+            assert failed["error"]["code"] == -32602, failed
+            assert stored_sessions(daemon) == before, failed
+        opened = await editor.new(cwd, [], systemPrompt=original)
+        session = opened["result"]["sessionId"]
+        # The same query sees a session that `session/new` creates.
+        assert stored_sessions(daemon) == before | {session}
+        await editor.turn(session, "new instructions", "ACP_OK")
+        await editor.result("session/close", sessionId=session)
+
+        params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
+        unstartable = dict(params, mcpServers=[dict(peer("unused"), command="/missing/acp-fixture")])
+        accept = {"configId": "mode", "type": "select", "value": "accept_edits"}
+
+        async def mode():
+            options = await editor.result("session/options", cwd=str(cwd), sessionId=session)
+            return option(options, "mode")["currentValue"]
+
+        stored = await mode()
+        assert stored != accept["value"]
+        for method in ("session/load", "session/resume"):
+            # A request with one invalid part applies neither its prompt nor its `configOptions`.
+            rejected = [dict(systemPrompt=prompt, configOptions=[accept]) for prompt in invalid]
+            rejected.append(dict(systemPrompt=replacement, configOptions=[accept, accept]))
+            for parts in rejected:
+                failed = await editor.response(editor.request(method, **params, **parts))
+                assert failed["error"]["code"] == -32602, failed
+                assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+                assert await mode() == stored, failed
+            # A setup that fails keeps the stored mode and instructions: the next turn still gets the original.
+            parts = dict(systemPrompt=replacement, configOptions=[accept])
+            failed = await editor.response(editor.request(method, **unstartable, **parts))
+            assert failed["error"]["code"] == -32012, failed
+            assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+            assert await mode() == stored, failed
+        await editor.result("session/load", **params)
+        await editor.commands(session)
+        await editor.turn(session, "load retained instructions", "ACP_OK")
+        loaded = await editor.result("session/load", **params, systemPrompt=replacement, configOptions=[accept])
+        assert option(loaded, "mode")["currentValue"] == accept["value"], loaded
+        await editor.commands(session)
+        await editor.turn(session, "load replacement instructions", "ACP_OK")
+        await editor.result("session/resume", **params, systemPrompt=replacement)
+        await editor.commands(session)
+        await editor.turn(session, "resume same instructions", "ACP_OK")
+        fork = (await editor.result("session/fork", **params))["sessionId"]
+        await editor.commands(fork)
+        await editor.turn(fork, "fork inherited instructions", "ACP_OK")
+        editor.proc.stdin.close()
+        assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+            await editor.proc.wait()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
     elif sys.argv[1] == "--compaction":
         asyncio.run(compaction_updates(sys.argv[2]))
+    elif sys.argv[1] == "--system-prompts":
+        asyncio.run(system_prompts(*sys.argv[2:]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

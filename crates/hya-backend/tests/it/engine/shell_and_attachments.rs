@@ -769,7 +769,10 @@ async fn prompt_media_and_file_context_replay_correctly() {
     );
 }
 
-async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
+async fn start_chat_capture_server(
+    request_count: usize,
+    response: &'static [u8],
+) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AsyncMutex::new(Vec::new()));
@@ -805,20 +808,206 @@ async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMu
                 serde_json::from_slice::<Value>(&bytes[header_end..header_end + content_length])
                     .unwrap();
             captured.lock().await.push(body);
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                )
-                .await
-                .unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+            socket.write_all(response).await.unwrap();
         }
     });
     (format!("http://{addr}/v1"), requests)
 }
 
+#[tokio::test]
+async fn chat_refusal_finishes_without_reporting_an_error() {
+    let dir = support::TestDir::new("refusal-chat");
+    let (base_url, requests) = start_chat_capture_server(
+        1,
+        b"data: {\"choices\":[{\"delta\":{\"refusal\":\"I can\"}}]}\n\n\
+          data: {\"choices\":[{\"delta\":{\"refusal\":\"not answer.\"},\"finish_reason\":\"content_filter\"}]}\n\n\
+          data: [DONE]\n\n",
+    )
+    .await;
+    let provider = HttpProvider::new(
+        "openai",
+        Arc::new(hya_backend::provider::OpenAiChatProtocol),
+        &base_url,
+        None,
+        ["model".into()],
+    )
+    .unwrap();
+    let engine =
+        support::engine_with_provider(Arc::new(provider), PermissionPolicy::default()).await;
+    let agent = support::agent_spec("build", "openai/model", dir.path());
+    let session = support::create_root_session(&engine, "build", "openai/model", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "test refusal".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Refusal);
+    assert_eq!(requests.lock().await.len(), 1);
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::MessageFinished {
+            role: Role::Assistant,
+            finish: FinishReason::Refusal,
+            cause: None,
+            ..
+        }
+    )));
+    let projection = engine.store().read_projection(session).await.unwrap();
+    let assistant = projection
+        .session
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
+    assert!(assistant.error.is_none());
+    let text: String = assistant
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "I cannot answer.");
+}
+
+/// Runs one prompt per script and returns each turn's finish.
+async fn run_scripted_turns(
+    engine: &SessionEngine,
+    session: SessionId,
+    dir: &Path,
+    prompts: &[&str],
+) -> Vec<FinishReason> {
+    let agent = support::agent_spec("hya-main", "fake", dir);
+    let mut finishes = Vec::new();
+    for prompt in prompts {
+        engine
+            .admit_user_prompt(session, (*prompt).into())
+            .await
+            .unwrap();
+        let turn = engine.run_turn(session, &agent, CancellationToken::new());
+        finishes.push(turn.await.unwrap());
+    }
+    finishes
+}
+
+#[tokio::test]
+async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
+    let dir = support::TestDir::new("refusal-context");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::Text("FIRST-REPLY".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("REFUSAL-TEXT".into()),
+            FakeStep::Finish(FinishReason::Refusal),
+        ],
+        vec![
+            FakeStep::Text("THIRD-REPLY".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let prompts = ["FIRST-PROMPT", "REFUSED-PROMPT", "THIRD-PROMPT"];
+    assert_eq!(
+        run_scripted_turns(&engine, session, dir.path(), &prompts).await,
+        [
+            FinishReason::Stop,
+            FinishReason::Refusal,
+            FinishReason::Stop
+        ]
+    );
+
+    let sent: Vec<String> = provider
+        .requests()
+        .iter()
+        .map(|r| serde_json::to_string(&r.messages).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 3);
+    // The turn after a normal turn still carries that turn.
+    assert!(sent[1].contains("FIRST-PROMPT") && sent[1].contains("FIRST-REPLY"));
+    assert!(sent[1].contains("REFUSED-PROMPT"));
+    for kept in ["FIRST-PROMPT", "FIRST-REPLY", "THIRD-PROMPT"] {
+        assert!(sent[2].contains(kept), "{kept} missing from {}", sent[2]);
+    }
+    for refused in ["REFUSED-PROMPT", "REFUSAL-TEXT"] {
+        assert!(!sent[2].contains(refused), "{refused} sent in {}", sent[2]);
+    }
+
+    let projection = engine.store().read_projection(session).await.unwrap();
+    let transcript = serde_json::to_string(&projection.session.messages).unwrap();
+    assert!(transcript.contains("REFUSED-PROMPT") && transcript.contains("REFUSAL-TEXT"));
+}
+
+#[tokio::test]
+async fn refused_round_closes_its_tool_calls_as_refused() {
+    let dir = support::TestDir::new("refusal-tool");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({ "path": "REFUSED-PATH" }),
+            },
+            FakeStep::Finish(FinishReason::Refusal),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), PermissionPolicy::default()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    assert_eq!(
+        run_scripted_turns(&engine, session, dir.path(), &["first", "second"]).await,
+        [FinishReason::Refusal, FinishReason::Stop]
+    );
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
+    );
+    let closed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolError {
+                message_text,
+                value,
+                ..
+            } => Some((message_text.as_str(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closed,
+        [(
+            "not run: the model refused",
+            Some(json!({ "code": "REFUSED" }))
+        )]
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let second = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(!second.contains("REFUSED-PATH"), "{second}");
+}
+
 async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let dir = support::TestDir::new("attach-chat");
-    let (base_url, requests) = start_chat_capture_server(2).await;
+    let (base_url, requests) = start_chat_capture_server(
+        2,
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ).await;
     let provider = HttpProvider::new(
         "openai",
         Arc::new(hya_backend::provider::OpenAiChatProtocol),

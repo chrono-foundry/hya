@@ -6,14 +6,14 @@ use crate::{
     tool::rewrite::ModelWindow,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, Message, MessageProjection, ModelRef, Part as P, PartId, PartProjection as PP,
-    Projection, Role, ToolPartState as TS, ToolSchema,
+    AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
+    PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
     context::{REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy},
     context_tokens::TokenAccounting,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type AttachmentData = HashMap<String, String>;
 pub fn request(
@@ -79,8 +79,9 @@ pub fn projection_to_messages(
             last_sup = Some(last_sup.map_or(l.id, |m| l.id.max(m)));
         }
     }
+    let refused = refused_turns(proj);
     let mut out = Vec::with_capacity(msgs.len());
-    for r in msgs {
+    for r in msgs.iter().filter(|r| !refused.contains(&r.id)) {
         let msg = match r.role {
             Role::User => Message::User {
                 id: r.id,
@@ -164,6 +165,24 @@ pub(super) fn ends_with_transient_notice(messages: &[Message]) -> bool {
         }
         _ => false,
     }
+}
+/// Messages of the turns the model refused: each refused assistant message and
+/// the user prompts it answered. They stay in the transcript and leave model
+/// context, which is what ACP `stopReason: refusal` tells the client.
+pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
+    let (msgs, mut out) = (&proj.session.messages, HashSet::new());
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role == Role::Assistant && m.finish == Some(FinishReason::Refusal) {
+            out.insert(m.id);
+            let prompts = msgs[..i]
+                .iter()
+                .rev()
+                .take_while(|p| p.role != Role::Assistant)
+                .filter(|p| p.role == Role::User);
+            out.extend(prompts.map(|p| p.id));
+        }
+    }
+    out
 }
 pub(super) fn sent_parts(m: &MessageProjection) -> &[PP] {
     &m.parts[m.folded_parts..]

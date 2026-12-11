@@ -9,7 +9,7 @@
 | Area | Commands |
 | --- | --- |
 | **Interactive UI** | `hya`, `hya -c` (`--continue`), `hya -r [<ID>]` (`--resume`), `hya --web-port <PORT>`, `hya attach [<URL>\|<LINK>\|-]` |
-| **Editor integration** | `hya acp [--temp]` |
+| **Editor integration** | `hya acp [--temp] [--login <PROVIDER> [--api-key-stdin]]` |
 | **Headless & autopilot** | `hya exec <PROMPT\|->`, `hya -p <PROMPT>` (`--print`), `hya goal <GOAL>`, `hya loop --target <TARGET>`, `hya workflow ...` |
 | **Background daemon** | `hya server run\|start\|status\|list\|stop\|restart\|logs` |
 | **Remote relay** | `hya relay proxy\|bridge\|doctor\|connect\|disconnect\|status\|link\|rotate` |
@@ -129,10 +129,12 @@ On clean exit from a persisted session, `hya attach` prints a resume hint preser
 ### `hya acp`
 
 ```sh
-hya [--db <PATH>] [--model <MODEL>] acp [--temp]
+hya [--db <PATH>] [--model <MODEL>] acp [--temp] [--login <PROVIDER> [--api-key-stdin]]
 ```
 
 Runs the [Agent Client Protocol (ACP v1)](../guide/editor-integration.md) JSON-RPC 2.0 server over `stdin`/`stdout` for Zed and other ACP editors. `--temp` creates temporary sessions that are deleted when closed and never register a Project.
+
+`--login <PROVIDER>` signs in instead of starting the ACP server. On a terminal, it uses the configured provider's default OAuth flow if available, or prompts for an API key with input hidden. With piped stdin, it reads an API key from the first line. `--api-key-stdin` reads all of `stdin` as the API key and never prompts, like `hya auth login --api-key-stdin`. It exits with status 0 on success and nonzero on failure or cancellation. Editors that support terminal sign-in append these arguments to their existing command, for example `hya --model anthropic/claude-opus-4-6 acp --temp --login anthropic`.
 
 ---
 

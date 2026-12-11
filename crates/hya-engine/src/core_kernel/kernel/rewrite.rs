@@ -1,7 +1,7 @@
 use super::{
     request::{
         RenderedTranscriptCache, collect_text, compacted_messages, head_marker, is_marker,
-        map_parts, sent_parts, usage_in_current_context,
+        map_parts, refused_turns, sent_parts, usage_in_current_context,
     },
     round::system_message_events,
 };
@@ -10,12 +10,16 @@ use crate::{
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
 use hya_native_v3_wire::domain::{
-    AgentName, CompactionStrategy, Event, Message, MessageId, MessageProjection, PartProjection,
-    Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
+    AgentName, CompactionStrategy, Event, FinishReason, Message, MessageId, MessageProjection,
+    PartProjection, Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
     context::{COMPACT_CONTEXT_MARKER, marker_criteria, without_marker_criteria},
     context_tokens::{TokenAccounting, TokenAccountingMode},
 };
-use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt::Write as _,
+    sync::Arc,
+};
 const MARKER_USER_CHARS: usize = 48_000;
 const MARKER_USER_MSG_CHARS: usize = 8_000;
 pub(super) const CRITERIA_CHECKPOINT: &str = "[hya] Goal checkpoint:";
@@ -33,6 +37,8 @@ pub(super) enum Initiator {
 type Tracked = [(Vec<String>, usize); 2];
 struct Plan<'a> {
     proj: &'a Projection,
+    /// Refused turns are out of model context, so the summary and marker skip them too.
+    refused: HashSet<MessageId>,
     earlier_msgs: &'a [MessageProjection],
     earlier_parts: &'a [PartProjection],
     kept_msgs: &'a [MessageProjection],
@@ -199,6 +205,7 @@ fn last_round(proj: &Projection) -> Option<u64> {
         .iter()
         .rev()
         .filter(|m| m.role == Role::Assistant && usage_in_current_context(m, marker))
+        .filter(|m| m.finish != Some(FinishReason::Refusal))
         .find_map(|m| m.usage.as_ref())?
         .last_round;
     Some(l.prompt().saturating_add(l.output))
@@ -243,6 +250,7 @@ fn plan_rewrite<'a>(
     });
     Ok(Some(Plan {
         proj,
+        refused: refused_turns(proj),
         earlier_msgs: &vis[..head],
         earlier_parts,
         kept_msgs: &vis[head..],
@@ -324,7 +332,11 @@ fn est_post(cx: &RewriteCtx<'_>, plan: &Plan<'_>, body: String, w: ModelWindow) 
         id: MessageId::new(),
         content: body,
     }];
-    for r in plan.kept_msgs {
+    for r in plan
+        .kept_msgs
+        .iter()
+        .filter(|r| !plan.refused.contains(&r.id))
+    {
         match r.role {
             Role::User => msgs.push(Message::User {
                 id: r.id,
@@ -445,7 +457,7 @@ fn render_marker(
         .messages
         .iter()
         .take_while(|r| r.id != plan.kept_head)
-        .filter(|r| r.role == Role::User)
+        .filter(|r| r.role == Role::User && !plan.refused.contains(&r.id))
         .collect::<Vec<_>>();
     if !msgs.is_empty() {
         let heading = "\n\nUser messages from the compacted part (may be shortened):";
@@ -588,6 +600,7 @@ fn format_summarizer_prompt(plan: &Plan<'_>) -> String {
         .earlier_msgs
         .iter()
         .filter(|r| !is_marker(r) && !is_criteria_checkpoint(r))
+        .filter(|r| !plan.refused.contains(&r.id))
         .map(|r| (r.role, sent_parts(r)))
         .chain(std::iter::once((Role::Assistant, plan.earlier_parts)))
     {
@@ -647,6 +660,7 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
     for parts in plan
         .earlier_msgs
         .iter()
+        .filter(|r| !plan.refused.contains(&r.id))
         .map(sent_parts)
         .chain(std::iter::once(plan.earlier_parts))
     {
@@ -1265,6 +1279,112 @@ mod tests {
             extract_prior_summary(marker).as_deref(),
             Some("kept </summary> safely")
         );
+    }
+
+    #[test]
+    fn compaction_leaves_refused_turns_out_of_the_summary_marker_and_pressure() {
+        let (session, model) = (SessionId::new(), ModelRef::new("p/m"));
+        let log = MemLog(Mutex::new(Projection::default()));
+        let answer = |text: &str, read: Option<&str>, input: u64, finish: FinishReason| {
+            let (message, part) = (MessageId::new(), PartId::new());
+            log.push(Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            });
+            if let Some(path) = read {
+                let (part, call) = (PartId::new(), ToolCallId::new());
+                log.push(Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: ToolName::new("read"),
+                    input: json!({"path": path}),
+                    provider_data: None,
+                });
+                log.push(Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: json!("ok"),
+                    time_ms: 1,
+                    authorization: None,
+                });
+            }
+            log.push(Event::TextStart {
+                session,
+                message,
+                part,
+            });
+            log.push(Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text.into(),
+            });
+            log.push(Event::UsageRecorded {
+                session,
+                message: Some(message),
+                step: None,
+                model: model.clone(),
+                purpose: UsagePurpose::Turn,
+                tokens: TokenUsage {
+                    input,
+                    ..TokenUsage::default()
+                },
+            });
+            log.push(Event::MessageFinished {
+                session,
+                message,
+                role: Role::Assistant,
+                finish,
+                tokens: None,
+                cause: None,
+            });
+        };
+        log.push_user(session, "NORMAL-PROMPT".into());
+        answer(
+            "NORMAL-REPLY",
+            Some("src/normal.rs"),
+            100,
+            FinishReason::Stop,
+        );
+        log.push_user(session, "REFUSED-PROMPT".into());
+        answer(
+            "REFUSAL-TEXT",
+            Some("src/refused.rs"),
+            9_000,
+            FinishReason::Refusal,
+        );
+        log.push_user(session, "CURRENT-PROMPT".into());
+        let current = MessageId::new();
+        log.push(Event::MessageStarted {
+            session,
+            message: current,
+            role: Role::Assistant,
+            agent: None,
+            model: None,
+        });
+
+        let proj = log.snap();
+        assert_eq!(recorded_pressure(&proj, Some(1_000)).unwrap().used, 100);
+        let plan = plan_rewrite(&proj, current, Initiator::Harness, true)
+            .unwrap()
+            .unwrap();
+        let prompt = format_summarizer_prompt(&plan);
+        let tracked = collect_tracked(&plan);
+        let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
+        for text in [&prompt, &marker] {
+            assert!(text.contains("NORMAL-PROMPT") && text.contains("src/normal.rs"));
+            for refused in ["REFUSED-PROMPT", "REFUSAL-TEXT", "src/refused.rs"] {
+                assert!(!text.contains(refused), "{refused} in {text}");
+            }
+        }
+        assert!(prompt.contains("NORMAL-REPLY"));
     }
 
     #[tokio::test]
