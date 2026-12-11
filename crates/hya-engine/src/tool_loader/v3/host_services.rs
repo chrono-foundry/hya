@@ -2139,6 +2139,60 @@ mod tests {
         assert_eq!(reply.code, STATUS_OK);
         assert_eq!(appended.load(Ordering::SeqCst), 5);
     }
+
+    #[tokio::test]
+    async fn bundle_event_subscription_never_sees_compaction_progress() {
+        use crate::tool::rewrite::CompactionHooks;
+
+        let engine = crate::engine::engine::read_in_code_tests::engine().await;
+        let session = SessionId::new();
+        // `event_bus.subscribe` without `event_kinds`, fed as the backend feeds it.
+        let filter = Arc::new(Filter {
+            sessions: HashSet::from([session]),
+            kinds: HashSet::new(),
+            owners: HashSet::new(),
+        });
+        let interest = Arc::clone(&filter);
+        let receiver = engine
+            .bus()
+            .subscribe_filtered(Arc::new(move |e| interest.matches(e)));
+        let mut obs = Observations {
+            receiver,
+            filter,
+            replay: None,
+            catching_up: false,
+            delivery: DELIVERY_LOSSLESS_ORDERED,
+            host: Arc::new(CountingHost {
+                appended: Arc::new(AtomicUsize::new(0)),
+            }),
+        };
+        let mut stream = engine.bus().subscribe_session_arc(session);
+
+        // One compaction: its start frame, then its end frame.
+        drop(CompactionHooks::before(&engine, session, 0, false).await);
+        engine.publish_envelope(p::Envelope {
+            seq: p::EventSeq(1),
+            ts_millis: 0,
+            event: p::Event::SessionTitled {
+                session,
+                title: "after compaction".into(),
+            },
+        });
+
+        let mut frames = 0;
+        while stream.try_recv().is_ok() {
+            frames += 1;
+        }
+        assert_eq!(frames, 3, "host stream: start, end, and the event");
+        let items = obs.next().await.unwrap();
+        assert_eq!(items.len(), 1, "bundle feed: only the event");
+        assert!(matches!(items[0].event, p::Event::SessionTitled { .. }));
+        self::ok_with(|out: &mut Request<stream::ObserverEvent>| {
+            out.message.envelope = Some(bounded_envelope(out, &items[0], ENCODING_PROTOBUF)?);
+            Ok(())
+        })
+        .expect("the subscription can encode everything it receives");
+    }
 }
 
 rpc_impl! { interactions {

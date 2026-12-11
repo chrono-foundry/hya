@@ -4863,10 +4863,9 @@ pub struct StreamSessionEventsRequest {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub since_seq: u64,
-    /// Also deliver the live interaction frames (`permissionRequested`,
-    /// `questionRequested`, `interactionResolved`) of every descendant session
-    /// (subagents at any depth). Such a frame's `session` names the descendant
-    /// that asked, not the streamed session. Durable events stay per session.
+    /// Also deliver live interaction and compaction progress frames of every
+    /// descendant session (subagents at any depth). Such a frame's `session`
+    /// names the originating descendant. Durable events stay per session.
     #[prost(bool, tag = "3")]
     #[serde(
         rename = "includeDescendants",
@@ -4945,7 +4944,7 @@ pub struct ResyncFrame {
     )]
     pub last_seq: u64,
 }
-/// One curated projected event from the event log.
+/// One curated projected event or live-only notification.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StreamEvent {
     /// Monotonic sequence number within the session; 0 (omitted in protojson)
@@ -4961,7 +4960,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -5075,6 +5074,9 @@ pub mod stream_event {
         /// `SessionInfo.jobs`, or append it when the id is new.
         #[prost(message, tag = "29")]
         JobUpdated(super::JobUpdated),
+        /// A compaction started or ended (live-only).
+        #[prost(message, tag = "30")]
+        CompactionProgress(super::CompactionProgress),
     }
 }
 /// A background job changed. A start carries every field of the job; an end
@@ -5511,6 +5513,23 @@ pub struct TokensRecorded {
     #[serde(rename = "model", skip_serializing_if = "String::is_empty")]
     pub model: ::prost::alloc::string::String,
 }
+/// Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
+/// Delivered on the session stream and on ancestor streams with
+/// `include_descendants`. Pair frames in order within each session: every
+/// `active = true` is followed by exactly one `active = false`, also when the
+/// compaction fails or its caller goes away.
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompactionProgress {
+    /// True when compaction starts, false when it ends.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "active", skip_serializing_if = "crate::protojson::is_default")]
+    pub active: bool,
+    /// True for a manually requested compaction.
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "manual", skip_serializing_if = "crate::protojson::is_default")]
+    pub manual: bool,
+}
 /// A compaction folded part of the context behind a summary. Emitted by the
 /// automatic mid-turn strategies and by a manual `CompactSession`.
 #[derive(serde::Serialize)]
@@ -5524,8 +5543,9 @@ pub struct CompactionApplied {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub until_seq: u64,
-    /// Strategy that fired: `native`, `local_summarizer`, `snap_compact`,
-    /// `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`).
+    /// Strategy recorded by the host: `rewrite` for a host fold, or `native`
+    /// when a bundle rewriter folded the context. Older records may carry
+    /// other strategy names.
     #[prost(string, tag = "2")]
     #[serde(rename = "strategy", skip_serializing_if = "String::is_empty")]
     pub strategy: ::prost::alloc::string::String,
@@ -7935,27 +7955,11 @@ pub struct CompactSessionResponse {
     )]
     pub compacted_until_seq: u64,
     /// Compaction strategy that ran, the same name the recorded
-    /// `CompactionApplied.strategy` carries. A manual compaction is always
-    /// `local_summarizer`.
+    /// `CompactionApplied.strategy` carries: `rewrite` for a host fold, or
+    /// `native` when a bundle rewriter folded the context.
     #[prost(string, tag = "2")]
     #[serde(rename = "strategy", skip_serializing_if = "String::is_empty")]
     pub strategy: ::prost::alloc::string::String,
-}
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionRequest {
-    /// Session identifier to summarize.
-    #[prost(string, tag = "1")]
-    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionResponse {
-    /// Id of the generated summary message.
-    #[prost(string, tag = "1")]
-    #[serde(rename = "summaryMessage", skip_serializing_if = "String::is_empty")]
-    pub summary_message: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8381,33 +8385,6 @@ pub mod session_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Session", "CompactSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Produce a summary message for a session (titles, handoffs).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/summarize
-        pub async fn summarize_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::SummarizeSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SummarizeSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/SummarizeSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "SummarizeSession"));
             self.inner.unary(req, path, codec).await
         }
         /// Re-record a session's initial context at its next turn: the

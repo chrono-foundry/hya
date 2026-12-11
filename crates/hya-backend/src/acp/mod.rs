@@ -1064,6 +1064,10 @@ impl Agent {
                 names.push(c.name.clone());
                 cmds.push(AvailableCommand::new(c.name, c.description).input(i));
             }
+            if !names.iter().any(|name| name == "compact") {
+                names.push("compact".into());
+                cmds.push(AvailableCommand::new("compact", "Compact the context"));
+            }
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             if do_replay {
@@ -1073,8 +1077,25 @@ impl Agent {
                     |r| (r.messages, r.page),
                 )
                 .await?;
+                let mut markers = HashSet::new();
+                if wants & 2 != 0 {
+                    let mut since = 0;
+                    while let Some((next, events)) = ok(next_events(&sdk, &id, since).await)? {
+                        since = next;
+                        markers.extend(events.into_iter().filter_map(
+                            |event| match event.payload {
+                                Some(P::CompactionApplied(c)) => Some(c.message),
+                                _ => None,
+                            },
+                        ));
+                    }
+                }
                 for m in &msgs {
-                    replay.extend(u.message(m));
+                    if markers.contains(&m.id) {
+                        replay.push(completed_compaction(m.id.clone().into(), Some(m)));
+                    } else {
+                        replay.extend(u.message(m));
+                    }
                 }
                 let todo = ok(sdk.todo(&id).await)?;
                 if !todo.items.is_empty() {
@@ -1527,6 +1548,9 @@ async fn run_turn(
     cancel: &CancellationToken,
 ) -> Result<PromptResponse> {
     let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
+    if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
+        return run_compact(session, client, wants, cancel).await;
+    }
     let sdk = session.sdk();
     let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(sdk.stream_session(sid, wm).await)?;
@@ -1575,31 +1599,101 @@ async fn run_turn(
             }
         }
     };
-    let mut out = Output(
-        session,
-        client,
-        turn.id.clone(),
-        false,
-        SessionMirror::from_messages(Vec::new(), wm),
-        Updates(session.workdir.clone(), HashMap::new(), HashMap::new()),
-        wants,
-        HashSet::new(),
-        HashMap::new(),
-        crate::headless::Asks::new(sid.clone()),
-        None,
-        None,
-    );
+    let mut out = Output::new(session, client, turn.id.clone(), wm, wants);
     let res = async {
-        out.replay().await?;
+        // Backfill only pre-turn events here; applying this turn's durable
+        // events before its live stream could put Applied ahead of Progress.
+        out.replay_before_turn().await?;
         out.drive(live, cancel).await
     }
     .await;
     // Withdraw before any further RPC on the error path, too.
     out.8.clear();
-    if res.is_err() {
+    if let Err(error) = &res {
+        let (status, detail) = if cancel.is_cancelled() {
+            (CompactionStatus::Cancelled, None)
+        } else {
+            (CompactionStatus::Failed, Some(error.message.to_string()))
+        };
+        let _ = out.finish_compaction(status, detail);
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
+async fn run_compact(
+    session: &Session,
+    client: Editor,
+    wants: u8,
+    cancel: &CancellationToken,
+) -> Result<PromptResponse> {
+    let sdk = session.sdk();
+    let wm = session.wm();
+    let mut live = ok(sdk.stream_session(&session.id, wm).await)?;
+    let mut out = Output::new(session, client, String::new(), wm, wants);
+    out.replay().await?;
+    let res = {
+        let request = sdk.compact_session(&session.id);
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break None,
+                Some(frame) = live.next() => out.frame(frame)?,
+                result = &mut request => break Some(result),
+            }
+        }
+    };
+    let Some(res) = res else {
+        out.finish_compaction(CompactionStatus::Cancelled, None)?;
+        return Ok(PromptResponse::new(StopReason::Cancelled));
+    };
+    // The POST and the session stream use separate connections. Give the
+    // stream a chance to deliver its final progress frame before using the
+    // response as a fallback (e.g. if the rewrite failed before `after`).
+    if wants & 2 != 0
+        && !out.13
+        && let Ok(result) = tokio::time::timeout(Duration::from_millis(100), async {
+            while !out.13 {
+                let Some(frame) = live.next().await else {
+                    break;
+                };
+                out.frame(frame)?;
+            }
+            Ok::<(), Error>(())
+        })
+        .await
+    {
+        result?;
+    }
+    out.replay().await?;
+    match res {
+        Ok(_) => {
+            out.finish_compaction(CompactionStatus::Cancelled, None)?;
+            Ok(PromptResponse::new(StopReason::EndTurn))
+        }
+        Err(e) => {
+            let e = api(e);
+            out.finish_compaction(CompactionStatus::Failed, Some(e.message.to_string()))?;
+            Err(e)
+        }
+    }
+}
+
+fn completed_compaction(id: CompactionId, message: Option<&pb::MessageInfo>) -> SessionUpdate {
+    let mut sum = String::new();
+    if let Some(m) = message {
+        for p in &m.parts {
+            if let Some(pb::part_info::Kind::Text(t)) = &p.kind {
+                sum.push_str(&t.text);
+            }
+        }
+    }
+    let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
+    if !sum.is_empty() {
+        update = update.summary(vec![sum.into()]);
+    }
+    SessionUpdate::CompactionUpdate(update)
 }
 
 fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensRecorded) {
@@ -1630,9 +1724,52 @@ struct Output<'a>(
     HashMap<String, BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
     Option<Usage>,
-    Option<String>, // Assistant message that owns this turn’s usage.
+    Option<String>,       // Assistant message that owns this turn’s usage.
+    Option<CompactionId>, // Active ACP compaction, if any.
+    bool,                 // A compaction ended without a fold; its outcome is still open.
 );
-impl Output<'_> {
+impl<'a> Output<'a> {
+    fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
+        Self(
+            session,
+            client,
+            turn,
+            false,
+            SessionMirror::from_messages(Vec::new(), wm),
+            Updates(session.workdir.clone(), HashMap::new(), HashMap::new()),
+            wants,
+            HashSet::new(),
+            HashMap::new(),
+            crate::headless::Asks::new(session.id.clone()),
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    fn frame(&mut self, frame: SdkRes<pb::StreamFrame>) -> Result<()> {
+        match frame.ok().map(ev_of) {
+            Some(Some(ev)) => self.event(ev),
+            _ => {
+                self.resync();
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_compaction(&mut self, status: CompactionStatus, error: Option<String>) -> Result<()> {
+        if let Some(id) = self.12.take() {
+            let mut update = CompactionUpdate::new(id, status);
+            if let Some(error) = error {
+                update = update.error(error);
+            }
+            self.0
+                .send(&self.1, SessionUpdate::CompactionUpdate(update))?;
+        }
+        Ok(())
+    }
+
     async fn drive(
         &mut self,
         mut live: Live<'_>,
@@ -1676,14 +1813,21 @@ impl Output<'_> {
                 TurnState::try_from(info.state)
             {
                 self.8.clear();
+                while let Some(Some(Ok(frame))) = live.next().now_or_never() {
+                    if let Some(event) = ev_of(frame) {
+                        self.event(event)?;
+                    }
+                }
                 self.replay().await?;
                 if cancelling || cancel.is_cancelled() || info.state == TurnState::Cancelled as i32
                 {
+                    self.finish_compaction(CompactionStatus::Cancelled, None)?;
                     return Ok(StopReason::Cancelled);
                 }
                 if info.state == TurnState::Failed as i32 {
                     return Err(failed_turn(info.error_code, info.error_message));
                 }
+                self.finish_compaction(CompactionStatus::Cancelled, None)?;
                 return Ok(match FinishReason::try_from(info.finish) {
                     Ok(FinishReason::Length) => StopReason::MaxTokens,
                     Ok(FinishReason::Refusal) => StopReason::Refusal,
@@ -1709,11 +1853,22 @@ impl Output<'_> {
         });
         self.4.apply(&pb::StreamFrame { frame: Some(f) });
     }
+    async fn replay_before_turn(&mut self) -> Result<()> {
+        self.replay_events(true).await
+    }
     async fn replay(&mut self) -> Result<()> {
+        self.replay_events(false).await
+    }
+    async fn replay_events(&mut self, before_turn: bool) -> Result<()> {
         while let Some((next, evs)) =
             ok(next_events(&self.0.sdk(), &self.0.id, self.4.last_seq).await)?
         {
             for ev in evs {
+                if before_turn
+                    && matches!(&ev.payload, Some(P::MessageStarted(m)) if m.message == self.2)
+                {
+                    return Ok(());
+                }
                 self.event(ev)?;
             }
             self.4.last_seq = next;
@@ -1725,9 +1880,41 @@ impl Output<'_> {
             return Ok(());
         }
         let own = ev.session.is_empty() || ev.session == self.0.id;
+        let manual = self.2.is_empty();
+        if self.13 && !manual && own {
+            // The turn went on, so there was nothing to fold. After an error
+            // report the rewrite failed, and the end of the turn says how.
+            self.13 = false;
+            if !matches!(&ev.payload, Some(P::ErrorReported(_))) {
+                self.finish_compaction(CompactionStatus::Cancelled, None)?;
+            }
+        }
         match &ev.payload {
+            Some(P::CompactionProgress(progress))
+                if own && (manual || self.3) && self.6 & 2 != 0 && progress.manual == manual =>
+            {
+                if progress.active {
+                    if self.12.is_none() {
+                        let id = CompactionId::new(uuid::Uuid::new_v4().to_string());
+                        self.0.send(
+                            &self.1,
+                            SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                                id.clone(),
+                                CompactionStatus::InProgress,
+                            )),
+                        )?;
+                        self.12 = Some(id);
+                    }
+                } else {
+                    // The end frame also follows a failed rewrite. The POST
+                    // response (manual) or the turn's next event tells which.
+                    self.13 = manual || self.12.is_some();
+                }
+            }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
-            Some(P::MessageStarted(m)) if own && m.role == Role::User as i32 => self.3 = false,
+            Some(P::MessageStarted(m)) if own && !manual && m.role == Role::User as i32 => {
+                self.3 = false
+            }
             // Turn IDs identify user messages; usage belongs to the first assistant
             // message that follows. The kernel reuses it across tool-call rounds.
             Some(P::MessageStarted(m)) if own && self.3 && m.role == Role::Assistant as i32 => {
@@ -1755,7 +1942,7 @@ impl Output<'_> {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
         self.0.publish(&self.1, &ev)?;
-        if !self.3 {
+        if !self.3 && !manual {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
             return Ok(());
         }
@@ -1784,22 +1971,15 @@ impl Output<'_> {
         };
         if let Some(P::CompactionApplied(c)) = &ev.payload
             && own
-            && (self.6 & 2) != 0
+            && let Some(id) = self.12.take()
         {
-            let mut sum = String::new();
-            if let Some(m) = self.4.message(&c.message) {
-                for p in &m.parts {
-                    if let Some(pb::part_info::Kind::Text(t)) = &p.kind {
-                        sum.push_str(&t.text);
-                    }
-                }
-            }
-            let id = ne(&c.message).unwrap_or_else(|| ev.seq.to_string());
-            let mut u = CompactionUpdate::new(id, CompactionStatus::Completed);
-            if !sum.is_empty() {
-                u = u.summary(vec![sum.into()]);
-            }
-            self.0.send(&self.1, SessionUpdate::CompactionUpdate(u))?;
+            self.0.send(
+                &self.1,
+                completed_compaction(id, self.4.message(&c.message)),
+            )?;
+        }
+        if manual {
+            return Ok(());
         }
         let mid = match &ev.payload {
             Some(P::PartStarted(p)) => &p.message,

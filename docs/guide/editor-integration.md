@@ -56,6 +56,17 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
 
+### Context compaction
+
+Hya compacts context automatically as it fills up. Run `/compact` to request it
+immediately. If the client advertises `session.compaction`, Hya sends
+`compaction_update` notifications: `in_progress` when compaction starts,
+`completed` with the saved summary when it folds context, `cancelled` if there
+was nothing to fold or the turn was cancelled, and `failed` with an `error` if
+compaction is interrupted by an error. Loading a saved session replays only
+completed compactions. Hya sends no compaction updates to clients without this
+capability.
+
 ### Adding instructions to a session
 
 ACP clients can pass `systemPrompt` to `session/new`, `session/load`, or

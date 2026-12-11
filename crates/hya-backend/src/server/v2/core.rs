@@ -2079,10 +2079,6 @@ ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::Comp
         .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
     pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
 });
-ep!(path summarize_session(st, id) -> pb::SummarizeSessionResponse {
-    let summary = st.engine.summarize_session(parse_session(&id)?).await.map_err(|e| map_session_err(&id, e))?;
-    pb::SummarizeSessionResponse { summary_message: summary.to_string() }
-});
 ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;
     st.require_session(s).await?;
