@@ -53,13 +53,15 @@ pub enum QuestionAnswer {
     Cancelled,
 }
 pub enum QuestionReply {
-    Single(oneshot::Sender<QuestionAnswer>),
-    Many(oneshot::Sender<Vec<QuestionAnswer>>),
+    Single(oneshot::Sender<Result<QuestionAnswer, InteractionError>>),
+    Many(oneshot::Sender<Result<Vec<QuestionAnswer>, InteractionError>>),
 }
 #[derive(Error, Debug)]
 pub enum InteractionError {
     #[error("interaction channel unavailable")]
     Unavailable,
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 impl QuestionInfo {
@@ -110,20 +112,12 @@ impl QuestionReply {
             Self::Many(tx) => tx.is_closed(),
         }
     }
-    pub fn send(self, a: QuestionAnswer) -> Result<(), QuestionAnswer> {
-        match self {
-            Self::Single(tx) => tx.send(a),
-            Self::Many(tx) => tx
-                .send(vec![a])
-                .map_err(|mut v| v.pop().unwrap_or(QuestionAnswer::Cancelled)),
-        }
-    }
-    pub fn send_many(self, a: Vec<QuestionAnswer>) -> Result<(), Vec<QuestionAnswer>> {
+    pub fn send_many(self, answers: Result<Vec<QuestionAnswer>, InteractionError>) -> bool {
         match self {
             Self::Single(tx) => tx
-                .send(a.into_iter().next().unwrap_or(QuestionAnswer::Cancelled))
-                .map_err(|x| vec![x]),
-            Self::Many(tx) => tx.send(a),
+                .send(answers.map(|a| a.into_iter().next().unwrap_or(QuestionAnswer::Cancelled)))
+                .is_ok(),
+            Self::Many(tx) => tx.send(answers).is_ok(),
         }
     }
 }
@@ -180,6 +174,6 @@ impl InteractionPlane {
         self.asks
             .send(req)
             .map_err(|_| InteractionError::Unavailable)?;
-        rx.await.map_err(|_| InteractionError::Unavailable)
+        rx.await.map_err(|_| InteractionError::Unavailable)?
     }
 }

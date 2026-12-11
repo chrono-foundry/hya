@@ -3266,6 +3266,9 @@
           },
           "rejected": {
             "type": "boolean"
+          },
+          "unsupported_reason": {
+            "type": "string"
           }
         }
       },

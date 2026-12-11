@@ -813,6 +813,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (answer, "answer", plain),
         (rejected, "rejected", plain),
+        (unsupported_reason, "unsupportedReason" | "unsupported_reason", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

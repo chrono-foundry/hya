@@ -50,6 +50,25 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
 
+### Answering the agent's questions
+
+When your ACP client advertises `elicitation.form` during initialization, Hya sends
+one `elicitation/create` form per request, even when the agent asks several questions
+at once. The form supports free text, single-choice and multi-select questions,
+and a separate custom text field when the agent allows another answer. Hya trims
+custom text before using it. Blank custom fields leave selected choices in place.
+
+Form fields use zero-based keys such as `q0` and `q0_custom`. For batches of
+11 or more questions, Hya pads the indices to keep each question beside its
+custom field. An 11-question batch starts with `q00` and `q00_custom`.
+
+Clients without form support receive one `session/request_permission` chooser per
+single-choice question. The chooser offers the declared options and a Cancel
+button. Cancel dismisses the whole request. If any question in a request needs
+free text or multi-select, the tool reports that the client needs `elicitation.form`.
+Use a form-capable client to answer those questions, such as Paseo with
+`@getpaseo/plugin` 0.18.2 or later.
+
 ### Approving tool calls in the editor
 
 Because Hya executes reads, edits, and shell commands inside its own daemon (keeping your [Project boundaries](projects-and-permissions.md) and `/undo` file snapshots intact), permission prompts appear right inside your editor panel. When several calls share a pattern, Hya groups them into a single prompt:

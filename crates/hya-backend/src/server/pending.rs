@@ -14,7 +14,7 @@ use hya_native_v3_wire::domain::{
     Envelope, Event, MessageId, PartProjection, PermissionRequestId, ProjectId, Role, SessionId,
     ToolCallId, ToolPartState,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -29,9 +29,9 @@ use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, EffectClass, ScopedGrant, saved_selector_scope,
 };
 use crate::tool::{
-    Action, AskRequest, Decision, GrantScope, ParsedRule, PermissionPlane, QuestionAnswer,
-    QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest, RememberScope, Resource,
-    format_rule_for_grant,
+    Action, AskRequest, Decision, GrantScope, InteractionError, ParsedRule, PermissionPlane,
+    QuestionAnswer, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest, RememberScope,
+    Resource, format_rule_for_grant,
 };
 
 const GLOBAL_PROJECT: &str = "global";
@@ -1236,20 +1236,22 @@ pub(crate) struct QuestionRequestView {
     pub(crate) session: SessionId,
     pub(crate) questions: Vec<QuestionInfo>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct QuestionInfo {
     pub(crate) question: String,
     pub(crate) header: String,
     pub(crate) options: Vec<QuestionOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    multiple: Option<bool>,
+    pub(crate) multiple: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    custom: Option<bool>,
+    pub(crate) custom: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) default: Option<String>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct QuestionOption {
     pub(crate) label: String,
-    description: String,
+    pub(crate) description: String,
 }
 
 impl QuestionRequests {
@@ -1314,13 +1316,29 @@ impl QuestionRequests {
                     answers.len()
                 )));
             }
-            qs.iter().zip(answers).map(|(q, a)| answer(q, a)).collect()
+            let answers = qs
+                .iter()
+                .zip(answers)
+                .map(|(q, a)| answer(q, a))
+                .collect::<Result<_, _>>()?;
+            Ok(Ok(answers))
         })
         .await
     }
     pub(crate) async fn reject(&self, session: SessionId, id: &str) -> Result<bool, V2Error> {
         self.finish(session, id, |qs| {
-            Ok(vec![QuestionAnswer::Cancelled; qs.len()])
+            Ok(Ok(vec![QuestionAnswer::Cancelled; qs.len()]))
+        })
+        .await
+    }
+    pub(crate) async fn fail_unsupported(
+        &self,
+        session: SessionId,
+        id: &str,
+        reason: String,
+    ) -> Result<bool, V2Error> {
+        self.finish(session, id, |_| {
+            Ok(Err(InteractionError::Unsupported(reason)))
         })
         .await
     }
@@ -1328,7 +1346,9 @@ impl QuestionRequests {
         &self,
         session: SessionId,
         id: &str,
-        build: impl FnOnce(&[QuestionPrompt]) -> Result<Vec<QuestionAnswer>, V2Error>,
+        build: impl FnOnce(
+            &[QuestionPrompt],
+        ) -> Result<Result<Vec<QuestionAnswer>, InteractionError>, V2Error>,
     ) -> Result<bool, V2Error> {
         let (e, answers) = {
             let mut p = self.inner.lock().await;
@@ -1341,7 +1361,7 @@ impl QuestionRequests {
             let answers = build(&o.get().questions)?;
             (o.remove(), answers)
         };
-        let ok = e.reply.send_many(answers).is_ok();
+        let ok = e.reply.send_many(answers);
         let _ = self.events.send(PendingEvent::Resolved {
             session: Some(session),
             id: id.to_owned(),
@@ -1429,6 +1449,10 @@ fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
                 .collect(),
             multiple: q.info.multiple.then_some(true),
             custom: q.info.custom,
+            default: match &q.kind {
+                QuestionKind::FreeText { default } => default.clone(),
+                QuestionKind::Select { .. } => None,
+            },
         })
         .collect();
     Some(QuestionRequestView {

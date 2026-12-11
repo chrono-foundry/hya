@@ -127,7 +127,7 @@ fn question_batch_is_not_a_legacy_question_on_the_wire() {
         request: "ask".into(),
         response: Some(Response::Question(pb::QuestionResponse {
             answer: "blue".into(),
-            rejected: false,
+            ..Default::default()
         })),
     };
     let legacy = LegacyRequest::decode(single.encode_to_vec().as_slice()).unwrap();

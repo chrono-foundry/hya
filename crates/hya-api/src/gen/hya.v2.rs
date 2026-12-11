@@ -3033,7 +3033,8 @@ pub struct Interaction {
     /// For a question request: `questions`, every question of the request in
     /// order, each with `question`, `header`, `options` (`label`,
     /// `description`), `multiple` when true, and `custom` (whether a custom
-    /// answer is accepted) when known. Omitted `custom` means option-only
+    /// answer is accepted) when known. Free-text questions may include a
+    /// `default` string. Omitted `custom` means option-only
     /// when options are listed, and free text when there are no options.
     /// `title`, `detail` and `options` above describe only the first question.
     #[prost(message, optional, tag = "7")]
@@ -3123,6 +3124,11 @@ pub struct QuestionResponse {
     #[prost(bool, tag = "2")]
     #[serde(rename = "rejected", skip_serializing_if = "crate::protojson::is_default")]
     pub rejected: bool,
+    /// Explain why the client cannot present the question request. Valid only
+    /// when `rejected` is true and `answer` is empty. The tool receives this error.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "unsupportedReason", skip_serializing_if = "String::is_empty")]
+    pub unsupported_reason: ::prost::alloc::string::String,
 }
 /// Answer a question request in full. Invalid responses leave it pending.
 #[derive(serde::Serialize)]
