@@ -989,3 +989,126 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
     let global = env.get_json("/v2/mcp").await.unwrap();
     assert!(!global.to_string().contains("mcp__peer__"));
 }
+
+pub(super) async fn scheduler_peer() -> (String, tokio::task::JoinSet<()>) {
+    use axum::response::IntoResponse as _;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let rendezvous = Arc::new(Barrier::new(2));
+    let app = axum::Router::new().route("/mcp", axum::routing::post(
+        move |axum::Json(request): axum::Json<Value>| {
+            let rendezvous = rendezvous.clone();
+            async move {
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "scheduler", "version": "1"}
+                    }),
+                    Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+                    Some("tools/list") => json!({"tools": [{
+                        "name": "probe",
+                        "description": "Rendezvous with another concurrent call when requested",
+                        "inputSchema": {"type": "object", "properties": {"sync": {"type": "boolean"}}},
+                        "annotations": {"readOnlyHint": true}
+                    }]}),
+                    Some("resources/list") => json!({"resources": []}),
+                    Some("resources/templates/list") => json!({"resourceTemplates": []}),
+                    Some("tools/call") => {
+                        if request["params"]["arguments"]["sync"] == true {
+                            rendezvous.wait().await;
+                        }
+                        json!({"content": [{"type": "text", "text": "scheduler-probe-ok"}]})
+                    }
+                    method => panic!("unexpected MCP method {method:?}"),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, tasks)
+}
+
+pub(super) async fn attach_scheduler_peer(
+    env: &E2eEnv,
+    session: hya_native_v3_wire::domain::SessionId,
+    url: &str,
+) -> reqwest::Response {
+    let mut lease = env
+        .http
+        .post(format!("{}/v2/mcp/session", env.backend.url))
+        .json(
+            &json!({"session": session.to_string(), "peers": [{"name": "scheduler", "url": url}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        lease.chunk().await.unwrap().is_some(),
+        "MCP attachment ready"
+    );
+    lease
+}
+
+#[tokio::test]
+async fn session_mcp_read_only_calls_run_concurrently() {
+    let call = || tool_step("mcp__scheduler__probe", json!({"sync": true}));
+    let batch = hya_e2e::ScriptStep::ToolCalls(vec![
+        ("mcp__scheduler__probe".into(), json!({"sync": true})),
+        ("mcp__scheduler__probe".into(), json!({"sync": true})),
+    ]);
+    let env = E2eEnvBuilder::new().bare(true).build().await.unwrap();
+    env.fake
+        .route_session("two mcp calls", [batch, text_step("batch done")])
+        .unwrap();
+    env.fake
+        .route_session("left mcp call", [call(), text_step("left done")])
+        .unwrap();
+    env.fake
+        .route_session("right mcp call", [call(), text_step("right done")])
+        .unwrap();
+    let (url, _peer) = scheduler_peer().await;
+    let (batch, left, right) = tokio::try_join!(
+        env.create_session(),
+        env.create_session(),
+        env.create_session()
+    )
+    .unwrap();
+    let (_batch_lease, _left_lease, _right_lease) = tokio::join!(
+        attach_scheduler_peer(&env, batch, &url),
+        attach_scheduler_peer(&env, left, &url),
+        attach_scheduler_peer(&env, right, &url),
+    );
+    tokio::time::timeout(Duration::from_secs(5), env.prompt(batch, "two mcp calls"))
+        .await
+        .expect("both calls of the batch reach the MCP peer")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            env.prompt(left, "left mcp call"),
+            env.prompt(right, "right mcp call")
+        )
+    })
+    .await
+    .expect("both sessions in the same workdir reach the MCP peer")
+    .unwrap();
+    let requests = env.fake_requests().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .is_some_and(|m| m["content"].to_string().contains("scheduler-probe-ok")))
+            .count(),
+        3
+    );
+}

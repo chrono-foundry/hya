@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::common::{
-    E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _, fake_requests_from, text_step,
-    tool_step, unique_temp_dir,
+    BackendExt as _, E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _,
+    fake_requests_from, text_step, tool_step, unique_temp_dir,
 };
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
@@ -365,4 +365,277 @@ async fn yolo_allows_external_directory() {
         "yolo mode must not raise ExternalDirectory",
     );
     assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_YOLO_MARKER"));
+}
+
+async fn create_session_at(env: &E2eEnv, workdir: &Path, agent: &str) -> SessionId {
+    env.client
+        .create_session(&pb::CreateSessionRequest {
+            agent: agent.into(),
+            model: "fake/model".into(),
+            workdir: Some(workdir.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session
+        .unwrap()
+        .id
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn batch_scheduling_leaves_other_sessions_free_during_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = TempDir::new("batch-shell");
+    let git_log = fixture.path().join("git-status");
+    let git = fixture.write_file(
+        "git",
+        r#"#!/bin/sh
+case " $* " in
+    *" status --porcelain=v1 -z --untracked-files=all --no-renames "*) printf 'status\n' >> "$HYA_TEST_GIT_LOG" ;;
+esac
+export PATH="$HYA_TEST_ORIGINAL_PATH"
+exec git "$@"
+"#,
+    );
+    std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let env = E2eEnvBuilder::new()
+        .bare(true)
+        .backend_env("PATH", format!("{}:{path}", fixture.path().display()))
+        .backend_env("HYA_TEST_ORIGINAL_PATH", path)
+        .backend_env("HYA_TEST_GIT_LOG", git_log.to_string_lossy())
+        .build()
+        .await
+        .unwrap();
+    env.fake.route_session(
+            "hold shell",
+            vec![
+                tool_step(
+                    "bash",
+                    json!({"command": "touch ready; while [ ! -f release ]; do sleep 0.02; done", "timeout": 15}),
+                ),
+                text_step("hold done"),
+            ],
+        ).unwrap();
+    env.fake
+        .route_session(
+            "concurrent read",
+            vec![
+                tool_step("read", json!({"path": "README.md"})),
+                text_step("read done"),
+            ],
+        )
+        .unwrap();
+    env.fake.route_session(
+            "shell batch",
+            vec![
+                hya_e2e::ScriptStep::ToolCalls(vec![
+                    ("write".into(), json!({"path": "input.txt", "content": "ready"})),
+                    ("bash".into(), json!({
+                        "command": "test -f input.txt && touch first; while [ ! -f second ]; do sleep 0.02; done; printf first-finished > output.txt",
+                        "timeout": 10,
+                    })),
+                    ("shell".into(), json!({
+                        "command": "while [ ! -f first ]; do sleep 0.02; done; touch second",
+                        "timeout": 10,
+                    })),
+                    ("read".into(), json!({"path": "output.txt"})),
+                ]),
+                text_step("batch done"),
+            ],
+        ).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(env.backend.project())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let holder = env.create_session().await.unwrap();
+    let reader = env.create_session().await.unwrap();
+    let (held, read) = tokio::join!(env.prompt(holder, "hold shell"), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !env.project_path("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("shell started");
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            env.prompt(reader, "concurrent read"),
+        )
+        .await;
+        std::fs::write(env.project_path("release"), "").unwrap();
+        read
+    });
+    held.unwrap();
+    read.expect("same-directory read must finish before the shell is released")
+        .unwrap();
+    assert!(
+        env.fake_requests()
+            .unwrap()
+            .iter()
+            .any(|r| r["messages"].to_string().contains("hya-e2e project")),
+        "the read must return file content"
+    );
+
+    let before = env.fake_requests().unwrap().len();
+    let batch = env.create_session().await.unwrap();
+    env.prompt(batch, "shell batch").await.unwrap();
+    assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("first-finished"));
+    let events = env.events(batch, None).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e.event, hya_native_v3_wire::domain::Event::ToolError { .. })),
+        "{events:?}"
+    );
+    assert!(!git_log.exists(), "daemon ran a Bash Git snapshot");
+}
+
+#[tokio::test]
+#[ignore = "installs official coding-extras and plan bundles from the registry"]
+async fn batch_scheduling_leaves_other_sessions_free_during_questions() {
+    let other = TempDir::new("batch-other");
+    let mut env = E2eEnvBuilder::new().build_headless().await.unwrap();
+    env.fake
+        .route_session(
+            "hold ask_user",
+            vec![
+                tool_step(
+                    "ask_user",
+                    json!({"questions": [{
+                        "header": "Hold", "question": "Continue?", "options": [
+                            {"label": "Yes", "description": "Continue"},
+                            {"label": "No", "description": "Stop"}
+                        ],
+                    }]}),
+                ),
+                text_step("ask done"),
+            ],
+        )
+        .unwrap();
+    env.fake
+        .route_session(
+            "hold plan_exit",
+            vec![tool_step("plan_exit", json!({})), text_step("plan done")],
+        )
+        .unwrap();
+    for bundle in [
+        "hya/core-agents",
+        "hya/coding-extras@0.2.2",
+        "hya/plan@0.2.1",
+    ] {
+        let installed = env
+            .backend
+            .bundle_cli(&["bundle", "install", "-y", bundle])
+            .unwrap();
+        assert!(
+            installed.status.success(),
+            "{bundle}: {}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+    }
+    env.reopen().unwrap();
+
+    let workdir = env.backend.project();
+    let (peer_url, _peer) = super::p03_mcp_and_custom_resources::scheduler_peer().await;
+    let mut blocked = Vec::new();
+    for (tool, agent) in [("ask_user", "hya-main"), ("plan_exit", "hya-plan")] {
+        let holder = create_session_at(&env, &workdir, agent).await;
+        let same = create_session_at(&env, &workdir, "hya-main").await;
+        let different = create_session_at(&env, other.path(), "hya-main").await;
+        let (_same_mcp, _different_mcp) = tokio::join!(
+            super::p03_mcp_and_custom_resources::attach_scheduler_peer(&env, same, &peer_url),
+            super::p03_mcp_and_custom_resources::attach_scheduler_peer(&env, different, &peer_url)
+        );
+        let marker = format!("same directory during {tool}");
+        let other_marker = format!("different directory during {tool}");
+        for prompt in [&marker, &other_marker] {
+            env.fake
+                .route_session(
+                    prompt,
+                    [
+                        tool_step(
+                            "bash",
+                            json!({"command": format!("printf done > {tool}-bash.txt")}),
+                        ),
+                        tool_step("mcp__scheduler__probe", json!({})),
+                        text_step("other done"),
+                    ],
+                )
+                .unwrap();
+        }
+        let before = env.fake_requests().unwrap().len();
+        let (held, other_calls) = tokio::join!(env.prompt(holder, format!("hold {tool}")), async {
+            let question = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let pending = env
+                        .client
+                        .list_interactions(Some(pb::InteractionType::Question))
+                        .await
+                        .unwrap();
+                    if let Some(question) = pending
+                        .into_iter()
+                        .find(|q| q.session == holder.to_string())
+                    {
+                        break question;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("question posted to the interaction plane");
+            let other_calls = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    env.prompt(same, &marker),
+                    env.prompt(different, &other_marker)
+                )
+            })
+            .await;
+            env.client
+                .respond_interaction(
+                    &question.id,
+                    &pb::RespondInteractionRequest {
+                        response: Some(pb::respond_interaction_request::Response::Question(
+                            pb::QuestionResponse {
+                                rejected: true,
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            other_calls
+        });
+        held.unwrap();
+        let Ok(other_calls) = other_calls else {
+            blocked.push(tool);
+            continue;
+        };
+        other_calls.unwrap();
+        let requests = fake_requests_from(&env.fake_requests().unwrap(), before);
+        assert_eq!(
+            requests.matches("scheduler-probe-ok").count(),
+            2,
+            "{requests}"
+        );
+        for dir in [workdir.as_path(), other.path()] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(format!("{tool}-bash.txt"))).unwrap(),
+                "done"
+            );
+        }
+    }
+    assert!(
+        blocked.is_empty(),
+        "other sessions blocked by pending {blocked:?}"
+    );
 }
