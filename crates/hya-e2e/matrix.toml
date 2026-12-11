@@ -398,6 +398,12 @@ title = "store robustness: fast PR clean-exit durability & strict-open smoke + n
 track = "P"
 path = "crates/hya-e2e/tests/it/p43_store_robustness.rs"
 
+[[scenario]]
+id = "T2.66"
+title = "headless exec: a tool-free stop gets one fallback continuation notice"
+track = "P"
+path = "crates/hya-e2e/tests/it/p09_exec_headless.rs"
+
 # Index-only deep engine coverage (not duplicated in Track P).
 [[retired]]
 id = "I.nested"

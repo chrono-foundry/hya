@@ -4,7 +4,7 @@ When you want to run Hya from shell scripts, Makefiles, cron jobs, or CI pipelin
 
 | Mode | Command | When it stops |
 | --- | --- | --- |
-| **One-shot run** | `hya exec "<prompt>"` or `hya -p "<prompt>"` | After finishing one turn (including all tool calls inside that turn) |
+| **One-shot run** | `hya exec "<prompt>"` or `hya -p "<prompt>"` | After the agent finishes and no continuation is needed |
 | **Goal mode** | `hya goal "<goal>"` | When an independent **judge** confirms the goal is met (or `--max-iterations` runs out) |
 | **Loop mode** | `hya loop --target "<target>" --until "<cmd>"` | When your **shell command exits `0`** and the verifier agrees (or `--max-iterations` runs out) |
 
@@ -12,13 +12,15 @@ When you want to run Hya from shell scripts, Makefiles, cron jobs, or CI pipelin
 
 ## 1. One-shot scripting & CI (`hya exec` and `hya -p`)
 
-`hya exec` (and its root shortcut `hya -p`) sends one prompt, lets the agent inspect files and run allowed tools until the turn finishes, prints the final response to `stdout`, and exits with a standard status code.
+`hya exec` (and its root shortcut `hya -p`) lets the agent inspect files and run allowed tools in response to one prompt. It prints responses to `stdout` and exits with a standard status code.
+
+If the agent would stop before any known tool has run and no earlier continuation notice was sent, Hya sends one notice asking it to start work if needed. This can add one model call and a second answer for a question that needs no tools. The check applies to each invocation, including resumed sessions. The built-in `hya/offline` stub skips this notice.
 
 ```sh
 # Ask a question and print the answer
 hya exec "What ports does docker-compose.yml expose?"
 
-# Equivalent single-turn root shortcut
+# Equivalent root shortcut
 hya -p "Summarize the public API in crates/hya-api/src/lib.rs"
 
 # Read the prompt from stdin by passing `-`

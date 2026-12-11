@@ -370,6 +370,37 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
     }
 }
 
+/// T2.66 — a tool-free initial reply gets one chance to continue the run.
+#[tokio::test]
+async fn exec_continues_once_when_no_tool_has_run() {
+    const NO_TOOL_NOTICE: &str = "No tool has run in this run yet";
+
+    for call_tool in [true, false] {
+        let mut script = vec![text_step(
+            "Your recent changes seem to have slipped away — I'll hunt them down.",
+        )];
+        if call_tool {
+            script.push(bash("echo hunted > hunted.txt"));
+        }
+        script.extend([text_step("Work complete."), text_step("ROOT_EXTRA")]);
+        let env = E2eEnvBuilder::new()
+            .route(ROOT, script)
+            .build_headless()
+            .await
+            .expect("headless env");
+
+        let _ = run_exec(&env, "no-tool.db", &[], "do task").await;
+
+        let reqs = route_strings(&env, ROOT);
+        assert_eq!(reqs.len(), if call_tool { 3 } else { 2 });
+        assert!(reqs[1].contains(NO_TOOL_NOTICE));
+        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
+        if call_tool {
+            assert_eq!(env.read_project_file("hunted.txt").unwrap(), "hunted\n");
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn exec_bash_timeout_and_spilled_output() -> Result<(), Box<dyn std::error::Error>> {
     // Verifies both 60k spilled output on disk and 1s timeout process-group kill.
@@ -446,7 +477,10 @@ async fn exec_bash_timeout_and_spilled_output() -> Result<(), Box<dyn std::error
 
 async fn exec_suppresses_auto_title_on_root_session() {
     let env = E2eEnvBuilder::new()
-        .scripts(vec![text_step("UNTITLED_EXEC_OK")])
+        .scripts(vec![
+            text_step("UNTITLED_EXEC_OK"),
+            text_step("UNTITLED_EXEC_OK"),
+        ])
         .build_headless()
         .await
         .expect("headless env");
@@ -597,7 +631,7 @@ fn tool_script(db: &str) -> Vec<ScriptStep> {
 async fn killed_exec_leaves_no_tool_processes() {
     let mut steps = tool_script("dies");
     steps.extend(tool_script("both"));
-    steps.push(text_step("NEXT_START_DONE"));
+    steps.extend([text_step("NEXT_START_DONE"), text_step("NEXT_START_DONE")]);
     let env = E2eEnvBuilder::new()
         .route(ROOT, steps)
         .build_headless()

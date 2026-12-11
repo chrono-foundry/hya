@@ -135,7 +135,20 @@ async fn run_lead(
             .await;
         work.extend(missing_deliverables(gate));
         let proj = engine.read_projection_shared(session).await?;
-        let narr = narration(&proj, finish);
+        let narr = narration(&proj, finish).or_else(|| {
+            if ran_known_tool || notices != 0 {
+                return None;
+            }
+            let offline = proj
+                .session
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .and_then(|m| m.served_model())
+                .is_some_and(|model| model.as_str() == "hya/offline");
+            (!offline).then_some(Narration::NoToolRan)
+        });
         if work.is_empty()
             && narr.is_none()
             && let Some(n) = await_root_jobs(session, deadline, &cancel, &mut job_wait_left).await
@@ -252,6 +265,7 @@ enum Narration {
     MalformedToolMarkup(String),
     SpuriousSummary,
     Empty,
+    NoToolRan,
 }
 
 fn format_notice(time: Option<&str>, work: &[String], narr: Option<&Narration>) -> String {
@@ -276,6 +290,9 @@ fn format_notice(time: Option<&str>, work: &[String], narr: Option<&Narration>) 
         ),
         Some(Narration::Empty) => out.push_str(
             "Your last response was empty: no text and no tool call.\n  → Continue the remaining work with a tool call, or deliver your final answer.\n",
+        ),
+        Some(Narration::NoToolRan) => out.push_str(
+            "No tool has run in this run yet.\n  → If the request needs work, start it now with a tool call.\n",
         ),
         None => {}
     }
@@ -505,6 +522,14 @@ mod tests {
             malformed_tool_markup("```xml\n</invoke>\n```\nAll good."),
             None
         );
+    }
+
+    #[test]
+    fn no_tool_notice_has_no_time_header_and_allows_completion() {
+        let notice = format_notice(None, &[], Some(&Narration::NoToolRan));
+        assert!(notice.starts_with("HEADLESS RUN — your turn ended"));
+        assert!(notice.contains("No tool has run in this run yet."));
+        assert!(notice.ends_with("say so in one final message and end your turn."));
     }
 
     #[test]
