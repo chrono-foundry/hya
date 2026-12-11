@@ -177,8 +177,11 @@ fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult 
         "description = \"Bot profile\"\n",
     )?;
     let config_file = config_dir.join("config.toml");
-    let alt = Path::new(OsStr::from_bytes(b"alternate/config-\xff.toml"));
-    std::fs::create_dir(scratch.0.join("alternate"))?;
+    let alt = Path::new(OsStr::from_bytes(b"alternate-\xff/config-\xff.toml"));
+    let alt_file = scratch.0.join(alt);
+    std::fs::create_dir(alt_file.parent().expect("alternate config directory"))?;
+    let mut alt_eq = std::ffi::OsString::from("--config=");
+    alt_eq.push(alt.as_os_str());
     std::fs::write(scratch.0.join(alt), "schema_version = 3\n")?;
     let state_dir = scratch.0.join("state/hya");
 
@@ -226,7 +229,6 @@ fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult 
             cli,
         )?;
     }
-    let alt_file = scratch.0.join(alt);
     for args in [
         &["example-echo", "--text", "unused"][..],
         &["example-status"][..],
@@ -237,6 +239,12 @@ fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult 
                 .arg("--config")
                 .arg(alt)
                 .args(args),
+            "default",
+            &alt_file,
+            cli,
+        )?;
+        assert_context(
+            with_bare(&scratch, false).arg(&alt_eq).args(args),
             "default",
             &alt_file,
             cli,

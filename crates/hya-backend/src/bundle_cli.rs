@@ -1,6 +1,7 @@
 //! `hya` commands contributed by enabled bundles (`cli:` in `bundle.yaml`).
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{
@@ -115,12 +116,23 @@ impl FlagScan {
     }
 }
 
-fn is_global(t: &OsString) -> bool {
-    t.to_str().is_some_and(|s| {
-        let k = s.split_once('=').map_or(s, |(k, _)| k);
-        matches!(k, "--config" | "--profile" | "--bundles")
-            || (!s.contains('=') && matches!(k, "--bare" | "--pure"))
-    })
+fn split_long_flag(token: &OsStr) -> Option<(&str, Option<&OsStr>)> {
+    let bytes = token.as_bytes();
+    if bytes.starts_with(b"--")
+        && let Some(eq) = bytes.iter().position(|&b| b == b'=')
+    {
+        let name = std::str::from_utf8(&bytes[..eq]).ok()?;
+        Some((name, Some(OsStr::from_bytes(&bytes[eq + 1..]))))
+    } else {
+        token.to_str().map(|name| (name, None))
+    }
+}
+
+fn is_global(token: &OsString) -> bool {
+    matches!(
+        split_long_flag(token),
+        Some(("--config" | "--profile" | "--bundles", _) | ("--bare" | "--pure", None))
+    )
 }
 
 fn takes_val(a: &Arg) -> bool {
@@ -139,23 +151,20 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
     // Clap prints help for the command that owns the first help flag; names after it are ignored.
     let mut path_done = false;
     while i < argv.len() {
-        let Some(tok) = argv[i].to_str() else {
+        let Some((tok, eq)) = split_long_flag(&argv[i]) else {
             i += 1;
             continue;
         };
-        if tok == "--" {
+        if (tok, eq) == ("--", None) {
             break;
         }
-        let (k, eq) = tok
-            .split_once('=')
-            .map_or((tok, None), |(k, v)| (k, Some(v)));
-        if tok == "--help" {
+        if (tok, eq) == ("--help", None) {
             (s.help, path_done) = (true, true);
             i += 1;
             continue;
         }
-        if matches!((k, eq), ("--bare" | "--pure", None)) {
-            if k == "--bare" {
+        if matches!((tok, eq), ("--bare" | "--pure", None)) {
+            if tok == "--bare" {
                 s.bare = true;
             } else {
                 s.pure = true;
@@ -163,10 +172,11 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
             i += 1;
             continue;
         }
-        if matches!(k, "--config" | "--profile" | "--bundles") {
-            let nxt = argv.get(i + 1);
+        if matches!(tok, "--config" | "--profile" | "--bundles") {
+            let nxt = argv.get(i + 1).map(OsString::as_os_str);
+            let value = eq.or(nxt);
             let step =
-                if eq.is_some() || (k == "--bundles" && nxt.and_then(|v| v.to_str()).is_none()) {
+                if eq.is_some() || (tok == "--bundles" && nxt.and_then(OsStr::to_str).is_none()) {
                     1
                 } else {
                     2
@@ -174,30 +184,21 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
             // `hya bundle install|mirror --profile` names a registry distribution profile.
             let local = act.last().is_some_and(|c| {
                 c.get_arguments()
-                    .any(|a| !a.is_global_set() && a.get_long() == k.strip_prefix("--"))
+                    .any(|a| !a.is_global_set() && a.get_long() == tok.strip_prefix("--"))
             });
             if local {
-                if k == "--profile" {
-                    s.local_profile = eq
-                        .map(str::to_owned)
-                        .or_else(|| nxt.and_then(|v| v.to_str()).map(str::to_owned));
+                if tok == "--profile" {
+                    s.local_profile = value.and_then(OsStr::to_str).map(str::to_owned);
                 }
                 i += step;
                 continue;
             }
-            match k {
-                "--config" => s.config = eq.map(Into::into).or_else(|| nxt.map(Into::into)),
-                "--profile" => {
-                    s.profile = eq
-                        .map(str::to_owned)
-                        .or_else(|| nxt.and_then(|v| v.to_str()).map(str::to_owned))
-                }
+            match tok {
+                "--config" => s.config = value.map(Into::into),
+                "--profile" => s.profile = value.and_then(OsStr::to_str).map(str::to_owned),
                 _ => {
-                    if let Some(v) = eq
-                        .map(str::to_owned)
-                        .or_else(|| nxt.and_then(|v| v.to_str()).map(str::to_owned))
-                    {
-                        s.bundles = Some(v);
+                    if let Some(v) = value.and_then(OsStr::to_str) {
+                        s.bundles = Some(v.to_owned());
                     }
                 }
             }
@@ -759,6 +760,38 @@ mod tests {
         }
         assert!(!scan_global_flags(&argv("hya -p --bare"), &cmd).bare);
         assert!(scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()).bare);
+    }
+
+    #[test]
+    fn scans_global_flag_names_before_decoding_values() {
+        let root = Cli::command();
+        let mut args = argv("hya --bare --pure --profile=bot --bundles=example");
+        let config = OsStr::from_bytes(b"--config=alt-\xff.toml");
+        args.push(config.to_owned());
+        let scan = scan_global_flags(&args, &root);
+        assert!(scan.bare && scan.pure);
+        assert_eq!(scan.profile.as_deref(), Some("bot"));
+        assert_eq!(scan.bundles.as_deref(), Some("example"));
+        assert_eq!(
+            scan.config.as_deref().map(std::path::Path::as_os_str),
+            Some(OsStr::from_bytes(b"alt-\xff.toml"))
+        );
+
+        let mut args = argv("hya --unknown-option");
+        args.push(config.to_owned());
+        let scan = scan_global_flags(&args, &root);
+        assert!(scan.ambiguous);
+        assert!(scan.config.is_none());
+
+        for token in [b"--profile=\xff".as_slice(), b"--bundles=\xff"] {
+            let token = OsStr::from_bytes(token).to_owned();
+            assert!(is_global(&token));
+            let scan = scan_global_flags(&["hya".into(), token, "--bare".into()], &root);
+            assert!(scan.bare);
+            assert!(scan.profile.is_none() && scan.bundles.is_none());
+        }
+        let scan = scan_global_flags(&argv("hya --bare=true --pure=true"), &root);
+        assert!(!scan.bare && !scan.pure);
     }
 
     #[test]
