@@ -24,6 +24,8 @@ pub enum CoreError {
     AgentDefinitionMissing { agent_id: String },
     #[error("invalid: {0}")]
     Invalid(String),
+    #[error("{0}")]
+    ProjectUntrusted(String),
     #[error("bundle `{bundle_id}`: {source}")]
     BundleRuntime {
         bundle_id: String,

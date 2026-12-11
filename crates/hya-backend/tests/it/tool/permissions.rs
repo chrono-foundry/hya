@@ -336,6 +336,7 @@ async fn asks_report_project_session_or_unscoped_remember_scope() {
         Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: Some(project("prj_a")),
+            session_root: false,
         })
     );
     // The interaction plane persists `AllowAlways`; the plane itself asks again.
@@ -353,6 +354,7 @@ async fn asks_report_project_session_or_unscoped_remember_scope() {
         Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: Some(GrantScope::Session(temp_id)),
+            session_root: false,
         })
     );
     assert_eq!(
@@ -360,6 +362,7 @@ async fn asks_report_project_session_or_unscoped_remember_scope() {
         Some(RememberScope {
             pattern: DIR_A.to_string(),
             scope: None,
+            session_root: false,
         })
     );
 
@@ -376,6 +379,7 @@ async fn asks_report_project_session_or_unscoped_remember_scope() {
         RememberScope {
             pattern: "https://x".into(),
             scope: Some(project("prj_a")),
+            session_root: false,
         }
     );
     req.reply.send(Decision::AllowOnce).unwrap();

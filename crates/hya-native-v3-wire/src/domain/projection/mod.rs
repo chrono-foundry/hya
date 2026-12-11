@@ -17,7 +17,7 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 23;
+pub const PROJECTION_REDUCER_VERSION: u32 = 24;
 
 /// Host-managed bundle lineage, populated by `InteractionStarterRecorded`.
 pub const INTERACTION_STARTERS_KEY: &str = "hya.interaction_starters";
@@ -154,6 +154,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] active_grants: BTreeMap<String, PermissionGrant>,
         title: Option<String>, metadata: Option<Value>, archived: Option<serde_json::Number>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] ephemeral: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] additional_roots: Vec<String>,
         messages: Vec<MessageProjection>,
         #[serde(default, skip_serializing_if = "Option::is_none")] forked_from: Option<SessionId>,
         #[serde(default, skip_serializing_if = "Option::is_none")] forked_before: Option<MessageId>,
@@ -558,6 +559,7 @@ impl Projection {
             }
             E::SessionUnarchived { .. } => self.session.archived = None,
             E::SessionEphemeralSet { ephemeral, .. } => self.session.ephemeral = *ephemeral,
+            E::SessionRootsSet { roots, .. } => self.session.additional_roots.clone_from(roots),
             E::AgentSwitched { agent, .. } => self.session.agent = Some(agent.clone()),
             E::ModelSwitched { model, .. } => self.session.model = Some(model.clone()),
             E::SessionForked {

@@ -856,7 +856,15 @@ pub(crate) async fn cmd_config(
 }
 
 pub(crate) fn preflight_trust(dir: &Path, cli_trust: Option<ProjectTrust>) -> Result<()> {
-    let v = config::inspect_project_trust(&active_config_path(), dir)?;
+    preflight_trust_at(&active_config_path(), dir, cli_trust)
+}
+
+pub(crate) fn preflight_trust_at(
+    config_path: &Path,
+    dir: &Path,
+    cli_trust: Option<ProjectTrust>,
+) -> Result<()> {
+    let v = config::inspect_project_trust(config_path, dir)?;
     ensure!(
         v.trust != Some(ProjectTrust::None),
         "project {} is blocked by permissions.toml; run `hya trust <path> limited|all` to allow opening",

@@ -312,6 +312,7 @@ async fn create_sess(
             workdir: path_text(workdir),
             project,
             kind,
+            additional_roots: Vec::new(),
         })
         .await
         .expect("create session")
@@ -1197,6 +1198,7 @@ fn session_spec(
         workdir: "/tmp/hya-core-session-project".into(),
         project,
         kind,
+        additional_roots: Vec::new(),
     }
 }
 
@@ -1303,7 +1305,11 @@ async fn project_session_roots_respect_order_nested_and_external_workdirs() {
 
     for (label, workdir, expected) in [
         ("in-order", &a, vec![a.clone(), b.clone()]),
-        ("nested-inside-root", &nested, vec![a.clone(), b.clone()]),
+        (
+            "nested-inside-root",
+            &nested,
+            vec![nested.clone(), a.clone(), b.clone()],
+        ),
         (
             "outside-prepended",
             &outside,

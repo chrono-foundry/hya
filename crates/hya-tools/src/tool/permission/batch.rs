@@ -22,8 +22,7 @@ use crate::tool::{
     permission::{
         Action, AskRequest, Decision, ExactSubject, GrantScope, Invocation, InvocationDecision,
         Mode, PermissionError, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRules,
-        PolicyBackend, ProjectTrust, RememberScope, Resource, Rule, denied, denied_with_reason,
-        grant_directory,
+        PolicyBackend, ProjectTrust, Resource, Rule, denied, denied_with_reason, grant_directory,
         policy::{
             ParsedRule, PathResolver, Pattern, Subject, Target, is_file_action, resolve_once,
             resolved_invocation_subjects,
@@ -124,6 +123,7 @@ struct SavedGrants {
     exact: HashSet<ExactSubject>,
     global: PermissionRules,
     scoped: PermissionRules,
+    session: PermissionRules,
     selectors: [PermissionRules; 4],
 }
 pub(crate) struct CompiledPermissionSnapshot {
@@ -162,6 +162,7 @@ impl ApprovalGroupKey {
         pub fn effect -> EffectClass: |s| s.effect;
         pub fn canonical_directory -> Option<&Path>: |s| (s.tool == "ExternalDir").then(|| s.directory.as_deref().map(Path::new)).flatten();
         pub fn is_web_origin -> bool: |s| s.tool == "WebFetch" && web_origin(&s.pattern).as_deref() == Some(s.pattern.as_str());
+        pub fn file_target_directory -> Option<&Path>: |s| s.directory.as_deref().map(Path::new);
         pub fn is_file_directory -> bool: |s| s.tool != "ExternalDir" && s.directory.is_some();
     }
     fn new(tool: &str, pattern: String, effect: EffectClass) -> Self {
@@ -288,6 +289,7 @@ impl SavedGrants {
             .global
             .matching_grant(&s.action, &s.resource)
             .or_else(|| self.scoped.matching_grant(&s.action, &s.resource))
+            .or_else(|| self.session.matching_grant(&s.action, &s.resource))
             .or_else(|| self.approved(s))
         {
             report_rule("saved", r, matched);
@@ -772,10 +774,7 @@ impl CallApproval {
                     call_id: plane.call_id(),
                     action: c.action.clone(),
                     resource: c.resource.clone(),
-                    remember: RememberScope {
-                        pattern: c.resource.pattern(),
-                        scope: plane.grant_scope(),
-                    },
+                    remember: plane.remember_scope(&c.resource, c.resolved_path.as_deref()),
                     expires_after,
                     reply,
                 },
@@ -1004,8 +1003,12 @@ fn read_grants(plane: &PermissionPlane, prev: Option<&Arc<SavedGrants>>) -> Arc<
         lk(&saved_selector_scope("global", true)),
         prj(true).as_ref().and_then(lk),
     ];
-    let (sc, gl, ex) = (
+    let (sc, ss, gl, ex) = (
         scope.as_ref().and_then(lk),
+        plane
+            .session
+            .filter(|_| matches!(scope, Some(GrantScope::Project(_))))
+            .and_then(|s| lk(&GrantScope::Session(s))),
         global.as_deref().ok(),
         exact.as_deref().ok(),
     );
@@ -1020,6 +1023,7 @@ fn read_grants(plane: &PermissionPlane, prev: Option<&Arc<SavedGrants>>) -> Arc<
         && ex.map_or(p.exact.is_empty(), |e| *e == p.exact)
         && same(&p.global, gl)
         && same(&p.scoped, sc)
+        && same(&p.session, ss)
         && p.selectors.iter().zip(selectors).all(|(a, b)| same(a, b))
     {
         return Arc::clone(p);
@@ -1028,6 +1032,7 @@ fn read_grants(plane: &PermissionPlane, prev: Option<&Arc<SavedGrants>>) -> Arc<
         exact: ex.cloned().unwrap_or_default(),
         global: gl.cloned().unwrap_or_default(),
         scoped: sc.cloned().unwrap_or_default(),
+        session: ss.cloned().unwrap_or_default(),
         selectors: selectors.map(|r| r.cloned().unwrap_or_default()),
     })
 }

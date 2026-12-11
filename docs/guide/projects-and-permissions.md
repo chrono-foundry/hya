@@ -2,6 +2,12 @@
 
 Hya gives you three clear layers of safety: **checkout trust** decides whether repository `.hya/` files are allowed to load, **Projects** define which folders file tools may touch, and **permission modes & rules** control which commands ask for your approval.
 
+## Per-session workspace roots
+
+A session can add directories to its workspace without adding them to the Project. Tools see the workdir first, then Project roots (if any), then the session roots. This works in both Project sessions and temporary chats. A session-only root does not load project bundles, `AGENTS.md`, or project configuration, and a grant approved for a path there is session-scoped, not shared with other sessions in the Project. Subagents see the root session's current roots at the start of each turn.
+
+Over hya.v2, send `additionalRoots: ["/absolute/dir"]` on create or `additionalRoots: {"roots": ["/absolute/dir"]}` on update. Omit the wrapper in an update to preserve the saved list or send `{"roots": []}` to clear it. Roots are canonicalized, and duplicates and paths already covered by the workdir or a Project root are dropped. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. `/status` shows the session roots but does not edit them.
+
 ## Checkout trust on new folders
 
 Repositories can ship shared settings and extensions inside `.hya/`—including `.hya/config.toml`, `.hya/bundles/`, `.hya/plugins/`, `.hya/workflows/`, `.hya/commands/`, and `.hya/skills/` (plus optional local overrides in `.hya/config.local.toml`).

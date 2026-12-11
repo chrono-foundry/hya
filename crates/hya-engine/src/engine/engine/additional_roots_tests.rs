@@ -1,0 +1,382 @@
+#![allow(clippy::unwrap_used)]
+
+use super::{CreateSession, SessionEngine};
+use crate::core_kernel::CoreError;
+use crate::engine::{AgentSpec, EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
+use crate::provider::ProviderRouter;
+use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, ModelRef, ProjectId, Projection, SessionId, SessionKind,
+};
+use serde_json::json;
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+fn path(p: &Path) -> String {
+    p.to_str().unwrap().to_owned()
+}
+
+fn spec(
+    workdir: &Path,
+    project: Option<ProjectId>,
+    additional_roots: Vec<String>,
+) -> CreateSession {
+    CreateSession {
+        parent: None,
+        agent: AgentName::new("hya-main"),
+        model: ModelRef::new("fake"),
+        workdir: path(workdir),
+        additional_roots,
+        project,
+        kind: if project.is_some() {
+            SessionKind::Project
+        } else {
+            SessionKind::Temporary
+        },
+    }
+}
+
+struct Trust;
+impl RuntimeCatalogRefresh for Trust {
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn validate_additional_root_trust(&self, root: &Path) -> Result<(), CoreError> {
+        if root.ends_with("blocked") {
+            return Err(CoreError::Invalid("blocked by test trust preflight".into()));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn additional_roots_validate_before_writing_and_replay_clears() {
+    let engine = super::read_in_code_tests::engine()
+        .await
+        .with_catalog_refresh(Arc::new(Trust));
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let more = dir.path().join("more");
+    let blocked = dir.path().join("blocked");
+    for p in [&cwd, &more, &blocked] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&more, &alias).unwrap();
+    let project = engine
+        .store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let forbidden = [
+        "relative".into(),
+        format!("{}/../more", cwd.display()),
+        path(&dir.path().join("absent")),
+        path(&blocked),
+    ];
+    for (i, bad) in forbidden.iter().enumerate() {
+        let id = SessionId::new();
+        let err = engine
+            .create_with_options(
+                Some(id),
+                spec(&cwd, Some(project), vec![path(&more), bad.clone()]),
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(matches!(err, CoreError::ProjectUntrusted(_)), i == 3);
+        assert!(matches!(
+            err,
+            CoreError::ProjectUntrusted(_) | CoreError::Invalid(_)
+        ));
+        assert!(engine.store.replay(id).await.unwrap().is_empty());
+    }
+    let session = engine
+        .create(spec(
+            &cwd,
+            Some(project),
+            vec![path(&cwd), path(&more), path(&alias)],
+        ))
+        .await
+        .unwrap();
+    let stored = path(&more.canonicalize().unwrap());
+    let before = engine.store.read_projection_core(session).await.unwrap();
+    assert_eq!(
+        before.session.additional_roots,
+        std::slice::from_ref(&stored)
+    );
+    for bad in forbidden {
+        assert!(
+            engine
+                .set_additional_roots(session, vec![bad])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .store
+                .read_projection_core(session)
+                .await
+                .unwrap()
+                .last_seq,
+            before.last_seq
+        );
+    }
+    engine
+        .set_additional_roots(session, Vec::new())
+        .await
+        .unwrap();
+    let mut replay = Projection::default();
+    let mut lists = Vec::new();
+    for env in engine.store.replay(session).await.unwrap() {
+        replay.apply(&env);
+        if matches!(env.event, Event::SessionRootsSet { .. }) {
+            lists.push(replay.session.additional_roots.clone());
+        }
+    }
+    assert_eq!(lists, [vec![stored], vec![]]);
+    assert_eq!(
+        replay.session.additional_roots,
+        engine
+            .store
+            .read_projection_core(session)
+            .await
+            .unwrap()
+            .session
+            .additional_roots
+    );
+}
+
+#[tokio::test]
+async fn additional_roots_allow_file_tools_without_external_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let more = dir.path().join("more");
+    for p in [&cwd, &more] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let file = more.join("file");
+    std::fs::write(&file, "before").unwrap();
+    let read = || FakeStep::ToolCall {
+        name: "read".into(),
+        input: json!({"path": file}),
+    };
+    let done = || FakeStep::Finish(FinishReason::ToolCalls);
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![read(), done()],
+        vec![
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path": file, "content": "after"}),
+            },
+            done(),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+        vec![read(), done()],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+        vec![read(), done()],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]);
+    let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+        plane,
+        EventBus::default(),
+    );
+    let project = engine
+        .store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let root = engine
+        .create(spec(&cwd, Some(project), vec![path(&more)]))
+        .await
+        .unwrap();
+    let sibling = engine
+        .create(spec(&cwd, Some(project), vec![]))
+        .await
+        .unwrap();
+    let agent = AgentSpec {
+        name: AgentName::new("hya-main"),
+        model: ModelRef::new("fake"),
+        system_prompt: String::new(),
+        workdir: cwd,
+        reasoning: None,
+    };
+    engine
+        .set_permission_mode(root, "acceptEdits")
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    for turn in [root, sibling, root] {
+        if turn == root && !seen.is_empty() {
+            engine.set_additional_roots(root, vec![]).await.unwrap();
+        }
+        engine
+            .admit_user_prompt(turn, "read or update the file".into())
+            .await
+            .unwrap();
+        let result = engine.run_turn(turn, &agent, CancellationToken::new());
+        tokio::pin!(result);
+        let count = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut count = 0;
+            loop {
+                tokio::select! {
+                    end = &mut result => { end.unwrap(); break count; }
+                    ask = asks.recv() => {
+                        let ask = ask.unwrap();
+                        assert_eq!(ask.action, Action::ExternalDirectory);
+                        count += 1;
+                        ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        seen.push(count);
+    }
+    assert_eq!(seen, [0, 1, 1]);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "after");
+}
+
+#[tokio::test]
+async fn additional_roots_keep_grants_local_and_inherit_to_children() {
+    use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
+    use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
+    use hya_native_v3_wire::domain::ToolCallId;
+
+    let engine = super::read_in_code_tests::engine().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let more = dir.path().join("more");
+    for p in [&cwd, &more] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let project = engine
+        .store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let root = engine
+        .create(spec(&cwd, Some(project), vec![]))
+        .await
+        .unwrap();
+    let sibling = engine
+        .create(spec(&cwd, Some(project), vec![]))
+        .await
+        .unwrap();
+    let mut child_spec = spec(&cwd, Some(project), vec![]);
+    child_spec.parent = Some(root);
+    let child = engine.create(child_spec).await.unwrap();
+    engine
+        .set_additional_roots(root, vec![path(&more)])
+        .await
+        .unwrap();
+    let binding = engine.bind_root_runtime(&cwd).await.unwrap();
+    let policy = async |s| {
+        let projection = engine.store.read_projection_core(s).await.unwrap();
+        let workspace = engine
+            .session_workspace(s, &projection, &cwd)
+            .await
+            .unwrap();
+        engine
+            .tool_call_permission(
+                &binding,
+                s,
+                &AgentName::new("hya-main"),
+                &[],
+                &workspace,
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let root_perm = policy(root).await;
+    let child_perm = policy(child).await;
+    let sibling_perm = policy(sibling).await;
+    let call = ToolCallId::new();
+    let invocation = Invocation::tool("write", Mode::Ask)
+        .with_resource(Action::Edit, Resource::Path(path(&more.join("file"))));
+    let decide = |snapshot: &dyn crate::tool::permission_batch::BatchSnapshot| {
+        snapshot
+            .decide_step(
+                &[BatchInvocation {
+                    call,
+                    invocation: &invocation,
+                    tool: "write",
+                    permission: ToolPermission::Tool,
+                    own_call: false,
+                    input: None,
+                }],
+                &cwd,
+            )
+            .pop()
+            .unwrap()
+            .1
+    };
+    let (_, plane, snap) = root_perm.step_view();
+    let (asks, _, _) = decide(&*snap).park(&plane).await.unwrap();
+    let [ask] = asks.as_slice() else {
+        panic!("expected one edit approval")
+    };
+    assert!(ask.request.remember.session_root);
+    assert_eq!(ask.request.remember.scope, Some(GrantScope::Session(root)));
+    let key = ask.key.clone();
+    let ledger = &engine.session_permissions.grants;
+    let life = Arc::new(());
+    let entry = ledger
+        .prepare_issue(
+            root,
+            ScopedGrant::new(key.clone(), ApprovalScope::Turn, None, 0),
+            None,
+            Arc::downgrade(&life),
+            vec![cwd.clone(), more.clone()],
+            None,
+        )
+        .unwrap();
+    let turn_grant = entry.id;
+    ledger.commit_issue(root, entry);
+    let inherited = async |perm: &super::permissions::ToolPermission| {
+        let (_, _, snapshot) = perm.step_view();
+        let mut approval = decide(&*snapshot);
+        perm.apply_grants(call, &mut approval, perm.live_parent_roots().await.as_ref());
+        approval.grants().collect::<Vec<_>>()
+    };
+    assert_eq!(inherited(&child_perm).await, [turn_grant]);
+    assert!(inherited(&sibling_perm).await.is_empty());
+    drop(life);
+    let session_grant = engine
+        .issue_scoped_grant(
+            root,
+            ScopedGrant::new(key, ApprovalScope::Session, None, 0),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inherited(&child_perm).await, [session_grant]);
+    assert!(inherited(&sibling_perm).await.is_empty());
+    let projection = engine.store.read_projection_core(root).await.unwrap();
+    let grant = projection
+        .session
+        .active_grants
+        .values()
+        .find_map(|g| g.binding.as_ref())
+        .unwrap();
+    assert_eq!(grant.project, None);
+    engine.set_additional_roots(root, vec![]).await.unwrap();
+    assert!(inherited(&policy(child).await).await.is_empty());
+}

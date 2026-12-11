@@ -729,7 +729,20 @@ impl PermissionRequests {
         })?;
         let selector = normalized_selector(entry);
         let ext = entry.action == Action::ExternalDirectory;
-        if let Some(ctrl) = control.filter(|_| !batch || normalized || ext) {
+        if entry.remember.session_root {
+            // A session-only root must never reach the project or global rule store,
+            // even when normalized approvals would otherwise be saved there.
+            if let Some(plane) = &self.plane {
+                let _g = self.saved_lock.lock().await;
+                plane
+                    .grant_scoped(
+                        GrantScope::Session(session),
+                        entry.action.clone(),
+                        entry.remember.pattern(),
+                    )
+                    .await;
+            }
+        } else if let Some(ctrl) = control.filter(|_| !batch || normalized || ext) {
             let root = self.grant_project_root(session, &entry.remember).await?;
             let key = entry.group.key.as_ref().filter(|_| normalized);
             let display = key.map_or(pattern.as_str(), |k| {
@@ -787,6 +800,7 @@ impl PermissionRequests {
             RememberScope {
                 scope: Some(sc),
                 pattern: pat,
+                ..
             },
         ) = (&self.plane, &entry.remember)
         {
@@ -804,7 +818,11 @@ impl PermissionRequests {
         let grant = PermissionGrant {
             id: id.to_owned(),
             source: PermissionSource::User,
-            scope: PermissionGrantScope::Always,
+            scope: if entry.remember.session_root {
+                PermissionGrantScope::Session
+            } else {
+                PermissionGrantScope::Always
+            },
             pattern: grant_pat,
             snapshot_generation: 0,
             binding: None,
@@ -1687,6 +1705,7 @@ mod tests {
                         remember: RememberScope {
                             pattern: pattern.into(),
                             scope: None,
+                            session_root: false,
                         },
                         reply,
                     },

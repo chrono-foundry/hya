@@ -1152,6 +1152,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
                         workdir: std::env::temp_dir().to_string_lossy().into_owned(),
                         project: None,
                         kind: hya_native_v3_wire::domain::SessionKind::Project,
+                        additional_roots: Vec::new(),
                     })
                     .await
                     .unwrap(),
@@ -1450,6 +1451,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             workdir: dir.to_string_lossy().into_owned(),
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

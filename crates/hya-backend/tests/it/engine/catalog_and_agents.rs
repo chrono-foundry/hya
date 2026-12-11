@@ -1650,6 +1650,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -2436,6 +2437,7 @@ async fn mk_sess(
             workdir: wd.to_string_lossy().into_owned(),
             project: proj,
             kind,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap()
@@ -3397,6 +3399,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
                 kind: SessionKind::Project,
+                additional_roots: Vec::new(),
             })
             .await
             .unwrap();

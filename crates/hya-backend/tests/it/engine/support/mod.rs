@@ -283,6 +283,7 @@ pub async fn create_root_session(
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .expect("create root session")
@@ -337,6 +338,7 @@ pub async fn run_fenced_child(
             workdir: agent.workdir.to_string_lossy().into_owned(),
             project: None,
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .expect("create child session");

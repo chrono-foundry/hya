@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 mod events;

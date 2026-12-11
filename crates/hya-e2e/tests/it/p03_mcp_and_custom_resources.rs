@@ -320,12 +320,11 @@ fn assert_one_tool_terminal(events: &[Envelope], name: &str) {
     assert_eq!(terms, 1, "expected 1 terminal event for {name}");
 }
 
-/// T1.10, T1.16–T1.19, T1.21–T1.23, T2.55 — MCP, custom slash/skills, plugins, and ACP stdio.
+/// T1.10, T1.16–T1.19, T1.21–T1.23 — MCP, custom slash/skills, and plugins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_custom_resources_plugins_and_acp() {
+async fn mcp_custom_resources_plugins() {
     mcp_and_custom_slash_skill_expansion_and_reload().await;
     plugin_tool_conflicts_errors_respawn_and_hot_reload().await;
-    acp_stdio_permissions_and_session_mcp_lifecycle().await;
 }
 
 async fn mcp_and_custom_slash_skill_expansion_and_reload() {
@@ -905,27 +904,14 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     );
 }
 
+/// T2.55 — ACP stdio, session MCP and workspace roots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
     let env = E2eEnvBuilder::new()
         .yolo(false)
         .permission_model("default")
         .code_mode("with_tools")
         .additional_models(["alternate"])
-        .scripts(vec![
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("ALLOWED"),
-            tool_step("mcp__peer__beta", json!({})),
-            text_step("DENIED"),
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("PARALLEL"),
-            text_step("RESUMED"),
-            tool_step("mcp__peer__alpha", json!({})),
-            text_step("SURVIVED"),
-            http_error_step(401),
-            tool_step("mcp__web__gamma", json!({})),
-            text_step("LOADED"),
-            text_step("TITLE"),
-        ])
         .build()
         .await
         .unwrap();
@@ -936,6 +922,41 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         "prompt_tokens_details": {"cached_tokens": 8, "cache_creation_tokens": 2},
         "completion_tokens_details": {"reasoning_tokens": 5},
     }));
+    let extra = env.backend.root.join("acp-extra");
+    let blocked = env.backend.root.join("acp-blocked");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let file = extra.join("root.txt");
+    const ROOT_CONTENT: &str = "ACP_SESSION_ROOT_NONCE";
+    std::fs::write(&file, ROOT_CONTENT).unwrap();
+    let perms = env.backend.xdg_config_home().join("hya/permissions.toml");
+    let mut config = std::fs::read_to_string(&perms).unwrap();
+    config.push_str(&format!(
+        "\n[projects.{}]\ntrust = \"none\"\n",
+        serde_json::to_string(&blocked.to_string_lossy()).unwrap(),
+    ));
+    std::fs::write(&perms, config).unwrap();
+    env.fake
+        .push_scripts([
+            tool_step("mcp__peer__alpha", json!({})),
+            text_step("ALLOWED"),
+            tool_step("mcp__peer__beta", json!({})),
+            text_step("DENIED"),
+            tool_step("mcp__peer__alpha", json!({})),
+            text_step("PARALLEL"),
+            text_step("RESUMED"),
+            tool_step("read", json!({"path": file})),
+            text_step("READ_ROOTS"),
+            tool_step("mcp__peer__alpha", json!({})),
+            text_step("SURVIVED"),
+            http_error_step(401),
+            tool_step("read", json!({"path": file})),
+            text_step("OUTSIDE_ROOTS"),
+            tool_step("mcp__web__gamma", json!({})),
+            text_step("LOADED"),
+            text_step("TITLE"),
+        ])
+        .unwrap();
     let output = tokio::process::Command::from(test_command("python3"))
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -972,6 +993,14 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         requests[0]["messages"]
             .to_string()
             .contains("allow [fixture](file:///fixture) after-link")
+    );
+    assert!(
+        requests.iter().any(|req| {
+            req["messages"].as_array().unwrap().iter().any(|msg| {
+                msg["role"] == "tool" && msg["content"].to_string().contains(ROOT_CONTENT)
+            })
+        }),
+        "the ACP read must deliver the additional directory's actual file content to the agent"
     );
     let sessions = env.get_json("/v2/sessions").await.unwrap();
     // Unused sessions are ephemeral: the server drops them once unwatched.

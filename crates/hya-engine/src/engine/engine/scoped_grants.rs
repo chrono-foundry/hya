@@ -406,15 +406,12 @@ impl ScopedGrants {
                 e.active() && matches!(e.grant.scope, ApprovalScope::Step | ApprovalScope::Call)
             })
     }
-    pub(super) fn inherited_project(&self, root: SessionId) -> Option<ProjectId> {
-        self.state()
-            .grants
-            .get(&root)?
-            .iter()
-            .filter(|e| {
+    pub(super) fn has_inheritable_grants(&self, root: SessionId) -> bool {
+        self.state().grants.get(&root).is_some_and(|grants| {
+            grants.iter().any(|e| {
                 e.active() && matches!(e.grant.scope, ApprovalScope::Turn | ApprovalScope::Session)
             })
-            .find_map(|e| e.project)
+        })
     }
     pub(super) fn apply(
         &self,
@@ -429,10 +426,12 @@ impl ScopedGrants {
         let own = st.grants.get(&session).into_iter().flatten();
         let inside = |p: &Path, e: &Entry| {
             e.roots.iter().any(|r| p.starts_with(r))
-                && e.project.is_none_or(|proj| {
-                    parent_roots.is_some_and(|l| {
-                        l.project == proj && l.roots.iter().any(|r| p.starts_with(r))
-                    })
+                && parent_roots.is_some_and(|l| {
+                    let shared = l.roots.iter().any(|r| p.starts_with(r));
+                    match e.project {
+                        Some(project) => l.project == Some(project) && shared,
+                        None => shared || l.workdir.as_ref().is_some_and(|r| p.starts_with(r)),
+                    }
                 })
         };
         let inherited = (session != root)

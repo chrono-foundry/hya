@@ -1929,6 +1929,7 @@ crate::protojson::impl_de_msg!(
         (temp_chat, "tempChat" | "temp_chat", plain),
         (bundles_outdated, "bundlesOutdated" | "bundles_outdated", plain),
         (jobs, "jobs", plain),
+        (additional_roots, "additionalRoots" | "additional_roots", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -1963,6 +1964,7 @@ crate::protojson::impl_de_msg!(
         (project_id, "projectId" | "project_id", plain),
         (kind, "kind", enum(crate::v2::SessionKind)),
         (temp_chat, "tempChat" | "temp_chat", plain),
+        (additional_roots, "additionalRoots" | "additional_roots", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2000,6 +2002,13 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    AdditionalRoots,
+    fields: [
+        (roots, "roots", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     UpdateSessionRequest,
     fields: [
         (session, "session", plain),
@@ -2009,6 +2018,7 @@ crate::protojson::impl_de_msg!(
         (background, "background", opt_plain),
         (permission_mode, "permissionMode" | "permission_mode", opt_plain),
         (archived, "archived", opt_plain),
+        (additional_roots, "additionalRoots" | "additional_roots", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(

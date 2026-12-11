@@ -5253,6 +5253,12 @@
             "items": {
               "$ref": "#/components/schemas/BackgroundJob"
             }
+          },
+          "additional_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -5323,6 +5329,12 @@
           },
           "temp_chat": {
             "type": "boolean"
+          },
+          "additional_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -5380,6 +5392,18 @@
           }
         }
       },
+      "AdditionalRoots": {
+        "type": "object",
+        "description": "A complete replacement list of additional workspace roots. An empty list clears the existing roots. The same validation as for creation applies.",
+        "properties": {
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "UpdateSessionRequest": {
         "type": "object",
         "description": "",
@@ -5404,6 +5428,9 @@
           },
           "archived": {
             "type": "boolean"
+          },
+          "additional_roots": {
+            "$ref": "#/components/schemas/AdditionalRoots"
           }
         }
       },

@@ -65,6 +65,7 @@ event_enum! {
         SessionArchived { archived: serde_json::Number },
         SessionUnarchived {},
         SessionEphemeralSet { ephemeral: bool },
+        SessionRootsSet { roots: Vec<String> },
         AgentSwitched { agent: AgentName },
         ModelSwitched { model: ModelRef },
         CommandExecuted { command: String, arguments: String, message: MessageId },

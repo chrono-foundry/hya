@@ -1028,6 +1028,7 @@ pub(super) async fn create_session(
                 workdir,
                 project: scope.project_id(),
                 kind,
+                additional_roots: req.additional_roots,
             },
             temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
             ephemeral,
@@ -1100,6 +1101,7 @@ async fn placement(
                 "a temporary session has no project and no workdir: the server creates its scratch directory",
             ));
         }
+        st.engine.validate_additional_roots(&req.additional_roots)?;
         let w = create_scratch_dir(st, session)?;
         return Ok((
             session,
@@ -1147,6 +1149,8 @@ async fn placement(
         };
         return Ok((session, None, w.clone(), checked_scope(st, &w, proj)?, kind));
     }
+    // Reject bad roots before implicit Project registration writes durable state.
+    st.engine.validate_additional_roots(&req.additional_roots)?;
     let (proj, _) = ensure_project_for_path(st, &w).await?;
     let scope = CatalogScope::Project {
         id: proj.id,
@@ -1868,7 +1872,8 @@ pub(super) async fn update_session(
         && req.agent.is_none()
         && req.title.is_none()
         && req.background.is_none()
-        && req.archived.is_none();
+        && req.archived.is_none()
+        && req.additional_roots.is_none();
     let op = async {
         let s = parse_session(&id)?;
         st.require_session(s).await?;
@@ -1891,6 +1896,9 @@ pub(super) async fn update_session(
             return Err(V2Error::invalid_argument(
                 SessionArchiveError::NotRoot.to_string(),
             ));
+        }
+        if let Some(roots) = req.additional_roots {
+            st.engine.set_additional_roots(s, roots.roots).await?;
         }
         if let Some(t) = req.title.filter(|t| !t.is_empty()) {
             st.engine.set_title(s, t).await?;
@@ -1980,7 +1988,6 @@ pub(super) async fn fork_session(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    st.engine.set_session_ephemeral(src, false).await?;
     let target = st
         .engine
         .create(CreateSession {
@@ -1998,8 +2005,10 @@ pub(super) async fn fork_session(
             workdir,
             project: proj.session.project,
             kind: proj.session.kind,
+            additional_roots: proj.session.additional_roots.clone(),
         })
         .await?;
+    st.engine.set_session_ephemeral(src, false).await?;
     st.engine.record_session_forked(target, src, before).await?;
     let base = proj
         .session

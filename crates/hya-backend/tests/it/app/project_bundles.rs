@@ -863,6 +863,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
             workdir: root_a.display().to_string(),
             project: Some(registered.id),
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

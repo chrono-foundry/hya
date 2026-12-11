@@ -160,6 +160,9 @@ message SessionInfo {
   // Background jobs the core `bash` tool started in this session with
   // `background: true`, oldest first, running and finished.
   repeated BackgroundJob jobs = 26;
+  // Additional workspace roots recorded on this session, excluding its
+  // workdir and Project roots.
+  repeated string additional_roots = 28;
 }
 
 // Source of a session's effective reasoning effort.
@@ -263,6 +266,10 @@ message CreateSessionRequest {
   // `workdir`; no scratch directory). Ignored with `parent`; `title` and
   // `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
   bool temp_chat = 10;
+  // Additional workspace roots. Each must be an existing absolute
+  // directory without `..` components. Invalid roots fail with
+  // `invalid_argument`; untrusted roots fail with `project_untrusted`.
+  repeated string additional_roots = 12;
 }
 
 message CreateSessionResponse {
@@ -298,6 +305,12 @@ message ListSessionsResponse {
   PageInfo page = 2;
 }
 
+// A complete replacement list of additional workspace roots. An empty list
+// clears the existing roots. The same validation as for creation applies.
+message AdditionalRoots {
+  repeated string roots = 1;
+}
+
 message UpdateSessionRequest {
   // Session identifier.
   string session = 1;
@@ -323,6 +336,9 @@ message UpdateSessionRequest {
   // one is a no-op. Archiving does not cancel a running turn. A new prompt,
   // command, or shell turn unarchives the session implicitly.
   optional bool archived = 7;
+  // Replace the session's additional workspace roots when present;
+  // leave them unchanged when unset.
+  AdditionalRoots additional_roots = 9;
 }
 
 message DeleteSessionRequest {
