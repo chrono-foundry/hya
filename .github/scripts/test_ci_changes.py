@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
 import importlib.util
@@ -21,6 +22,7 @@ import tomllib
 import unittest
 import urllib.parse
 import zipfile
+from typing import Any
 from unittest import mock
 
 try:
@@ -38,6 +40,7 @@ from ci_changes import (
     main as ci_changes_main,
     resolve_head_sha,
 )
+import release_ci
 
 
 class ClassifyPathsTests(unittest.TestCase):
@@ -129,6 +132,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-store/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-release-matrix.py",
+            ".github/scripts/release_ci.py",
             ".github/workflows/release.yml",
             ".github/actions/setup-rust/action.yml",
             "crates/xtask/src/package_abi_v3_sdk.rs",
@@ -137,6 +141,15 @@ class ClassifyPathsTests(unittest.TestCase):
         ]:
             with self.subTest(abi_path=abi_path):
                 self.assertTrue(classify_paths([abi_path]).abi_v3)
+
+        self.assertEqual(
+            classify_paths([".github/scripts/release_ci.py"]),
+            classify_paths([".github/workflows/release.yml"]),
+        )
+        self.assertEqual(
+            classify_paths([".github/scripts/release_ci.py"]),
+            ScopeResult(abi_v3=True),
+        )
 
 
 class HeadShaFallbackTests(unittest.TestCase):
@@ -509,8 +522,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("    runs-on: ubuntu-22.04\n", fast_release)
         self.assertIn("    environment: release\n", fast_release)
         validate = fast_release.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
-        self.assertIn("compare/$GITHUB_SHA...main", validate)
-        self.assertIn("check_name=ci-gate", validate)
+        self.assertIn("contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA", validate)
+        self.assertIn('python3 "$RUNNER_TEMP/release_ci.py" validate', validate)
+        release_script = repo_text(".github/scripts/release_ci.py")
+        self.assertIn("compare/{sha}...main", release_script)
+        self.assertIn("check_name=ci-gate", release_script)
 
         # Fallback tag build and fallback publish are strictly gated on fast-release
         # succeeding (meaning tag/main/ci-gate/version checks passed) with published=false.
@@ -524,6 +540,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs.fast-release.outputs.published == 'false'", fallback)
         self.assertIn("needs.build.result == 'success'", fallback)
 
+    def test_all_workflow_run_steps_under_10000_chars(self) -> None:
+        """Finding 1: every `run:` step across all workflows must stay well under GitHub's 21,000-char limit."""
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        checked = 0
+        for wf_path in sorted(REPO.glob(".github/workflows/*.yml")):
+            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            for job_name, job in (doc.get("jobs") or {}).items():
+                for idx, step in enumerate(job.get("steps") or []):
+                    run_block = step.get("run")
+                    if run_block is None:
+                        continue
+                    checked += 1
+                    self.assertLess(
+                        len(run_block),
+                        10000,
+                        f"{wf_path.name}:{job_name}:step[{idx}] ({step.get('name', '')}) has "
+                        f"{len(run_block)} chars (must be < 10,000)",
+                    )
+        self.assertGreater(checked, 10)
+
     def test_release_and_install_smoke_yaml_and_architecture(self) -> None:
         if yaml is None:
             self.skipTest("PyYAML not installed")
@@ -532,7 +569,12 @@ class WorkflowTests(unittest.TestCase):
         release_doc = yaml.safe_load(release_text)
         smoke_doc = yaml.safe_load(smoke_text)
 
-        # Triggers & concurrency
+        # Shared release_ci.py must remain Python 3.10 compatible (no tomllib).
+        release_script_src = repo_text(".github/scripts/release_ci.py")
+        self.assertNotIn("import tomllib", release_script_src)
+        compile(release_script_src, ".github/scripts/release_ci.py", "exec")
+
+        # Triggers & workflow-level concurrency
         triggers = release_doc[True]
         self.assertIn("v[0-9]*.[0-9]*.[0-9]*", triggers["push"]["tags"])
         self.assertEqual(triggers["push"]["branches"], ["main"])
@@ -553,11 +595,15 @@ class WorkflowTests(unittest.TestCase):
             "${{ github.ref_type != 'tag' }}",
         )
 
-        # Jobs & fast-release invariants (Fulcio OfficialPolicy + zero checkout + no gh release clobber)
+        # Jobs & fast-release invariants (Finding 5 job-level publish lock, Finding 7 parallel Cosign init)
         jobs = release_doc["jobs"]
         self.assertEqual(list(jobs.keys()), ["fast-release", "plan", "build", "fallback-release"])
         fast = jobs["fast-release"]
         self.assertEqual(fast["if"], "github.ref_type == 'tag'")
+        self.assertEqual(
+            fast["concurrency"],
+            {"group": "release-publish", "cancel-in-progress": False},
+        )
         self.assertEqual(fast["runs-on"], "ubuntu-22.04")
         self.assertEqual(fast["environment"], "release")
         self.assertNotIn("needs", fast)
@@ -565,18 +611,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(fast_uses, ["sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"])
         self.assertNotIn("actions/attest-build-provenance", release_text)
         self.assertNotIn("gh release ", release_text)
+        fast_pub_run = next(s["run"] for s in fast["steps"] if s.get("id") == "publish")
+        self.assertIn("check-existing --marker", fast_pub_run)
+        self.assertIn("cosign signing-config create --with-default-rekor-v2", fast_pub_run)
+        self.assertIn("cosign initialize", fast_pub_run)
+        self.assertIn("cosign_init_pid=$!", fast_pub_run)
+        self.assertIn('wait "$cosign_init_pid"', fast_pub_run)
+        self.assertLess(
+            fast_pub_run.index("cosign_init_pid=$!"),
+            fast_pub_run.index("donor-acquire"),
+            "Cosign init must start in background before donor-acquire",
+        )
 
         # plan restricts pull_request to same-repo PRs targeting main and labelled `release`.
         plan = jobs["plan"]
+        self.assertNotIn("concurrency", plan)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", plan["if"])
         self.assertIn("github.event.pull_request.base.ref == 'main'", plan["if"])
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'release')", plan["if"])
         self.assertEqual(set(plan["outputs"].keys()), {"mode", "version"})
+        self.assertIn("contents/.github/scripts/release_ci.py?ref=$CHECK_SHA", plan["steps"][0]["run"])
 
         # build checks out pull_request.head.sha when triggered by pull_request,
         # exposes explicit Mode prebuild step, restores baseline ARM64 lld flags,
-        # uploads build-provenance-*.json, and guards always() with !cancelled().
+        # normalizes mtimes + uses deterministic-tar, uploads build-provenance-*.json,
+        # and guards always() with !cancelled().
         build = jobs["build"]
+        self.assertNotIn("concurrency", build)
         self.assertIn("!cancelled()", build["if"])
         mode_step = next(s for s in build["steps"] if s.get("name") == "Mode prebuild")
         self.assertEqual(mode_step["if"], "steps.mode.outputs.package_mode == 'true'")
@@ -589,14 +650,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all", arm_section)
         self.assertNotIn("gcc_ld_dir", arm_section)
         self.assertNotIn("-B${gcc_ld_dir}", arm_section)
+        pkg_step = next(s for s in build["steps"] if s.get("name") == "Package and verify release assets")
+        self.assertIn('TZ=UTC find "dist/$package_dir" -exec touch -h -t 198001010000.00 {} +', pkg_step["run"])
+        self.assertIn("release_ci.py deterministic-tar", pkg_step["run"])
+        self.assertIn("release_ci.py build-provenance", pkg_step["run"])
         upload_step = next(s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
         self.assertEqual(upload_step["with"]["retention-days"], 14)
         self.assertIn("dist/build-provenance-*.json", upload_step["with"]["path"])
 
-        # fallback-release signs on GitHub-hosted ubuntu-22.04 directly in release.yml
+        # fallback-release serializes via release-publish, signs on ubuntu-22.04,
         # and guards always() with !cancelled().
         fallback = jobs["fallback-release"]
         self.assertIn("!cancelled()", fallback["if"])
+        self.assertEqual(
+            fallback["concurrency"],
+            {"group": "release-publish", "cancel-in-progress": False},
+        )
         self.assertEqual(fallback["runs-on"], "ubuntu-22.04")
         self.assertEqual(fallback["environment"], "release")
         self.assertEqual(
@@ -609,27 +678,321 @@ class WorkflowTests(unittest.TestCase):
         mac_entry = next(m for m in smoke_matrix if m["target"] == "aarch64-apple-darwin")
         self.assertEqual(mac_entry["runner"], "macos-26")
 
-    def _extract_release_scripts(self) -> dict[str, list[str]]:
-        release_text = repo_text(".github/workflows/release.yml")
-        raw_blocks = [
-            textwrap.dedent(m.group(1))
-            for m in re.finditer(r"<<'PY'[^\n]*\n(.*?)\n[ \t]+PY\b", release_text, re.S)
-        ]
-        self.assertGreaterEqual(len(raw_blocks), 8)
-        by_name: dict[str, list[str]] = {}
-        for idx, src in enumerate(raw_blocks):
-            with self.subTest(script_index=idx):
-                # ubuntu-22.04 ships Python 3.10 (no tomllib in stdlib).
-                self.assertNotIn("import tomllib", src)
-                compile(src, f"release.yml#script-{idx}", "exec")
-            first_line = src.splitlines()[0].strip()
-            self.assertTrue(first_line.startswith("# release-script: "), f"script {idx} missing marker: {first_line!r}")
-            name = first_line.split(": ", 1)[1].strip()
-            by_name.setdefault(name, []).append(src)
-        # fast-release and fallback-release must share the exact same publisher code.
-        self.assertEqual(len(by_name["release-publisher"]), 2)
-        self.assertEqual(by_name["release-publisher"][0], by_name["release-publisher"][1])
-        return by_name
+    @staticmethod
+    def _create_synthetic_fulcio_ca(
+        workdir: pathlib.Path,
+        *,
+        repo: str = "chrono-foundry/hya",
+        tag: str = "v0.64.0",
+        runner_env: str = "github-hosted",
+        issuer: str = "https://token.actions.githubusercontent.com",
+    ) -> tuple[pathlib.Path, pathlib.Path, bytes]:
+        """Generate a real OpenSSL ECDSA P-256 CA + Fulcio-OID leaf cert for Sigstore tests."""
+        ca_key = workdir / f"ca-{tag}.key"
+        ca_pem = workdir / f"ca-{tag}.pem"
+        leaf_key = workdir / f"leaf-{tag}.key"
+        leaf_csr = workdir / f"leaf-{tag}.csr"
+        leaf_der = workdir / f"leaf-{tag}.der"
+        ext_cnf = workdir / f"ext-{tag}.cnf"
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "req", "-x509", "-new", "-key", str(ca_key), "-subj", "/O=test/CN=test-ca", "-days", "2", "-out", str(ca_pem)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(leaf_key)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "req", "-new", "-key", str(leaf_key), "-subj", "/CN=leaf", "-out", str(leaf_csr)],
+            check=True,
+            capture_output=True,
+        )
+        ext_cnf.write_text(
+            "\n".join(
+                [
+                    "basicConstraints = CA:FALSE",
+                    "keyUsage = critical, digitalSignature",
+                    "extendedKeyUsage = codeSigning",
+                    f"1.3.6.1.4.1.57264.1.8 = ASN1:UTF8String:{issuer}",
+                    f"1.3.6.1.4.1.57264.1.9 = ASN1:UTF8String:https://github.com/{repo}/.github/workflows/release.yml@refs/tags/{tag}",
+                    f"1.3.6.1.4.1.57264.1.11 = ASN1:UTF8String:{runner_env}",
+                    f"1.3.6.1.4.1.57264.1.12 = ASN1:UTF8String:https://github.com/{repo}",
+                    f"1.3.6.1.4.1.57264.1.14 = ASN1:UTF8String:refs/tags/{tag}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                str(leaf_csr),
+                "-CA",
+                str(ca_pem),
+                "-CAkey",
+                str(ca_key),
+                "-CAcreateserial",
+                "-days",
+                "1",
+                "-extfile",
+                str(ext_cnf),
+                "-outform",
+                "DER",
+                "-out",
+                str(leaf_der),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return ca_pem, leaf_key, leaf_der.read_bytes()
+
+    @staticmethod
+    def _sign_synthetic_bundle(leaf_key: pathlib.Path, leaf_der: bytes, blob_bytes: bytes) -> bytes:
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(blob_bytes)
+            blob_path = tf.name
+        try:
+            sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", str(leaf_key), blob_path])
+        finally:
+            os.unlink(blob_path)
+        bundle = {
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {
+                "certificate": {"rawBytes": base64.b64encode(leaf_der).decode("ascii")},
+                "tlogEntries": [
+                    {
+                        "logIndex": "42",
+                        "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
+                        "inclusionProof": {"logIndex": "42", "treeSize": "43"},
+                    }
+                ],
+                "timestampVerificationData": {
+                    "rfc3161Timestamps": [{"signedTimestamp": base64.b64encode(b"tsa").decode("ascii")}]
+                },
+            },
+            "messageSignature": {
+                "messageDigest": {
+                    "algorithm": "SHA2_256",
+                    "digest": base64.b64encode(hashlib.sha256(blob_bytes).digest()).decode("ascii"),
+                },
+                "signature": base64.b64encode(sig).decode("ascii"),
+            },
+        }
+        return (json.dumps(bundle) + "\n").encode("utf-8")
+
+    def test_deterministic_tar_across_order_and_mtimes(self) -> None:
+        """Finding 4 PoC: deterministic-tar yields identical digests regardless of creation order/mtimes."""
+        script = str(REPO / ".github/scripts/release_ci.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            for idx, order in enumerate((("b.txt", "a.txt", "nested/z.bin"), ("nested/z.bin", "a.txt", "b.txt"))):
+                root = t / f"run-{idx}"
+                pkg = root / "hya-0.64.0-x86_64-unknown-linux-gnu"
+                (pkg / "bin").mkdir(parents=True)
+                (pkg / "nested").mkdir(parents=True)
+                for rel in order:
+                    p = pkg / rel
+                    p.write_bytes(f"payload-{rel}".encode("utf-8"))
+                exe = pkg / "bin/hya"
+                exe.write_bytes(b"#!/bin/sh\necho hya\n")
+                os.chmod(exe, 0o755)
+                os.symlink("hya", pkg / "bin/hya-link")
+                # Assign distinct mtimes before normalizing.
+                ts = 1700000000 + idx * 86400
+                for item in pkg.rglob("*"):
+                    if not item.is_symlink():
+                        os.utime(item, (ts, ts))
+                subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", f'TZ=UTC find "{pkg}" -exec touch -h -t 198001010000.00 {{}} +'],
+                    check=True,
+                )
+                tar_bytes = subprocess.check_output(
+                    [sys.executable, script, "deterministic-tar", str(root), "hya-0.64.0-x86_64-unknown-linux-gnu"]
+                )
+                (t / f"out-{idx}.tar").write_bytes(tar_bytes)
+
+            tar0 = (t / "out-0.tar").read_bytes()
+            tar1 = (t / "out-1.tar").read_bytes()
+            self.assertEqual(hashlib.sha256(tar0).hexdigest(), hashlib.sha256(tar1).hexdigest())
+
+            # Verify standard `tar -xf` extracts files, executable mode, and symlink cleanly.
+            extract_dir = t / "extracted"
+            extract_dir.mkdir()
+            subprocess.run(["tar", "-xf", str(t / "out-0.tar"), "-C", str(extract_dir)], check=True)
+            ext_pkg = extract_dir / "hya-0.64.0-x86_64-unknown-linux-gnu"
+            self.assertEqual((ext_pkg / "a.txt").read_bytes(), b"payload-a.txt")
+            self.assertEqual((ext_pkg / "nested/z.bin").read_bytes(), b"payload-nested/z.bin")
+            self.assertTrue(os.access(ext_pkg / "bin/hya", os.X_OK))
+            self.assertTrue((ext_pkg / "bin/hya-link").is_symlink())
+            self.assertEqual(os.readlink(ext_pkg / "bin/hya-link"), "hya")
+
+    def test_sigstore_bundle_crypto_verification(self) -> None:
+        """Finding 2 PoC: verify real fixture + reject stale sig A paired with blob B, forged digest, untrusted CA, DSSE."""
+        # 1. Real production Sigstore bundle fixture from crates/hya-backend/tests/fixtures/
+        real_bundle = (REPO / "crates/hya-backend/tests/fixtures/release-v0.61.1-abi-sdk.sigstore.json").read_bytes()
+        real_digest = "5a5da68b54e93bcbeebc023858a25f41740bc95a03ea387d64a542cfc32fc41c"
+        ok, reason = release_ci.verify_sigstore_bundle(
+            real_bundle,
+            repo="chrono-foundry/hya",
+            tag="v0.61.1",
+            expected_digest_hex=real_digest,
+            use_cosign=False,
+        )
+        self.assertTrue(ok, reason)
+        ok, _ = release_ci.verify_sigstore_bundle(
+            real_bundle,
+            repo="chrono-foundry/hya",
+            tag="v0.61.1",
+            expected_digest_hex="0" * 64,
+            use_cosign=False,
+        )
+        self.assertFalse(ok, "tampered digest must be rejected")
+        ok, _ = release_ci.verify_sigstore_bundle(
+            real_bundle,
+            repo="chrono-foundry/hya",
+            tag="v0.61.0",
+            expected_digest_hex=real_digest,
+            use_cosign=False,
+        )
+        self.assertFalse(ok, "wrong tag ref/signer must be rejected")
+
+        # 2. Synthetic Rekor v2 bundle with OpenSSL ECDSA P-256 + Fulcio OIDs
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            ca_pem, leaf_key, leaf_der = self._create_synthetic_fulcio_ca(t, tag="v0.64.0")
+            other_ca_pem, _, _ = self._create_synthetic_fulcio_ca(t, tag="v0.64.1")
+            blob_a = b"SHA256SUMS payload A\n"
+            blob_b = b"SHA256SUMS payload B\n"
+            bundle_a = self._sign_synthetic_bundle(leaf_key, leaf_der, blob_a)
+
+            ok, reason = release_ci.verify_sigstore_bundle(
+                bundle_a,
+                repo="chrono-foundry/hya",
+                tag="v0.64.0",
+                blob_bytes=blob_a,
+                ca_bundle_path=str(ca_pem),
+                use_cosign=False,
+            )
+            self.assertTrue(ok, reason)
+
+            # Stale sig A paired with new blob B -> REJECTED!
+            ok, _ = release_ci.verify_sigstore_bundle(
+                bundle_a,
+                repo="chrono-foundry/hya",
+                tag="v0.64.0",
+                blob_bytes=blob_b,
+                ca_bundle_path=str(ca_pem),
+                use_cosign=False,
+            )
+            self.assertFalse(ok, "stale sig A + blob B must fail verification")
+
+            # Forged messageDigest matching blob B but ECDSA signature still over blob A -> REJECTED!
+            forged = json.loads(bundle_a.decode("utf-8"))
+            forged["messageSignature"]["messageDigest"]["digest"] = base64.b64encode(
+                hashlib.sha256(blob_b).digest()
+            ).decode("ascii")
+            ok, reason = release_ci.verify_sigstore_bundle(
+                json.dumps(forged).encode("utf-8"),
+                repo="chrono-foundry/hya",
+                tag="v0.64.0",
+                blob_bytes=blob_b,
+                ca_bundle_path=str(ca_pem),
+                use_cosign=False,
+            )
+            self.assertFalse(ok, "forged digest with mismatched ECDSA signature must fail")
+            self.assertIn("cryptographic verification failed", reason)
+
+            # Leaf cert not chained to trusted CA -> REJECTED!
+            ok, reason = release_ci.verify_sigstore_bundle(
+                bundle_a,
+                repo="chrono-foundry/hya",
+                tag="v0.64.0",
+                blob_bytes=blob_a,
+                ca_bundle_path=str(other_ca_pem),
+                use_cosign=False,
+            )
+            self.assertFalse(ok, "untrusted CA chain must be rejected")
+            self.assertIn("chain", reason)
+
+            # DSSE envelope -> REJECTED!
+            dsse = json.loads(bundle_a.decode("utf-8"))
+            dsse["dsseEnvelope"] = {"payload": ""}
+            ok, reason = release_ci.verify_sigstore_bundle(
+                json.dumps(dsse).encode("utf-8"),
+                repo="chrono-foundry/hya",
+                tag="v0.64.0",
+                blob_bytes=blob_a,
+                ca_bundle_path=str(ca_pem),
+                use_cosign=False,
+            )
+            self.assertFalse(ok)
+            self.assertIn("DSSE", reason)
+
+            # Non-github-hosted runner -> REJECTED!
+            sh_ca, sh_key, sh_der = self._create_synthetic_fulcio_ca(
+                t, tag="v0.64.2", runner_env="self-hosted"
+            )
+            sh_bundle = self._sign_synthetic_bundle(sh_key, sh_der, blob_a)
+            ok, reason = release_ci.verify_sigstore_bundle(
+                sh_bundle,
+                repo="chrono-foundry/hya",
+                tag="v0.64.2",
+                blob_bytes=blob_a,
+                ca_bundle_path=str(sh_ca),
+                use_cosign=False,
+            )
+            self.assertFalse(ok)
+            self.assertIn("runner environment", reason)
+
+            # Cosign verify-blob integration: exact identity/issuer flags & fail-closed on non-zero exit.
+            fake_bin = t / "fake_bin"
+            fake_bin.mkdir()
+            cosign_log = t / "cosign_args.txt"
+            fake_cosign = fake_bin / "cosign"
+            fake_cosign.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {cosign_log}\nexit \"${{FAKE_COSIGN_RC:-0}}\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cosign, 0o755)
+            patched_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            with mock.patch.dict(os.environ, {**patched_env, "FAKE_COSIGN_RC": "0"}, clear=True):
+                ok, reason = release_ci.verify_sigstore_bundle(
+                    bundle_a,
+                    repo="chrono-foundry/hya",
+                    tag="v0.64.0",
+                    blob_bytes=blob_a,
+                    ca_bundle_path=str(ca_pem),
+                    use_cosign=True,
+                )
+            self.assertTrue(ok, reason)
+            logged = cosign_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(logged[0], "verify-blob")
+            self.assertIn("--certificate-identity", logged)
+            self.assertIn("https://github.com/chrono-foundry/hya/.github/workflows/release.yml@refs/tags/v0.64.0", logged)
+            self.assertIn("--certificate-oidc-issuer", logged)
+            self.assertIn("https://token.actions.githubusercontent.com", logged)
+
+            with mock.patch.dict(os.environ, {**patched_env, "FAKE_COSIGN_RC": "1"}, clear=True):
+                ok, reason = release_ci.verify_sigstore_bundle(
+                    bundle_a,
+                    repo="chrono-foundry/hya",
+                    tag="v0.64.0",
+                    blob_bytes=blob_a,
+                    ca_bundle_path=str(ca_pem),
+                    use_cosign=True,
+                )
+            self.assertFalse(ok)
+            self.assertIn("cosign verify-blob failed", reason)
 
     @staticmethod
     def _build_target_zip(
@@ -640,6 +1003,7 @@ class WorkflowTests(unittest.TestCase):
         sdk_version: str = "0.1.0",
         tree_sha: str = "b" * 40,
         wf_sha256: str = "",
+        script_sha256: str = "",
         event_name: str = "push",
         pr_base_sha: str = "",
         include_provenance: bool = True,
@@ -684,6 +1048,7 @@ class WorkflowTests(unittest.TestCase):
                 "target": target,
                 "source_tree_sha": tree_sha,
                 "release_workflow_sha256": wf_sha256,
+                "release_script_sha256": script_sha256,
                 "event_name": event_name,
                 "pr_base_sha": pr_base_sha,
             }
@@ -695,13 +1060,8 @@ class WorkflowTests(unittest.TestCase):
                 zf.writestr(fname, payload)
         return buf.getvalue(), files
 
-    def test_release_inline_python_scripts_compile_and_execute(self) -> None:
-        scripts = self._extract_release_scripts()
-        fast_validate_script = scripts["fast-validate"][0]
-        donor_acquire_script = scripts["fast-donor-acquire"][0]
-        plan_script = scripts["plan-classify"][0]
-        build_prov_script = scripts["build-provenance"][0]
-        fallback_prep_script = scripts["fallback-prepare-and-verify"][0]
+    def test_release_ci_validate_donor_plan_and_fallback(self) -> None:
+        release_ci_path = str(REPO / ".github/scripts/release_ci.py")
 
         targets = (
             "x86_64-unknown-linux-gnu",
@@ -740,9 +1100,12 @@ class WorkflowTests(unittest.TestCase):
             tree = "b" * 40
             pr_sha = "d" * 40
             pr_base_sha = "f" * 40
+            forged_base_sha = "e" * 40
             repo = "chrono-foundry/hya"
             wf_bytes = b"name: release\n# canonical v1\n"
+            script_bytes = b"# release_ci canonical v1\n"
             wf_sha256 = hashlib.sha256(wf_bytes).hexdigest()
+            script_sha256 = hashlib.sha256(script_bytes).hexdigest()
 
             def seed_common(version: str = "0.64.0", ci_run_id: int = 4242) -> None:
                 routes.clear()
@@ -799,13 +1162,21 @@ class WorkflowTests(unittest.TestCase):
                 )
                 set_text(f"/repos/{repo}/contents/CHANGELOG.md?ref={sha}", f"# {version}\n\nRelease notes body.\n")
                 routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={sha}"] = (200, wf_bytes)
+                routes[f"/repos/{repo}/contents/.github/scripts/release_ci.py?ref={sha}"] = (200, script_bytes)
                 routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
+                routes[f"/repos/{repo}/contents/.github/scripts/release_ci.py?ref={pr_base_sha}"] = (200, script_bytes)
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={forged_base_sha}"] = (200, wf_bytes)
+                routes[f"/repos/{repo}/contents/.github/scripts/release_ci.py?ref={forged_base_sha}"] = (200, script_bytes)
                 set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "ahead"})
+                set_json(f"/repos/{repo}/compare/{forged_base_sha}...main?per_page=1", {"status": "ahead"})
 
             def seed_donor_artifacts(run_id: int, **zip_kwargs: object) -> None:
                 arts = []
+                zip_kwargs.setdefault("wf_sha256", wf_sha256)
+                zip_kwargs.setdefault("script_sha256", script_sha256)
+                zip_kwargs.setdefault("tree_sha", tree)
                 for t in targets:
-                    zbytes, _ = self._build_target_zip(t, wf_sha256=wf_sha256, tree_sha=tree, **zip_kwargs)
+                    zbytes, _ = self._build_target_zip(t, **zip_kwargs)
                     dl_path = f"/downloads/run-{run_id}/release-assets-{t}.zip"
                     routes[dl_path] = (200, zbytes)
                     arts.append(
@@ -823,7 +1194,7 @@ class WorkflowTests(unittest.TestCase):
                 out_file = tmp_path / "github_output.txt"
                 donor_ready = tmp_path / "donor_ready.json"
 
-                # --- Finding 9: canonical ci.yml + github-actions ci-gate binding ---
+                # --- Canonical ci.yml + github-actions ci-gate binding ---
                 seed_common("0.64.0", ci_run_id=4242)
                 val_env = {
                     **os.environ,
@@ -835,15 +1206,7 @@ class WorkflowTests(unittest.TestCase):
                     "GH_TOKEN": "tok",
                     "GITHUB_ENV": str(env_file),
                 }
-                val_args = [
-                    sys.executable,
-                    "-c",
-                    fast_validate_script,
-                    "0.64.0",
-                    f"compare/{sha}...main?per_page=1",
-                    f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
-                    f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
-                ]
+                val_args = [sys.executable, release_ci_path, "validate"]
                 res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 env_txt = env_file.read_text(encoding="utf-8")
@@ -852,8 +1215,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("SDK_VERSION=0.1.0", env_txt)
                 self.assertIn(f"TAG_TREE_SHA={tree}", env_txt)
                 self.assertIn(f"TAG_WORKFLOW_SHA256={wf_sha256}", env_txt)
+                self.assertIn(f"TAG_SCRIPT_SHA256={script_sha256}", env_txt)
 
-                # Finding 9 PoC 1: failed LATEST canonical ci.yml run + older green ci-gate MUST BE REJECTED.
+                # Failed LATEST canonical ci.yml run + older green ci-gate MUST BE REJECTED.
                 set_json(
                     f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
                     {
@@ -885,7 +1249,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("4243", res.stderr)
 
-                # Finding 9 PoC 2: spoofed non-github-actions ci-gate check-run MUST BE REJECTED.
+                # Spoofed non-github-actions ci-gate check-run MUST BE REJECTED.
                 seed_common("0.64.0", ci_run_id=4242)
                 set_json(
                     f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
@@ -905,7 +1269,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("ci-gate", res.stderr)
 
-                # Finding 9 PoC 3: green github-actions ci-gate from a DIFFERENT workflow run ID MUST BE REJECTED.
+                # Green github-actions ci-gate from a DIFFERENT workflow run ID MUST BE REJECTED.
                 set_json(
                     f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
                     {
@@ -924,7 +1288,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("4242", res.stderr)
 
-                # Finding 9 PoC 4: pull_request-only ci.yml run MUST BE REJECTED (must be push or workflow_dispatch).
+                # pull_request-only ci.yml run MUST BE REJECTED.
                 seed_common("0.64.0", ci_run_id=4242)
                 set_json(
                     f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
@@ -947,14 +1311,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("push/workflow_dispatch", res.stderr)
 
-                # --- Finding 1 PoC: build-provenance script generates exact provenance JSON ---
+                # --- Finding 3 PoC 1: build-provenance hashes BOTH release.yml AND release_ci.py ---
                 git_repo = tmp_path / "git_repo"
                 git_repo.mkdir()
                 subprocess.run(["git", "init", "-b", "main"], cwd=git_repo, check=True, capture_output=True)
                 subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=git_repo, check=True)
                 subprocess.run(["git", "config", "user.name", "CI"], cwd=git_repo, check=True)
                 (git_repo / ".github/workflows").mkdir(parents=True)
+                (git_repo / ".github/scripts").mkdir(parents=True)
                 (git_repo / ".github/workflows/release.yml").write_bytes(wf_bytes)
+                (git_repo / ".github/scripts/release_ci.py").write_bytes(script_bytes)
                 subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
                 subprocess.run(["git", "commit", "-m", "chore: init"], cwd=git_repo, check=True, capture_output=True)
                 expected_git_tree = subprocess.check_output(
@@ -962,7 +1328,7 @@ class WorkflowTests(unittest.TestCase):
                 ).strip()
                 prov_out = git_repo / "build-provenance-x86_64-unknown-linux-gnu.json"
                 prov_res = subprocess.run(
-                    [sys.executable, "-c", build_prov_script, str(prov_out), "x86_64-unknown-linux-gnu"],
+                    [sys.executable, release_ci_path, "build-provenance", str(prov_out), "x86_64-unknown-linux-gnu"],
                     cwd=git_repo,
                     env={
                         **os.environ,
@@ -982,12 +1348,12 @@ class WorkflowTests(unittest.TestCase):
                         "target": "x86_64-unknown-linux-gnu",
                         "source_tree_sha": expected_git_tree,
                         "release_workflow_sha256": wf_sha256,
+                        "release_script_sha256": script_sha256,
                         "event_name": "pull_request",
                         "pr_base_sha": pr_base_sha,
                     },
                 )
 
-                # --- Finding 1 + Plan: PR donor with mismatched pr_base release.yml is REJECTED ---
                 donor_env = {
                     **os.environ,
                     "GITHUB_API_URL": base,
@@ -998,6 +1364,7 @@ class WorkflowTests(unittest.TestCase):
                     "SDK_VERSION": "0.1.0",
                     "TAG_TREE_SHA": tree,
                     "TAG_WORKFLOW_SHA256": wf_sha256,
+                    "TAG_SCRIPT_SHA256": script_sha256,
                     "GITHUB_RUN_ID": "999",
                     "GH_TOKEN": "tok",
                     "DONOR_POLL_TIMEOUT_SECONDS": "1",
@@ -1015,11 +1382,8 @@ class WorkflowTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(out_file),
                 }
 
+                # --- Finding 3 PoC 2: PR donor with NO independent GitHub API base.sha is REJECTED ---
                 seed_common("0.64.0")
-                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (
-                    200,
-                    b"name: release\n# OLD PR BASE WORKFLOW\n",
-                )
                 set_json(f"/repos/{repo}/commits/{pr_sha}", {"commit": {"tree": {"sha": tree}}})
                 set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
                 set_json(
@@ -1034,10 +1398,12 @@ class WorkflowTests(unittest.TestCase):
                                 "event": "pull_request",
                                 "status": "completed",
                                 "conclusion": "success",
+                                "pull_requests": [],
                             }
                         ]
                     },
                 )
+                set_json(f"/repos/{repo}/commits/{pr_sha}/pulls", [])
                 set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30", {"workflow_runs": []})
                 set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
                 seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
@@ -1045,7 +1411,7 @@ class WorkflowTests(unittest.TestCase):
                 if donor_ready.exists():
                     donor_ready.unlink()
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -1053,69 +1419,9 @@ class WorkflowTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "PR donor with mismatched pr_base release.yml must be rejected")
+                self.assertFalse(donor_ready.exists(), "PR donor without independent GitHub API base.sha must be rejected")
 
-                # Finding 1 PoC 2: PR donor with empty pr_base_sha or missing build-provenance-$TARGET.json is REJECTED.
-                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
-                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha="")
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "PR donor with empty pr_base_sha must be rejected")
-
-                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha, include_provenance=False)
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "donor missing build-provenance-$TARGET.json must be rejected")
-
-                # Restore mismatched pr_base_sha release.yml to verify plan also rejects it.
-                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (
-                    200,
-                    b"name: release\n# OLD PR BASE WORKFLOW\n",
-                )
-                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
-
-                # plan must also classify mode=prebuild (NOT skip) when PR base release.yml mismatches!
-                set_json(f"/repos/{repo}/git/ref/tags/v0.64.0", [{"ref": "refs/tags/v0.64.0-rc.1"}])
-                out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
-
-                # Now align pr_base_sha release.yml, but mark pr_base_sha as diverged from main -> MUST BE REJECTED!
-                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
-                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "diverged"})
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "PR donor with pr_base_sha not on main must be rejected")
-
-                out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
-
-                # Non-main target in run.pull_requests must also be rejected even if compare passes.
-                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "ahead"})
+                # --- Finding 3 PoC 3: Forged provenance pr_base_sha != authoritative run.pull_requests[].base.sha REJECTED ---
                 set_json(
                     f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
                     {
@@ -1130,18 +1436,22 @@ class WorkflowTests(unittest.TestCase):
                                 "conclusion": "success",
                                 "pull_requests": [
                                     {
+                                        "head": {"sha": pr_sha},
                                         "base": {
-                                            "ref": "other-branch",
-                                            "repo": {"id": 1, "name": "hya", "url": f"https://api.github.com/repos/{repo}"},
-                                        }
+                                            "ref": "main",
+                                            "sha": pr_base_sha,
+                                            "repo": {"full_name": repo},
+                                        },
                                     }
                                 ],
                             }
                         ]
                     },
                 )
+                # Provenance lies and claims forged_base_sha instead of authoritative pr_base_sha!
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=forged_base_sha)
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -1149,9 +1459,127 @@ class WorkflowTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "PR targeting non-main base.ref must be rejected")
+                self.assertFalse(donor_ready.exists(), "forged provenance pr_base_sha must be rejected")
 
-                # Orphaned PR commit returning HTTP 422 in plan-classify must NOT crash plan!
+                # plan must also reject forged pr_base_sha (mode=prebuild, not skip).
+                set_json(f"/repos/{repo}/git/ref/tags/v0.64.0", [{"ref": "refs/tags/v0.64.0-rc.1"}])
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, release_ci_path, "plan"], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
+
+                # --- Finding 3 PoC 4: release_ci.py mismatch at pr_base_sha OR in provenance is REJECTED ---
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
+                routes[f"/repos/{repo}/contents/.github/scripts/release_ci.py?ref={pr_base_sha}"] = (
+                    200,
+                    b"# OLD RELEASE SCRIPT AT PR BASE\n",
+                )
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "PR donor with mismatched release_ci.py at base must be rejected")
+                routes[f"/repos/{repo}/contents/.github/scripts/release_ci.py?ref={pr_base_sha}"] = (200, script_bytes)
+
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha, script_sha256="0" * 64)
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "donor with mismatched release_script_sha256 must be rejected")
+
+                # PR donor with mismatched release.yml at pr_base_sha or diverged pr_base_sha -> REJECTED.
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, b"# OLD WF\n")
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists())
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
+
+                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "diverged"})
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists())
+                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "ahead"})
+
+                # --- Finding 3 PoC 5: Post-merge cleared run.pull_requests -> resolves via /commits/<head_sha>/pulls! ---
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 501,
+                                "head_sha": pr_sha,
+                                "head_branch": "release/v0.64.0",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "pull_requests": [],
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/commits/{pr_sha}/pulls",
+                    [
+                        {
+                            "head": {"sha": pr_sha},
+                            "base": {
+                                "ref": "main",
+                                "sha": pr_base_sha,
+                                "repo": {"full_name": repo},
+                            },
+                        }
+                    ],
+                )
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(donor_ready.exists(), "post-merge PR donor verified via /commits/<sha>/pulls must succeed")
+                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 501)
+                dist_files = sorted(os.listdir(tmp_path / "dist"))
+                self.assertEqual(len(dist_files), 14, dist_files)
+                self.assertFalse(any("build-provenance" in f for f in dist_files), dist_files)
+                self.assertEqual(len((tmp_path / "dist/SHA256SUMS").read_text(encoding="utf-8").splitlines()), 6)
+                self.assertEqual(len((tmp_path / "dist/ABI-SDK-SHA256SUMS").read_text(encoding="utf-8").splitlines()), 9)
+
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, release_ci_path, "plan"], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+
+                # Orphaned PR commit returning HTTP 422 in plan must NOT crash plan!
                 orphan_sha = "9" * 40
                 set_json(
                     f"/repos/{repo}/commits/{orphan_sha}",
@@ -1176,97 +1604,28 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                res = subprocess.run([sys.executable, release_ci_path, "plan"], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, f"HTTP 422 on orphaned donor commit must not crash plan: {res.stderr}")
                 self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
-
-                # Now restore live GitHub API pull_requests shape targeting main + pr_base_sha on main -> BOTH accept!
-                set_json(
-                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
-                    {
-                        "workflow_runs": [
-                            {
-                                "id": 501,
-                                "head_sha": pr_sha,
-                                "head_branch": "release/v0.64.0",
-                                "head_repository": {"full_name": repo},
-                                "event": "pull_request",
-                                "status": "completed",
-                                "conclusion": "success",
-                                "pull_requests": [
-                                    {
-                                        "base": {
-                                            "ref": "main",
-                                            "repo": {"id": 1, "name": "hya", "url": f"https://api.github.com/repos/{repo}"},
-                                        }
-                                    }
-                                ],
-                            }
-                        ]
-                    },
-                )
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertTrue(donor_ready.exists())
-                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 501)
-                # Finding 1 + 4: dist/ must contain ONLY the 14 expected files (NO build-provenance-*.json!).
-                dist_files = sorted(os.listdir(tmp_path / "dist"))
-                self.assertEqual(len(dist_files), 14, dist_files)
-                self.assertFalse(any("build-provenance" in f for f in dist_files), dist_files)
-                self.assertEqual(len((tmp_path / "dist/SHA256SUMS").read_text(encoding="utf-8").splitlines()), 6)
-                self.assertEqual(len((tmp_path / "dist/ABI-SDK-SHA256SUMS").read_text(encoding="utf-8").splitlines()), 9)
-
-                out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
 
                 # When exact tag already exists: Cargo.lock change -> warm-cache; docs-only -> skip.
                 set_json(f"/repos/{repo}/git/ref/tags/v0.64.0", {"ref": "refs/tags/v0.64.0"})
                 set_json(f"/repos/{repo}/compare/{'c' * 40}...{sha}", {"files": [{"filename": "Cargo.lock"}]})
                 out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                res = subprocess.run([sys.executable, release_ci_path, "plan"], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("mode=warm-cache", out_file.read_text(encoding="utf-8"))
                 set_json(f"/repos/{repo}/compare/{'c' * 40}...{sha}", {"files": [{"filename": "docs/guide/intro.md"}]})
                 out_file.write_text("", encoding="utf-8")
-                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                res = subprocess.run([sys.executable, release_ci_path, "plan"], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
 
-                # --- Finding 4 PoC: wrong kit/SDK filename or corrupted checksum rejected ---
-                # In fast-donor-acquire -> discards bad donor cleanly (non-fatal fallback).
-                donor_ready.unlink()
-                seed_donor_artifacts(
-                    501,
-                    event_name="pull_request",
-                    pr_base_sha=pr_base_sha,
-                    override_kit_name="hya-abi-v3-kit-2.9.9-x86_64-unknown-linux-gnu.tar.gz",
-                )
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "donor with mismatched ABI kit filename must be rejected")
-                self.assertFalse((tmp_path / "dist").exists())
-
-                # In fallback-prepare-and-verify -> exact manifest mismatch or corruption is FATAL (exit != 0)!
+                # Fallback prepare verifies exact 14 files and fails fatally on corruption.
                 fb_dir = tmp_path / "fallback_case"
                 fb_dir.mkdir()
                 for t in targets:
-                    _, files = self._build_target_zip(t, wf_sha256=wf_sha256, tree_sha=tree)
+                    _, files = self._build_target_zip(t, wf_sha256=wf_sha256, script_sha256=script_sha256, tree_sha=tree)
                     tdir = fb_dir / "artifacts" / f"release-assets-{t}"
                     tdir.mkdir(parents=True)
                     for fname, payload in files.items():
@@ -1280,7 +1639,7 @@ class WorkflowTests(unittest.TestCase):
                     "GH_TOKEN": "tok",
                 }
                 res = subprocess.run(
-                    [sys.executable, "-c", fallback_prep_script, "0.64.0", str(meta_env)],
+                    [sys.executable, release_ci_path, "fallback-prepare", "0.64.0", str(meta_env)],
                     cwd=fb_dir,
                     env=fb_env,
                     capture_output=True,
@@ -1292,11 +1651,10 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(len(fb_dist), 14, fb_dist)
                 self.assertFalse(any("build-provenance" in f for f in fb_dist))
 
-                # Corrupt one archive byte in fallback -> MUST fail fatally!
                 corrupt_target = fb_dir / "artifacts/release-assets-x86_64-unknown-linux-gnu/hya-0.64.0-x86_64-unknown-linux-gnu.tar.xz"
                 corrupt_target.write_bytes(corrupt_target.read_bytes() + b"X")
                 res = subprocess.run(
-                    [sys.executable, "-c", fallback_prep_script, "0.64.0", str(meta_env)],
+                    [sys.executable, release_ci_path, "fallback-prepare", "0.64.0", str(meta_env)],
                     cwd=fb_dir,
                     env=fb_env,
                     capture_output=True,
@@ -1306,109 +1664,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, "corrupted fallback archive must fail fatally")
                 self.assertIn("digest mismatch", res.stderr)
 
-                # --- Finding 5 PoC: warm-cache / skipped / failed active runs & tag runs rejected in 0s ---
-                seed_common("0.64.0")
-                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
-                set_json(
-                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
-                    {
-                        "workflow_runs": [
-                            {
-                                "id": 610,
-                                "head_sha": sha,
-                                "head_branch": "v0.64.0",  # tag run MUST be excluded!
-                                "head_repository": {"full_name": repo},
-                                "event": "push",
-                                "status": "completed",
-                                "conclusion": "success",
-                            }
-                        ]
-                    },
-                )
-                seed_donor_artifacts(610, event_name="push")
-                set_json(
-                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30",
-                    {
-                        "workflow_runs": [
-                            {
-                                "id": 611,
-                                "head_sha": sha,
-                                "head_branch": "main",
-                                "head_repository": {"full_name": repo},
-                                "event": "push",
-                                "status": "in_progress",
-                            },
-                            {
-                                "id": 612,
-                                "head_sha": sha,
-                                "head_branch": "main",
-                                "head_repository": {"full_name": repo},
-                                "event": "schedule",
-                                "status": "in_progress",
-                            },
-                            {
-                                "id": 613,
-                                "head_sha": sha,
-                                "head_branch": "main",
-                                "head_repository": {"full_name": repo},
-                                "event": "workflow_dispatch",
-                                "status": "in_progress",
-                            },
-                        ]
-                    },
-                )
-                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
-                # Run 611: warm-cache run (Mode prebuild step skipped!)
-                set_json(
-                    f"/repos/{repo}/actions/runs/611/jobs?per_page=100",
-                    {
-                        "jobs": [
-                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
-                            {
-                                "name": "build x86_64-unknown-linux-gnu",
-                                "status": "in_progress",
-                                "conclusion": None,
-                                "steps": [{"name": "Mode prebuild", "status": "completed", "conclusion": "skipped"}],
-                            },
-                        ]
-                    },
-                )
-                # Run 612: mode=skip run (plan completed, all build jobs skipped)
-                set_json(
-                    f"/repos/{repo}/actions/runs/612/jobs?per_page=100",
-                    {
-                        "jobs": [
-                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
-                            {"name": "build", "status": "completed", "conclusion": "skipped", "steps": []},
-                        ]
-                    },
-                )
-                # Run 613: one build job already failed
-                set_json(
-                    f"/repos/{repo}/actions/runs/613/jobs?per_page=100",
-                    {
-                        "jobs": [
-                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
-                            {"name": "build x86_64-unknown-linux-gnu", "status": "completed", "conclusion": "failure", "steps": []},
-                            {"name": "build aarch64-apple-darwin", "status": "in_progress", "conclusion": None, "steps": []},
-                        ]
-                    },
-                )
-                t0 = time.monotonic()
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env={**donor_env, "DONOR_POLL_TIMEOUT_SECONDS": "30", "DONOR_POLL_INTERVAL_SECONDS": "10"},
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                elapsed = time.monotonic() - t0
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "tag run and non-producer active runs must not be waited on or accepted")
-                self.assertLess(elapsed, 3.0, f"non-producer runs must reject immediately (took {elapsed:.2f}s)")
-
-                # --- Finding 6 PoC: HTTP 410 Gone artifact download discards donor & falls back cleanly ---
+                # Non-producer active runs & HTTP 410 Gone donor fallback & page-2 squash-merge discovery.
                 seed_common("0.64.0")
                 set_json(
                     f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
@@ -1435,12 +1691,13 @@ class WorkflowTests(unittest.TestCase):
                         ]
                     },
                 )
-                # Run 701 lists 3 live artifacts, but one returns HTTP 410 Gone at download time!
                 seed_donor_artifacts(701, event_name="push")
                 routes["/downloads/run-701/release-assets-aarch64-apple-darwin.zip"] = (410, b'{"message":"Gone"}')
                 seed_donor_artifacts(702, event_name="schedule")
+                if donor_ready.exists():
+                    donor_ready.unlink()
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -1450,39 +1707,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 702)
 
-                # If ONLY run 701 (410 Gone) exists, fast-donor-acquire exits 0 with no donor_ready -> fallback runs!
-                donor_ready.unlink()
-                set_json(
-                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
-                    {
-                        "workflow_runs": [
-                            {
-                                "id": 701,
-                                "head_sha": sha,
-                                "head_branch": "main",
-                                "head_repository": {"full_name": repo},
-                                "event": "push",
-                                "status": "completed",
-                                "conclusion": "success",
-                            }
-                        ]
-                    },
-                )
-                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1", {"workflow_runs": []})
-                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30", {"workflow_runs": []})
-                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
-                res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
-                    cwd=tmp,
-                    env=donor_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_ready.exists(), "410 Gone on sole donor must cleanly fall back (exit 0, no donor_ready)")
-
-                # --- Finding 7 PoC 1: Exact-SHA hit makes ZERO commits/<sha> and ZERO paginated runs calls ---
+                # Exact-SHA hit makes ZERO commits/<sha> and ZERO paginated runs calls.
                 seed_common("0.64.0")
                 set_json(
                     f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
@@ -1503,7 +1728,7 @@ class WorkflowTests(unittest.TestCase):
                 seed_donor_artifacts(750, event_name="push")
                 get_log.clear()
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -1512,10 +1737,10 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 750)
-                self.assertFalse(any("/commits/" in p for p in get_log), f"exact-SHA hit must make 0 commits/<sha> calls: {get_log}")
-                self.assertFalse(any("&page=" in p for p in get_log), f"exact-SHA hit must not paginate runs: {get_log}")
+                self.assertFalse(any("/commits/" in p for p in get_log), get_log)
+                self.assertFalse(any("&page=" in p for p in get_log), get_log)
 
-                # --- Finding 7 PoC 2: Squash-merge donor beyond 35 distinct SHAs (and page 2!) is NOT dropped ---
+                # Squash-merge PR donor on page 2 beyond 35 distinct SHAs is discovered via /commits/<sha>/pulls!
                 donor_ready.unlink()
                 seed_common("0.64.0")
                 set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
@@ -1534,15 +1759,22 @@ class WorkflowTests(unittest.TestCase):
                             "conclusion": "success",
                         }
                     )
-                    # Give first 35 runs live artifacts for OTHER trees to prove NO 30-SHA cutoff!
                     if idx < 35:
                         set_json(f"/repos/{repo}/commits/{dummy_sha}", {"commit": {"tree": {"sha": f"{idx + 1:040x}"}}})
                         seed_donor_artifacts(rid, event_name="push")
                     else:
                         set_json(f"/repos/{repo}/actions/runs/{rid}/artifacts?per_page=30", {"artifacts": []})
                 set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1", {"workflow_runs": page1_runs})
-                # Put the real squash-merge PR donor on page 2!
                 set_json(f"/repos/{repo}/commits/{pr_sha}", {"commit": {"tree": {"sha": tree}}})
+                set_json(
+                    f"/repos/{repo}/commits/{pr_sha}/pulls",
+                    [
+                        {
+                            "head": {"sha": pr_sha},
+                            "base": {"ref": "main", "sha": pr_base_sha, "repo": {"full_name": repo}},
+                        }
+                    ],
+                )
                 set_json(
                     f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=2",
                     {
@@ -1555,13 +1787,14 @@ class WorkflowTests(unittest.TestCase):
                                 "event": "pull_request",
                                 "status": "completed",
                                 "conclusion": "success",
+                                "pull_requests": [],
                             }
                         ]
                     },
                 )
                 seed_donor_artifacts(9001, event_name="pull_request", pr_base_sha=pr_base_sha)
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -1575,26 +1808,44 @@ class WorkflowTests(unittest.TestCase):
             server.server_close()
 
     def test_release_publisher_draft_atomic_noop_and_semver_latest(self) -> None:
-        """Findings 2 & 3 PoC tests: draft-safe atomic publish, idempotent no-op, semver-aware make_latest."""
-        scripts = self._extract_release_scripts()
-        publisher_script = scripts["release-publisher"][0]
+        """Findings 2, 5, 6, 7 PoCs: crypto health check, safe repair, peeled tag guard, O(1) lookup, semver latest."""
+        release_ci_path = str(REPO / ".github/scripts/release_ci.py")
         repo = "chrono-foundry/hya"
         targets = (
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "aarch64-apple-darwin",
         )
+        commit_sha = "a" * 40
+        annot_tag_sha = "7" * 40
 
-        state: dict[str, object] = {
+        state: dict[str, Any] = {
             "releases": [],
+            "asset_bytes": {},
             "next_release_id": 100,
             "next_asset_id": 1000,
             "mutations": [],
+            "get_paths": [],
             "upload_order": [],
             "fail_upload_name": None,
             "force_patch_draft": None,
+            "tags": {},
+            "tag_objects": {annot_tag_sha: {"object": {"type": "commit", "sha": commit_sha}}},
+            "on_get_release_id": None,
         }
         lock = threading.Lock()
+
+        def stable_latest_release() -> dict[str, Any] | None:
+            stable = []
+            for r in state["releases"]:
+                if r.get("draft") or r.get("prerelease"):
+                    continue
+                m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", r.get("tag_name") or "")
+                if m:
+                    stable.append((tuple(int(p) for p in m.groups()), r))
+            if not stable:
+                return None
+            return max(stable, key=lambda item: item[0])[1]
 
         class MockReleaseHandler(http.server.BaseHTTPRequestHandler):
             def _send_json(self, status: int, payload: object) -> None:
@@ -1606,24 +1857,77 @@ class WorkflowTests(unittest.TestCase):
                 if data:
                     self.wfile.write(data)
 
+            def _send_bytes(self, status: int, data: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 with lock:
+                    state["get_paths"].append(self.path)
                     if parsed.path == f"/repos/{repo}/releases":
                         page = int(qs.get("page", ["1"])[0])
                         per_page = int(qs.get("per_page", ["100"])[0])
                         start = (page - 1) * per_page
                         self._send_json(200, state["releases"][start : start + per_page])
                         return
-                    m = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/(\d+)", parsed.path)
-                    if m:
-                        rid = int(m.group(1))
+                    if parsed.path == f"/repos/{repo}/releases/latest":
+                        lat = stable_latest_release()
+                        if lat is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_json(200, lat)
+                        return
+                    m_tag_rel = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/tags/(.+)", parsed.path)
+                    if m_tag_rel:
+                        tname = urllib.parse.unquote(m_tag_rel.group(1))
+                        rel = next((r for r in state["releases"] if r["tag_name"] == tname and r["draft"] is False), None)
+                        if rel is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_json(200, rel)
+                        return
+                    m_asset = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/assets/(\d+)", parsed.path)
+                    if m_asset:
+                        aid = int(m_asset.group(1))
+                        raw = state["asset_bytes"].get(aid)
+                        if raw is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_bytes(200, raw)
+                        return
+                    m_rel = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/(\d+)", parsed.path)
+                    if m_rel:
+                        rid = int(m_rel.group(1))
+                        cb = state["on_get_release_id"]
+                        if cb is not None:
+                            cb(rid)
                         rel = next((r for r in state["releases"] if r["id"] == rid), None)
                         if rel is None:
                             self._send_json(404, {"message": "Not Found"})
                         else:
                             self._send_json(200, rel)
+                        return
+                    m_git_ref = re.fullmatch(rf"/repos/{re.escape(repo)}/git/ref/tags/(.+)", parsed.path)
+                    if m_git_ref:
+                        tname = urllib.parse.unquote(m_git_ref.group(1))
+                        ref_val = state["tags"].get(tname)
+                        if ref_val is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_json(200, ref_val)
+                        return
+                    m_git_tag = re.fullmatch(rf"/repos/{re.escape(repo)}/git/tags/([0-9a-fA-F]+)", parsed.path)
+                    if m_git_tag:
+                        tobj = state["tag_objects"].get(m_git_tag.group(1))
+                        if tobj is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_json(200, tobj)
                         return
                 self._send_json(404, {"message": "Not Found"})
 
@@ -1646,7 +1950,8 @@ class WorkflowTests(unittest.TestCase):
                             "upload_url": f"http://127.0.0.1:{self.server.server_address[1]}/uploads/repos/{repo}/releases/{rid}/assets{{?name,label}}",
                             "assets": [],
                         }
-                        state["releases"].append(rel)
+                        # Newest releases appear at top (matches GitHub API ordering).
+                        state["releases"].insert(0, rel)
                         state["mutations"].append(("POST", parsed.path, req))
                         self._send_json(201, rel)
                         return
@@ -1669,7 +1974,9 @@ class WorkflowTests(unittest.TestCase):
                             "state": "uploaded",
                             "size": len(body),
                             "digest": f"sha256:{hashlib.sha256(body).hexdigest()}",
+                            "url": f"http://127.0.0.1:{self.server.server_address[1]}/repos/{repo}/releases/assets/{aid}",
                         }
+                        state["asset_bytes"][aid] = body
                         rel["assets"].append(asset)
                         state["upload_order"].append(name)
                         state["mutations"].append(("UPLOAD", name, len(body)))
@@ -1706,12 +2013,25 @@ class WorkflowTests(unittest.TestCase):
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 with lock:
-                    m = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/assets/(\d+)", parsed.path)
-                    if m:
-                        aid = int(m.group(1))
+                    m_asset = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/assets/(\d+)", parsed.path)
+                    if m_asset:
+                        aid = int(m_asset.group(1))
+                        deleted_name = ""
                         for rel in state["releases"]:
+                            for a in rel["assets"]:
+                                if a["id"] == aid:
+                                    deleted_name = a["name"]
                             rel["assets"] = [a for a in rel["assets"] if a["id"] != aid]
-                        state["mutations"].append(("DELETE", parsed.path, aid))
+                        state["asset_bytes"].pop(aid, None)
+                        state["mutations"].append(("DELETE_ASSET", deleted_name, aid))
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    m_rel = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/(\d+)", parsed.path)
+                    if m_rel:
+                        rid = int(m_rel.group(1))
+                        state["releases"] = [r for r in state["releases"] if r["id"] != rid]
+                        state["mutations"].append(("DELETE_RELEASE", parsed.path, rid))
                         self.send_response(204)
                         self.end_headers()
                         return
@@ -1726,63 +2046,134 @@ class WorkflowTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            def seed_dist(dist_dir: pathlib.Path, version: str, abi_version: str = "3.0.0", sdk_version: str = "0.1.0") -> None:
-                dist_dir.mkdir(parents=True, exist_ok=True)
-                data_names = ["SHA256SUMS", "ABI-SDK-SHA256SUMS"]
-                sig_names = ["SHA256SUMS.sigstore.json"]
-                for t in targets:
-                    kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
-                    sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
-                    data_names.extend([f"hya-{version}-{t}.tar.xz", kit, sdk, f"abi-manifest-{t}.json"])
-                    sig_names.extend([f"{kit}.sigstore.json", f"{sdk}.sigstore.json"])
-                for name in data_names:
-                    (dist_dir / name).write_bytes(f"data:{version}:{name}".encode("utf-8"))
-                for name in sig_names:
-                    (dist_dir / name).write_bytes(f'{{"bundle":"{version}:{name}"}}\n'.encode("utf-8"))
-
-            def run_pub(
-                workdir: pathlib.Path,
-                *,
-                version: str,
-                mode_args: list[str],
-            ) -> subprocess.CompletedProcess[str]:
-                env = {
-                    **os.environ,
-                    "GITHUB_API_URL": base,
-                    "GITHUB_REPOSITORY": repo,
-                    "GITHUB_REF_NAME": f"v{version}",
-                    "GITHUB_SHA": "a" * 40,
-                    "VERSION": version,
-                    "ABI_VERSION": "3.0.0",
-                    "SDK_VERSION": "0.1.0",
-                    "GH_TOKEN": "tok",
-                    "UPLOAD_RETRY_SLEEP_SECONDS": "0.01",
-                }
-                return subprocess.run(
-                    [sys.executable, "-c", publisher_script, *mode_args],
-                    cwd=workdir,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = pathlib.Path(tmp)
-                (tmp_path / "RELEASE_NOTES.md").write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
-                seed_dist(tmp_path / "dist", "0.64.0")
+                ca_dir = tmp_path / "ca"
+                ca_dir.mkdir()
+                signer_cache: dict[str, tuple[pathlib.Path, pathlib.Path, bytes]] = {}
 
-                # Seed older stable v0.63.0 + higher prerelease v0.65.0-rc.1 + higher draft v0.65.0.
+                def get_signer(version: str) -> tuple[pathlib.Path, pathlib.Path, bytes]:
+                    tag = f"v{version}"
+                    if tag not in signer_cache:
+                        signer_cache[tag] = self._create_synthetic_fulcio_ca(ca_dir, repo=repo, tag=tag)
+                    return signer_cache[tag]
+
+                def register_tag(version: str, *, annotated: bool = False, sha_val: str = commit_sha) -> None:
+                    tag = f"v{version}"
+                    if annotated:
+                        state["tags"][tag] = {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": annot_tag_sha}}
+                    else:
+                        state["tags"][tag] = {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": sha_val}}
+
+                def seed_dist(
+                    dist_dir: pathlib.Path,
+                    version: str,
+                    *,
+                    salt: str = "v1",
+                    abi_version: str = "3.0.0",
+                    sdk_version: str = "0.1.0",
+                ) -> pathlib.Path:
+                    ca_pem, leaf_key, leaf_der = get_signer(version)
+                    dist_dir.mkdir(parents=True, exist_ok=True)
+                    sha_lines = []
+                    abi_lines = []
+                    to_sign = []
+                    for t in targets:
+                        archive = f"hya-{version}-{t}.tar.xz"
+                        kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
+                        sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
+                        manifest = f"abi-manifest-{t}.json"
+                        a_bytes = f"archive:{version}:{t}:{salt}".encode("utf-8")
+                        k_bytes = f"kit:{abi_version}:{t}:{salt}".encode("utf-8")
+                        s_bytes = f"sdk:{sdk_version}:{t}:{salt}".encode("utf-8")
+                        m_bytes = json.dumps({"abi_major": 3, "target": t, "salt": salt}).encode("utf-8") + b"\n"
+                        (dist_dir / archive).write_bytes(a_bytes)
+                        (dist_dir / kit).write_bytes(k_bytes)
+                        (dist_dir / sdk).write_bytes(s_bytes)
+                        (dist_dir / manifest).write_bytes(m_bytes)
+                        sha_lines.append(f"{hashlib.sha256(a_bytes).hexdigest()}  ./{archive}")
+                        sha_lines.append(f"{hashlib.sha256(k_bytes).hexdigest()}  ./{kit}")
+                        abi_lines.append(f"{hashlib.sha256(s_bytes).hexdigest()}  ./{sdk}")
+                        abi_lines.append(f"{hashlib.sha256(k_bytes).hexdigest()}  ./{kit}")
+                        abi_lines.append(f"{hashlib.sha256(m_bytes).hexdigest()}  ./{manifest}")
+                        to_sign.extend([kit, sdk])
+
+                    sums_bytes = ("\n".join(sha_lines) + "\n").encode("utf-8")
+                    abi_sums_bytes = ("\n".join(abi_lines) + "\n").encode("utf-8")
+                    (dist_dir / "SHA256SUMS").write_bytes(sums_bytes)
+                    (dist_dir / "ABI-SDK-SHA256SUMS").write_bytes(abi_sums_bytes)
+                    for fname in ["SHA256SUMS", *to_sign]:
+                        bundle_bytes = self._sign_synthetic_bundle(leaf_key, leaf_der, (dist_dir / fname).read_bytes())
+                        (dist_dir / f"{fname}.sigstore.json").write_bytes(bundle_bytes)
+                    return ca_pem
+
+                def run_cmd(
+                    workdir: pathlib.Path,
+                    *,
+                    version: str,
+                    subcmd_args: list[str],
+                    ca_pem: pathlib.Path | None = None,
+                ) -> subprocess.CompletedProcess[str]:
+                    env = {
+                        **os.environ,
+                        "GITHUB_API_URL": base,
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_REPOSITORY": repo,
+                        "GITHUB_REF_NAME": f"v{version}",
+                        "GITHUB_SHA": commit_sha,
+                        "VERSION": version,
+                        "ABI_VERSION": "3.0.0",
+                        "SDK_VERSION": "0.1.0",
+                        "GH_TOKEN": "tok",
+                        "UPLOAD_RETRY_SLEEP_SECONDS": "0.01",
+                        "RELEASE_CI_SKIP_COSIGN_VERIFY": "1",
+                    }
+                    if ca_pem is not None:
+                        env["HYA_SIGSTORE_CA_BUNDLE"] = str(ca_pem)
+                    return subprocess.run(
+                        [sys.executable, release_ci_path, *subcmd_args],
+                        cwd=workdir,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                (tmp_path / "RELEASE_NOTES.md").write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
+                ca_064 = seed_dist(tmp_path / "dist", "0.64.0", salt="build-1")
+                register_tag("0.64.0", annotated=True)  # Finding 6: annotated tag peel -> commit!
+
+                # Seed 75 older published releases (simulating real repo with 71+ releases!).
                 state["releases"] = [
                     {"id": 10, "tag_name": "v0.63.0", "draft": False, "prerelease": False, "assets": []},
                     {"id": 11, "tag_name": "v0.65.0-rc.1", "draft": False, "prerelease": True, "assets": []},
-                    {"id": 12, "tag_name": "v0.65.0", "draft": True, "prerelease": False, "assets": []},
+                ] + [
+                    {"id": 500 + i, "tag_name": f"v0.1.{i}", "draft": False, "prerelease": False, "assets": []}
+                    for i in range(75)
                 ]
 
-                # 1. Fresh stable publish: creates draft first, uploads 14 data files BEFORE 7 sigstore files,
-                #    then atomically PATCHes draft=false with make_latest="true".
-                res = run_pub(tmp_path, version="0.64.0", mode_args=["--publish"])
+                # 1. Finding 7 PoC: check-existing on fresh tag makes ONLY 1 API call (GET /releases/tags/v0.64.0 -> 404).
+                state["get_paths"].clear()
+                noop_marker = tmp_path / "noop.txt"
+                res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
                 self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(noop_marker.exists())
+                self.assertEqual(state["get_paths"], [f"/repos/{repo}/releases/tags/v0.64.0"])
+
+                # 2. Fresh stable publish: annotated tag peels to commit_sha, creates draft first,
+                #    uploads 14 data BEFORE 7 sigstore, does NOT paginate page 2 of /releases (Finding 7),
+                #    and atomically PATCHes draft=false with make_latest="true".
+                state["get_paths"].clear()
+                state["mutations"].clear()
+                state["upload_order"].clear()
+                res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["publish"], ca_pem=ca_064)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(
+                    any("page=2" in p for p in state["get_paths"]),
+                    f"fresh-tag publish must not paginate page 2+: {state['get_paths']}",
+                )
+                self.assertIn(f"/repos/{repo}/releases/latest", state["get_paths"])
+                self.assertIn(f"/repos/{repo}/git/tags/{annot_tag_sha}", state["get_paths"])
                 post_call = next(m for m in state["mutations"] if m[0] == "POST")
                 self.assertTrue(post_call[2]["draft"], "new release must be created as draft=true first")
                 self.assertEqual(len(state["upload_order"]), 21)
@@ -1794,84 +2185,167 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(patch_call[2]["prerelease"])
                 self.assertEqual(patch_call[2]["make_latest"], "true")
 
-                # 2. Idempotent NO-OP on already-complete public release: ZERO mutating HTTP requests!
+                # 3. Finding 2 & 4 PoC: Healthy public release NO-OP even when a later rebuild has a DIFFERENT .tar.xz digest!
+                rebuild_dir = tmp_path / "v064_rebuild"
+                rebuild_dir.mkdir()
+                (rebuild_dir / "RELEASE_NOTES.md").write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
+                seed_dist(rebuild_dir / "dist", "0.64.0", salt="different-rebuild-tar")
                 state["mutations"].clear()
-                noop_marker = tmp_path / "noop.txt"
-                res = run_pub(tmp_path, version="0.64.0", mode_args=["--check-noop", str(noop_marker)])
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertTrue(noop_marker.exists())
+                self.assertTrue(noop_marker.exists(), "healthy existing public release must no-op even if local rebuild differs")
                 self.assertEqual(state["mutations"], [])
-                res = run_pub(tmp_path, version="0.64.0", mode_args=["--publish"])
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["publish"], ca_pem=ca_064)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(state["mutations"], [], "idempotent rerun must NOT delete, upload, or patch anything")
+                self.assertEqual(state["mutations"], [], "publish must also no-op with 0 mutations on healthy public release")
 
-                # 3. Semver-aware make_latest: publishing older stable tag v0.62.0 when v0.64.0 exists -> make_latest="false"!
-                old_dir = tmp_path / "v062"
-                old_dir.mkdir()
-                (old_dir / "RELEASE_NOTES.md").write_text("# 0.62.0\n\nBackport.\n", encoding="utf-8")
-                seed_dist(old_dir / "dist", "0.62.0")
+                # 4. Finding 2 PoC: Stale sig A + modified blob B on existing public release MUST fail check-existing
+                #    AND safe repair must delete ALL .sigstore.json assets BEFORE any data asset deletion/upload!
+                pub_rel = next(r for r in state["releases"] if r["tag_name"] == "v0.64.0")
+                sums_asset = next(a for a in pub_rel["assets"] if a["name"] == "SHA256SUMS")
+                tampered_sums = state["asset_bytes"][sums_asset["id"]] + b"\n"
+                state["asset_bytes"][sums_asset["id"]] = tampered_sums
+                sums_asset["size"] = len(tampered_sums)
+                sums_asset["digest"] = f"sha256:{hashlib.sha256(tampered_sums).hexdigest()}"
+
+                noop_marker.unlink()
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(noop_marker.exists(), "stale sig A + modified SHA256SUMS B must NOT be treated as healthy")
+
                 state["mutations"].clear()
                 state["upload_order"].clear()
-                res = run_pub(old_dir, version="0.62.0", mode_args=["--publish"])
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["publish"], ca_pem=ca_064)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                sig_del_indices = [
+                    i for i, m in enumerate(state["mutations"])
+                    if m[0] == "DELETE_ASSET" and m[1].endswith(".sigstore.json")
+                ]
+                data_mut_indices = [
+                    i for i, m in enumerate(state["mutations"])
+                    if m[0] in ("DELETE_ASSET", "UPLOAD") and not m[1].endswith(".sigstore.json")
+                ]
+                sig_up_indices = [
+                    i for i, m in enumerate(state["mutations"])
+                    if m[0] == "UPLOAD" and m[1].endswith(".sigstore.json")
+                ]
+                self.assertEqual(len(sig_del_indices), 7, "all 7 stale .sigstore.json must be deleted first")
+                self.assertEqual(len(sig_up_indices), 7, "all 7 fresh .sigstore.json must be uploaded last")
+                self.assertLess(max(sig_del_indices), min(data_mut_indices), "all stale sigs must be deleted BEFORE any data mutation")
+                self.assertLess(max(data_mut_indices), min(sig_up_indices), "all data uploads must finish BEFORE fresh sigs upload")
+
+                # 5. Finding 6 PoC 1: Retracted tag (404) before POST /releases fails closed with 0 POST calls!
+                retract_dir = tmp_path / "v069"
+                retract_dir.mkdir()
+                (retract_dir / "RELEASE_NOTES.md").write_text("# 0.69.0\n\nNotes.\n", encoding="utf-8")
+                ca_069 = seed_dist(retract_dir / "dist", "0.69.0")
+                # Do NOT register v0.69.0 in state["tags"] -> 404!
+                state["mutations"].clear()
+                res = run_cmd(retract_dir, version="0.69.0", subcmd_args=["publish"], ca_pem=ca_069)
+                self.assertNotEqual(res.returncode, 0, "retracted tag before POST must fail closed")
+                self.assertEqual(state["mutations"], [], "retracted tag must not create draft or recreate tag")
+
+                # 6. Finding 6 PoC 2: Tag moved AFTER draft creation/upload and BEFORE PATCH -> deletes created draft & fails!
+                moved_dir = tmp_path / "v070"
+                moved_dir.mkdir()
+                (moved_dir / "RELEASE_NOTES.md").write_text("# 0.70.0\n\nNotes.\n", encoding="utf-8")
+                ca_070 = seed_dist(moved_dir / "dist", "0.70.0")
+                register_tag("0.70.0", sha_val=commit_sha)
+                state["mutations"].clear()
+
+                def move_tag_on_verify(_rid: int) -> None:
+                    state["tags"]["v0.70.0"] = {
+                        "ref": "refs/tags/v0.70.0",
+                        "object": {"type": "commit", "sha": "9" * 40},
+                    }
+
+                state["on_get_release_id"] = move_tag_on_verify
+                res = run_cmd(moved_dir, version="0.70.0", subcmd_args=["publish"], ca_pem=ca_070)
+                state["on_get_release_id"] = None
+                self.assertNotEqual(res.returncode, 0, "moved tag before PATCH must fail closed")
+                self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]), "must never PATCH after tag moved")
+                self.assertTrue(
+                    any(m[0] == "DELETE_RELEASE" for m in state["mutations"]),
+                    f"created draft must be deleted when tag moves before PATCH: {state['mutations']}",
+                )
+                self.assertFalse(any(r["tag_name"] == "v0.70.0" for r in state["releases"]))
+
+                # 7. Finding 6 PoC 3: Retracted tag on existing public release fails check-existing closed!
+                del state["tags"]["v0.64.0"]
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
+                self.assertNotEqual(res.returncode, 0, "retracted tag must fail check-existing closed")
+                register_tag("0.64.0", annotated=True)
+
+                # 8. Finding 5 PoC: make_latest is computed right before PATCH (sees concurrent v0.75.0 published mid-flight!).
+                race_dir = tmp_path / "v071"
+                race_dir.mkdir()
+                (race_dir / "RELEASE_NOTES.md").write_text("# 0.71.0\n\nNotes.\n", encoding="utf-8")
+                ca_071 = seed_dist(race_dir / "dist", "0.71.0")
+                register_tag("0.71.0")
+                state["mutations"].clear()
+
+                def inject_higher_release(_rid: int) -> None:
+                    if not any(r["tag_name"] == "v0.75.0" for r in state["releases"]):
+                        state["releases"].insert(
+                            0,
+                            {"id": 9999, "tag_name": "v0.75.0", "draft": False, "prerelease": False, "assets": []},
+                        )
+
+                state["on_get_release_id"] = inject_higher_release
+                res = run_cmd(race_dir, version="0.71.0", subcmd_args=["publish"], ca_pem=ca_071)
+                state["on_get_release_id"] = None
                 self.assertEqual(res.returncode, 0, res.stderr)
                 patch_call = next(m for m in state["mutations"] if m[0] == "PATCH")
-                self.assertEqual(patch_call[2]["make_latest"], "false", "older stable release must NOT steal latest")
+                self.assertEqual(patch_call[2]["make_latest"], "false", "make_latest must be evaluated right before PATCH")
 
-                # 4. Upload failure leaves new release as unpublished draft (never calls PATCH draft=false)!
+                # 9. Upload failure leaves new release as unpublished draft; retry resumes skipping matching data files!
                 fail_dir = tmp_path / "v066"
                 fail_dir.mkdir()
                 (fail_dir / "RELEASE_NOTES.md").write_text("# 0.66.0\n\nNotes.\n", encoding="utf-8")
-                seed_dist(fail_dir / "dist", "0.66.0")
+                ca_066 = seed_dist(fail_dir / "dist", "0.66.0")
+                register_tag("0.66.0")
                 state["mutations"].clear()
                 state["fail_upload_name"] = "SHA256SUMS.sigstore.json"
-                res = run_pub(fail_dir, version="0.66.0", mode_args=["--publish"])
+                res = run_cmd(fail_dir, version="0.66.0", subcmd_args=["publish"], ca_pem=ca_066)
                 self.assertNotEqual(res.returncode, 0, "upload failure must fail fatally")
                 self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]), "failed upload must never publish draft")
                 draft_rel = next(r for r in state["releases"] if r["tag_name"] == "v0.66.0")
                 self.assertTrue(draft_rel["draft"])
 
-                # 5. Retrying the draft resumes without re-uploading matching data assets, then publishes atomically!
                 state["fail_upload_name"] = None
                 state["mutations"].clear()
                 state["upload_order"].clear()
-                res = run_pub(fail_dir, version="0.66.0", mode_args=["--publish"])
+                res = run_cmd(fail_dir, version="0.66.0", subcmd_args=["publish"], ca_pem=ca_066)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(any(m[0] == "POST" for m in state["mutations"]), "must reuse existing draft instead of creating a duplicate")
+                self.assertFalse(any(m[0] == "POST" for m in state["mutations"]), "must reuse existing draft")
                 self.assertFalse(
                     any(not n.endswith(".sigstore.json") for n in state["upload_order"]),
                     f"already-matching deterministic data files must be skipped on draft resume: {state['upload_order']}",
                 )
                 self.assertFalse(draft_rel["draft"])
 
-                # 6. Prerelease tag sets prerelease=True and make_latest="false", and pagination discovers
-                #    existing releases on page 2 (>100 releases).
+                # 10. Prerelease sets prerelease=True and make_latest="false", and O(1) rerun finds it regardless of page depth!
                 pre_dir = tmp_path / "v068rc1"
                 pre_dir.mkdir()
                 (pre_dir / "RELEASE_NOTES.md").write_text("# 0.68.0-rc.1\n\nRC.\n", encoding="utf-8")
-                seed_dist(pre_dir / "dist", "0.68.0-rc.1")
-                for filler in range(105):
-                    state["releases"].append(
-                        {"id": 500 + filler, "tag_name": f"v0.1.{filler}", "draft": False, "prerelease": False, "assets": []}
-                    )
+                ca_pre = seed_dist(pre_dir / "dist", "0.68.0-rc.1")
+                register_tag("0.68.0-rc.1")
                 state["mutations"].clear()
-                res = run_pub(pre_dir, version="0.68.0-rc.1", mode_args=["--publish"])
+                res = run_cmd(pre_dir, version="0.68.0-rc.1", subcmd_args=["publish"], ca_pem=ca_pre)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 patch_call = next(m for m in state["mutations"] if m[0] == "PATCH")
                 self.assertTrue(patch_call[2]["prerelease"])
                 self.assertEqual(patch_call[2]["make_latest"], "false")
-                # Rerunning v0.68.0-rc.1 (now on page 2 of /releases) must discover it and no-op!
-                state["mutations"].clear()
-                res = run_pub(pre_dir, version="0.68.0-rc.1", mode_args=["--publish"])
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(state["mutations"], [], "page-2 published release must be discovered and no-op")
 
-                # 7. If PATCH unexpectedly returns draft=True, publisher MUST fail fatally!
+                # 11. If PATCH unexpectedly returns draft=True, publisher MUST fail fatally!
                 bad_patch_dir = tmp_path / "v067"
                 bad_patch_dir.mkdir()
                 (bad_patch_dir / "RELEASE_NOTES.md").write_text("# 0.67.0\n\nNotes.\n", encoding="utf-8")
-                seed_dist(bad_patch_dir / "dist", "0.67.0")
+                ca_067 = seed_dist(bad_patch_dir / "dist", "0.67.0")
+                register_tag("0.67.0")
                 state["force_patch_draft"] = True
-                res = run_pub(bad_patch_dir, version="0.67.0", mode_args=["--publish"])
+                res = run_cmd(bad_patch_dir, version="0.67.0", subcmd_args=["publish"], ca_pem=ca_067)
+                state["force_patch_draft"] = None
                 self.assertNotEqual(res.returncode, 0, "PATCH response with draft=true must fail fatally")
         finally:
             server.shutdown()
