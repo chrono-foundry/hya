@@ -127,17 +127,20 @@ controls in your editor depends on your ACP client.
 | `sessionCapabilities.title` | `session/set_title` takes `sessionId` and `title`, and returns the stored `title`. The change is shared with the TUI, appears in `session/list`, and is sent as a `session_info_update` in `session/update`. |
 | `sessionCapabilities.archive` (unstable) | `session/archive` and `session/unarchive` take `sessionId` and toggle whether the session is archived. `session/list` reports each result's `archived` flag. Set `archived` to `"exclude"` (the default), `"include"` (both), or `"only"` (archived sessions only). |
 | `sessionCapabilities.status` (unstable) | `session/status` takes `sessionId` and returns `status: "open"` if the session is attached in this `hya acp` process, or `status: "saved"` if the daemon knows it but it is not attached here. An unknown ID returns `-32002` with the `sessionId`. The lookup does not attach or modify the session. |
-| `sessionCapabilities.options` (unstable) | `session/options` takes an absolute `cwd` and optional `sessionId` and returns `configOptions` without creating, loading, or changing a session. Omit `sessionId` to preview options for a new session. |
+| `sessionCapabilities.options` (unstable) | `session/options` takes an absolute `cwd` and optional `sessionId` and returns `configOptions` without creating, loading, or changing a session. Omit `sessionId` to preview options for a new session. Hya advertises this capability only when the running daemon supports it; a daemon started by an older Hya answers `-32601` until you run `hya server restart`. |
 | `agentCapabilities.auth.status` | `auth/status` returns `state` and may include `accounts`, a display-only list of saved accounts with no keys or tokens. Hya checks again on `session/new` and after `auth_required` failures, sending `auth/status_update` if the reported status changes. |
 
 Auth state is `authenticated` if a usable model has credentials, `not_required`
 if usable models exist and none require credentials (for example, with
 `hya --model hya/offline acp`), or `unauthenticated` if no models are usable.
 
-Clients can also set initial options in `session/new`. Use the IDs and values
-returned by `session/options` to populate the `configOptions` request array.
-Hya applies the entries in order, like `session/set_config_option`, before it
-returns the resulting `configOptions`. For example, if these values are offered:
+Clients can also set initial options in `session/new`, `session/load`,
+`session/resume`, and `session/fork`. Use the IDs and values returned by
+`session/options` to populate the `configOptions` request array. After it sets
+up the session, Hya applies the entries in order, like
+`session/set_config_option`, and then returns the resulting `configOptions`. A
+malformed entry or a duplicate `configId` returns `-32602` and changes nothing.
+For example, if these values are offered, a `session/new` request can send:
 
 ```json
 {
@@ -153,7 +156,9 @@ returns the resulting `configOptions`. For example, if these values are offered:
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,
 `outputTokens`, `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens`.
-`totalTokens` sums those counts. Unstable ACP interfaces may change upstream.
+`outputTokens` counts all generated tokens and already includes `thoughtTokens`.
+`totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
+Unstable ACP interfaces may change upstream.
 
 ## Quick troubleshooting
 
