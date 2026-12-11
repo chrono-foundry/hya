@@ -591,7 +591,7 @@ fn tool_script(db: &str) -> Vec<ScriptStep> {
 
 /// T2.65 — `SIGKILL` of `hya exec` mid-turn: its watchdog stops the foreground
 /// command, a `setsid` grandchild, a background job, and a `tty` job at once.
-/// When the watchdog dies too, the next hya start sweeps the orphans.
+/// When the watchdog dies too, startup sweeping still cleans up the orphans.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn killed_exec_leaves_no_tool_processes() {
@@ -622,23 +622,14 @@ async fn killed_exec_leaves_no_tool_processes() {
     until("the watchdog exits", 10, || !watchdog.running()).await;
     drop(reap);
 
-    // 2. hya and its watchdog die: the tools survive until the next start.
+    // 2. Kill the watchdog while hya is alive, then exercise startup recovery.
     let (mut hya, procs) = exec_with_tools(&env, "both").await;
     let mut reap = Reap(procs.clone());
     let pid = hya.id().expect("hya pid");
     let watchdog = watchdog_of(pid).expect("hya exec started a __reap-tools watchdog");
     reap.0.push(watchdog);
-    watchdog.kill();
-    until("the watchdog is killed", 10, || !watchdog.running()).await;
-    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-    let _ = hya.wait().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let survived: Vec<bool> = procs.iter().map(|p| p.running()).collect();
-    assert_eq!(
-        survived, [true; 4],
-        "without a watchdog the tools outlive hya until the next start (job, tty, fg, escaped)"
-    );
-    // The marker the tool processes carry; the next start sweeps only it.
+    // Read the marker while the owner is alive. Any concurrent hya start can
+    // legitimately sweep these tools once the owner has exited.
     let owner = std::fs::read(format!("/proc/{}/environ", procs[0].pid))
         .expect("read tool environment")
         .split(|&b| b == 0)
@@ -649,6 +640,14 @@ async fn killed_exec_leaves_no_tool_processes() {
         owner.split(':').nth(1) == Some(pid.to_string().as_str()),
         "{owner}"
     );
+    watchdog.kill();
+    until("the watchdog is killed", 10, || !watchdog.running()).await;
+    assert!(
+        procs.iter().all(|p| p.running()),
+        "tools survive killing the watchdog while their owner is alive: {procs:?}"
+    );
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let _ = hya.wait().await;
     let mut next = env.exec_command("next.db");
     next.env("HYA_TEST_SWEEP_OWNERS", &owner)
         .args(["--json", "next start"]);
@@ -663,7 +662,7 @@ async fn killed_exec_leaves_no_tool_processes() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("NEXT_START_DONE"));
     until(
-        &format!("the next hya start stops orphaned tools {procs:?}"),
+        &format!("orphaned tools {procs:?} are gone after the next hya start"),
         10,
         || procs.iter().all(|p| !p.running()),
     )

@@ -1,5 +1,6 @@
 //! Spawn and tear down a real `hya server` process in isolated temp XDG roots.
 
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,14 @@ use std::time::{Duration, Instant};
 use crate::E2eError;
 
 type Spawned = (String, Child, Arc<Mutex<Vec<String>>>, [JoinHandle<()>; 2]);
+
+/// Build a fixture command whose debug hya processes sweep only owners
+/// explicitly named by the test.
+pub fn test_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("HYA_TEST_SWEEP_OWNERS", "");
+    cmd
+}
 
 /// Process launch configuration for [`BackendProcess`].
 #[derive(Clone, Debug)]
@@ -137,16 +146,13 @@ impl BackendProcess {
     /// Build an isolated `std::process::Command` for `hya`.
     #[must_use]
     pub fn std_command(&self) -> Command {
-        let mut cmd = Command::new(&self.spec.binary);
+        let mut cmd = test_command(&self.spec.binary);
         cmd.current_dir(self.root.join("project"))
             .env_remove("HYA_HOME")
             .env_remove("HYA_MODEL")
             .envs([
                 ("HYA_DISABLE_LOCAL_DISCOVERY", "1"),
                 ("HYA_DISABLE_MODELS_FETCH", "1"),
-                // The startup sweep of orphaned tool processes (debug builds)
-                // touches no process on this machine unless a test names it.
-                ("HYA_TEST_SWEEP_OWNERS", ""),
             ]);
         for pair in "HOME=home XDG_CONFIG_HOME=config XDG_DATA_HOME=data XDG_STATE_HOME=state XDG_CACHE_HOME=cache".split(' ') {
             if let Some((k, d)) = pair.split_once('=') { cmd.env(k, self.root.join(d)); }

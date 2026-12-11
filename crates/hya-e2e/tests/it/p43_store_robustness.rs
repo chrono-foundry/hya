@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child as StdChild, Command as StdCommand, Output, Stdio};
+use std::process::{Child as StdChild, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use crate::common::{
 };
 use hya_api::sdk::Sdk;
 use hya_backend::store::SessionStore;
+use hya_e2e::test_command;
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, ModelRef, PartProjection, Projection, Role, SessionId, SessionKind,
 };
@@ -147,7 +148,7 @@ models = ["model"]
     }
 
     fn command(&self, db: &Path) -> Command {
-        let mut cmd = Command::new(&self.binary);
+        let mut cmd = Command::from(test_command(&self.binary));
         cmd.arg("--db")
             .arg(db)
             .current_dir(&self.project)
@@ -918,7 +919,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         let healthy_db = env.root.join("hya.db");
         let orig_db = env.root.join("hya.db.orig");
 
-        let spawned = StdCommand::new(&env.binary)
+        let spawned = test_command(&env.binary)
             .args(["--yolo", "--model", "fake/model", "--db"])
             .arg(&healthy_db)
             .args(["server", "run", "--bind", "127.0.0.1:0"])
@@ -1207,7 +1208,7 @@ async fn p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code()
         let env = IsolatedRunEnv::new("drain-sig", Some(&fake.base_url));
         let db = env.root.join("hya.db");
 
-        let mut cmd = StdCommand::new(&env.binary);
+        let mut cmd = test_command(&env.binary);
         cmd.arg("--db").arg(&db).arg("--yolo");
         cmd.args(["--model", "fake/model", "exec"]);
         if bare {

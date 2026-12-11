@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::get;
 use axum::{Json, Router};
-use hya_e2e::{default_backend_bin, parse_listen_url, unique_temp_dir};
+use hya_e2e::{default_backend_bin, parse_listen_url, test_command, unique_temp_dir};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
@@ -85,7 +85,7 @@ fn write_config(root: &Path, config_toml: &str, models_toml: &str) -> (PathBuf, 
 }
 
 fn run_models(binary: &Path, root: &Path) -> std::process::Output {
-    Command::new(binary)
+    test_command(binary)
         .args(["model", "list"])
         .env_remove("HYA_HOME")
         .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
@@ -101,7 +101,7 @@ fn run_models(binary: &Path, root: &Path) -> std::process::Output {
 }
 
 fn run_exec(binary: &Path, root: &Path, prompt: &str) -> std::process::Output {
-    Command::new(binary)
+    test_command(binary)
         .args(["--yolo", "--db"])
         .arg(root.join("exec.db"))
         .args(["exec", prompt])
@@ -119,7 +119,7 @@ fn run_exec(binary: &Path, root: &Path, prompt: &str) -> std::process::Output {
 }
 
 async fn start_backend(binary: &Path, root: &Path) -> RunningBackend {
-    let mut child = TokioCommand::new(binary)
+    let mut child = TokioCommand::from(test_command(binary))
         .args(["--yolo", "--db"])
         .arg(root.join("server.db"))
         .args(["server", "run", "--bind", "127.0.0.1:0"])
