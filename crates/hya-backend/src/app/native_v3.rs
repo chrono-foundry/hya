@@ -254,15 +254,6 @@ impl LazyLoaded {
             .map_or_else(|| self.granted_interfaces.contains(&id), |l| l.granted(id))
     }
 
-    pub(crate) fn can_stay_lazy(&self) -> bool {
-        !self
-            .description
-            .exports
-            .iter()
-            .any(|e| e.interface == "hya.native.v3.bundle.Service")
-            && !self.granted(host::stream_governor::ID)
-    }
-
     pub(crate) async fn shutdown(&self) -> crate::tool_loader::ShutdownReport {
         match self.get_if_loaded() {
             Some(l) => l.shutdown().await,
@@ -461,7 +452,7 @@ pub(crate) fn load_generation(
         Some(g) => g,
         None => Arc::new(Negotiated::load(bundle, official)?),
     };
-    attach_generation(bundle, host, official, g)
+    attach_generation(bundle, host, official, g, false)
 }
 
 pub(crate) async fn load_generation_async(
@@ -470,6 +461,7 @@ pub(crate) async fn load_generation_async(
     official: bool,
     preload: Option<Arc<Negotiated>>,
     defer_cached_services: bool,
+    skip_services: bool,
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
@@ -484,8 +476,8 @@ pub(crate) async fn load_generation_async(
             }
         },
     };
-    let (gen_, regs, svcs) = attach_generation(bundle, host, official, gen_)?;
-    if !gen_.loaded.can_stay_lazy()
+    let (gen_, regs, svcs) = attach_generation(bundle, host, official, gen_, skip_services)?;
+    if (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID))
         && !(defer_cached_services && gen_.loaded.get_if_loaded().is_none())
     {
         gen_.loaded
@@ -501,6 +493,7 @@ fn attach_generation(
     host: &Arc<AppHostRuntime>,
     official: bool,
     gen_: Arc<Negotiated>,
+    skip_services: bool,
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let (leases, rewrites, ev) = (
         Arc::new(Leases::default()),
@@ -520,7 +513,8 @@ fn attach_generation(
     } else {
         (rpc, None)
     };
-    let (mut regs, svcs) = collect_exports(bundle, &gen_.loaded, &leases, &rewrites)?;
+    let (mut regs, svcs) =
+        collect_exports(bundle, &gen_.loaded, &leases, &rewrites, skip_services)?;
     gen_.runtime
         .set(rpc)
         .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
@@ -1324,6 +1318,7 @@ fn collect_exports(
     loaded: &Arc<LazyLoaded>,
     leases: &Arc<Leases>,
     rewrites: &Arc<rewrite::Scopes>,
+    skip_services: bool,
 ) -> Result<(Registrations, Vec<Arc<Service>>), HostError> {
     let (mut regs, mut svcs, mut names, peer) = (
         Registrations::default(),
@@ -1347,6 +1342,7 @@ fn collect_exports(
             )));
         }
         match iface {
+            service::ID if skip_services => {}
             service::ID => svcs.push(Arc::new(Service {
                 name: exp.name.clone(),
                 handle: exp.handle,

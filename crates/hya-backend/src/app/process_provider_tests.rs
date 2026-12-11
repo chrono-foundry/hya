@@ -264,7 +264,7 @@ assets:
         unsatisfied: Vec::new(),
         prerequisite_failures: Default::default(),
         installed: vec![prepared.clone(), other],
-        disabled: Default::default(),
+        profile_overrides: Default::default(),
         unreadable: Vec::new(),
         preloaded: None,
     };
@@ -618,7 +618,7 @@ assets:
         unsatisfied: Vec::new(),
         prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        disabled: Default::default(),
+        profile_overrides: Default::default(),
         unreadable: Vec::new(),
         preloaded: None,
     };
@@ -953,7 +953,7 @@ assets:
         unsatisfied: Vec::new(),
         prerequisite_failures: Default::default(),
         installed: vec![prepared],
-        disabled: Default::default(),
+        profile_overrides: Default::default(),
         unreadable: Vec::new(),
         preloaded: None,
     };

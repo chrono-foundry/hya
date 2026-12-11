@@ -67,17 +67,18 @@ pub(crate) async fn cli_resolution_for(
     let reg = BundleRegistry::connect(&path.to_string_lossy())
         .await
         .context("open bundle registry")?;
-    let (disabled, all) = (
-        reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
+    let profile = crate::app::config::state_profile()?;
+    let (overrides, all) = (
+        reg.profile_overrides(&profile)
             .await
-            .context("read disabled bundle ids")?,
+            .context("read bundle profile overrides")?,
         reg.verified_cli_entries()
             .await
             .context("read verified bundle CLI contributions")?,
     );
     let (enabled, off): (Vec<_>, Vec<_>) = all
         .iter()
-        .partition(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id));
+        .partition(|e| sel.is_enabled(&e.bundle_id) && overrides.allows(&profile, &e.bundle_id, e.dedicated_profile.as_deref()));
     fn requirements(
         e: &BundleCliCacheEntry,
     ) -> crate::app::installed_bundle_refresh::Requirements<'_> {
@@ -259,6 +260,7 @@ fn build_read_only_scope_snapshot(
     let mut pcats = Vec::new();
     let mut blocked = active.prerequisite_failures.clone();
     if !pure {
+        let profile = super::config::state_profile()?;
         let (mut sids, mut sns) = (BTreeSet::new(), BTreeSet::new());
         for root in &trust.trusted_all_roots {
             let Ok(Some(dir)) = contained_bundle_root(root).map_err(|e| {
@@ -293,14 +295,14 @@ fn build_read_only_scope_snapshot(
                 let disabled = bundle_manifests_are_local(&d)
                     && crate::bundle::prepare::read_bundle_identity(&d)
                         .ok()
-                        .is_some_and(|(id, _)| active.disabled.contains(&id));
+                        .is_some_and(|(id, _)| active.profile_overrides.disabled.contains(&id));
                 match prepare_project_bundle_dir(&d) {
                     Ok(c) => {
                         let (id, ns) = (
                             c.bundles()[0].identity().id.clone(),
                             c.bundles()[0].namespace().to_string(),
                         );
-                        if active.disabled.contains(&id) {
+                        if !active.profile_overrides.allows_bundle(&profile, &c.bundles()[0]) {
                             blocked.add_disabled([&c], |c| bundle_requirements(&c.bundles()[0]));
                         } else if !sids.contains(&id) && !sns.contains(&ns) {
                             sids.insert(id);

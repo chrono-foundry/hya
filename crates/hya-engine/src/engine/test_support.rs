@@ -19,6 +19,8 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
     let bundles = ["resident", "reviewer"]
         .into_iter()
         .map(|stable_id| Bundle {
+            profile: None,
+            services: None,
             check: None,
             format_version: 5,
             identity: BundleIdentity {

@@ -827,6 +827,7 @@ async fn build_session_engine_inner(
             .with_startup_provider_kinds(startup_provider_kinds.clone())
             .with_preloaded_registry(preloaded_bundles)
             .with_defer_cached_services(options.defer_cached_services)
+            .with_process_kind(options.process_kind)
             .with_profile(profile),
     );
     let catalog_refresh = Arc::new(

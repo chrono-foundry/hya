@@ -23,6 +23,8 @@ str_enum! {
     PreparedBundleKind { Bundle => "Bundle" };
     #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
     PreparedRuntimeKind { #[default] Static => "static", Js => "js", Native => "native" };
+    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
+    PreparedServiceRunIn { #[default] All => "all", Server => "server" };
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
     PreparedJsRuntimeMode { Managed => "managed", Process => "process", Claude => "claude" };
     #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)] #[serde(rename_all = "snake_case")]
@@ -230,6 +232,15 @@ pub_struct! {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
     PreparedCheck { command: Vec<String>, timeout_secs: u64 };
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
+    PreparedBundleProfile {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] default_agent: Option<AgentName>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] config: BTreeMap<String, serde_json::Value>,
+    };
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
+    PreparedServices { #[serde(default)] run_in: PreparedServiceRunIn };
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
     PreparedNativeArtifact { target: String, abi_version: u32, abi_digest: String, rustc: String, library_sha256: String };
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
     PreparedRuntime {
@@ -307,6 +318,8 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] requires: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] default_agent: Option<AgentName>,
         #[serde(default, skip_serializing_if = "BundleToolPlane::is_internal_public")] tool_plane: BundleToolPlane,
+        #[serde(default, skip_serializing_if = "Option::is_none")] profile: Option<PreparedBundleProfile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] services: Option<PreparedServices>,
         digest: String, agents: Vec<PreparedAgent>, tools: Vec<PreparedResource>, skills: Vec<PreparedResource>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] commands: Vec<PreparedResource>,
         mcp: Vec<PreparedResource>, hooks: Vec<PreparedResource>, extensions: Vec<PreparedResource>,
@@ -339,6 +352,8 @@ bundle_getters! {
     digest -> &str : |s| &s.digest;
     namespace -> &str : |s| s.namespace.as_deref().unwrap_or_else(|| s.identity.id.rsplit('/').next().unwrap_or_default());
     check -> Option<&PreparedCheck> : |s| s.check.as_ref();
+    profile -> Option<&PreparedBundleProfile> : |s| s.profile.as_ref();
+    service_run_in -> PreparedServiceRunIn : |s| s.services.as_ref().map_or(PreparedServiceRunIn::All, |v| v.run_in);
     agents -> &[PreparedAgent] : |s| &s.agents;
     tui -> Option<&PreparedTuiExtension> : |s| s.tui.as_ref();
     tools -> &[PreparedResource] : |s| &s.tools;

@@ -355,6 +355,18 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
                 .context("load bundle CLI contributions")?;
             let r = build_command(&cand.active)
                 .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
+            // A bundle in another profile may own a flag before the trailing --profile.
+            if r.path.is_empty()
+                && r.profile.is_none()
+                && argv
+                    .iter()
+                    .any(|a| split_long_flag(a).is_some_and(|(flag, _)| flag == "--profile"))
+            {
+                let all = crate::app::cli_contributions_for_flag_scan(init.pure).await?;
+                if let Ok((command, _)) = build_command(&all) {
+                    r = scan_global_flags(&argv, &command);
+                }
+            }
             apply(&r, true)?;
             if r.config != init.config
                 || r.profile != init.profile

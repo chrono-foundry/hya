@@ -587,12 +587,7 @@ pub(crate) type LayerProvenance = BTreeMap<Vec<String>, Vec<CS>>;
 
 pub(crate) fn profile_path(cfg: &Path, name: &str) -> anyhow::Result<PathBuf> {
     ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        crate::bundle::valid_profile_name(name),
         "invalid profile name {name:?}; use ASCII letters, digits, dots, underscores or hyphens"
     );
     Ok(cfg.with_file_name("profiles").join(format!("{name}.toml")))

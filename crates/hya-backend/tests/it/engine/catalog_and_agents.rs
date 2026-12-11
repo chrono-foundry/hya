@@ -94,6 +94,8 @@ fn prep_agent(id: &str) -> PreparedAgent {
 
 fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
+        profile: None,
+        services: None,
         check: None,
         format_version: 5,
         identity: BundleIdentity {

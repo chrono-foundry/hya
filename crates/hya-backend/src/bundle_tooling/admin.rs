@@ -43,8 +43,14 @@ pub(crate) struct Installed {
     pub generation: u64,
 }
 pub(crate) enum Removed {
-    User { generation: u64 },
-    Project { path: PathBuf },
+    User {
+        generation: u64,
+        profile: Option<crate::bundle::PreparedBundleProfile>,
+    },
+    Project {
+        path: PathBuf,
+        profile: Option<crate::bundle::PreparedBundleProfile>,
+    },
 }
 #[derive(Clone, Debug)]
 pub(crate) struct BundleManager {
@@ -461,11 +467,10 @@ pub(crate) async fn remove(
     project_dir: Option<&Path>,
 ) -> Result<Removed, BundleControlError> {
     if let Some(dir) = project_dir {
+        let removed = remove_project_bundle(dir, id).map_err(project_error)?;
         return Ok(Removed::Project {
-            path: remove_project_bundle(dir, id)
-                .map_err(project_error)?
-                .dir()
-                .into(),
+            path: removed.dir().into(),
+            profile: removed.bundle().profile().cloned(),
         });
     }
     let reg = match existing_registry().await? {
@@ -482,9 +487,14 @@ pub(crate) async fn remove(
             bundle_id: id.into(),
         })
     })?;
-    let BundleUninstallOutcome::Removed { generation } =
-        reg.uninstall(id).await.map_err(store_error)?;
-    Ok(Removed::User { generation })
+    let BundleUninstallOutcome::Removed {
+        generation,
+        profile,
+    } = reg.uninstall(id).await.map_err(store_error)?;
+    Ok(Removed::User {
+        generation,
+        profile,
+    })
 }
 pub(crate) async fn set_enabled(
     profile: &str,
@@ -524,16 +534,16 @@ pub(crate) async fn inventory(
             &def_sel
         }
     };
-    let (disabled, installed, unreadable) = match existing_registry().await? {
+    let (overrides, installed, unreadable) = match existing_registry().await? {
         Some(r) => {
             let (cats, unread) = r.listing_catalogs().await.map_err(store_error)?;
             (
-                r.disabled_bundle_ids(profile).await.map_err(store_error)?,
+                r.profile_overrides(profile).await.map_err(store_error)?,
                 cats,
                 unread,
             )
         }
-        None => (BTreeSet::new(), Vec::new(), Vec::new()),
+        None => (Default::default(), Vec::new(), Vec::new()),
     };
     let (mut hi_ids, mut hi_ns, mut rows) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     let (mut candidates, mut off) = (Vec::new(), Vec::new());
@@ -548,7 +558,7 @@ pub(crate) async fn inventory(
             Ok(b) => {
                 let id = b.bundle_id();
                 let ns = b.bundle().namespace();
-                let en = !sel.is_bare() && !disabled.contains(id);
+                let en = !sel.is_bare() && overrides.allows_bundle(profile, b.bundle());
                 let state = if !en {
                     off.push((rows.len(), b.bundle()));
                     "disabled"
@@ -573,7 +583,7 @@ pub(crate) async fn inventory(
                     .map(|(i, _)| i)
                     .unwrap_or_else(|_| u.dir.display().to_string());
                 rows.push(BundleListing {
-                    enabled: !disabled.contains(&id),
+                    enabled: !overrides.disabled.contains(&id),
                     id,
                     scope: SCOPE_PROJECT.into(),
                     state: "unreadable".into(),
@@ -585,7 +595,7 @@ pub(crate) async fn inventory(
     }
     for rec in unreadable {
         rows.push(BundleListing {
-            enabled: !disabled.contains(&rec.bundle_id),
+            enabled: !overrides.disabled.contains(&rec.bundle_id),
             id: rec.bundle_id,
             version: rec.version,
             publisher: rec.publisher,
@@ -598,7 +608,7 @@ pub(crate) async fn inventory(
     }
     for prep in &installed {
         let (b, id) = (&prep.bundles()[0], &prep.bundles()[0].identity().id);
-        let en = sel.is_enabled(id) && !disabled.contains(id);
+        let en = sel.is_enabled(id) && overrides.allows_bundle(profile, b);
         let state = if !en {
             off.push((rows.len(), b));
             "disabled"

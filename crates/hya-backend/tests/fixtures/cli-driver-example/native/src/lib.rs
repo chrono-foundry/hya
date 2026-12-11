@@ -1,9 +1,9 @@
 //! Native ABI v3 CLI driver and Global and Session BundleApi endpoints.
 
 use hya_bundle_sdk::conversion::{decode_body, json as attach_json};
-use hya_bundle_sdk::dispatch::bundle::{bundle_api, driver};
+use hya_bundle_sdk::dispatch::bundle::{bundle_api, driver, service};
 use hya_bundle_sdk::serde_json::{Value, json};
-use hya_bundle_sdk::status::{STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
+use hya_bundle_sdk::status::{STATUS_INTERNAL, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
 use hya_bundle_sdk::wire::{
     self as w, bundle as b,
     handshake::{
@@ -18,20 +18,34 @@ struct Example;
 
 impl BundleAuthor for Example {
     fn new() -> Self {
+        if let Some(path) = std::env::var_os("HYA_TEST_BUNDLE_LOAD_MARKER") {
+            std::fs::write(path, b"loaded")
+                .unwrap_or_else(|e| panic!("write bundle load marker: {e}"));
+        }
         Self
     }
 
     fn describe(&self) -> DescribeResponse {
         DescribeResponse {
             concurrency: Concurrency::Concurrent as i32,
-            exports: vec![Export {
-                interface: "hya.native.v3.bundle.Driver".into(),
-                interface_id: driver::ID,
-                revision: driver::REVISION,
-                handle: 1,
-                name: "echo".into(),
-                ..Default::default()
-            }],
+            exports: vec![
+                Export {
+                    interface: "hya.native.v3.bundle.Driver".into(),
+                    interface_id: driver::ID,
+                    revision: driver::REVISION,
+                    handle: 1,
+                    name: "echo".into(),
+                    ..Default::default()
+                },
+                Export {
+                    interface: "hya.native.v3.bundle.Service".into(),
+                    interface_id: service::ID,
+                    revision: service::REVISION,
+                    handle: 3,
+                    name: "probe".into(),
+                    ..Default::default()
+                },
+            ],
             optional: vec![InterfaceRequirement {
                 interface: "hya.native.v3.host.CatalogReader".into(),
                 min_revision: 2,
@@ -66,6 +80,40 @@ impl BundleAuthor for Example {
     fn route(router: &mut Router<Self>) {
         hya_bundle_sdk::register_interface!(router, driver);
         hya_bundle_sdk::register_interface!(router, bundle_api);
+        hya_bundle_sdk::register_interface!(router, service);
+    }
+}
+
+impl service::Handler<CallContext<'_>, AttachmentData> for Example {
+    async fn start(
+        &self,
+        ctx: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Reply<w::Empty> {
+        if let Some(path) = std::env::var_os("HYA_TEST_BUNDLE_SERVICE_MARKER") {
+            let context = runtime_context_json(ctx).await?;
+            std::fs::write(path, context).map_err(|_| STATUS_INTERNAL)?;
+        }
+        Ok(Packet::default())
+    }
+
+    async fn stop(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::StopRequest, AttachmentData>,
+    ) -> Reply<w::Empty> {
+        Ok(Packet::default())
+    }
+
+    async fn health(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::ExportRef, AttachmentData>,
+    ) -> Reply<b::HealthResponse> {
+        Ok(Packet::new(b::HealthResponse {
+            healthy: true,
+            ..Default::default()
+        }))
     }
 }
 

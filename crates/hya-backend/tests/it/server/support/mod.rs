@@ -194,6 +194,8 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
         .iter()
         .filter(|agent| !is_core_agent(agent.stable_id))
         .map(|agent| Bundle {
+            profile: None,
+            services: None,
             check: None,
             format_version: 5,
             identity: BundleIdentity {

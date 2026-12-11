@@ -75,6 +75,43 @@ hya --profile review
 HYA_PROFILE=review hya exec "Review staged changes against main"
 ```
 
+### Set up a profile from a bundle
+
+A bundle can declare a dedicated configuration profile in `bundle.yaml`:
+
+```yaml
+profile:
+  name: bot
+  description: Background assistant
+  default_agent: bot-agent
+  config:
+    poll_secs: 30
+services:
+  run_in: server
+```
+
+Run `hya bundle install ./bot.hyabundle --profile-setup -y` to create
+`profiles/bot.toml` beside the active `config.toml`. The installer also offers
+profile setup after an interactive install. With `-y` alone, it prints a hint
+for `--profile-setup`. It preserves any existing profile file, including when
+you reinstall or upgrade the bundle.
+
+The generated file uses the optional `description` and `default_agent` at the
+top level and writes `config` under `[bundles."<bundle id>"]`. The profile name
+must be a valid configuration profile other than `default`. The bundle defaults
+to enabled in `bot`, including when you create that profile yourself. To enable
+it in another profile, run `hya --profile work bundle enable <bundle-id>`.
+To run its server, use `hya --profile bot server start`.
+
+`hya bundle remove <bundle-id>` removes the profile file when it exactly matches
+the contents generated from the installed manifest. It keeps a modified file
+and preserves the profile's state directory and session history.
+
+For native bundles with the `services` capability, `services.run_in: server`
+limits service startup to the server. The default is `all`, which also allows
+services to start in short-lived CLI processes. Drivers and APIs remain
+callable when the bundle is enabled in the active profile.
+
 ### One server and session history per profile
 
 Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and connect to any of them with `hya --profile <name>`:

@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use crate::tool::host_runtime::HostProcessKind;
+
 use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 use crate::app::bundle_registry::{
-    BundleRegistry, BundleRegistryError, UnreadableBundleRegistryRecord,
+    BundleProfileOverrides, BundleRegistry, BundleRegistryError, UnreadableBundleRegistryRecord,
 };
 use crate::app::bundle_runtime::{
     BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
@@ -27,11 +29,11 @@ pub(crate) struct PreloadedRegistry {
     pub(crate) identity: FileIdentity,
     pub(crate) registry: BundleRegistry,
     pub(crate) loaded: Arc<InstalledCatalogs>,
-    pub(crate) disabled: BTreeSet<String>,
+    pub(crate) profile_overrides: BundleProfileOverrides,
 }
 pub(crate) struct ActiveBundles {
     pub(crate) installed: Vec<PreparedCatalog>,
-    pub(crate) disabled: BTreeSet<String>,
+    pub(crate) profile_overrides: BundleProfileOverrides,
     pub(crate) unreadable: Vec<(String, String)>,
     pub(crate) unsatisfied: Unsatisfied,
     pub(crate) prerequisite_failures: PrerequisiteFailures,
@@ -61,7 +63,7 @@ struct SourceCacheState {
 pub(crate) struct BaseCatalogs {
     pub(crate) revision: u64,
     pub(crate) installed: Vec<Arc<PreparedCatalog>>,
-    pub(crate) disabled: BTreeSet<String>,
+    pub(crate) profile_overrides: BundleProfileOverrides,
     unreadable_errors: Vec<(String, String)>,
 }
 pub(crate) struct Composition {
@@ -95,6 +97,7 @@ pub struct InstalledBundleRefresh {
     builtin_selection: BuiltinBundleSelection,
     /// The configuration profile whose bundle enable state this runtime follows.
     profile: String,
+    process_kind: HostProcessKind,
 }
 
 #[cfg(unix)]
@@ -120,9 +123,10 @@ macro_rules! ref_getters {
 pub(crate) fn resolve_active_bundles_from(
     selection: &BuiltinBundleSelection,
     all: Vec<PreparedCatalog>,
-    disabled: BTreeSet<String>,
+    profile: &str,
+    profile_overrides: BundleProfileOverrides,
 ) -> ActiveBundles {
-    let (enabled, off) = partition_catalog_selection(all.iter(), selection, &disabled);
+    let (enabled, off) = partition_catalog_selection(all.iter(), selection, profile, &profile_overrides);
     let mut prerequisite_failures = PrerequisiteFailures::default();
     prerequisite_failures.add_disabled(off, |c| bundle_requirements(&c.bundles()[0]));
     let (kept, unsatisfied) = retain_satisfied(enabled, &mut prerequisite_failures);
@@ -130,7 +134,7 @@ pub(crate) fn resolve_active_bundles_from(
         installed: kept.into_iter().cloned().collect(),
         unsatisfied,
         prerequisite_failures,
-        disabled,
+        profile_overrides,
         unreadable: Vec::new(),
         preloaded: None,
     }
@@ -281,11 +285,12 @@ pub(crate) fn partition_prerequisites<'a, T>(
 pub(crate) fn partition_catalog_selection<'a>(
     catalogs: impl IntoIterator<Item = &'a PreparedCatalog>,
     selection: &BuiltinBundleSelection,
-    disabled: &BTreeSet<String>,
+    profile: &str,
+    overrides: &BundleProfileOverrides,
 ) -> (Vec<&'a PreparedCatalog>, Vec<&'a PreparedCatalog>) {
     catalogs.into_iter().partition(|c| {
         let id = &c.bundles()[0].identity().id;
-        selection.is_enabled(id) && !disabled.contains(id)
+        selection.is_enabled(id) && overrides.allows_bundle(profile, &c.bundles()[0])
     })
 }
 
@@ -335,21 +340,26 @@ pub(crate) async fn resolve_active_bundles_at(
     } else {
         FileIdentity::read(path)?
     };
-    let (all_installed, disabled, unreadable, preloaded) = match identity {
-        None => (Vec::new(), BTreeSet::new(), Vec::new(), None),
+    let (all_installed, profile_overrides, unreadable, preloaded) = match identity {
+        None => (
+            Vec::new(),
+            BundleProfileOverrides::default(),
+            Vec::new(),
+            None,
+        ),
         Some(identity) => {
-            let (registry, disabled, loaded) = async {
+            let (registry, profile_overrides, loaded) = async {
                 let registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
-                let disabled = registry.disabled_bundle_ids(profile).await?;
+                let profile_overrides = registry.profile_overrides(profile).await?;
                 let loaded = installed_catalogs(&registry, path, identity.clone()).await?;
-                Ok::<_, BundleRegistryError>((registry, disabled, loaded))
+                Ok::<_, BundleRegistryError>((registry, profile_overrides, loaded))
             }
             .await
             .map_err(|e| anyhow::anyhow!("read installed bundles: {e}"))?;
             let unreadable = loaded
                 .unreadable
                 .iter()
-                .filter(|r| !disabled.contains(&r.bundle_id))
+                .filter(|r| !profile_overrides.disabled.contains(&r.bundle_id))
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect();
             let all = loaded
@@ -362,12 +372,13 @@ pub(crate) async fn resolve_active_bundles_at(
                 identity,
                 registry,
                 loaded,
-                disabled: disabled.clone(),
+                profile_overrides: profile_overrides.clone(),
             };
-            (all, disabled, unreadable, Some(pre))
+            (all, profile_overrides, unreadable, Some(pre))
         }
     };
-    let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled);
+    let mut resolved =
+        resolve_active_bundles_from(selection, all_installed, profile, profile_overrides);
     resolved.unreadable = unreadable;
     resolved.preloaded = preloaded;
     Ok(resolved)
@@ -412,6 +423,7 @@ pub(crate) async fn compose(
         cache,
         reads,
         host_runtime,
+        HostProcessKind::Server,
         false,
     )
     .await
@@ -426,6 +438,7 @@ async fn compose_with_options(
     cache: &SourceCache,
     reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
     host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
+    process_kind: HostProcessKind,
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
     #[cfg(not(unix))]
@@ -499,7 +512,10 @@ async fn compose_with_options(
                 r.capabilities
                     .contains(&crate::bundle::PreparedNativeCapability::Services)
             });
-        let key = (id.clone(), fp, project_services);
+        let skip_services = project_services
+            || (bundle.service_run_in() == crate::bundle::PreparedServiceRunIn::Server
+                && matches!(process_kind, HostProcessKind::Cli));
+        let key = (id.clone(), fp, skip_services);
         let source = match cache.get(&key) {
             Some(s) if !s.failed() => s,
             _ => {
@@ -538,6 +554,8 @@ async fn compose_with_options(
                     preload_process,
                     #[cfg(unix)]
                     defer_cached_services,
+                    #[cfg(unix)]
+                    skip_services,
                 };
                 crate::app::bundle_runtime::prepare_source(bundle, parts, &config)
                     .await
@@ -688,10 +706,11 @@ impl InstalledBundleRefresh {
             sources: Arc::new(SourceCache::default()),
             builtin_selection: BuiltinBundleSelection::full(),
             profile: "default".into(),
+            process_kind: HostProcessKind::Server,
             base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
                 revision: 0,
                 installed: Vec::new(),
-                disabled: BTreeSet::new(),
+                profile_overrides: BundleProfileOverrides::default(),
                 unreadable_errors: Vec::new(),
             })),
             host_reads: None,
@@ -708,6 +727,7 @@ impl InstalledBundleRefresh {
         pub(crate) fn io_tasks(&self) -> Option<tokio_util::task::TaskTracker> => self.io_tasks.clone();
         pub(crate) fn builtin_selection(&self) -> &BuiltinBundleSelection => &self.builtin_selection;
         pub(crate) fn registry_path(&self) -> &Path => &self.registry_path;
+        pub(crate) fn profile(&self) -> &str => &self.profile;
         pub(crate) fn config_file(&self) -> &Path => &self.config_file;
         pub(crate) fn source_cache(&self) -> &Arc<SourceCache> => &self.sources;
         pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::app::host_runtime::AppHostRuntime>> => self.host_runtime.as_ref();
@@ -748,6 +768,10 @@ impl InstalledBundleRefresh {
     }
     pub(crate) fn with_builtin_selection(mut self, selection: BuiltinBundleSelection) -> Self {
         self.builtin_selection = selection;
+        self
+    }
+    pub(crate) fn with_process_kind(mut self, process_kind: HostProcessKind) -> Self {
+        self.process_kind = process_kind;
         self
     }
     pub(crate) fn with_profile(mut self, profile: String) -> Self {
@@ -827,7 +851,7 @@ impl InstalledBundleRefresh {
             *reg_guard = match identity {
                 Some(id) => match preloaded {
                     Some(pre) if pre.path == self.registry_path && pre.identity == id => {
-                        preloaded_snap = Some((pre.loaded, pre.disabled));
+                        preloaded_snap = Some((pre.loaded, pre.profile_overrides));
                         Some((id, pre.registry))
                     }
                     _ => {
@@ -861,7 +885,7 @@ impl InstalledBundleRefresh {
         {
             return Ok(false);
         }
-        let (loaded, disabled) = match preloaded_snap {
+        let (loaded, profile_overrides) = match preloaded_snap {
             Some((l, d)) => (Some(l), d),
             None => match reg_ref {
                 Some((id, r)) => {
@@ -869,18 +893,18 @@ impl InstalledBundleRefresh {
                         .await
                         .map_err(CoreError::bundle)?;
                     let d = r
-                        .disabled_bundle_ids(&self.profile)
+                        .profile_overrides(&self.profile)
                         .await
                         .map_err(CoreError::bundle)?;
                     (Some(l), d)
                 }
-                None => (None, BTreeSet::new()),
+                None => (None, BundleProfileOverrides::default()),
             },
         };
         let mut errors: Vec<(String, String)> = loaded.as_ref().map_or_else(Vec::new, |l| {
             l.unreadable
                 .iter()
-                .filter(|r| !disabled.contains(&r.bundle_id))
+                .filter(|r| !profile_overrides.disabled.contains(&r.bundle_id))
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect()
         });
@@ -896,9 +920,12 @@ impl InstalledBundleRefresh {
         #[cfg(unix)]
         let _owner_transfer = self.host_runtime().map(|h| {
             h.governor().stage_owner_transfer(|id| {
-                !disabled.contains(id)
-                    && self.builtin_selection.is_enabled(id)
-                    && installed.iter().any(|c| c.bundles()[0].identity().id == id)
+                self.builtin_selection.is_enabled(id)
+                    && installed.iter().any(|c| {
+                        let bundle = &c.bundles()[0];
+                        bundle.identity().id == id
+                            && profile_overrides.allows_bundle(&self.profile, bundle)
+                    })
             })
         });
         #[cfg(unix)]
@@ -919,8 +946,10 @@ impl InstalledBundleRefresh {
         let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
             .iter()
             .filter_map(|c| {
-                let id = &c.bundles()[0].identity().id;
-                let ok = !disabled.contains(id) && self.builtin_selection.is_enabled(id);
+                let bundle = &c.bundles()[0];
+                let id = &bundle.identity().id;
+                let ok = profile_overrides.allows_bundle(&self.profile, bundle)
+                    && self.builtin_selection.is_enabled(id);
                 ok.then(|| previous_providers.get(id).cloned())
                     .flatten()
                     .map(|p| (id.clone(), p))
@@ -931,7 +960,9 @@ impl InstalledBundleRefresh {
         for catalog in installed {
             let b = &catalog.bundles()[0];
             let id = b.identity().id.clone();
-            if disabled.contains(&id) || !self.builtin_selection.is_enabled(&id) {
+            if !profile_overrides.allows_bundle(&self.profile, b)
+                || !self.builtin_selection.is_enabled(&id)
+            {
                 slots.push((catalog, None));
                 continue;
             }
@@ -954,11 +985,12 @@ impl InstalledBundleRefresh {
                 compose_with_options(
                     &[],
                     &[cat.as_ref()],
-                    &disabled,
+                    &profile_overrides.disabled,
                     &resolver,
                     &self.sources,
                     self.host_reads.as_ref(),
                     self.host_runtime(),
+                    self.process_kind,
                     defer,
                 )
                 .await,
@@ -1123,7 +1155,8 @@ impl InstalledBundleRefresh {
         let (candidates, off) = partition_catalog_selection(
             published.iter().map(Arc::as_ref),
             &self.builtin_selection,
-            &disabled,
+            &self.profile,
+            &profile_overrides,
         );
         let mut blocked = PrerequisiteFailures::default();
         blocked.add_disabled(off, |c| bundle_requirements(&c.bundles()[0]));
@@ -1242,7 +1275,7 @@ impl InstalledBundleRefresh {
             *base = Arc::new(BaseCatalogs {
                 revision: base.revision + 1,
                 installed: published,
-                disabled,
+                profile_overrides,
                 unreadable_errors: errors.clone(),
             });
         }

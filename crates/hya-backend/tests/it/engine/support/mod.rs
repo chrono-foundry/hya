@@ -81,6 +81,8 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
         .iter()
         .filter(|(stable_id, _, _)| !is_core_agent(stable_id))
         .map(|(stable_id, role, can_spawn)| Bundle {
+            profile: None,
+            services: None,
             check: None,
             format_version: 5,
             identity: BundleIdentity {
