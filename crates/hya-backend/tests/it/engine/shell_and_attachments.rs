@@ -769,7 +769,10 @@ async fn prompt_media_and_file_context_replay_correctly() {
     );
 }
 
-async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
+async fn start_chat_capture_server(
+    request_count: usize,
+    response: &'static [u8],
+) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AsyncMutex::new(Vec::new()));
@@ -805,20 +808,86 @@ async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMu
                 serde_json::from_slice::<Value>(&bytes[header_end..header_end + content_length])
                     .unwrap();
             captured.lock().await.push(body);
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                )
-                .await
-                .unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+            socket.write_all(response).await.unwrap();
         }
     });
     (format!("http://{addr}/v1"), requests)
 }
 
+#[tokio::test]
+async fn chat_refusal_finishes_without_reporting_an_error() {
+    let dir = support::TestDir::new("refusal-chat");
+    let (base_url, requests) = start_chat_capture_server(
+        1,
+        b"data: {\"choices\":[{\"delta\":{\"refusal\":\"I can\"}}]}\n\n\
+          data: {\"choices\":[{\"delta\":{\"refusal\":\"not answer.\"},\"finish_reason\":\"content_filter\"}]}\n\n\
+          data: [DONE]\n\n",
+    )
+    .await;
+    let provider = HttpProvider::new(
+        "openai",
+        Arc::new(hya_backend::provider::OpenAiChatProtocol),
+        &base_url,
+        None,
+        ["model".into()],
+    )
+    .unwrap();
+    let engine =
+        support::engine_with_provider(Arc::new(provider), PermissionPolicy::default()).await;
+    let agent = support::agent_spec("build", "openai/model", dir.path());
+    let session = support::create_root_session(&engine, "build", "openai/model", dir.path()).await;
+    engine
+        .admit_user_prompt(session, "test refusal".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Refusal);
+    assert_eq!(requests.lock().await.len(), 1);
+
+    let events = engine.replay(session).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::Error { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        Event::MessageFinished {
+            role: Role::Assistant,
+            finish: FinishReason::Refusal,
+            cause: None,
+            ..
+        }
+    )));
+    let projection = engine.store().read_projection(session).await.unwrap();
+    let assistant = projection
+        .session
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
+    assert!(assistant.error.is_none());
+    let text: String = assistant
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "I cannot answer.");
+}
+
 async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let dir = support::TestDir::new("attach-chat");
-    let (base_url, requests) = start_chat_capture_server(2).await;
+    let (base_url, requests) = start_chat_capture_server(
+        2,
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ).await;
     let provider = HttpProvider::new(
         "openai",
         Arc::new(hya_backend::provider::OpenAiChatProtocol),

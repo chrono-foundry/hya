@@ -667,6 +667,7 @@ pub(super) async fn test_provider_model(
                 FinishReason::Length => "length",
                 FinishReason::Cancelled => "cancelled",
                 FinishReason::Error => "error",
+                FinishReason::Refusal => "refusal",
             });
             pb::TestProviderModelResponse {
                 ok: true,

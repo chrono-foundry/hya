@@ -121,6 +121,13 @@ returns the resulting `configOptions`. For example, if these values are offered:
 }
 ```
 
+If the model refuses to answer, `session/prompt` succeeds with
+`stopReason: "refusal"` rather than a JSON-RPC error. For built-in
+OpenAI-compatible Chat Completions, Hya maps `finish_reason: "content_filter"`
+to a refusal and streams any `delta.refusal` text as assistant reply text.
+The TUI shows `Ready · the model refused to answer` and marks the reply with
+a refusal notice.
+
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,
 `outputTokens`, `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens`.

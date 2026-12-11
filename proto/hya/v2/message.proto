@@ -45,6 +45,8 @@ enum FinishReason {
   FINISH_REASON_CANCELLED = 4;
   // Hard provider/tool failure after the assistant message started.
   FINISH_REASON_ERROR = 5;
+  // The model refused to answer. The turn finished normally, not with an error.
+  FINISH_REASON_REFUSAL = 6;
 }
 
 // Why the harness (not the model) ended an assistant message. Context on

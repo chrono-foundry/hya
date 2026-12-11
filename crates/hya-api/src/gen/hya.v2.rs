@@ -4379,6 +4379,8 @@ pub enum FinishReason {
     Cancelled = 4,
     /// Hard provider/tool failure after the assistant message started.
     Error = 5,
+    /// The model refused to answer. The turn finished normally, not with an error.
+    Refusal = 6,
 }
 impl FinishReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -4393,6 +4395,7 @@ impl FinishReason {
             Self::Length => "FINISH_REASON_LENGTH",
             Self::Cancelled => "FINISH_REASON_CANCELLED",
             Self::Error => "FINISH_REASON_ERROR",
+            Self::Refusal => "FINISH_REASON_REFUSAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4404,6 +4407,7 @@ impl FinishReason {
             "FINISH_REASON_LENGTH" => Some(Self::Length),
             "FINISH_REASON_CANCELLED" => Some(Self::Cancelled),
             "FINISH_REASON_ERROR" => Some(Self::Error),
+            "FINISH_REASON_REFUSAL" => Some(Self::Refusal),
             _ => None,
         }
     }

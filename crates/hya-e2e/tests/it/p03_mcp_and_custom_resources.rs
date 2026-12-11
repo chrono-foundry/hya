@@ -921,6 +921,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             text_step("RESUMED"),
             tool_step("mcp__peer__alpha", json!({})),
             text_step("SURVIVED"),
+            hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
             http_error_step(401),
             tool_step("mcp__web__gamma", json!({})),
             text_step("LOADED"),

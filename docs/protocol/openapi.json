@@ -5818,7 +5818,8 @@
           "FINISH_REASON_TOOL_CALLS",
           "FINISH_REASON_LENGTH",
           "FINISH_REASON_CANCELLED",
-          "FINISH_REASON_ERROR"
+          "FINISH_REASON_ERROR",
+          "FINISH_REASON_REFUSAL"
         ]
       },
       "FinishCause": {

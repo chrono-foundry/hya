@@ -2637,7 +2637,10 @@ pub mod openai {
             self.tool_slots.clear();
             self.tool_ids.clear();
             let finish = self.finish.unwrap_or(FinishReason::Stop);
-            let truncated = matches!(finish, FinishReason::Length | FinishReason::Error);
+            let truncated = matches!(
+                finish,
+                FinishReason::Length | FinishReason::Error | FinishReason::Refusal
+            );
             let mut tools = std::mem::take(&mut self.tools);
             // Preserve arrival order for calls that share a wire index.
             tools.sort_by_key(|(index, _)| *index);
@@ -2812,8 +2815,8 @@ pub mod openai {
     struct ChatDelta<'a> {
         #[serde(default, rename = "role", borrow)]
         _role: Option<std::borrow::Cow<'a, str>>,
-        #[serde(default, rename = "refusal", borrow)]
-        _refusal: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        refusal: Option<std::borrow::Cow<'a, str>>,
         #[serde(default, borrow)]
         reasoning_content: PresentOptStr<'a>,
         #[serde(default, borrow)]
@@ -2917,9 +2920,9 @@ pub mod openai {
                         delta: r.into(),
                     });
                 }
-                if let Some(c) = delta
-                    .get("content")
-                    .and_then(Value::as_str)
+                for c in ["content", "refusal"]
+                    .into_iter()
+                    .filter_map(|key| delta.get(key).and_then(Value::as_str))
                     .filter(|s| !s.is_empty())
                 {
                     self.end_r(&mut out);
@@ -2997,7 +3000,8 @@ pub mod openai {
                 self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" | "error" => FinishReason::Error,
+                    "content_filter" => FinishReason::Refusal,
+                    "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
                 });
             }
@@ -3083,7 +3087,11 @@ pub mod openai {
                         delta: r.into_owned(),
                     });
                 }
-                if let Some(c) = delta.content.filter(|s| !s.is_empty()) {
+                for c in [delta.content, delta.refusal]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                {
                     self.end_r(&mut out);
                     let part = *self.text_part.get_or_insert_with(|| {
                         let p = PartId::new();
@@ -3151,7 +3159,8 @@ pub mod openai {
                 self.finish = Some(match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
-                    "content_filter" | "error" => FinishReason::Error,
+                    "content_filter" => FinishReason::Refusal,
+                    "error" => FinishReason::Error,
                     _ => FinishReason::Stop,
                 });
             }
