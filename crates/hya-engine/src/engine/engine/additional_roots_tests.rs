@@ -497,3 +497,117 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     }
 }
 
+#[tokio::test]
+async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
+    use crate::tool::permission_batch::{ApprovalScope, BatchInvocation, ScopedGrant};
+    use crate::tool::{Invocation, Mode, Resource, ToolPermission};
+    use hya_native_v3_wire::domain::ToolCallId;
+
+    let engine = super::read_in_code_tests::engine().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let (cwd, more) = (dir.join("cwd"), dir.join("more"));
+    for p in [&cwd, &more] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let project = engine
+        .store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let root = engine
+        .create(spec(&cwd, Some(project), vec![]))
+        .await
+        .unwrap();
+    let mut child_spec = spec(&cwd, Some(project), vec![]);
+    child_spec.parent = Some(root);
+    let child = engine.create(child_spec).await.unwrap();
+    let binding = engine.bind_root_runtime(&cwd).await.unwrap();
+    let policy = async |s| {
+        let projection = engine.store.read_projection_core(s).await.unwrap();
+        let workspace = engine
+            .session_workspace(s, &projection, &cwd)
+            .await
+            .unwrap();
+        engine
+            .tool_call_permission(
+                &binding,
+                s,
+                &AgentName::new("hya-main"),
+                &[],
+                &workspace,
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let call = ToolCallId::new();
+    let edit = |file: std::path::PathBuf| {
+        Invocation::tool("write", Mode::Ask)
+            .with_resource(Action::Edit, Resource::Path(path(&file)))
+    };
+    let (in_cwd, in_more) = (edit(cwd.join("file")), edit(more.join("file")));
+    let decide = |snapshot: &dyn crate::tool::permission_batch::BatchSnapshot,
+                  invocation: &Invocation| {
+        snapshot
+            .decide_step(
+                &[BatchInvocation {
+                    call,
+                    invocation,
+                    tool: "write",
+                    permission: ToolPermission::Tool,
+                    own_call: false,
+                    input: None,
+                }],
+                &cwd,
+            )
+            .pop()
+            .unwrap()
+            .1
+    };
+    let key = async |invocation: &Invocation| {
+        let (_, plane, snapshot) = policy(root).await.step_view();
+        let (asks, _, _) = decide(&*snapshot, invocation).park(&plane).await.unwrap();
+        asks[0].key.clone()
+    };
+    let inherited = async |invocation: &Invocation| {
+        let perm = policy(child).await;
+        let (_, _, snapshot) = perm.step_view();
+        let mut approval = decide(&*snapshot, invocation);
+        perm.apply_grants(call, &mut approval, perm.live_parent_roots().await.as_ref());
+        approval.grants().collect::<Vec<_>>()
+    };
+    let grant = engine
+        .issue_scoped_grant(
+            root,
+            ScopedGrant::new(key(&in_cwd).await, ApprovalScope::Session, None, 0),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inherited(&in_cwd).await, [grant]);
+    engine
+        .set_additional_roots(root, vec![path(&more)])
+        .await
+        .unwrap();
+    assert_eq!(inherited(&in_cwd).await, [grant]);
+
+    // A grant issued while `more` was not a root does not cover a path there.
+    let ledger = &engine.session_permissions.grants;
+    let life = Arc::new(());
+    let entry = ledger
+        .prepare_issue(
+            root,
+            ScopedGrant::new(key(&in_more).await, ApprovalScope::Turn, None, 0),
+            None,
+            Arc::downgrade(&life),
+            vec![cwd.clone()],
+            None,
+        )
+        .unwrap();
+    ledger.commit_issue(root, entry);
+    assert!(inherited(&in_more).await.is_empty());
+}
+

@@ -424,16 +424,18 @@ impl ScopedGrants {
     ) {
         let st = self.state();
         let own = st.grants.get(&session).into_iter().flatten();
-        let inside = |p: &Path, e: &Entry| {
-            e.roots.iter().any(|r| p.starts_with(r))
-                && parent_roots.is_some_and(|l| {
-                    let shared = l.roots.iter().any(|r| p.starts_with(r));
-                    match e.project {
-                        Some(project) => l.project == Some(project) && shared,
-                        None => shared || l.workdir.as_ref().is_some_and(|r| p.starts_with(r)),
-                    }
-                })
+        // Inside the root session's workspace as it is now.
+        let live = |p: &Path, e: &Entry| {
+            parent_roots.is_some_and(|l| {
+                let shared = l.roots.iter().any(|r| p.starts_with(r));
+                match e.project {
+                    Some(project) => l.project == Some(project) && shared,
+                    None => shared || l.workdir.as_ref().is_some_and(|r| p.starts_with(r)),
+                }
+            })
         };
+        // A path the grant covers: inside the roots it was issued for and still live.
+        let inside = |p: &Path, e: &Entry| e.roots.iter().any(|r| p.starts_with(r)) && live(p, e);
         let inherited = (session != root)
             .then(|| st.grants.get(&root))
             .flatten()
@@ -441,7 +443,7 @@ impl ScopedGrants {
             .flatten()
             .filter(|e| {
                 matches!(e.grant.scope, ApprovalScope::Turn | ApprovalScope::Session)
-                    && scope.roots().iter().all(|p| inside(p, e))
+                    && scope.roots().iter().all(|p| live(p, e))
             });
         approval.apply_grants(|key: &ApprovalGroupKey, target| {
             own.clone()
