@@ -2984,10 +2984,16 @@ mod tests {
             1
         );
         let workdir = std::env::current_dir().unwrap();
+        // The child check comes before `configOptions` are applied.
+        let open = json!({
+            "cwd": workdir,
+            "mcpServers": [],
+            "configOptions": [{"configId":"mode","type":"select","value":"plan"}],
+        });
         for (i, (method, extra)) in [
-            ("load", json!({"cwd":workdir,"mcpServers":[]})),
-            ("resume", json!({"cwd":workdir,"mcpServers":[]})),
-            ("fork", json!({"cwd":workdir,"mcpServers":[]})),
+            ("load", open.clone()),
+            ("resume", open.clone()),
+            ("fork", open),
             (
                 "prompt",
                 json!({"prompt":[{"type":"text","text":"child prompt"}]}),
