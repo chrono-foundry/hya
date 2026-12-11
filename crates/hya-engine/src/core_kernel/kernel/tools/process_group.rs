@@ -1,5 +1,6 @@
 //! Unix process group supervision for Bash calls.
 
+use super::tool_owner;
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use hya_native_v3_wire::domain::JobEndReason;
@@ -29,6 +30,7 @@ pub enum GroupOutcome {
 pub struct CaptureSummary {
     pub len: u64,
     pub capped: bool,
+    pub leftover: bool,
 }
 
 struct Capture {
@@ -65,6 +67,7 @@ impl Capture {
         CaptureSummary {
             len: self.total.min(self.limit),
             capped: self.total > self.limit,
+            leftover: false,
         }
     }
 
@@ -139,12 +142,12 @@ impl BudgetGroup {
         let marker = {
             // Descendants can reparent when the shell exits. Keep proof of the invocation.
             let marker = capture_marker();
-            cmd.env("HYA_CAPTURE_SCOPE", &marker);
+            cmd.env(tool_owner::CAPTURE_SCOPE_ENV, &marker);
             marker
         };
         #[cfg(target_os = "linux")]
         let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", capture.pipe.as_raw_fd()))?;
-        super::tool_owner::mark(&mut cmd);
+        tool_owner::mark(&mut cmd);
         let child = cmd.process_group(0).spawn()?;
         drop(cmd);
         let pgid = child
@@ -189,6 +192,20 @@ impl BudgetGroup {
                     .map_err(Into::into);
                 // Reaping consumes the group guard. Detached cleanup can only signal pipe holders.
                 g.reap().await;
+                #[cfg(target_os = "linux")]
+                let fg = match fg {
+                    Ok((outcome, mut summary)) => {
+                        let scope = scope.clone();
+                        tokio::task::spawn_blocking(move || scope.has_live_descendants())
+                            .await
+                            .map(|leftover| {
+                                summary.leftover = leftover;
+                                (outcome, summary)
+                            })
+                            .map_err(|e| io::Error::other(e).into())
+                    }
+                    Err(e) => Err(e),
+                };
                 let finished = fg.is_ok();
                 let _ = reply.send(fg);
                 drop(tokens);
@@ -242,23 +259,31 @@ impl BudgetGroup {
     /// The job holds no step reservation or capture token: the call returns
     /// at once. Supervision ends when the group exits, `stop` is cancelled,
     /// run shutdown cancels background jobs, the run's time budget ends, or
-    /// `lifetime` passes; all but the first stop the process group. `done` resolves with the
-    /// shell's exit code (`128 + signal` for a signal) and the end reason.
+    /// `lifetime` passes. Service jobs are exempt from run shutdown and the
+    /// budget and can outlive the supervisor. `done` resolves with the shell's
+    /// exit code (`128 + signal` for a signal) and the end reason.
     pub fn spawn_background(
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         stop: CancellationToken,
         lifetime: Option<Duration>,
+        service: bool,
     ) -> Result<(u32, oneshot::Receiver<crate::tool::jobs::JobEnd>), ToolError> {
-        let (shutdown, reg) = deadline::register_job(dl)?;
-        super::tool_owner::mark(&mut cmd);
+        let now = tokio::time::Instant::now();
+        let (shutdown, reg, end) = if service {
+            cmd.env_remove(tool_owner::OWNER_ENV)
+                .env_remove(tool_owner::CAPTURE_SCOPE_ENV);
+            (CancellationToken::new(), None, None)
+        } else {
+            let (shutdown, reg) = deadline::register_job(dl)?;
+            tool_owner::mark(&mut cmd);
+            (shutdown, Some(reg), dl.map(|d| now + d.remaining()))
+        };
         let child = cmd.spawn()?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
-        let mut g = Self(child, pgid, true);
-        let now = tokio::time::Instant::now();
-        let end = dl.map(|d| now + d.remaining());
+        let mut g = Self(child, pgid, !service);
         let life = lifetime.map(|l| now + l);
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -348,6 +373,7 @@ fn capture_marker() -> String {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct WriterScope {
     leader: u32,
     start: u64,
@@ -365,8 +391,36 @@ impl WriterScope {
         Ok(Self {
             leader,
             start,
-            marker: format!("HYA_CAPTURE_SCOPE={marker}"),
+            marker: format!("{}={marker}", tool_owner::CAPTURE_SCOPE_ENV),
             pipe,
+        })
+    }
+
+    fn has_live_descendants(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        use tool_owner::linux::{EnvReader, Identity, Owner, PF_EXITING};
+
+        let Some(me) = Identity::current() else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        let mut env = EnvReader::default();
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|pid| pid != me.owner.pid)
+                && entry.metadata().is_ok_and(|m| m.uid() == me.uid)
+                && ProcStat::read(&path)
+                    .is_some_and(|s| s.live && s.start >= self.start && s.flags & PF_EXITING == 0)
+                && env.read(&path).is_some_and(|vars| {
+                    Owner::in_environ(&vars) == Some(me.owner)
+                        && vars.split(|&b| b == 0).any(|v| v == self.marker.as_bytes())
+                })
         })
     }
 

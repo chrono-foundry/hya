@@ -8,7 +8,7 @@ pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
 pub(crate) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
 const OUT: usize = MAX_CODING_OUTPUT_BYTES;
 const M_LG: &str = "display groups rows preview output text entries loaded noopLocations matches files jobs running";
-const M_SM: &str = "truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
+const M_SM: &str = "truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning background jobId logPath tty service notify status pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
 const T_DP: &str = "content stdout stderr paths matches files command";
 const T_SM: &str =
     "exit_code exit ok bytes created replaced total status still_running timed_out timeout job_id";

@@ -494,7 +494,8 @@ fn spawn(spec: &DaemonSpec, r: &RelayFlags, log: &Path) -> Result<(Child, OwnedF
         .env_remove(relay::TOKEN_ENV)
         // A server started from a tool command detaches: it must not die
         // with the hya process that ran that command.
-        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV);
+        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV)
+        .env_remove(crate::core_kernel::kernel::tools::tool_owner::CAPTURE_SCOPE_ENV);
     if let Some(p) = crate::app::config::selected_config_path() {
         cmd.arg("--config")
             .arg(std::path::absolute(&p).unwrap_or(p));

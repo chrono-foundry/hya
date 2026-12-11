@@ -703,3 +703,324 @@ async fn killed_exec_leaves_no_tool_processes() {
     .await;
     drop(reap);
 }
+
+/// T2.65 — A hangup drains a finite job like SIGTERM and leaves services running.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hangup_ends_headless_job_wait() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let env = E2eEnvBuilder::new()
+            .route(
+                ROOT,
+                vec![
+                    tool_step(
+                        "bash",
+                        json!({"command": "echo $$ > service.pid; exec sleep 60", "background": true, "service": true}),
+                    ),
+                    tool_step(
+                        "bash",
+                        json!({"command": "echo $$ > finite.pid; exec sleep 60", "background": true}),
+                    ),
+                    text_step("Waiting on the finite job."),
+                ],
+            )
+            .build_headless()
+            .await
+            .unwrap();
+        let events = env.project_path("events.jsonl");
+        let mut hya = env
+            .exec_command("signal.db")
+            .args(["--json", "start a service and a finite job"])
+            .stdout(std::fs::File::create(&events).unwrap())
+            .spawn()
+            .unwrap();
+        let mut reap = Reap(Vec::new());
+        for file in ["service.pid", "finite.pid"] {
+            let mut process = None;
+            until(file, 15, || {
+                process = env
+                    .read_project_file(file)
+                    .ok()
+                    .and_then(|pid| Proc::new(pid.trim().parse().ok()?));
+                process.is_some()
+            })
+            .await;
+            reap.0.push(process.unwrap());
+        }
+        let [service, finite] = reap.0.as_slice() else {
+            unreachable!()
+        };
+        until(
+            "assistant turn finished before sending the signal",
+            15,
+            || {
+                std::fs::read_to_string(&events)
+                    .unwrap()
+                    .lines()
+                    .any(|line| {
+                        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|e| {
+                            e["event"]["type"] == "message_finished"
+                                && e["event"]["role"] == "assistant"
+                        })
+                    })
+            },
+        )
+        .await;
+        assert!(service.running() && finite.running());
+        let pid = hya.id().unwrap() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(5), hya.wait())
+            .await
+            .unwrap_or_else(|_| panic!("hya did not exit after signal {sig}"))
+            .unwrap();
+        assert_eq!(status.code(), Some(143), "signal {sig}: {status}");
+        assert!(!finite.running(), "finite job survived signal {sig}");
+        assert!(service.running(), "service stopped on signal {sig}");
+    }
+}
+
+/// T2.65 — A service keeps serving after headless exit and a startup sweep.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[tokio::test]
+async fn service_survives_headless_exit_and_startup_sweep() {
+    let env = E2eEnvBuilder::new()
+        .route(
+            ROOT,
+            vec![
+                tool_step(
+                    "bash",
+                    json!({
+                        "command": "echo $$ > service.pid; exec python3 serve.py",
+                        "background": true,
+                        "service": true
+                    }),
+                ),
+                bash(
+                    "printf '%s' \"$HYA_TOOL_OWNER\" > owner; \
+                     for i in {1..100}; do test -s port && break; sleep 0.05; done; \
+                     curl -fsS \"http://127.0.0.1:$(cat port)/README.md\"",
+                ),
+                tool_step("job", json!({"op": "list"})),
+                text_step("SERVICE_STARTED"),
+                text_step("SWEEP_START_DONE"),
+                text_step("SWEEP_START_DONE"),
+            ],
+        )
+        .build_headless()
+        .await
+        .unwrap();
+    std::fs::write(
+        env.project_path("serve.py"),
+        "from http.server import HTTPServer, SimpleHTTPRequestHandler\n\
+         server = HTTPServer(('127.0.0.1', 0), SimpleHTTPRequestHandler)\n\
+         with open('port', 'w') as port: port.write(str(server.server_port))\n\
+         server.serve_forever()\n",
+    )
+    .unwrap();
+
+    // Inherit a live owner's marker so unrelated sweeps spare the first hya.
+    // Skipping mark() alone would still pass that marker to its service.
+    let mut marker_owner = tokio::process::Command::new("sleep")
+        .arg("300")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let parent = Proc::new(marker_owner.id().unwrap()).unwrap();
+    let mut cmd = env.exec_command("service.db");
+    let ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let ns = ns.to_str().unwrap().strip_prefix("pid:[").unwrap();
+    let inherited = format!(
+        "{}:{}:{}",
+        ns.trim_end_matches(']'),
+        parent.pid,
+        parent.start
+    );
+    cmd.env("HYA_TOOL_OWNER", &inherited)
+        .args(["--json", "start a service"]);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+    let service = env
+        .read_project_file("service.pid")
+        .ok()
+        .and_then(|s| Proc::new(s.trim().parse().unwrap()));
+    let _reap = Reap(service.into_iter().collect());
+    let out = out
+        .expect("hya exited without waiting for the service")
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let stream = String::from_utf8(out.stdout).unwrap();
+    assert!(stream.contains("SERVICE_STARTED"), "{stream}");
+    assert!(
+        stream.lines().any(|line| {
+            let event = &serde_json::from_str::<serde_json::Value>(line).unwrap()["event"];
+            event["type"] == "job_started" && event["service"] == true
+        }),
+        "service start was not recorded: {stream}"
+    );
+    assert!(stream.contains("[service]"), "{stream}");
+    assert!(
+        stream.contains("hya-e2e project"),
+        "in-run probe failed: {stream}"
+    );
+    let service = service.expect("recorded service still exists");
+    let pid = service.pid as libc::pid_t;
+    assert_eq!(unsafe { libc::getsid(pid) }, pid);
+    let vars = std::fs::read(format!("/proc/{}/environ", service.pid)).unwrap();
+    assert!(
+        !vars
+            .split(|&b| b == 0)
+            .any(|v| v.starts_with(b"HYA_TOOL_OWNER="))
+    );
+
+    let port = env.read_project_file("port").unwrap();
+    let probe = || async {
+        assert!(service.running());
+        let body = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/README.md"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "hya-e2e project\n");
+    };
+    probe().await;
+
+    // The first hya's watchdog only targets its own marker. A control with
+    // the inherited marker proves the startup sweep ran before the final probe.
+    marker_owner.kill().await.unwrap();
+    let owner = env.read_project_file("owner").unwrap();
+    let mut control = tokio::process::Command::new("sleep")
+        .arg("300")
+        .env("HYA_TOOL_OWNER", &inherited)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut next = env.exec_command("sweep.db");
+    next.env("HYA_TEST_SWEEP_OWNERS", format!("{owner},{inherited}"))
+        .args(["--json", "sweep orphans"]);
+    let out = tokio::time::timeout(Duration::from_secs(15), next.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SWEEP_START_DONE"));
+    let status = tokio::time::timeout(Duration::from_secs(10), control.wait())
+        .await
+        .expect("startup sweep stopped the marked control")
+        .unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    probe().await;
+}
+
+#[tokio::test]
+async fn finite_job_completion_continues_headless_run() {
+    use hya_native_v3_wire::domain::{Envelope, Event, JobEndReason};
+
+    for stops in [
+        vec![text_step("Build started.")],
+        vec![text_step("Now let me verify the build."); 3],
+    ] {
+        let expected_requests = stops.len() + 2;
+        let mut steps = vec![tool_step(
+            "bash",
+            json!({"command": "sleep 2; echo build-done", "background": true}),
+        )];
+        steps.extend(stops);
+        steps.push(text_step("FINISHED_AFTER_JOB"));
+        let env = E2eEnvBuilder::new()
+            .route(ROOT, steps)
+            .build_headless()
+            .await
+            .unwrap();
+        let out = run_exec(&env, "finite.db", &[], "run a finite build").await;
+        let stream = String::from_utf8(out.stdout).unwrap();
+        let events: Vec<_> = stream
+            .lines()
+            .map(|line| serde_json::from_str::<Envelope>(line).unwrap().event)
+            .collect();
+        let id = events
+            .iter()
+            .find_map(|e| match e {
+                Event::JobStarted { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::JobFinished {
+                    id: j,
+                    reason,
+                    exit_code,
+                    ..
+                } if j == id => Some((*reason, *exit_code)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(JobEndReason::Exited, Some(0))], "{stream}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::JobNotified { id: j, .. } if j == id))
+        );
+        let requests = route_strings(&env, ROOT);
+        assert_eq!(requests.len(), expected_requests, "{requests:?}");
+        let last = requests.last().unwrap();
+        assert!(last.contains(&format!("BACKGROUND JOB {id} FINISHED · exited 0")));
+        assert!(last.contains("build-done"));
+        assert!(stream.contains("FINISHED_AFTER_JOB"), "{stream}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn foreground_leftover_warns_and_is_reaped_on_exit() {
+    let env = E2eEnvBuilder::new()
+        .route(
+            ROOT,
+            vec![
+                bash("nohup sleep 300 >/dev/null 2>&1 & echo $! > child.pid"),
+                text_step("DONE_AFTER_NOHUP"),
+            ],
+        )
+        .build_headless()
+        .await
+        .unwrap();
+    let out = run_exec(&env, "foreground.db", &[], "start a foreground child").await;
+    let pid = env
+        .read_project_file("child.pid")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = Proc::new(pid);
+    let _reap = Reap(proc.into_iter().collect());
+    let stream = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stream.contains("Foreground Bash left processes running"),
+        "{stream}"
+    );
+    assert!(
+        stream.contains("background: true, service: true"),
+        "{stream}"
+    );
+    until("foreground child is reaped after hya exits", 10, || {
+        proc.is_none_or(|p| !p.running())
+    })
+    .await;
+}

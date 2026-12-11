@@ -551,6 +551,6 @@ path = "crates/hya-e2e/tests/it/p08_code_mode_mcp_exposure.rs"
 
 [[scenario]]
 id = "T2.65"
-title = "tool processes (foreground, setsid grandchild, background and tty jobs) stop when hya exec is SIGKILLed; with its watchdog killed too, the next hya start sweeps them"
+title = "headless tool process lifetime: finite jobs finish before exit, foreground leftovers warn and are reaped, and only services survive exit and startup sweeps"
 track = "P"
 path = "crates/hya-e2e/tests/it/p09_exec_headless.rs"

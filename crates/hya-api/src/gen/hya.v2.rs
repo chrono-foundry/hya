@@ -4302,7 +4302,8 @@ pub struct RevertedFile {
     pub reason: ::prost::alloc::string::String,
 }
 /// A background shell job started by the core `bash` tool
-/// (`background: true`). Its process belongs to the server process.
+/// (`background: true`). A service runs in its own session and can outlive
+/// headless execution.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BackgroundJob {
@@ -4357,6 +4358,10 @@ pub struct BackgroundJob {
     #[prost(string, optional, tag = "12")]
     #[serde(rename = "notify", skip_serializing_if = "Option::is_none")]
     pub notify: ::core::option::Option<::prost::alloc::string::String>,
+    /// Whether the job was started with `service: true`.
+    #[prost(bool, tag = "13")]
+    #[serde(rename = "service", skip_serializing_if = "crate::protojson::is_default")]
+    pub service: bool,
 }
 /// Terminal reason of an assistant message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

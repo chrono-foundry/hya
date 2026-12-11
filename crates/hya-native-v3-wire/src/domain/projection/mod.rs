@@ -582,6 +582,7 @@ impl Projection {
                 output_path,
                 call,
                 tty,
+                service,
                 notify,
                 ..
             } => {
@@ -600,6 +601,7 @@ impl Projection {
                         reason: None,
                         notified: false,
                         tty: *tty,
+                        service: *service,
                         notify: notify.clone(),
                     },
                 );

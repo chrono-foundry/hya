@@ -1,7 +1,7 @@
 //! Headless lead continuation loop (`exec`).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_native_v3_wire::domain::{
@@ -17,8 +17,6 @@ use crate::tool::host_runtime::{HeadlessRunPhase, TurnStart};
 const MAX_IGNORED_NOTICES: u32 = 2;
 const MAX_NOTICES_WITHOUT_BUDGET: u32 = 12;
 const MAX_ANNOUNCEMENT_CHARS: usize = 400;
-/// Total time a run without a time budget waits for the lead's background jobs.
-const MAX_JOB_WAIT_WITHOUT_BUDGET: Duration = Duration::from_secs(600);
 const QUOTE_CHARS: usize = 200;
 const LEADS: &str = "now let me|now i'll|now i will|now verify|now check|now run|now write|now test|\
     next, let me|next let me|next i'll|let me |i'll now|i will now|i'll start by |i will start by |\
@@ -67,40 +65,35 @@ pub(crate) async fn run_headless_lead(
     finish.context("run turn")
 }
 
-/// Wait for the lead's background jobs after a turn that would end the run.
-/// Returns the completion notices to deliver, or `None` when no job is
-/// running or the wait allowance (the budget before its final window, or
-/// [`MAX_JOB_WAIT_WITHOUT_BUDGET`] in total) is spent; jobs still running
-/// then are stopped by run shutdown.
+/// Deliver pending notices and wait for the lead's finite jobs until they
+/// finish, the run is cancelled, or the budget's final window begins.
 async fn await_root_jobs(
     session: SessionId,
     deadline: Option<&RunDeadline>,
     cancel: &CancellationToken,
-    left_without_budget: &mut Duration,
 ) -> Option<String> {
     let hub = crate::tool::jobs::hub();
-    let start = Instant::now();
-    let out = loop {
+    loop {
+        // Check before taking notices so an exit between the two cannot
+        // leave a finite job's completion notice behind.
+        let running = hub.has_running_finite(session);
         if let Some(n) = hub.take_notices(session).await {
-            break Some(n);
+            return Some(n);
         }
-        if hub.running(session) == 0 || cancel.is_cancelled() {
-            break None;
+        if !running || cancel.is_cancelled() {
+            return None;
         }
-        let left = match deadline {
-            Some(d) => d.remaining().saturating_sub(d.final_window()),
-            None => left_without_budget.saturating_sub(start.elapsed()),
-        };
+        let left = deadline.map_or(Duration::from_secs(1), |d| {
+            d.remaining().saturating_sub(d.final_window())
+        });
         if left.is_zero() {
-            break None;
+            return None;
         }
         tokio::select! {
-            () = cancel.cancelled() => break None,
+            () = cancel.cancelled() => return None,
             () = hub.changed(left.min(Duration::from_secs(1))) => {}
         }
-    };
-    *left_without_budget = left_without_budget.saturating_sub(start.elapsed());
-    out
+    }
 }
 
 async fn run_lead(
@@ -115,7 +108,6 @@ async fn run_lead(
     let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
         (Some(initial_prompt), false, false);
     let deadline = crate::tool::deadline::current();
-    let mut job_wait_left = MAX_JOB_WAIT_WITHOUT_BUDGET;
     loop {
         let finish = engine
             .run_headless_lead_turn(
@@ -151,7 +143,7 @@ async fn run_lead(
         });
         if work.is_empty()
             && narr.is_none()
-            && let Some(n) = await_root_jobs(session, deadline, &cancel, &mut job_wait_left).await
+            && let Some(n) = await_root_jobs(session, deadline, &cancel).await
         {
             engine.inject_system_message(session, n).await?;
             ignored = 0;
@@ -188,6 +180,7 @@ async fn run_lead(
             }
             return Ok(finish);
         }
+        let mut notices_exhausted = deadline.is_none() && notices >= MAX_NOTICES_WITHOUT_BUDGET;
         if let Some(since) = last_notice {
             ignored = if called_any_tool(&proj, since) {
                 0
@@ -199,12 +192,16 @@ async fn run_lead(
             } else {
                 MAX_IGNORED_NOTICES
             };
-            if ignored >= limit {
-                return Ok(finish);
-            }
+            notices_exhausted |= ignored >= limit;
         }
-        if deadline.is_none() && notices >= MAX_NOTICES_WITHOUT_BUDGET {
-            return Ok(finish);
+        if notices_exhausted {
+            let Some(n) = await_root_jobs(session, deadline, &cancel).await else {
+                return Ok(finish);
+            };
+            engine.inject_system_message(session, n).await?;
+            ignored = 0;
+            last_notice = None;
+            continue;
         }
         notices += 1;
         let time = deadline.and_then(|d| d.take_notice(session).map(|s| d.notice(s, None)));
@@ -547,5 +544,52 @@ mod tests {
         assert!(line.contains(&format!("`{out}`")), "{line}");
         std::fs::write(out.to_string(), "").unwrap();
         assert_eq!(missing_deliverables(&gate), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finite_job_wait_uses_final_window_or_waits_for_completion() {
+        use crate::tool::jobs::{NewJob, hub};
+        use hya_native_v3_wire::domain::JobEndReason;
+
+        let session = SessionId::new();
+        let hub = hub();
+        let id = hub.reserve_id(session).unwrap();
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("job.log");
+        std::fs::write(&output_path, "done\n").unwrap();
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: id.clone(),
+            call: None,
+            command: "build".into(),
+            cwd: dir.path().display().to_string(),
+            pgid: 0,
+            output_path,
+            stop: CancellationToken::new(),
+            done,
+            sink: None,
+            input: None,
+            notify: None,
+        })
+        .await;
+
+        let cancel = CancellationToken::new();
+        let budget = RunDeadline::new(tokio::time::Instant::now(), Duration::from_secs(93));
+        assert_eq!(await_root_jobs(session, Some(&budget), &cancel).await, None);
+        assert_eq!(budget.remaining(), budget.final_window());
+        assert!(hub.has_running_finite(session));
+
+        let waiting = await_root_jobs(session, None, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(605)).await;
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        finish.send((Some(0), JobEndReason::Exited)).unwrap();
+        let notice = waiting.await.unwrap();
+        assert!(notice.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 0")));
     }
 }

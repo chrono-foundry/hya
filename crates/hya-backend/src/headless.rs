@@ -75,10 +75,10 @@ impl Signals {
         })
     }
     pub(crate) async fn recv(&mut self) -> StopSignal {
-        tokio::select! {
-            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = self.int.recv() => StopSignal::Interrupt,
-            _ = self.term.recv() => StopSignal::Terminate,
+        if self.recv_sig().await == libc::SIGINT {
+            StopSignal::Interrupt
+        } else {
+            StopSignal::Terminate
         }
     }
     pub(crate) async fn recv_sig(&mut self) -> i32 {

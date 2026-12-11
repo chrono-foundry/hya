@@ -4138,7 +4138,7 @@
       },
       "BackgroundJob": {
         "type": "object",
-        "description": "A background shell job started by the core `bash` tool (`background: true`). Its process belongs to the server process.",
+        "description": "A background shell job started by the core `bash` tool (`background: true`). A service runs in its own session and can outlive headless execution.",
         "properties": {
           "id": {
             "type": "string"
@@ -4179,6 +4179,9 @@
           },
           "notify": {
             "type": "string"
+          },
+          "service": {
+            "type": "boolean"
           }
         }
       },
