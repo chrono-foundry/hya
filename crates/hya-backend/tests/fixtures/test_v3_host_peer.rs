@@ -381,6 +381,17 @@ async fn serve(
                 .message;
             assert_eq!(request.handle, ADMIT);
             assert_ne!(req.context.context_token, 0);
+            let status = req
+                .call_host_typed(
+                    turn_runner::TURN_STATUS,
+                    Packet::new(w::SessionRef {
+                        session: request.session.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(request.turn_id.is_some());
+            assert_eq!(request.turn_id, status.message.turn_id);
             // Reenter the host on the same session. If the outer call did not
             // hold its lease, this would run another turn.
             let err = req
@@ -880,8 +891,64 @@ async fn serve(
             }
             Response::ok(Vec::new())
         }
+        (702, 20) => {
+            let packet = req.take_packet().decode(encoding).unwrap();
+            counted_turn(&req, turn_runner::RUN_TURN, packet)
+                .await
+                .into()
+        }
+        (702, 21) => {
+            let turn = req
+                .take_packet()
+                .decode::<h::TurnStartInput>(encoding)
+                .unwrap();
+            let packet = Packet {
+                message: h::RunTurnWithAdmissionRequest {
+                    turn: Some(turn.message),
+                    admission_handle: ADMIT,
+                },
+                attachments: turn.attachments,
+            };
+            counted_turn(&req, turn_runner::RUN_TURN_WITH_ADMISSION, packet)
+                .await
+                .into()
+        }
+        (702, 22) => {
+            let packet = req.take_packet();
+            first_frame::<_, _, stream::TurnStarted>(
+                &req,
+                turn_runner::SPAWN_SESSION_AND_RUN,
+                packet,
+            )
+            .await
+            .into()
+        }
         _ => Response::status(STATUS_UNIMPLEMENTED),
     }
+}
+
+async fn counted_turn<I: WireMessage>(
+    req: &Request<'_>,
+    method: Method<I, h::TurnOutcome>,
+    packet: Packet<I, AttachmentData>,
+) -> Result<Encoded<AttachmentData>, CallError> {
+    let mut started = None;
+    let outcome = req
+        .call_host_counted(
+            method,
+            packet,
+            NonZeroU64::MIN,
+            |frame: FrameBatch<stream::TurnStarted, AttachmentData>| {
+                assert_eq!(frame.items, NonZeroU64::MIN);
+                assert!(started.replace(frame.packet.message).is_none());
+                0
+            },
+        )
+        .await?;
+    let started = started.ok_or(STATUS_DATA_LOSS)?;
+    assert_eq!(started.session, outcome.message.session);
+    assert_eq!(Some(started.turn_id), outcome.message.turn_id);
+    outcome.encode(req.context.encoding)
 }
 
 async fn first_frame<I: WireMessage, O: WireMessage, F: WireMessage>(

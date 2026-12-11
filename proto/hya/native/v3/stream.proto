@@ -69,6 +69,12 @@ message CommitReceipt {
   repeated Envelope envelopes = 3;
 }
 
+// One counted item when a TurnRunner call acquires its turn lease.
+message TurnStarted {
+  string session = 1;
+  string turn_id = 2;
+}
+
 message ModelChunk {
   oneof update {
     string text_delta = 1;

@@ -228,6 +228,28 @@ impl HostRuntime<'_> {
         let c = self.0;
         m.call(c.0.encoding, req, |id, p| c.reverse(id, p)).await
     }
+    /// Invoke a counted host RPC. Each frame is delivered with its item count.
+    /// Return the number of additional item credits to grant after each frame.
+    /// Check negotiation for the revision that introduced the frame format.
+    pub async fn call_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
+        &self,
+        m: Method<I, O>,
+        req: P<I>,
+        initial_credit: std::num::NonZeroU64,
+        on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
+    ) -> R<O> {
+        let c = self.0;
+        ok(c.has_interface(m.id.interface, m.id.since), UNIMPL)?;
+        match c.1 {
+            // SAFETY: the SDK call context keeps the host endpoint and context live.
+            Transport::Native(host, _) => unsafe {
+                host.call_counted(c.0, m, req, initial_credit, on_frame)
+                    .await
+            },
+            Transport::Test(_) => Err(UNIMPL.into()),
+        }
+    }
+
     /// Read the executing host's profile, paths, and process kind (CatalogReader revision 2).
     /// In pure context the host returns an empty message.
     pub async fn runtime_context(&self) -> Res<wire::RuntimeContext> {

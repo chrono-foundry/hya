@@ -518,6 +518,7 @@ crate::protojson::impl_de_msg!(
         (handle, "handle", num),
         (session, "session", plain),
         (fence, "fence", opt_plain),
+        (turn_id, "turnId" | "turn_id", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(

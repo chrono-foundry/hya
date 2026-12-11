@@ -230,33 +230,14 @@ impl Request<'_> {
         m: Method<I, O>,
         req: Packet<I, AttachmentData>,
         init: NonZeroU64,
-        mut on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
+        on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
     ) -> Result<Packet<O, AttachmentData>, CallError> {
-        let counted = self.host.counted.ok_or(STATUS_UNIMPLEMENTED)?;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let enc = self.context.encoding;
-        let pkt = req.encode(enc)?;
-        let (mut guard, done) = unsafe {
-            self.host.start_call(
-                self.context,
-                m.id.interface,
-                m.id.method,
-                pkt,
-                Some((counted, tx)),
-            )
-        }?;
-        let grant = |n| match unsafe { (counted.1)(self.host.ctx, guard.2, n) } {
-            STATUS_OK | STATUS_NOT_FOUND | STATUS_CANCELLED => Ok(()),
-            code => Err(CallError::from(code)),
-        };
-        grant(init.get())?;
-        while let Some(f) = rx.recv().await {
-            let extra = on_frame(f?.decode(enc)?);
-            if extra != 0 {
-                grant(extra)?;
-            }
+        // SAFETY: this request keeps its host endpoint and call context live.
+        unsafe {
+            self.host
+                .call_counted(self.context, m, req, init, on_frame)
+                .await
         }
-        Result::<Encoded<AttachmentData>, CallError>::from(guard.reply(done).await)?.decode(enc)
     }
 }
 
@@ -305,6 +286,41 @@ impl Host {
             Err(c) => Response::status(c),
         }
     }
+    /// Issue a typed counted reverse call with the supplied context.
+    ///
+    /// # Safety
+    /// The host endpoint and context must be valid until the call completes or is dropped.
+    pub async unsafe fn call_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
+        self,
+        context: Context,
+        m: Method<I, O>,
+        req: Packet<I, AttachmentData>,
+        init: NonZeroU64,
+        mut on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
+    ) -> Result<Packet<O, AttachmentData>, CallError> {
+        let counted = self.counted.ok_or(STATUS_UNIMPLEMENTED)?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let enc = context.encoding;
+        let pkt = req.encode(enc)?;
+        let (mut guard, done) = unsafe {
+            self.start_call(
+                context,
+                m.id.interface,
+                m.id.method,
+                pkt,
+                Some((counted, tx)),
+            )
+        }?;
+        guard.grant(counted.1, init.get())?;
+        while let Some(f) = rx.recv().await {
+            let extra = on_frame(f?.decode(enc)?);
+            if extra != 0 {
+                guard.grant(counted.1, extra)?;
+            }
+        }
+        Result::<Encoded<AttachmentData>, CallError>::from(guard.reply(done).await)?.decode(enc)
+    }
+
     unsafe fn start_call(
         self,
         c: Context,
@@ -379,6 +395,13 @@ struct Reverse {
 }
 struct CancelGuard(Host, Option<CancelFn>, Cancel);
 impl CancelGuard {
+    fn grant(&self, grant: GrantFn, count: u64) -> Result<(), CallError> {
+        match unsafe { grant(self.0.ctx, self.2, count) } {
+            STATUS_OK | STATUS_NOT_FOUND | STATUS_CANCELLED => Ok(()),
+            code => Err(code.into()),
+        }
+    }
+
     async fn reply(&mut self, rx: oneshot::Receiver<Response>) -> Response {
         let r = rx
             .await

@@ -30,7 +30,7 @@ use futures::{StreamExt as _, future::BoxFuture};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
-    SessionId, SessionKind,
+    SessionId, SessionKind, TurnId,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -175,9 +175,10 @@ impl<F> Drop for HostContextFuture<F> {
     }
 }
 
-fn empty_outcome(session: SessionId) -> TurnOutcome {
+fn empty_outcome(session: SessionId, turn_id: Option<TurnId>) -> TurnOutcome {
     TurnOutcome {
         session,
+        turn_id,
         message_id: None,
         finish_reason: None,
         output_text: String::new(),
@@ -186,15 +187,44 @@ fn empty_outcome(session: SessionId) -> TurnOutcome {
     }
 }
 
-fn extract_turn_outcome(session: SessionId, proj: &Projection) -> TurnOutcome {
+async fn extract_turn_outcome(
+    engine: &SessionEngine,
+    session: SessionId,
+    turn_id: Option<TurnId>,
+    message: MessageId,
+    result: Result<DrivenTurnEnd, CoreError>,
+) -> Result<TurnOutcome, HostError> {
+    let end = match result {
+        Err(CoreError::Cancelled) if turn_id.is_some() => {
+            DrivenTurnEnd::Finished(FinishReason::Cancelled)
+        }
+        other => other.map_err(map_turn)?,
+    };
+    let finish = match end {
+        DrivenTurnEnd::Skipped => return Ok(empty_outcome(session, turn_id)),
+        DrivenTurnEnd::SidecarLost => return Err(unavail(SIDECAR_LOST)),
+        DrivenTurnEnd::SidecarLostStopFailed(e) => {
+            return Err(unavail(format!(
+                "{SIDECAR_LOST}; sidecar did not stop: {e}"
+            )));
+        }
+        DrivenTurnEnd::Finished(finish) => finish,
+    };
+    let proj = engine
+        .read_projection_shared(session)
+        .await
+        .map_err(map_core)?;
     let Some(msg) = proj
         .session
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant)
+        .find(|m| m.id == message && m.role == Role::Assistant)
     else {
-        return empty_outcome(session);
+        return Ok(TurnOutcome {
+            finish_reason: Some(finish),
+            ..empty_outcome(session, turn_id)
+        });
     };
     let output_text = msg
         .parts
@@ -204,14 +234,15 @@ fn extract_turn_outcome(session: SessionId, proj: &Projection) -> TurnOutcome {
             _ => None,
         })
         .collect();
-    TurnOutcome {
+    Ok(TurnOutcome {
         session,
+        turn_id,
         message_id: Some(msg.id),
         finish_reason: msg.finish,
         output_text,
         error: None,
         route_outcomes: Vec::new(),
-    }
+    })
 }
 
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
@@ -698,6 +729,7 @@ impl AppHostRuntime {
         &self,
         req: TurnSpawnRequest,
         starter: Option<&str>,
+        started: Option<TurnStarted>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
         if cancel.is_cancelled() {
@@ -737,6 +769,11 @@ impl AppHostRuntime {
             )
             .await
             .map_err(map_core)?;
+        let lease = engine.try_begin_turn(child).map_err(map_turn)?;
+        let turn_id = lease.turn_id();
+        if let Some(started) = started {
+            started(child, turn_id).await?;
+        }
         let b = engine
             .bind_session_runtime(req.parent.unwrap_or(child), &wd)
             .await
@@ -755,15 +792,28 @@ impl AppHostRuntime {
             workdir: wd,
             reasoning: self.default_agent.reasoning,
         };
-        engine
-            .run_bound_turn(child, &spec, b, cancel, None)
-            .await
-            .map_err(map_core)?;
-        let proj = engine
-            .read_projection_shared(child)
-            .await
-            .map_err(map_core)?;
-        Ok(extract_turn_outcome(child, &proj))
+        let turn = DrivenTurn {
+            agent: spec,
+            binding: b,
+            resolved: None,
+            claim: None,
+            guidance: None,
+            route: None,
+            lease: Some(lease),
+            admitted_prompt: None,
+        };
+        let message = MessageId::new();
+        let result = engine
+            .run_driven_turn_with_admission(
+                child,
+                turn,
+                &self.fenced_sidecars,
+                None,
+                cancel,
+                message,
+            )
+            .await;
+        extract_turn_outcome(&engine, child, Some(turn_id), message, result).await
     }
 
     async fn run_turn_inner(
@@ -771,6 +821,7 @@ impl AppHostRuntime {
         req: TurnStartRequest,
         starter: Option<&str>,
         admission: Option<Arc<dyn TurnAdmission>>,
+        started: Option<TurnStarted>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
         if cancel.is_cancelled() {
@@ -806,6 +857,10 @@ impl AppHostRuntime {
         };
         if lease.is_none() && (fenced || req.prompt.is_some() || cancel.is_cancelled()) {
             return Err(HostError::Cancelled);
+        }
+        let turn_id = lease.as_ref().map(|lease| lease.turn_id());
+        if let (Some(started), Some(turn_id)) = (started, turn_id) {
+            started(session, turn_id).await?;
         }
         let (binding, spec, resolved) = if fenced {
             let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
@@ -908,9 +963,12 @@ impl AppHostRuntime {
             let slot = Arc::clone(&adm_err);
             let engine = engine.clone();
             let claim = req.actor_claim;
-            let cb: DrivenTurnAdmission = Box::new(move || {
+            let cb: DrivenTurnAdmission = Box::new(move |cancel| {
                 Box::pin(async move {
-                    let prompt = adm.admit().await.map_err(|e| {
+                    let prompt = adm.admit(turn_id, cancel.clone()).await.map_err(|e| {
+                        if cancel.is_cancelled() && matches!(e, HostError::Cancelled) {
+                            return CoreError::Cancelled;
+                        }
                         let m = e.to_string();
                         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
                         CoreError::Invalid(m)
@@ -955,37 +1013,26 @@ impl AppHostRuntime {
             lease,
             admitted_prompt,
         };
-        let end = engine
+        let message = MessageId::new();
+        let result = engine
             .run_driven_turn_with_admission(
                 session,
                 turn,
                 &self.fenced_sidecars,
                 driven_adm,
                 cancel,
+                message,
             )
-            .await
-            .map_err(|e| {
-                adm_err
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                    .unwrap_or_else(|| map_turn(e))
-            })?;
-        match end {
-            DrivenTurnEnd::Skipped => return Ok(empty_outcome(session)),
-            DrivenTurnEnd::SidecarLost => return Err(unavail(SIDECAR_LOST)),
-            DrivenTurnEnd::SidecarLostStopFailed(e) => {
-                return Err(unavail(format!(
-                    "{SIDECAR_LOST}; sidecar did not stop: {e}"
-                )));
-            }
-            DrivenTurnEnd::Finished(_) => {}
+            .await;
+        if result.is_err()
+            && let Some(err) = adm_err
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            return Err(err);
         }
-        let proj = engine
-            .read_projection_shared(session)
-            .await
-            .map_err(map_core)?;
-        let mut out = extract_turn_outcome(session, &proj);
+        let mut out = extract_turn_outcome(&engine, session, turn_id, message, result).await?;
         out.route_outcomes = route
             .as_ref()
             .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
@@ -1130,12 +1177,12 @@ impl HostRuntime for AppHostRuntime {
             if let Some(f) = lease_fence(lease) { self.fenced_sidecars.release(&f).await; }
             Ok(())
         }
-        run_turn(req: TurnStartRequest, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, None, cancel).await }
-        run_turn_with_admission(req: TurnStartRequest, adm: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, Some(adm), cancel).await }
+        run_turn(req: TurnStartRequest, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, None, None, cancel).await }
+        run_turn_with_admission(req: TurnStartRequest, adm: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, Some(adm), None, cancel).await }
         stop_fenced_sidecar(claim: ActorClaim) -> () { self.fenced_sidecars.release_checked(&claim).await.map_err(map_core) }
-        spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, None, cancel).await }
-        spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), cancel).await }
-        run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, cancel).await }
+        spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, None, None, cancel).await }
+        spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), started, cancel).await }
+        run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, started: Option<TurnStarted>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, started, cancel).await }
         list_interactions(bundle: &'a str, session: Option<SessionId>) -> Vec<h::PendingInteraction> {
             let Some(queues) = self.interactions.get() else { return Ok(Vec::new()); };
             let all = queues.permissions.list().await.into_iter().filter_map(permission_interaction)
@@ -1300,11 +1347,18 @@ impl HostRuntime for AppHostRuntime {
             let ev = Event::Extension { session, bundle: bundle.into(), kind: kind.into(), payload };
             self.append_events(session, claim, vec![ev]).await?.pop().ok_or_else(|| HostError::Internal("append_extension_event produced no envelope".into()))
         }
-        cancel_turn(session: SessionId, reason: Option<String>) -> bool {
+        cancel_turn(session: SessionId, reason: Option<String>, turn_id: Option<String>) -> bool {
+            if turn_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err(bad("turn_id must not be blank"));
+            }
             let cause = reason.map_or(FinishCause::UserCancel, |r| serde_json::from_value(Value::String(r)).unwrap_or(FinishCause::Other));
-            Ok(self.engine()?.cancel_turn(session, cause))
+            let engine = self.engine()?;
+            Ok(match turn_id.as_deref() {
+                Some(id) => engine.cancel_turn_with_id(session, cause, id),
+                None => engine.cancel_turn(session, cause),
+            })
         }
-        turn_status(session: SessionId) -> TurnStatus { Ok(if self.engine()?.turn_active(session) { TurnStatus::Running } else { TurnStatus::Idle }) }
+        turn_status(session: SessionId) -> TurnStatus { Ok(self.engine()?.active_turn_id(session).map_or(TurnStatus::Idle, TurnStatus::Running)) }
         compact_window(_model: &'a ModelRef, _messages: &'a [Message]) -> Option<String> { Ok(None) }
         resolve_model_route(entries: &'a [ModelRouteEntry]) -> ResolvedModelRoute {
             if entries.is_empty() { return Err(bad("explicit model route must declare at least one candidate")); }

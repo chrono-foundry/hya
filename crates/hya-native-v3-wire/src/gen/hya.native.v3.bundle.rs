@@ -984,6 +984,9 @@ pub struct AdmitRequest {
     #[prost(message, optional, tag = "3")]
     #[serde(rename = "fence", skip_serializing_if = "Option::is_none")]
     pub fence: ::core::option::Option<super::SessionFence>,
+    #[prost(string, optional, tag = "4")]
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

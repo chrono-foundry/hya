@@ -513,6 +513,7 @@ message WriteResponse {
 // Absent message_id skips the turn cleanly. Completion errors reject admission.
 service Admission {
   option (hya.native.v3.interface_id) = 106;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Admit(AdmitRequest) returns (AdmitResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -523,6 +524,7 @@ message AdmitRequest {
   uint64 handle = 1;
   string session = 2;
   SessionFence fence = 3;
+  optional string turn_id = 4;
 }
 
 message AdmitResponse {

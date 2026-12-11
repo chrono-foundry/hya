@@ -43,7 +43,7 @@ impl JobSink for AppJobSink {
             let Some(h) = host.upgrade() else {
                 return false;
             };
-            matches!(h.turn_status(session).await, Ok(TurnStatus::Running))
+            matches!(h.turn_status(session).await, Ok(TurnStatus::Running(_)))
         })
     }
     fn wake(&self, session: SessionId, prompt: String) -> BoxFuture<'static, WakeOutcome> {

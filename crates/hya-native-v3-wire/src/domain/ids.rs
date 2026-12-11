@@ -141,6 +141,11 @@ pub struct SessionIdParseError(
 );
 
 uuid_id!(MessageId, "msg", "Transcript message id (`msg_` + UUIDv7).");
+uuid_id!(
+    TurnId,
+    "turn",
+    "Turn execution lease id (`turn_` + UUIDv7)."
+);
 uuid_id!(PartId, "part", "Content part id (`part_` + UUIDv7).");
 uuid_id!(
     ToolCallId,

@@ -348,7 +348,7 @@ pub const INTERFACES: &[(&str, u32)] = &[
 pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.host.SessionStore", 1, 1),
     ("hya.native.v3.host.BundleStorage", 2, 1),
-    ("hya.native.v3.host.TurnRunner", 3, 1),
+    ("hya.native.v3.host.TurnRunner", 3, 2),
     ("hya.native.v3.host.ModelCaller", 4, 1),
     ("hya.native.v3.host.EventBus", 5, 1),
     ("hya.native.v3.host.CatalogReader", 6, 2),
@@ -367,7 +367,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.bundle.Driver", 103, 1),
     ("hya.native.v3.bundle.BundleApi", 104, 1),
     ("hya.native.v3.bundle.UriHandler", 105, 1),
-    ("hya.native.v3.bundle.Admission", 106, 1),
+    ("hya.native.v3.bundle.Admission", 106, 2),
     ("hya.native.v3.bundle.Reducer", 107, 1),
     ("hya.native.v3.bundle.Tool", 108, 2),
     ("hya.native.v3.bundle.Rewriter", 109, 1),
@@ -407,7 +407,7 @@ pub mod bundle {
         WRITE: write(crate::wire::bundle::WriteRequest) -> crate::wire::bundle::WriteResponse = (2, 1);
     }
     crate::rpc::service! {
-        admission = (106, 1);
+        admission = (106, 2);
         ADMIT: admit(crate::wire::bundle::AdmitRequest) -> crate::wire::bundle::AdmitResponse = (1, 1);
     }
     crate::rpc::service! {
@@ -478,7 +478,7 @@ pub mod host {
         LIST_CLAIMS: list_claims(crate::wire::host::ListClaimsRequest) -> crate::wire::host::ListClaimsResponse = (10, 1);
     }
     crate::rpc::service! {
-        turn_runner = (3, 1);
+        turn_runner = (3, 2);
         RUN_TURN: run_turn(crate::wire::host::TurnStartInput) -> crate::wire::host::TurnOutcome = (1, 1);
         RUN_TURN_WITH_ADMISSION: run_turn_with_admission(crate::wire::host::RunTurnWithAdmissionRequest) -> crate::wire::host::TurnOutcome = (2, 1);
         STOP_FENCED_SIDECAR: stop_fenced_sidecar(crate::wire::SessionFence) -> crate::wire::Empty = (3, 1);

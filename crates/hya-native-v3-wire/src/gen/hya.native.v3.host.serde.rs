@@ -515,6 +515,7 @@ crate::protojson::impl_de_msg!(
         (error, "error", opt_plain),
         (route_outcomes, "routeOutcomes" | "route_outcomes", plain),
         (output_body, "outputBody" | "output_body", opt_plain),
+        (turn_id, "turnId" | "turn_id", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -544,6 +545,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (session, "session", plain),
         (reason, "reason", opt_plain),
+        (turn_id, "turnId" | "turn_id", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -559,6 +561,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (state, "state", enum(crate::wire::host::TurnState)),
         (diagnostic, "diagnostic", opt_plain),
+        (turn_id, "turnId" | "turn_id", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(

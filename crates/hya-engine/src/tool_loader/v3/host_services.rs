@@ -12,7 +12,7 @@ use crate::tool::{
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain;
 use hya_native_v3_wire::domain::{
-    self as p, ActorClaim, ActorEpoch, MessageId, SESSION_FENCE_CLAIMS, SessionId,
+    self as p, ActorClaim, ActorEpoch, MessageId, SESSION_FENCE_CLAIMS, SessionId, TurnId,
 };
 use hya_native_v3_wire::{
     dispatch::{
@@ -305,7 +305,7 @@ helpers! {
         ok_with(|r| {
             let (output_text, output_body) = text(r, &v.output_text)?;
             r.message = h::TurnOutcome {
-                session: v.session.to_string(), message_id: v.message_id.map(|i| i.to_string()),
+                session: v.session.to_string(), turn_id: v.turn_id.map(|id| id.to_string()), message_id: v.message_id.map(|i| i.to_string()),
                 finish_reason: v.finish_reason.map_or(0, finish), output_text, output_body, error: v.error,
                 route_outcomes: v.route_outcomes.into_iter().map(|o| h::RouteOutcome {
                     step: o.step, candidate_index: o.candidate_index, model: Some(model(&o.model)), reasoning: o.reasoning,
@@ -824,15 +824,24 @@ struct Admission {
     session: SessionId,
 }
 impl abi::TurnAdmission for Admission {
-    fn admit<'a>(
-        &'a self,
-    ) -> BoxFuture<'a, std::result::Result<Option<MessageId>, abi::HostError>> {
+    fn admit(
+        &self,
+        turn_id: Option<TurnId>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, std::result::Result<Option<MessageId>, abi::HostError>> {
         Box::pin(async move {
             let res: Result<_> = async {
+                if cancel.is_cancelled() {
+                    return Err(STATUS_CANCELLED.into());
+                }
                 let peer = self.call.peer(admission::ID, self.request.handle)?;
-                let (out, run) = peer.invoke(admission::ADMIT, self.call.options, Packet::new(self.request.clone()), Some(self.session))?;
+                let request = bundle::AdmitRequest {
+                    turn_id: turn_id.map(|id| id.to_string()),
+                    ..self.request.clone()
+                };
+                let (out, run) = peer.invoke(admission::ADMIT, self.call.options, Packet::new(request), Some(self.session))?;
                 let id = run.id();
-                let rep = tokio::select! { r = run.wait() => r, _ = self.call.cancelled() => { out.cancel(id); return Err(STATUS_CANCELLED.into()); } };
+                let rep = tokio::select! { r = run.wait() => r, _ = cancel.cancelled() => { out.cancel(id); return Err(STATUS_CANCELLED.into()); } };
                 bounded(Result::<Encoded<Attachment>>::from(rep)?)?.decode::<bundle::AdmitResponse>(self.call.options.encoding)?.message.message_id.as_deref().map(parse).transpose()
             }.await;
             res.map_err(|e| match e.code {
@@ -1566,17 +1575,44 @@ rpc_impl! { bundle_storage {
     },
 }}
 
+async fn turn_started(call: &Incoming) -> Result<Option<abi::TurnStarted>> {
+    if call.require_counted().is_err() {
+        return Ok(None);
+    }
+    // Wait for credit before acquiring a turn lease.
+    call.wait_for_frame_credit().await?;
+    let call = call.clone();
+    Ok(Some(Box::new(move |session, turn_id| {
+        Box::pin(async move {
+            frame(
+                &call,
+                Packet::new(stream::TurnStarted {
+                    session: session.to_string(),
+                    turn_id: turn_id.to_string(),
+                }),
+            )
+            .await
+            .map_err(|e| match e.code {
+                STATUS_CANCELLED => abi::HostError::Cancelled,
+                _ => abi::HostError::Internal(e.to_string()),
+            })
+        })
+    })))
+}
+
 rpc_impl! { turn_runner {
     run_turn(self, c, r: h::TurnStartInput) -> h::TurnOutcome => {
         let req = self.turn_req(&r.message, decode_body(&r, &r.message.metadata)?).await?;
-        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, None, cx)).await?)
+        let started = turn_started(c).await?;
+        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, None, started, cx)).await?)
     },
     run_turn_with_admission(self, c, r: h::RunTurnWithAdmissionRequest) -> h::TurnOutcome => {
         let handle = r.message.admission_handle; c.peer(admission::ID, handle)?;
         let inp = required(r.message.turn.as_ref(), "turn")?;
         let req = self.turn_req(inp, decode_body(&r, &inp.metadata)?).await?;
-        let adm = Arc::new(Admission { call: c.clone(), session: req.session, request: bundle::AdmitRequest { handle, session: inp.session.clone(), fence: inp.actor_claim.clone() } });
-        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, Some(adm), cx)).await?)
+        let adm = Arc::new(Admission { call: c.clone(), session: req.session, request: bundle::AdmitRequest { handle, session: inp.session.clone(), fence: inp.actor_claim.clone(), turn_id: None } });
+        let started = turn_started(c).await?;
+        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, Some(adm), started, cx)).await?)
     },
     stop_fenced_sidecar(self, _c, r: w::SessionFence) -> w::Empty => {
         let cl = required(self.fence(Some(&r.message)).await?, "session fence")?;
@@ -1588,16 +1624,19 @@ rpc_impl! { turn_runner {
         let metadata = decode_body(&r, &i.metadata)?;
         check_session_metadata(metadata.as_ref())?;
         let req = abi::TurnSpawnRequest { parent: i.parent.as_deref().map(parse).transpose()?, agent: i.agent.clone().into(), model: i.model.as_ref().map(model_ref), workdir: i.workdir.clone().map(path), title: i.title.clone(), prompt: i.prompt.clone(), metadata };
-        turn_outcome(cancellable(c, |cx| self.host.spawn_bundle_session_and_run(&self.bundle, req, cx)).await?)
+        let started = turn_started(c).await?;
+        turn_outcome(cancellable(c, |cx| self.host.spawn_bundle_session_and_run(&self.bundle, req, started, cx)).await?)
     },
-    cancel_turn(self, _c, r: h::CancelTurnRequest) -> h::CancelTurnResponse => ok(h::CancelTurnResponse { signalled: self.host.cancel_turn(parse(&r.message.session)?, r.message.reason).await.he()? }),
+    cancel_turn(self, _c, r: h::CancelTurnRequest) -> h::CancelTurnResponse => ok(h::CancelTurnResponse { signalled: self.host.cancel_turn(parse(&r.message.session)?, r.message.reason, r.message.turn_id).await.he()? }),
     turn_status(self, _c, r: w::SessionRef) -> h::TurnStatusResponse => {
-        let (st, diagnostic) = match self.host.turn_status(parse(&r.message.session)?).await.he()? {
-            abi::TurnStatus::Idle => (h::TurnState::Idle, None), abi::TurnStatus::Running => (h::TurnState::Running, None),
-            abi::TurnStatus::Completed => (h::TurnState::Completed, None), abi::TurnStatus::Cancelled => (h::TurnState::Cancelled, None),
-            abi::TurnStatus::Failed(e) => (h::TurnState::Failed, Some(e)),
+        let (st, diagnostic, turn_id) = match self.host.turn_status(parse(&r.message.session)?).await.he()? {
+            abi::TurnStatus::Idle => (h::TurnState::Idle, None, None),
+            abi::TurnStatus::Running(id) => (h::TurnState::Running, None, Some(id.to_string())),
+            abi::TurnStatus::Completed => (h::TurnState::Completed, None, None),
+            abi::TurnStatus::Cancelled => (h::TurnState::Cancelled, None, None),
+            abi::TurnStatus::Failed(e) => (h::TurnState::Failed, Some(e), None),
         };
-        ok(h::TurnStatusResponse { state: st as i32, diagnostic })
+        ok(h::TurnStatusResponse { state: st as i32, diagnostic, turn_id })
     },
     user_text(self, _c, r: h::UserTextRequest) -> h::UserTextResponse => {
         let v = self.host.user_text(parse(&r.message.session)?, r.message.text).await.he()?;

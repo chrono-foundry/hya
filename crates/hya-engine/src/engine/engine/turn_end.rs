@@ -99,6 +99,11 @@ impl SessionEngine {
         .await
     }
 
+    pub fn cancel_turn_with_id(&self, s: SessionId, c: FinishCause, turn_id: &str) -> bool {
+        self.turn_gate
+            .cancel_where(s, c, |t| t.turn_id.to_string() == turn_id)
+    }
+
     pub fn cancel_turn(&self, s: SessionId, c: FinishCause) -> bool {
         self.turn_gate.cancel_where(s, c, |_| true)
     }

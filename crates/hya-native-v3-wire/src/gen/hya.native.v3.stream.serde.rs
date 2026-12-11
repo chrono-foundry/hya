@@ -81,6 +81,14 @@ crate::protojson::impl_de_msg!(
         (envelopes, "envelopes", plain),
     ]
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TurnStarted,
+    fields: [
+        (session, "session", plain),
+        (turn_id, "turnId" | "turn_id", plain),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     ModelChunk,
