@@ -27,4 +27,5 @@ Adds native ABI v3 interfaces for runtime context, pending interactions, turn id
 
 ## Internal
 
+- **Release signatures use Rekor v2.** `release.yml` signs `SHA256SUMS` and the ABI SDK and kit archives with cosign v3 against Sigstore's Rekor v2 log and timestamp authority, retrying each file. hya 0.61 and later already verify these bundles. GitHub build attestations no longer block a release when Rekor v1 is down.
 - **CI (#384, #401, #406).** macOS jobs run on `macos-26`; watchdog, shell-timing, foreground Bash leftover, and SQLite read-timeout tests are stabilized.

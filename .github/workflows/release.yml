@@ -275,8 +275,11 @@ jobs:
             cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
             "$installed/bin/hya" bundle verify --conformance ./conformance.so
           )
+      # GitHub attestations still go to Rekor v1; nothing in hya verifies them,
+      # so a v1 outage must not block the release.
       - name: Attest release assets
         if: github.ref_type == 'tag'
+        continue-on-error: true
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -360,8 +363,9 @@ jobs:
           cp CHANGELOG.md RELEASE_NOTES.md
           printf "\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" "${GITHUB_REF_NAME#v}" >> RELEASE_NOTES.md
       - name: Install Cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # hya update verifies SHA256SUMS.sigstore.json before it trusts SHA256SUMS.
+      # Rekor v2 plus a TSA timestamp; hya's pinned trusted root covers both.
       - name: Sign SHA256SUMS, ABI SDK and kit archives with keyless Sigstore bundles
         shell: bash
         run: |
@@ -371,10 +375,17 @@ jobs:
           test "${#kits[@]}" -eq 3
           sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
           test "${#sdks[@]}" -eq 3
+          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
           for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
-            cosign sign-blob --yes --new-bundle-format --bundle "${archive}.sigstore.json" "$archive"
+            for attempt in 1 2 3; do
+              cosign sign-blob --yes --signing-config "$RUNNER_TEMP/signing-config.json" \
+                --bundle "${archive}.sigstore.json" "$archive" && break
+              test "$attempt" -lt 3
+              sleep 15
+            done
           done
       - name: Attest combined checksums
+        continue-on-error: true
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
