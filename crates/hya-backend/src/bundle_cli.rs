@@ -129,10 +129,12 @@ fn split_long_flag(token: &OsStr) -> Option<(&str, Option<&OsStr>)> {
     }
 }
 
-fn is_global(token: &OsString) -> bool {
+fn may_be_global_value(token: &OsString) -> bool {
+    // Bundle options cannot take a separate value beginning with `--profile`.
+    // Keep the profile visible when scanning before bundle commands are mounted.
     matches!(
         split_long_flag(token),
-        Some(("--config" | "--profile" | "--bundles", _) | ("--bare" | "--pure", None))
+        Some(("--config" | "--bundles", _) | ("--bare" | "--pure", None))
     )
 }
 
@@ -215,7 +217,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     Some(a) => takes_val(a),
                     None => {
                         s.ambiguous = true;
-                        argv.get(i + 1).is_some_and(is_global)
+                        argv.get(i + 1).is_some_and(may_be_global_value)
                     }
                 };
             i += 1 + usize::from(extra);
@@ -243,7 +245,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     }
                     None => {
                         s.ambiguous = true;
-                        if cs.peek().is_none() && argv.get(i + 1).is_some_and(is_global) {
+                        if cs.peek().is_none() && argv.get(i + 1).is_some_and(may_be_global_value) {
                             adv = 2;
                         }
                         break;
@@ -355,18 +357,6 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
                 .context("load bundle CLI contributions")?;
             let r = build_command(&cand.active)
                 .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
-            // A bundle in another profile may own a flag before the trailing --profile.
-            if r.path.is_empty()
-                && r.profile.is_none()
-                && argv
-                    .iter()
-                    .any(|a| split_long_flag(a).is_some_and(|(flag, _)| flag == "--profile"))
-            {
-                let all = crate::app::cli_contributions_for_flag_scan(init.pure).await?;
-                if let Ok((command, _)) = build_command(&all) {
-                    r = scan_global_flags(&argv, &command);
-                }
-            }
             apply(&r, true)?;
             if r.config != init.config
                 || r.profile != init.profile
@@ -819,7 +809,6 @@ mod tests {
 
         for token in [b"--profile=\xff".as_slice(), b"--bundles=\xff"] {
             let token = OsStr::from_bytes(token).to_owned();
-            assert!(is_global(&token));
             let scan = scan_global_flags(&["hya".into(), token, "--bare".into()], &root);
             assert!(scan.bare);
             assert!(scan.profile.is_none() && scan.bundles.is_none());

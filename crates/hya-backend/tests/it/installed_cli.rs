@@ -1605,3 +1605,63 @@ fn bundle_round2_converges_on_pins_in_either_target_order() -> TestResult {
     assert_eq!(results[0], results[1]);
     Ok(())
 }
+
+fn install_profile_command(scratch: &Scratch, profile: &str, parent: &str) -> TestResult {
+    let src = scratch.0.join(profile);
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join(LIB), stripped_example_bytes()?)?;
+    std::fs::write(
+        src.join("bundle.yaml"),
+        format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: local/{profile}, version: 1.0.0, publisher: local }}\n\
+             runtime: {{ kind: native, abi_version: 3, library: {LIB}, capabilities: [drivers] }}\n\
+             profile: {{ name: {profile} }}\n\
+             cli:\n  - name: bot-run\n    {parent}\n    driver: echo\n    args: [{{ id: loud, short: l, long: loud, value: flag }}]\n"
+        ),
+    )?;
+    let pkg = scratch.0.join(format!("{profile}.hyabundle"));
+    let out = scratch
+        .hya()
+        .args(["bundle", "pack"])
+        .arg(src)
+        .arg(&pkg)
+        .output()?;
+    assert_success("pack command fixture", &out);
+    let out = scratch
+        .hya()
+        .args(["bundle", "install", "-y", "--profile-setup"])
+        .arg(pkg)
+        .output()?;
+    assert_success("install command fixture", &out);
+    Ok(())
+}
+
+#[test]
+fn bundle_profile_trailing_flag_on_parent_mounted_command() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-parent-cli")?;
+    install_profile_command(&scratch, "bot", "parent: [session]")?;
+    let out = scratch
+        .hya()
+        .args(["session", "bot-run", "--loud", "--profile", "bot", "--help"])
+        .output()?;
+    assert_success("show parent-mounted command help", &out);
+    assert!(String::from_utf8(out.stdout)?.contains("[from: local/bot]"));
+    Ok(())
+}
+
+#[test]
+fn bundle_profile_trailing_flag_selects_between_same_named_commands() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-colliding-cli")?;
+    install_profile_command(&scratch, "first", "parent: []")?;
+    install_profile_command(&scratch, "second", "parent: []")?;
+    for profile in ["first", "second"] {
+        let flag = format!("--profile={profile}");
+        let out = scratch
+            .hya()
+            .args(["bot-run", "-l", &flag, "--help"])
+            .output()?;
+        assert_success("show help for selected profile's command", &out);
+        assert!(String::from_utf8(out.stdout)?.contains(&format!("[from: local/{profile}]")));
+    }
+    Ok(())
+}
