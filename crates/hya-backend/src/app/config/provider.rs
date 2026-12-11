@@ -933,20 +933,27 @@ fn eff_model(
         compat.overlay(&m.meta.compat);
     }
     let costs = [
+        cfg.and_then(|m| m.meta.cost),
         row.and_then(|r| r.cost),
         synced.and_then(|m| m.cost),
         offline.and_then(|m| m.cost),
     ];
-    let cost = cfg
-        .and_then(|m| m.meta.cost)
-        .or_else(|| {
-            costs.into_iter().flatten().next().map(|c| ModelCost {
-                cache_read: costs.into_iter().flatten().find_map(|x| x.cache_read),
-                cache_write: costs.into_iter().flatten().find_map(|x| x.cache_write),
+    let litellm = || p.litellm.as_ref()?.get(&p.id, id);
+    let cost = match costs.into_iter().flatten().next() {
+        Some(c) => {
+            // LiteLLM never prices a model that an earlier source prices. It
+            // only fills a cache rate that a user override leaves out.
+            let last = costs[0].and_then(|_| litellm());
+            let rate =
+                |f: fn(&ModelCost) -> Option<f64>| costs.iter().flatten().chain(&last).find_map(f);
+            Some(ModelCost {
+                cache_read: rate(|x| x.cache_read),
+                cache_write: rate(|x| x.cache_write),
                 ..c
             })
-        })
-        .or_else(|| p.litellm.as_ref()?.get(&p.id, id));
+        }
+        None => litellm(),
+    };
     ModelEntry {
         id: id.into(),
         kind: kind.into(),
@@ -3065,9 +3072,11 @@ models = ["hya-fixture-base", "hya-fixture-bare"]
             .and_then(|m| m.cost);
         assert!(offline.is_some());
         assert_eq!(cost(&cfg, "openai", "gpt-5"), offline);
+        // The override's rates win. models.dev fills the cache-read rate
+        // before LiteLLM can; only LiteLLM has the cache-write rate.
         assert_eq!(
             cost(&cfg, "openai", "hya-fixture-override"),
-            ModelCost::checked(12.0, 17.0, None, None)
+            ModelCost::checked(12.0, 17.0, Some(0.75), Some(0.5))
         );
 
         std::fs::write(
@@ -3080,6 +3089,56 @@ models = ["hya-fixture-base", "hya-fixture-bare"]
             cost(&disabled, "openai", "hya-fixture-synced"),
             ModelCost::checked(3.0, 4.0, None, None)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_cost_override_keeps_fetched_cache_rates() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", tmp.path());
+        env.remove("HYA_DISABLE_MODELS_FETCH");
+        let config = tmp.path().join("config");
+        let cache = crate::version::paths::cache_dir().unwrap();
+        std::fs::create_dir_all(&config)?;
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(
+            cache.join("models-registry.json"),
+            r#"{"openai":{"models":{"hya-fixture-cached":{"cost":{
+                "input":9.0,"output":9.0,"cache_read":0.3,"cache_write":3.75
+            }}}}}"#,
+        )?;
+        std::fs::write(
+            config.join("models.toml"),
+            r#"schema_version = 1
+[catalog]
+discover_local = false
+litellm = false
+[providers.openai]
+api_key = "fixture-key"
+[providers.openai.models.hya-fixture-cached]
+cost = { input = 3.0, output = 15.0 }
+"#,
+        )?;
+        let cfg = resolve(parse()?.unwrap(), &Arc::new(ProviderKinds::core())).await?;
+        let price = cfg
+            .catalog
+            .models()
+            .iter()
+            .find(|r| r.model_id == "hya-fixture-cached")
+            .unwrap()
+            .capabilities
+            .cost;
+        assert_eq!(price, ModelCost::checked(3.0, 15.0, Some(0.3), Some(3.75)));
+        let usd = price
+            .unwrap()
+            .usd_for(hya_native_v3_wire::domain::TokenUsage {
+                input: 10_000,
+                output: 5_000,
+                cache_read: 2_000_000,
+                ..Default::default()
+            });
+        assert!((usd.unwrap() - 0.705).abs() < 1e-12, "{usd:?}");
         Ok(())
     }
 

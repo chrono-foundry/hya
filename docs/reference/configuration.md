@@ -406,7 +406,9 @@ Model prices are in USD per million tokens. Hya checks these sources in order:
 4. The offline model registry bundled with Hya.
 5. The [LiteLLM price catalog](https://models.litellm.ai/), if `catalog.litellm` is enabled.
 
-A `cost = { ... }` on any model, including a built-in provider's model, overrides every fetched price. LiteLLM is only used when none of the earlier sources has a price. Its lookup matches the provider ID (not the protocol `kind`) and tries the provider-qualified model ID before the bare model ID. It only uses base-tier rates; tiered, batch, flex, and priority rates are ignored.
+A `cost = { ... }` on any model, including a built-in provider's model, overrides every fetched price: each rate it sets wins. LiteLLM only prices a model when none of the earlier sources has a price. Its lookup matches the provider ID (not the protocol `kind`) and tries the provider-qualified model ID before the bare model ID. It only uses base-tier rates; tiered, batch, flex, and priority rates are ignored.
+
+The first source with a price supplies `input` and `output`. A cache rate that source omits (`cache_read`, `cache_write`) comes from the next source in the list that has it. LiteLLM fills a missing cache rate only for a `cost = { ... }` override. If no source has the cache rate, Hya prices those cache tokens at the `input` rate, so set `cache_read` and `cache_write` in an override when the provider bills them differently.
 
 Detailed per-model token limits, reasoning variants, modalities, and USD/1M token costs:
 
