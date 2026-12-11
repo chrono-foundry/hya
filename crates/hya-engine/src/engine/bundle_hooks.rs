@@ -1,5 +1,7 @@
 use crate::engine::hooks::{HookChain, HookEntry};
-use crate::tool::{Action, AskOutcome, Decision, PermissionInterceptor, Resource};
+use crate::tool::{
+    Action, AskOutcome, Decision, PermissionInterceptor, PermissionToolCall, Resource,
+};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
 use std::sync::Arc;
@@ -23,20 +25,22 @@ impl PermissionInterceptor for BundlePermissionInterceptor {
     fn intercept<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
-        Box::pin(async move { self.intercept_with_expiry(s, a, r).await.0 })
+        Box::pin(async move { self.intercept_with_expiry(s, c, a, r).await.0 })
     }
     fn intercept_with_expiry<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, AskOutcome> {
         Box::pin(async move {
             self.0
-                .permission_ask_with_expiry(s, Some(&self.1), a, r)
+                .permission_ask_with_expiry(s, Some(&self.1), c.map(|c| &**c), a, r)
                 .await
         })
     }

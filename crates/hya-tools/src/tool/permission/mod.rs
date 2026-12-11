@@ -96,6 +96,13 @@ pub struct AskRequest {
     pub remember: RememberScope,
     pub reply: oneshot::Sender<Decision>,
 }
+/// The tool call a permission check belongs to, with its effective input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionToolCall {
+    pub call_id: ToolCallId,
+    pub tool: String,
+    pub input: serde_json::Value,
+}
 #[derive(Clone)]
 pub struct PermissionPlane {
     pub(crate) persistent: Arc<Mutex<PermissionRules>>,
@@ -110,7 +117,7 @@ pub struct PermissionPlane {
     pub(crate) asks: mpsc::UnboundedSender<AskRequest>,
     pub(crate) session: Option<SessionId>,
     pub(crate) message_id: Option<MessageId>,
-    pub(crate) call_id: Option<ToolCallId>,
+    pub(crate) tool_call: Option<Arc<PermissionToolCall>>,
     own_call: bool,
     pub(crate) interceptor: Option<Arc<dyn PermissionInterceptor>>,
 }
@@ -333,6 +340,7 @@ pub trait PermissionInterceptor: Send + Sync {
     fn intercept<'a>(
         &'a self,
         session: Option<SessionId>,
+        call: Option<&'a Arc<PermissionToolCall>>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>>;
@@ -340,10 +348,11 @@ pub trait PermissionInterceptor: Send + Sync {
     fn intercept_with_expiry<'a>(
         &'a self,
         session: Option<SessionId>,
+        call: Option<&'a Arc<PermissionToolCall>>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, AskOutcome> {
-        Box::pin(async move { (self.intercept(session, action, resource).await, None) })
+        Box::pin(async move { (self.intercept(session, call, action, resource).await, None) })
     }
 }
 
@@ -454,28 +463,30 @@ impl PermissionInterceptor for ChainInterceptor {
     fn intercept<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
         Box::pin(async move {
-            match self.0.intercept(s, a.clone(), r).await {
+            match self.0.intercept(s, c, a.clone(), r).await {
                 Some(d) => Some(d),
-                None => self.1.intercept(s, a, r).await,
+                None => self.1.intercept(s, c, a, r).await,
             }
         })
     }
     fn intercept_with_expiry<'a>(
         &'a self,
         s: Option<SessionId>,
+        c: Option<&'a Arc<PermissionToolCall>>,
         a: Action,
         r: &'a Resource,
     ) -> BoxFuture<'a, AskOutcome> {
         Box::pin(async move {
-            let (decision, first) = self.0.intercept_with_expiry(s, a.clone(), r).await;
+            let (decision, first) = self.0.intercept_with_expiry(s, c, a.clone(), r).await;
             if decision.is_some() {
                 return (decision, None);
             }
-            let (decision, second) = self.1.intercept_with_expiry(s, a, r).await;
+            let (decision, second) = self.1.intercept_with_expiry(s, c, a, r).await;
             let expires_after = first
                 .into_iter()
                 .chain(second)
@@ -504,7 +515,7 @@ impl PermissionPlane {
             asks,
             session: None,
             message_id: None,
-            call_id: None,
+            tool_call: None,
             own_call: false,
             interceptor: None,
         };
@@ -516,7 +527,7 @@ impl PermissionPlane {
         pub fn for_session(s: SessionId) { session = Some(s); }
         pub fn with_grant_scope(s: GrantScope) { grant_scope = Some(s); }
         pub fn approving_own_call() { own_call = true; }
-        pub fn for_tool_call(m: MessageId, c: ToolCallId) { message_id = Some(m); call_id = Some(c); }
+        pub fn for_tool_call(m: MessageId, c: Arc<PermissionToolCall>) { message_id = Some(m); tool_call = Some(c); }
     }
     getters! {
         pub(crate) fn current_policy -> Arc<PolicyBackend>: |s| s.policy.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -662,10 +673,13 @@ impl PermissionPlane {
             }
         }
     }
+    pub(crate) fn call_id(&self) -> Option<ToolCallId> {
+        self.tool_call.as_ref().map(|c| c.call_id)
+    }
     async fn intercept_check(&self, action: Action, resource: &Resource) -> AskOutcome {
         match &self.interceptor {
             Some(i) => {
-                i.intercept_with_expiry(self.session, action, resource)
+                i.intercept_with_expiry(self.session, self.tool_call.as_ref(), action, resource)
                     .await
             }
             None => (None, None),
@@ -686,7 +700,7 @@ impl PermissionPlane {
             id: PermissionRequestId::new(),
             session: self.session,
             message_id: self.message_id,
-            call_id: self.call_id,
+            call_id: self.call_id(),
             action: a.clone(),
             resource: r.clone(),
             remember: rem,

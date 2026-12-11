@@ -769,7 +769,7 @@ impl CallApproval {
                     id: PermissionRequestId::new(),
                     session: plane.session,
                     message_id: plane.message_id,
-                    call_id: plane.call_id,
+                    call_id: plane.call_id(),
                     action: c.action.clone(),
                     resource: c.resource.clone(),
                     remember: RememberScope {

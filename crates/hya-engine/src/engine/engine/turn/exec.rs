@@ -50,8 +50,8 @@ use crate::tool::permission_batch::{
 };
 use crate::tool::{
     Action, AgentDef, Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane,
-    ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation, ToolResultPolicy,
-    deadline, path as tpath, project_scope, tool_host as th,
+    PermissionToolCall, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation,
+    ToolResultPolicy, deadline, path as tpath, project_scope, tool_host as th,
 };
 
 #[derive(Clone)]
@@ -682,11 +682,16 @@ impl StepEnv {
         audit: &mut Option<AuditDecision>,
     ) -> Result<AuthGrant, ToolError> {
         let call = batch_inv(call_id, resolved, inv, ctx.own_call, input);
+        let tool_call = Arc::new(PermissionToolCall {
+            call_id,
+            tool: resolved.tool.name().into(),
+            input: input.clone(),
+        });
         let (perm, wd, w) = (self.perm(), ctx.wd(), &ctx.engine.workspace_watches);
         let run = async {
             loop {
                 let (gen_id, plane, snap) = perm.step_view();
-                let mut plane = plane.for_tool_call(ctx.message, call.call);
+                let mut plane = plane.for_tool_call(ctx.message, tool_call.clone());
                 if call.own_call {
                     plane = plane.approving_own_call();
                 }
@@ -1090,17 +1095,24 @@ impl TurnToolGate<'_> {
                 let slot = slot
                     .as_mut()
                     .unwrap_or_else(|| unreachable!("undispatched call"));
-                let Some(appr) = slot
+                let Some((prep, (resolved, _), appr)) = slot
                     .prepared
                     .as_ref()
                     .ok()
-                    .and_then(|p| p.approval.as_ref())
+                    .and_then(|p| Some((p, p.tool.as_ref().ok()?, p.approval.as_ref()?)))
                 else {
                     continue;
                 };
                 let mut dec = appr.1.clone();
                 perm.apply_grants(slot.call.call, &mut dec, parent_roots.as_ref());
-                let cp = plane.for_tool_call(ctx.message, slot.call.call);
+                let cp = plane.for_tool_call(
+                    ctx.message,
+                    Arc::new(PermissionToolCall {
+                        call_id: slot.call.call,
+                        tool: resolved.tool.name().into(),
+                        input: prep.input.clone(),
+                    }),
+                );
                 let res = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => break,

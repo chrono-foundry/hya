@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::tool::{Action, Decision, PermissionInterceptor, Resource};
+use crate::tool::{Action, Decision, PermissionInterceptor, PermissionToolCall, Resource};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
 use serde::Serialize;
@@ -28,6 +28,7 @@ impl PermissionInterceptor for PermissionBridge {
     fn intercept<'a>(
         &'a self,
         session: Option<SessionId>,
+        _: Option<&'a Arc<PermissionToolCall>>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {

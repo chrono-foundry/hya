@@ -62,6 +62,7 @@ struct Observer {
 #[derive(Default)]
 struct HookProbe {
     permission_calls: u64,
+    permission_asks: Vec<serde_json::Value>,
     concurrent_permissions: u64,
     before_calls: u64,
     close_calls: u64,
@@ -642,6 +643,19 @@ async fn serve(
                     }
                     Response::ok(Vec::new())
                 }
+                23 => {
+                    let asks = HOOKS
+                        .lock()
+                        .unwrap()
+                        .get(&session)
+                        .map(|p| p.permission_asks.clone())
+                        .unwrap_or_default();
+                    Packet::<_, AttachmentData>::new(w::SessionRef {
+                        session: serde_json::to_string(&asks).unwrap(),
+                    })
+                    .encode(encoding)
+                    .into()
+                }
                 9 => {
                     HOOKS.lock().unwrap().entry(session).or_default().ready = true;
                     HOOK_CHANGED.notify_waiters();
@@ -1209,12 +1223,25 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
     let mut reply = Packet::new(b::InterceptResponse::default());
     reply.message.outcome = match request.message.input.as_ref().unwrap() {
         Input::PermissionAsk(ask) => {
-            HOOKS
-                .lock()
-                .unwrap()
-                .entry(session.into())
-                .or_default()
-                .permission_calls += 1;
+            let input = ask.call.as_ref().map(|c| {
+                c.arguments.as_ref().map(|a| {
+                    serde_json::from_slice::<serde_json::Value>(
+                        &request.attachment(a).unwrap().bytes,
+                    )
+                    .unwrap()
+                })
+            });
+            {
+                let mut hooks = HOOKS.lock().unwrap();
+                let probe = hooks.entry(session.into()).or_default();
+                probe.permission_calls += 1;
+                probe.permission_asks.push(serde_json::json!({
+                    "call_id": ask.call.as_ref().map(|c| &c.call_id),
+                    "tool": ask.call.as_ref().map(|c| &c.tool),
+                    "input": input,
+                    "truncated": ask.tool_input_truncated,
+                }));
+            }
             if ask
                 .resource
                 .as_ref()

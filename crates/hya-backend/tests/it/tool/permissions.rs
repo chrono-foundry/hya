@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use hya_backend::tool::{
     Action, AskRequest, Decision, GrantScope, Invocation, Mode, PermissionError,
     PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
-    ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
+    PermissionToolCall, ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
@@ -245,6 +245,7 @@ impl PermissionInterceptor for StubInterceptor {
     fn intercept<'a>(
         &'a self,
         _: Option<SessionId>,
+        _: Option<&'a Arc<PermissionToolCall>>,
         _: Action,
         _: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
@@ -314,6 +315,7 @@ impl PermissionInterceptor for RecordingApprover {
     fn intercept<'a>(
         &'a self,
         _session: Option<SessionId>,
+        _: Option<&'a Arc<PermissionToolCall>>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {

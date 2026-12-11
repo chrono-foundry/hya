@@ -218,7 +218,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 
 - **Observations (`OBSERVE` mode):** Bind a `HookInterest` (such as `event`, `session.idle`, `session.error`, `provider.attempt`, or `compaction.after`, filtered by `tools`, `agents`, or `event_kinds`) to a declared `HookObservation` conduit (`LOSSLESS_ORDERED` or `CONFLATABLE`). The host filters events before buffering and wakes your bundle via `conduit_notify` to drain batches. If the host has not loaded your library yet (it defers loading bundles whose descriptor is cached), the first observation starts the load in the background, and observations raised before the load finishes are dropped.
-- **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `2`) when the host needs a synchronous decision:
+- **Intercepts (`INTERCEPT` mode):** Handle `Hook.Intercept` unary RPCs (`Hook` revision `3`) when the host needs a synchronous decision:
   - `permission.ask` / `permission.approve` / `tool.visibility` (with `CALL`, `TURN`, or `SESSION` decision caching)
   - `tool.execute.before` (rewrite arguments, veto, or issue a turn-scoped grant) and `tool.execute.after` (stage extension events with optional `CommitObserver` receipts)
   - `chat.params` (patch `model`, `system`, `temperature`, `messages`, `tools`, etc. using `PARAMS_ONLY`, `LAST_MESSAGE`, or `FULL_HISTORY` views)
@@ -300,6 +300,15 @@ approval. An approval also expires after 30 minutes without a session stream for
 session or an ancestor stream with `include_descendants` enabled. Opening a matching
 stream suppresses this fallback, and closing the last matching stream restarts it. Expiry
 rejects the approval with feedback so the agent can continue its turn.
+
+From `Hook` revision `3`, `PermissionAskInput` (also nested in `PermissionApproveInput`)
+names the tool call that needs the permission in `call` (`call_id`, `tool`, and `arguments`).
+`arguments` references a `MEDIA_JSON` attachment holding the call's effective input, after
+`tool.execute.before` rewrites. It is untrusted model output. Inputs larger than 64 KiB are
+not attached: `arguments` is absent and `tool_input_truncated` is set. `call` is absent for
+permission checks outside a tool call. `TURN` and `SESSION` decisions are reused only for the
+same action, resource, tool and input, whatever the `call_id`, and never when the input was
+truncated. `OBSERVE` rows on these points receive only `action` and `resource`.
 
 ### 5. Custom Model Providers, OAuth & Context Rewrites
 

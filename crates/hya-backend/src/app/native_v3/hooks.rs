@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{Action, AskOutcome, Decision, Resource, glob_match};
+use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource, glob_match};
 use crate::tool_loader::{
-    Attachment, EventStager, LoadedV3, v3_event_kind, wire_finish_cause, wire_model_ref,
+    Attachment, EventStager, LoadedV3, Slab, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{Envelope, Event, FinishReason, ModelRef, SessionId};
@@ -637,10 +637,8 @@ impl Hook {
         &self,
         point: HookPoint,
         session: Option<SessionId>,
-        input: Input,
+        pkt: Packet<b::InterceptRequest, Attachment>,
     ) -> Result<Option<Outcome>> {
-        let mut pkt = self.intercept(point, session);
-        pkt.message.input = Some(input);
         let Some(session) = session else {
             return Ok(self
                 .peer
@@ -650,7 +648,14 @@ impl Hook {
                 .outcome);
         };
         let engine = self.host.engine()?;
-        let key = serde_json::to_vec(&pkt.message).map_err(|e| bad(e.to_string()))?;
+        let Some(key) = decision_key(&pkt)? else {
+            return Ok(self
+                .peer
+                .call_staged(hook::INTERCEPT, Some(session), pkt, None, hook_err)
+                .await?
+                .message
+                .outcome);
+        };
         let cache = {
             let mut m = lock(&self.decisions);
             if m.len() == 1024 && !m.contains_key(&session) {
@@ -701,6 +706,34 @@ impl Hook {
         }
         Ok(res.outcome)
     }
+}
+
+/// Replies are reused per tool input, not per call; a truncated input is never reused.
+fn decision_key(pkt: &Packet<b::InterceptRequest, Attachment>) -> Result<Option<Vec<u8>>> {
+    let mut msg = pkt.message.clone();
+    let perm = match msg.input.as_mut() {
+        Some(Input::PermissionAsk(p)) => Some(p),
+        Some(Input::PermissionApprove(a)) => a.permission.as_mut(),
+        _ => None,
+    };
+    if let Some(p) = perm {
+        if p.tool_input_truncated {
+            return Ok(None);
+        }
+        if let Some(c) = p.call.as_mut() {
+            c.call_id.clear();
+        }
+    }
+    let mut key = serde_json::to_vec(&msg).map_err(|e| bad(e.to_string()))?;
+    for a in &pkt.attachments {
+        let bytes = match a {
+            Attachment::Bytes { data, .. } => &data[..],
+            Attachment::Slab(s) => s.bytes(),
+        };
+        key.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        key.extend_from_slice(bytes);
+    }
+    Ok(Some(key))
 }
 
 fn bad(m: impl Into<String>) -> HostError {
@@ -796,7 +829,33 @@ fn perm_input(action: &Action, res: &Resource) -> b::PermissionAskInput {
                 _ => None,
             },
         }),
+        call: None,
+        tool_input_truncated: false,
     }
+}
+
+const MAX_PERMISSION_TOOL_INPUT_BYTES: usize = 64 * 1024;
+
+fn attach_tool_call(
+    pkt: &mut Packet<b::InterceptRequest, Attachment>,
+    perm: &mut b::PermissionAskInput,
+    call: Option<&PermissionToolCall>,
+) -> Result<()> {
+    let Some(c) = call else { return Ok(()) };
+    let json = serde_json::to_vec(&c.input).map_err(|e| bad(e.to_string()))?;
+    perm.tool_input_truncated = json.len() > MAX_PERMISSION_TOOL_INPUT_BYTES;
+    let arguments = if perm.tool_input_truncated {
+        None
+    } else {
+        let slab = Slab::new(ffi::MEDIA_JSON, json.into_boxed_slice());
+        Some(pkt.attach(Attachment::Slab(slab)).map_err(hook_err)?)
+    };
+    perm.call = Some(w::ToolInvocation {
+        call_id: c.call_id.to_string(),
+        tool: c.tool.clone(),
+        arguments,
+    });
+    Ok(())
 }
 
 fn perm_decision(v: &w::PermissionOutcome) -> Result<Option<Decision>> {
@@ -889,12 +948,15 @@ impl NativeHook for Hook {
 
     hook_fn! { self;
         permission_ask(session: Option<SessionId>, action: Action, resource: &'a Resource) -> Option<Decision> {
-            self.permission_ask_with_expiry(session, None, action, resource).await.map(|out| out.0)
+            self.permission_ask_with_expiry(session, None, None, action, resource).await.map(|out| out.0)
         }
-        permission_ask_with_expiry(session: Option<SessionId>, agent: Option<&'a str>, action: Action, resource: &'a Resource) -> AskOutcome {
-            let input = perm_input(&action, resource);
+        permission_ask_with_expiry(session: Option<SessionId>, agent: Option<&'a str>, call: Option<&'a PermissionToolCall>, action: Action, resource: &'a Resource) -> AskOutcome {
+            let mut input = perm_input(&action, resource);
             if !self.selected(HookPoint::PermissionAsk, session, agent, &input) { return Ok((None, None)); }
-            match self.decision(HookPoint::PermissionAsk, session, Input::PermissionAsk(input)).await? {
+            let mut pkt = self.intercept(HookPoint::PermissionAsk, session);
+            attach_tool_call(&mut pkt, &mut input, call)?;
+            pkt.message.input = Some(Input::PermissionAsk(input));
+            match self.decision(HookPoint::PermissionAsk, session, pkt).await? {
                 Some(Outcome::PermissionAsk(v)) => {
                     let decision = perm_decision(&v)?;
                     let expiry = v.expires_after.filter(|d| *d != 0 && decision.is_none()).map(std::time::Duration::from_millis);
@@ -905,12 +967,17 @@ impl NativeHook for Hook {
             }
         }
         permission_approve(i: NativePermissionApproveInput) -> Option<Decision> {
-            let val = b::PermissionApproveInput {
+            let mut val = b::PermissionApproveInput {
                 root_session: i.root_session.to_string(), agent: i.agent.as_ref().map(ToString::to_string),
                 mode: i.mode, permission: Some(perm_input(&i.action, &i.resource)),
             };
             if !self.selected(HookPoint::PermissionApprove, Some(i.session), val.agent.as_deref(), &val) { return Ok(None); }
-            match self.decision(HookPoint::PermissionApprove, Some(i.session), Input::PermissionApprove(val)).await? {
+            let mut pkt = self.intercept(HookPoint::PermissionApprove, Some(i.session));
+            if let Some(perm) = val.permission.as_mut() {
+                attach_tool_call(&mut pkt, perm, i.tool_call.as_deref())?;
+            }
+            pkt.message.input = Some(Input::PermissionApprove(val));
+            match self.decision(HookPoint::PermissionApprove, Some(i.session), pkt).await? {
                 Some(Outcome::PermissionApprove(v)) => perm_decision(&v),
                 None => Ok(None),
                 _ => Err(bad("unexpected permission.approve outcome")),
@@ -922,7 +989,9 @@ impl NativeHook for Hook {
                 interactive: i.interactive, depth: i.depth,
             };
             if !self.selected(HookPoint::ToolVisibility, Some(i.session), val.agent.as_deref(), &val) { return Ok(ToolVisibilityOutcome::Preserve); }
-            match self.decision(HookPoint::ToolVisibility, Some(i.session), Input::Visibility(val)).await? {
+            let mut pkt = self.intercept(HookPoint::ToolVisibility, Some(i.session));
+            pkt.message.input = Some(Input::Visibility(val));
+            match self.decision(HookPoint::ToolVisibility, Some(i.session), pkt).await? {
                 Some(Outcome::Visibility(v)) => vis_decision(v),
                 None => Ok(ToolVisibilityOutcome::Preserve),
                 _ => Err(bad("unexpected tool.visibility outcome")),

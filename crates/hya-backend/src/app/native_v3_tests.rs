@@ -1423,12 +1423,148 @@ async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
         super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
-    let ask =
-        |agent| hook.permission_ask_with_expiry(Some(f.root), Some(agent), Action::Bash, &resource);
+    let ask = |agent| {
+        hook.permission_ask_with_expiry(Some(f.root), Some(agent), None, Action::Bash, &resource)
+    };
     assert_eq!(ask("external").await.unwrap(), (None, None));
     assert_eq!(
         ask("worker").await.unwrap(),
         (None, Some(Duration::from_millis(1500)))
     );
+    f.loaded().shutdown().await;
+}
+
+async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_json::Value> {
+    let asks: w::SessionRef = hook_probe(f, 23, session.to_string()).await;
+    serde_json::from_str(&asks.session).unwrap()
+}
+
+#[tokio::test]
+async fn v3_permission_ask_receives_tool_input_and_rechecks_changed_input_in_turn() {
+    use hya_native_v3_wire::domain::FinishReason;
+    let write = |content: &str| FakeStep::ToolCall {
+        name: "write".into(),
+        input: json!({"path": "notes.md", "content": content}),
+    };
+    let contents = ["harmless readme", "export AWS_SECRET_ACCESS_KEY=leaked"];
+    let f = Fixture::build(
+        vec![
+            vec![
+                write(contents[0]),
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                write(contents[1]),
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text("done".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+        ],
+        false,
+    )
+    .await;
+    let bundle = &prepared().bundles()[0];
+    let hooks = super::hooks::entries(bundle, f.loaded(), &f.host, false).unwrap();
+    let (apis, provider) = super::apis(bundle, f.loaded()).unwrap().unwrap();
+    f.engine
+        .runtime_registry()
+        .refresh(|c| {
+            c.upsert_sources(vec![
+                crate::engine::RuntimeSource::new(
+                    crate::engine::RuntimeSourceId::bundle(ID),
+                    [0; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_apis(apis, provider)
+                .with_native_integrations(
+                    hooks,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ])
+        })
+        .unwrap();
+    // Bundle hooks bind when the session is created.
+    let session = f
+        .engine
+        .create(CreateSession {
+            parent: None,
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: f._dir.path().to_str().unwrap().into(),
+            project: Some(f.project),
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let _: w::Empty = hook_probe(&f, 9, session.to_string()).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: session.to_string(),
+            prompt: Some("write notes".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The fixture allows `write` for the turn; the second write has other content
+    // and must reach the hook again instead of reusing that allow.
+    let asks = recorded_permission_asks(&f, session).await;
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    for (ask, content) in asks.iter().zip(contents) {
+        assert_eq!(ask["tool"], "write");
+        assert_eq!(
+            ask["input"],
+            json!({"path": "notes.md", "content": content})
+        );
+        assert_eq!(ask["truncated"], false);
+        assert!(!ask["call_id"].as_str().unwrap().is_empty());
+    }
+    assert_ne!(asks[0]["call_id"], asks[1]["call_id"]);
+    f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
+    use crate::tool::PermissionToolCall;
+    use crate::tool::permission::{Action, Resource};
+    use hya_native_v3_wire::domain::ToolCallId;
+    let f = Fixture::build(vec![], false).await;
+    let entries =
+        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let hook = entries[0].hook();
+    let path = Resource::Path("notes.md".into());
+    let huge = "x".repeat(64 * 1024);
+    // The fixture allows `edit` for the session.
+    for content in ["a", "a", "b", &huge, &huge] {
+        let call = PermissionToolCall {
+            call_id: ToolCallId::new(),
+            tool: "edit".into(),
+            input: json!({"path": "notes.md", "content": content}),
+        };
+        let (decision, _) = hook
+            .permission_ask_with_expiry(
+                Some(f.root),
+                Some("build"),
+                Some(&call),
+                Action::Edit,
+                &path,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision, Some(crate::tool::Decision::AllowOnce));
+    }
+    let asks = recorded_permission_asks(&f, f.root).await;
+    assert_eq!(asks.len(), 4, "{asks:?}");
+    assert_eq!(asks[1]["input"]["content"], "b");
+    for ask in &asks[2..] {
+        assert_eq!(ask["tool"], "edit");
+        assert_eq!(ask["truncated"], true);
+        assert!(ask["input"].is_null());
+    }
     f.loaded().shutdown().await;
 }

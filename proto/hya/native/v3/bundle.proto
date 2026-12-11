@@ -258,6 +258,9 @@ message ChatParamsInput {
 message PermissionAskInput {
   PermissionAction action = 1;
   PermissionResource resource = 2;
+  // The tool call that needs the permission, absent for checks outside a tool call. `arguments` is the effective JSON input (untrusted model output, after tool.execute.before rewrites), omitted above 64 KiB.
+  ToolInvocation call = 3;
+  bool tool_input_truncated = 4;
 }
 
 message TurnAdmitInput {

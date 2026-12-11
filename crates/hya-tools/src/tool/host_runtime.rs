@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::provider::ProviderAccountCandidate;
-use crate::tool::{Action, AskOutcome, Decision, Resource};
+use crate::tool::{Action, AskOutcome, Decision, PermissionToolCall, Resource};
 
 pub const SIDECAR_LOST: &str = "sidecar lost";
 pub const SHELL_COMMAND: &str = "!";
@@ -286,6 +286,7 @@ pub struct NativePermissionApproveInput {
     pub mode: String,
     pub action: Action,
     pub resource: Resource,
+    pub tool_call: Option<Arc<PermissionToolCall>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTurnAdmitInput {
@@ -477,6 +478,7 @@ pub trait NativeHook: Send + Sync {
         &'a self,
         session: Option<SessionId>,
         _agent: Option<&'a str>,
+        _call: Option<&'a PermissionToolCall>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Result<AskOutcome, HostError>> {
