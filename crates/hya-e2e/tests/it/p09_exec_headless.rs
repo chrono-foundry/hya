@@ -104,55 +104,66 @@ done"#,
 
 #[tokio::test]
 async fn yolo_exec_explains_bash_denials() {
-    use hya_native_v3_wire::domain::{Envelope, Event};
+    use hya_native_v3_wire::domain::{Envelope, Event, permission::PermissionOutcome};
 
-    let env = E2eEnvBuilder::new()
-        .route(
-            ROOT,
-            vec![
-                bash("rm -rf unused"),
-                bash("echo 'unclosed"),
-                text_step("Done."),
-            ],
-        )
-        .build_headless()
-        .await
-        .unwrap();
-    let config = env.backend.xdg_config_home().join("hya/permissions.toml");
-    let original = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        original.replacen(
-            "schema_version = 1",
-            "schema_version = 1\ndeny = [\"Bash(rm -rf *)\"]",
-            1,
+    let deny_rules = &["Bash(git push *)", "Bash(rm -rf *)"];
+    for (rules, command, selector, analysis_failed) in [
+        (&["Bash"][..], "time --help", "Bash", false),
+        (
+            deny_rules,
+            "rm -rf unused | time cat",
+            "Bash(rm -rf *)",
+            false,
         ),
-    )
-    .unwrap();
-    let output = run_exec(&env, "yolo-deny.db", &[], "run bash").await;
-    let errors: Vec<_> = std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(
-            |line| match serde_json::from_str::<Envelope>(line).unwrap().event {
-                Event::ToolError { value, .. } => Some(value.unwrap()),
-                _ => None,
-            },
+        (deny_rules, "echo 'unclosed", "Bash(git push *)", true),
+    ] {
+        let env = E2eEnvBuilder::new()
+            .route(ROOT, vec![bash(command), text_step("Done.")])
+            .build_headless()
+            .await
+            .unwrap();
+        let config = env.backend.xdg_config_home().join("hya/permissions.toml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            original.replacen(
+                "schema_version = 1",
+                &format!("schema_version = 1\ndeny = {rules:?}"),
+                1,
+            ),
         )
-        .collect();
-    assert_eq!(errors.len(), 2);
-    for (error, analysis_failed) in errors.iter().zip([false, true]) {
+        .unwrap();
+        let output = run_exec(&env, "yolo-deny.db", &[], "run bash").await;
+        let mut errors = Vec::new();
+        let mut rule_ids = Vec::new();
+        for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            match serde_json::from_str::<Envelope>(line).unwrap().event {
+                Event::ToolError { value, .. } => errors.push(value.unwrap()),
+                Event::PermissionBatchDecided { batch, .. } => {
+                    assert_eq!(batch.pending_count, 0, "{command}");
+                    for attribution in batch.attribution {
+                        if attribution.outcome == PermissionOutcome::Denied {
+                            rule_ids.extend(attribution.rule_ids);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(errors.len(), 1, "{command}");
+        let error = &errors[0];
         assert_eq!(error["error"]["type"], "permission");
         let message = error["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("blocked by deny rule Bash(rm -rf *)"),
-            "{message}"
-        );
-        assert_eq!(
-            message.contains("static shell analysis failed"),
-            analysis_failed,
-            "{message}"
-        );
+        let reason = format!("blocked by deny rule {selector}");
+        let expected = if analysis_failed {
+            format!(
+                "{reason} because static shell analysis failed (syntax error or unsupported shell construct)"
+            )
+        } else {
+            reason
+        };
+        assert!(message.ends_with(&expected), "{message}");
+        assert_eq!(rule_ids, [format!("deny:{selector}")], "{command}");
     }
 }
 

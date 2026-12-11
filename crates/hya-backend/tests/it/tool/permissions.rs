@@ -976,15 +976,16 @@ fn unanalyzable_shell_resolves_approval_by_mode() {
 async fn bypass_shell_denials_explain_the_rule() {
     let (plane, _asks) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
         default_mode: PermissionModel::Bypass,
-        deny: vec!["Bash(rm -rf *)".into()],
+        deny: vec!["Bash(git push *)".into(), "Bash(rm -rf *)".into()],
         ..Default::default()
     }));
-    for (cmd, analysis_failed) in [
-        ("rm -rf build", false),
-        ("time --help", true),
-        ("echo a | time cat", true),
-        ("case x in a) echo hi; fi", true),
-        ("echo 'it's'", true),
+    for (cmd, selector, analysis_failed) in [
+        ("rm -rf build", "Bash(rm -rf *)", false),
+        ("rm -rf /tmp/x | time cat", "Bash(rm -rf *)", false),
+        ("time --help", "Bash(git push *)", true),
+        ("echo a | time cat", "Bash(git push *)", true),
+        ("case x in a) echo hi; fi", "Bash(git push *)", true),
+        ("echo 'it's'", "Bash(git push *)", true),
     ] {
         let error = plane
             .assert(Action::Bash, Resource::Command(cmd.into()))
@@ -992,7 +993,7 @@ async fn bypass_shell_denials_explain_the_rule() {
             .unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("blocked by deny rule Bash(rm -rf *)"),
+            message.contains(&format!("blocked by deny rule {selector}")),
             "{message}"
         );
         assert_eq!(
@@ -2011,8 +2012,8 @@ fn review_r2_6_findings_keep_deny() {
 }
 
 /// Input past the analysis limits, or syntax where `brush-parser` and Bash
-/// read different commands, is unanalyzable: denied under any Bash deny rule,
-/// otherwise asked even in bypass mode and despite an exact allow rule.
+/// read different commands, is unanalyzable. An active Bash deny rule blocks it.
+/// Without one, the mode resolves approval regardless of an exact allow rule.
 #[test]
 fn shell_analysis_guards_fail_closed() {
     let nested_case = |n| {

@@ -648,19 +648,18 @@ impl PermissionPolicy {
     pub(crate) fn decision(&self, m: PermissionModel, subs: &[Subject]) -> Option<Mode> {
         self.decision_with_rules(m, subs, |_, _| {})
     }
-    fn deny_rule(&self, m: PermissionModel, subs: &[Subject]) -> Option<&ParsedRule> {
+    fn deny_rule(&self, m: PermissionModel, subs: &[Subject]) -> Option<(&ParsedRule, bool)> {
         if m == PermissionModel::Bypass && self.spec.bypass_ignores_deny {
             return None;
         }
-        self.deny.matching(subs, true)
+        self.deny
+            .matching(subs, false)
+            .map(|rule| (rule, false))
+            .or_else(|| self.deny.matching(subs, true).map(|rule| (rule, true)))
     }
     pub(super) fn deny_reason(&self, m: PermissionModel, subs: &[Subject]) -> Option<String> {
-        let rule = self.deny_rule(m, subs)?;
-        let detail = if rule.action == Action::Bash
-            && subs
-                .iter()
-                .any(|s| matches!(&s.target, Target::Shell(sh) if sh.unanalyzable))
-        {
+        let (rule, analysis_failed) = self.deny_rule(m, subs)?;
+        let detail = if analysis_failed {
             " because static shell analysis failed (syntax error or unsupported shell construct)"
         } else {
             ""
@@ -673,7 +672,7 @@ impl PermissionPolicy {
         subs: &[Subject],
         mut matched: impl FnMut(&str, &str),
     ) -> Option<Mode> {
-        if let Some(r) = self.deny_rule(m, subs) {
+        if let Some((r, _)) = self.deny_rule(m, subs) {
             matched("deny", &r.selector);
             return Some(Mode::Deny);
         }
