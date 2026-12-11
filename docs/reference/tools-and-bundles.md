@@ -12,7 +12,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file (`hya/hashline` upgrades this to `LINE#HASH` anchor edits in full mode). |
+| `edit` | Ask | Exact text replacement on an existing file (the optional `hya/hashline` bundle upgrades this to `LINE#HASH` anchor edits in full mode). |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
@@ -156,9 +156,9 @@ sweep; there, tool processes are stopped only when hya stops them (timeout, canc
 
 With the `default` profile installed and `bundles.builtin.profile = "full"`, Native ABI v3 bundles extend and override the core toolset. Disable any bundle in `config.toml` under `bundles.builtin.disable` to remove its tools cleanly.
 
-### `hya/hashline` (`overrides: hya/bare`)
+### `hya/hashline` (`overrides: hya/bare`, optional)
 
-Replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
+No profile installs `hya/hashline`. Install it on its own with `hya bundle install hya/hashline -y`. It replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -241,16 +241,15 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 
 | Profile | Count | Included bundles |
 | --- | ---: | --- |
-| **`default`** | **22** | All 22 first-party bundles listed in the table below. |
-| **`minimal`** | **12** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/hashline`, `hya/coding-extras`, `hya/workspace-files`. |
+| **`default`** | **21** | All 21 first-party bundles listed in the table below. |
+| **`minimal`** | **11** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/coding-extras`, `hya/workspace-files`. |
 | **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
 | **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
 
-### All 22 bundles in `default`
+### All 21 bundles in `default`
 
 | Bundle ID | Runtime | What it provides |
 | --- | --- | --- |
-| `hya/hashline` | Native ABI v3 | Content-hashed `read`, `write`, `edit`, and `grep` (`overrides: hya/bare`). |
 | `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. |
 | `hya/multi-agent` | Native ABI v3 + TUI v2 | Subagent supervisor, `task`/`wait`/`report`/`archive`/`list_agents`/`search_agent`, `hya-task`/`hya-scout`/`hya-reviewer`, and `/subagents` UI panes. |
 | `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
@@ -272,6 +271,8 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/provider-google` | Native ABI v3 | Google Gemini API provider codec (`google`). |
 | `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |
 | `hya/openai-oauth` | Native ABI v3 | ChatGPT subscription OAuth provider and loopback sign-in flow (`chatgpt-plan`). |
+
+The first-party `hya/hashline` bundle is in the registry but in no profile. See [`hya/hashline`](#full-mode-tools-from-official-bundles) above.
 
 ---
 

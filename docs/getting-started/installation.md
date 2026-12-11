@@ -28,7 +28,7 @@ hya --version
 
 ## Choose a bundle profile
 
-By default, the installer sets up all **22 official bundles** (model providers, TUI components, subagents, `goal`/`loop`/workflows, and coding tools). If you want a lighter footprint, pass `--profile` or `--bare`:
+By default, the installer sets up the **21 bundles** of the `default` profile (model providers, TUI components, subagents, `goal`/`loop`/workflows, and coding tools). If you want a lighter footprint, pass `--profile` or `--bare`:
 
 ```sh
 # Lightweight coding setup (TUI presets, model providers, and file tools)
@@ -40,7 +40,7 @@ curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
 
 | Profile | What gets installed |
 | --- | --- |
-| `default` | All 22 official first-party bundles (recommended) |
+| `default` | 21 official first-party bundles; every first-party bundle except the optional `hya/hashline` (recommended) |
 | `minimal` | Core coding extras, TUI presets, and Anthropic/OpenAI/Gemini/Grok providers |
 | `--bare` | Core `hya` runtime only, with zero external bundles |
 
