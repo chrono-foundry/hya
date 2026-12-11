@@ -64,12 +64,18 @@ resource_enum!(Tool, Path, Glob, Command, Agent, Url, WebSearch, Skill);
 #[derive(Error, Debug)]
 pub enum PermissionError {
     /// Explicit deny or user reject.
-    #[error("permission denied: {action:?} on {resource:?}{}", .feedback.as_deref().map_or(String::new(), |f| format!(" — user says: {f}")))]
+    #[error(
+        "permission denied: {action:?} on {resource:?}{}{}",
+        .reason.as_deref().map_or(String::new(), |r| format!(" — {r}")),
+        .feedback.as_deref().map_or(String::new(), |f| format!(" — user says: {f}"))
+    )]
     Denied {
         /// Refused action.
         action: Action,
         /// Refused resource.
         resource: Resource,
+        /// Optional policy explanation.
+        reason: Option<String>,
         /// Optional human feedback.
         feedback: Option<String>,
     },

@@ -22,7 +22,8 @@ use crate::tool::{
     permission::{
         Action, AskRequest, Decision, ExactSubject, GrantScope, Invocation, InvocationDecision,
         Mode, PermissionError, PermissionModel, PermissionPlane, PermissionPolicy, PermissionRules,
-        PolicyBackend, ProjectTrust, RememberScope, Resource, Rule, denied, grant_directory,
+        PolicyBackend, ProjectTrust, RememberScope, Resource, Rule, denied, denied_with_reason,
+        grant_directory,
         policy::{
             ParsedRule, PathResolver, Pattern, Subject, Target, is_file_action, resolve_once,
             resolved_invocation_subjects,
@@ -107,6 +108,7 @@ struct Check {
     key: Option<ApprovalGroupKey>,
     grant: Option<GrantId>,
     rules: SmallVec<[(String, Arc<str>); 1]>,
+    deny_reason: Option<Arc<str>>,
 }
 struct ResolvedSubject {
     subjects: Vec<Subject>,
@@ -447,6 +449,12 @@ impl CompiledPermissionSnapshot {
         });
         self.decide(&s)
     }
+    pub(super) fn deny_reason(&self, subjects: &[Subject]) -> Option<String> {
+        if self.trust == ProjectTrust::None {
+            return Some("project trust is set to none".into());
+        }
+        self.policy.deny_reason(self.mode, subjects)
+    }
     fn record_check(
         &self,
         checks: &mut SmallVec<[Check; 2]>,
@@ -464,6 +472,11 @@ impl CompiledPermissionSnapshot {
             mode = Mode::Allow;
         }
         let key = self.grantable(&s, mode).then(|| make_key(&s));
+        let deny_reason = if mode == Mode::Deny {
+            self.deny_reason(&s.subjects).map(Arc::from)
+        } else {
+            None
+        };
         checks.push(Check {
             action: s.action,
             resource: s.resource,
@@ -472,6 +485,7 @@ impl CompiledPermissionSnapshot {
             key,
             grant: None,
             rules,
+            deny_reason,
         });
     }
     fn decide_invocation(
@@ -800,7 +814,11 @@ impl CallApproval {
         parked: bool,
     ) -> Result<Option<PermissionPlane>, PermissionError> {
         if parked && let Some(c) = self.0.iter().find(|c| c.mode == Mode::Deny) {
-            return Err(denied(c.action.clone(), c.resource.clone(), None));
+            return Err(denied_with_reason(
+                c.action.clone(),
+                c.resource.clone(),
+                c.deny_reason.as_deref().map(str::to_owned),
+            ));
         }
         for c in &self.0 {
             if c.mode == Mode::Ask && consent.covers(c) {
@@ -817,7 +835,13 @@ impl CallApproval {
                 ));
             }
             plane
-                .enforce_policy_decision(model, c.mode, c.action.clone(), c.resource.clone())
+                .enforce_policy_decision(
+                    model,
+                    c.mode,
+                    c.action.clone(),
+                    c.resource.clone(),
+                    c.deny_reason.as_deref().map(str::to_owned),
+                )
                 .await?;
             if c.mode == Mode::Ask {
                 consent.0.push(c.clone());

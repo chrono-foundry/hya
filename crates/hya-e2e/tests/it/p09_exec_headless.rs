@@ -50,6 +50,123 @@ fn route_strings(env: &HeadlessEnv, marker: &str) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn yolo_exec_runs_unanalyzable_bash() {
+    use hya_native_v3_wire::domain::{Envelope, Event};
+
+    let env = E2eEnvBuilder::new()
+        .route(
+            ROOT,
+            vec![
+                bash(
+                    r#"for d in /proc/[0-9]*; do
+  cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+  case "$cmd" in
+    *init*) echo "$d: $cmd"
+  fi
+done"#,
+                ),
+                bash("cat <<'EOF' | time bash -c 'cat'\nheredoc-ok\nEOF"),
+                bash("perl -e '\nprint qq(perl-ok\\n);\n'"),
+                bash("perl -e '\n# Let's print a message\nprint qq(hello);\n'"),
+                text_step("Done."),
+            ],
+        )
+        .build_headless()
+        .await
+        .unwrap();
+    let output = run_exec(&env, "yolo.db", &[], "run bash").await;
+    let mut results = Vec::new();
+    for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+        match serde_json::from_str::<Envelope>(line).unwrap().event {
+            Event::PermissionBatchDecided { batch, .. } => {
+                assert_eq!((batch.pending_count, batch.denied_count), (0, 0));
+            }
+            Event::ToolResult { output, .. } => results.push(output),
+            Event::ToolError { message_text, .. } => panic!("{message_text}"),
+            _ => {}
+        }
+    }
+    assert_eq!(results.len(), 4);
+    for (result, (exit, message)) in results.iter().zip([
+        (2, "syntax error"),
+        (0, "heredoc-ok"),
+        (0, "perl-ok"),
+        (2, "syntax error"),
+    ]) {
+        assert_eq!(result["metadata"]["exit"], exit, "{result}");
+        assert!(
+            result["output"].as_str().unwrap().contains(message),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn yolo_exec_explains_bash_denials() {
+    use hya_native_v3_wire::domain::{Envelope, Event, permission::PermissionOutcome};
+
+    let deny_rules = &["Bash(git push *)", "Bash(rm -rf *)"];
+    for (rules, command, selector, analysis_failed) in [
+        (&["Bash"][..], "time --help", "Bash", false),
+        (
+            deny_rules,
+            "rm -rf unused | time cat",
+            "Bash(rm -rf *)",
+            false,
+        ),
+        (deny_rules, "echo 'unclosed", "Bash(git push *)", true),
+    ] {
+        let env = E2eEnvBuilder::new()
+            .route(ROOT, vec![bash(command), text_step("Done.")])
+            .build_headless()
+            .await
+            .unwrap();
+        let config = env.backend.xdg_config_home().join("hya/permissions.toml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            original.replacen(
+                "schema_version = 1",
+                &format!("schema_version = 1\ndeny = {rules:?}"),
+                1,
+            ),
+        )
+        .unwrap();
+        let output = run_exec(&env, "yolo-deny.db", &[], "run bash").await;
+        let mut errors = Vec::new();
+        let mut rule_ids = Vec::new();
+        for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            match serde_json::from_str::<Envelope>(line).unwrap().event {
+                Event::ToolError { value, .. } => errors.push(value.unwrap()),
+                Event::PermissionBatchDecided { batch, .. } => {
+                    assert_eq!(batch.pending_count, 0, "{command}");
+                    for attribution in batch.attribution {
+                        if attribution.outcome == PermissionOutcome::Denied {
+                            rule_ids.extend(attribution.rule_ids);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(errors.len(), 1, "{command}");
+        let error = &errors[0];
+        assert_eq!(error["error"]["type"], "permission");
+        let message = error["error"]["message"].as_str().unwrap();
+        let reason = format!("blocked by deny rule {selector}");
+        let expected = if analysis_failed {
+            format!(
+                "{reason} because static shell analysis failed (syntax error or unsupported shell construct)"
+            )
+        } else {
+            reason
+        };
+        assert!(message.ends_with(&expected), "{message}");
+        assert_eq!(rule_ids, [format!("deny:{selector}")], "{command}");
+    }
+}
+
 /// T2.40–T2.44, T2.46–T2.48, T2.53 — headless continuation, time-budget/grace,
 /// DSML & spurious `<summary>` recovery, step folding, Bash timeout cleanup, and auto-title suppression.
 #[tokio::test]
