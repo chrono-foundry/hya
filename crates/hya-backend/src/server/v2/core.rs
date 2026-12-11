@@ -25,8 +25,8 @@ use crate::engine::attachments::{PromptAttachment, validate_prompt_attachments};
 use crate::engine::catalog_scope::{canonical_project_path, resolve_project as resolve_proj};
 use crate::engine::{
     AgentSpec, CatalogScope, CreateSession, EffortSource, ForkAt, ForkError, RevertError,
-    RevertTarget, SessionPermissionMode, TurnBinding, TurnOutcomeWatch, context_file_entries,
-    fork_cut,
+    RevertTarget, SessionEngine, SessionPermissionMode, TurnBinding, TurnOutcomeWatch,
+    context_file_entries, fork_cut,
 };
 use crate::provider::ReasoningEffort;
 use crate::server::runtime::{CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait};
@@ -961,10 +961,76 @@ ep!(json set_project_trust(st, req: pb::SetProjectTrustRequest) -> pb::SetProjec
 
 // --- Sessions ---
 
+pub(crate) const ACP_SESSION_DEFAULTS_PATH: &str = "/internal/acp/session-defaults";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpSessionDefaultsRequest {
+    pub workdir: String,
+    pub model: String,
+    pub temp_chat: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpSessionDefaultsResponse {
+    pub permission_mode: String,
+    pub model: Option<pb::ModelRef>,
+    pub modes: Vec<pb::PermissionModeSummary>,
+}
+
+pub(super) async fn acp_session_defaults(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> V2Res<AcpSessionDefaultsResponse> {
+    extra::require_local_owner(request.extensions(), &headers)?;
+    let Json(req) =
+        <Json<AcpSessionDefaultsRequest> as axum::extract::FromRequest<_>>::from_request(
+            request, &st,
+        )
+        .await
+        .map_err(|_| V2Error::invalid_argument("invalid ACP session defaults request"))?;
+    let workdir = canonical_workdir(&req.workdir)?;
+    check_trust(&st, &workdir)?;
+    let project = resolve_proj(st.store(), Path::new(&workdir)).await?;
+    let scope = if project.is_none() && !req.temp_chat {
+        // Preview the project that regular session creation would ensure, without inserting it.
+        let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, workdir.as_bytes());
+        CatalogScope::Project {
+            id: ProjectId::from_uuid(id),
+            roots: vec![workdir.clone().into()],
+        }
+    } else {
+        checked_scope(&st, &workdir, project)?
+    };
+    let workdir = Path::new(&workdir);
+    let binding = st.engine.bind_scope_runtime(&scope, workdir).await?;
+    let model = (!req.model.trim().is_empty()).then(|| ModelRef::new(req.model.trim()));
+    let (_, model) = catalog::resolve_agent_model(&st, &binding, None, model)?;
+    let permission_mode = binding
+        .scoped_permission()
+        .unwrap_or_else(|| st.engine.permission_plane())
+        .invocation_model()
+        .as_str()
+        .to_owned();
+    let mut modes = crate::engine::permission_mode::builtin_permission_modes();
+    modes.extend(binding.published_permission_modes());
+    Ok(Json(AcpSessionDefaultsResponse {
+        permission_mode,
+        model: catalog::model_ref(&model.to_string()),
+        modes: modes
+            .into_iter()
+            .map(catalog::permission_mode_summary)
+            .collect(),
+    }))
+}
+
 pub(super) async fn create_session(
     State(st): State<ServerState>,
     Json(req): Json<pb::CreateSessionRequest>,
 ) -> V2Res<pb::CreateSessionResponse> {
+    SessionEngine::validate_session_instructions(req.instructions.as_deref())?;
     let (session_id, parent, workdir, scope, kind) = placement(&st, &req).await?;
     let requested = Some(req.agent.trim()).filter(|a| !a.is_empty());
     let explicit = Some(req.model.trim())
@@ -984,7 +1050,7 @@ pub(super) async fn create_session(
     );
     let session = st
         .engine
-        .create_with_options(
+        .create_with_instructions(
             Some(session_id),
             CreateSession {
                 parent,
@@ -993,10 +1059,12 @@ pub(super) async fn create_session(
                 workdir,
                 project: scope.project_id(),
                 kind,
+                additional_roots: req.additional_roots,
             },
             temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
             ephemeral,
             None,
+            req.instructions,
         )
         .await?;
     if temp_chat || ephemeral {
@@ -1065,6 +1133,7 @@ async fn placement(
                 "a temporary session has no project and no workdir: the server creates its scratch directory",
             ));
         }
+        st.engine.validate_additional_roots(&req.additional_roots)?;
         let w = create_scratch_dir(st, session)?;
         return Ok((
             session,
@@ -1112,6 +1181,8 @@ async fn placement(
         };
         return Ok((session, None, w.clone(), checked_scope(st, &w, proj)?, kind));
     }
+    // Reject bad roots before implicit Project registration writes durable state.
+    st.engine.validate_additional_roots(&req.additional_roots)?;
     let (proj, _) = ensure_project_for_path(st, &w).await?;
     let scope = CatalogScope::Project {
         id: proj.id,
@@ -1833,10 +1904,18 @@ pub(super) async fn update_session(
         && req.agent.is_none()
         && req.title.is_none()
         && req.background.is_none()
-        && req.archived.is_none();
+        && req.archived.is_none()
+        && req.additional_roots.is_none()
+        && req.instructions.is_none();
     let op = async {
         let s = parse_session(&id)?;
         st.require_session(s).await?;
+        let instructions = req
+            .instructions
+            .map(|patch| (!patch.text.is_empty()).then_some(patch.text));
+        if let Some(text) = &instructions {
+            SessionEngine::validate_session_instructions(text.as_deref())?;
+        }
         let touches_meta = req.model.as_deref().is_some_and(|m| !m.is_empty())
             || req.agent.as_deref().is_some_and(|a| !a.is_empty())
             || req.permission_mode.is_some();
@@ -1856,6 +1935,9 @@ pub(super) async fn update_session(
             return Err(V2Error::invalid_argument(
                 SessionArchiveError::NotRoot.to_string(),
             ));
+        }
+        if let Some(roots) = req.additional_roots {
+            st.engine.set_additional_roots(s, roots.roots).await?;
         }
         if let Some(t) = req.title.filter(|t| !t.is_empty()) {
             st.engine.set_title(s, t).await?;
@@ -1889,6 +1971,9 @@ pub(super) async fn update_session(
                 st.engine.unarchive_session(s).await?;
             }
             None => {}
+        }
+        if let Some(text) = instructions {
+            st.engine.set_session_instructions(s, text).await?;
         }
         Ok(Json(projection_info(&st, s).await?))
     };
@@ -1945,26 +2030,46 @@ pub(super) async fn fork_session(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    st.engine.set_session_ephemeral(src, false).await?;
+    // A source root that is gone, replaced, or no longer trusted is not copied.
+    let additional_roots = proj
+        .session
+        .additional_roots
+        .iter()
+        .filter(|root| {
+            st.engine
+                .validate_additional_roots(std::slice::from_ref(*root))
+                .is_ok_and(|valid| valid.as_slice() == std::slice::from_ref(*root))
+        })
+        .cloned()
+        .collect();
     let target = st
         .engine
-        .create(CreateSession {
-            parent: None,
-            agent: proj
-                .session
-                .agent
-                .clone()
-                .unwrap_or_else(|| st.agent.name.clone()),
-            model: proj
-                .session
-                .model
-                .clone()
-                .unwrap_or_else(|| st.agent.model.clone()),
-            workdir,
-            project: proj.session.project,
-            kind: proj.session.kind,
-        })
+        .create_with_instructions(
+            None,
+            CreateSession {
+                parent: None,
+                agent: proj
+                    .session
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| st.agent.name.clone()),
+                model: proj
+                    .session
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| st.agent.model.clone()),
+                workdir,
+                project: proj.session.project,
+                kind: proj.session.kind,
+                additional_roots,
+            },
+            None,
+            false,
+            None,
+            proj.session.instructions.clone(),
+        )
         .await?;
+    st.engine.set_session_ephemeral(src, false).await?;
     st.engine.record_session_forked(target, src, before).await?;
     let base = proj
         .session
@@ -2024,10 +2129,6 @@ ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::Comp
         })
         .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
     pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
-});
-ep!(path summarize_session(st, id) -> pb::SummarizeSessionResponse {
-    let summary = st.engine.summarize_session(parse_session(&id)?).await.map_err(|e| map_session_err(&id, e))?;
-    pb::SummarizeSessionResponse { summary_message: summary.to_string() }
 });
 ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
     let s = parse_session(&id)?;

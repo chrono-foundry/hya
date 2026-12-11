@@ -27,6 +27,9 @@ pub use runtime::{
 };
 pub(crate) use runtime::{RuntimeTaskOwner, ServerState, display_text};
 pub use support::commands_from_bundles;
+pub(crate) use v2::core::{
+    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
+};
 pub use v2::{ApiError, V2Grpc};
 
 pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;

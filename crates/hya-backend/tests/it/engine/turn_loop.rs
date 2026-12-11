@@ -1292,6 +1292,7 @@ async fn make_team_session(
             workdir: "/tmp".into(),
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap()

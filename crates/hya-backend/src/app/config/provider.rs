@@ -217,7 +217,7 @@ pub(super) struct ProviderConfig {
 fn yes() -> bool {
     true
 }
-fn is_local(id: &str) -> bool {
+pub(crate) fn is_local(id: &str) -> bool {
     matches!(id, "ollama" | "lmstudio")
 }
 

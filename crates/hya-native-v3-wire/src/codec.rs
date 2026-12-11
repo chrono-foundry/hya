@@ -214,7 +214,7 @@ macro_rules! enum_codec {
 }
 enum_codec! {
     pub role, decode_role, w::MessageRole, p::Role => [System, User, Assistant];
-    pub finish, decode_finish, w::FinishReason, p::FinishReason => [Stop, Length, ToolCalls, Cancelled, Error];
+    pub finish, decode_finish, w::FinishReason, p::FinishReason => [Stop, Length, ToolCalls, Cancelled, Error, Refusal];
     pub cause, decode_cause, w::FinishCause, p::FinishCause => [UserCancel, Shutdown, LeaderFailed, Interrupted, ProviderError, Archived, Other];
     pub purpose, decode_purpose, w::UsagePurpose, p::UsagePurpose => [Turn, Title, Compaction, Other];
     pub session_kind, decode_session_kind, w::SessionKind, p::SessionKind => [Project, Temporary];
@@ -971,12 +971,13 @@ macro_rules! event_codec {
 }
 event_codec! {
     empty: [InitialContextInvalidated, SessionUnarchived];
-    attached: [InteractionStarterRecorded => "interaction_starter_recorded", PermissionBatchDecided => "permission_batch_decided", PermissionGrantIssued => "permission_grant_issued", PermissionGrantBudgetChanged => "permission_grant_budget_changed", PermissionGrantRevoked => "permission_grant_revoked", JobStarted => "job_started", JobFinished => "job_finished", JobNotified => "job_notified"];
+    attached: [SessionInstructionsSet => "session_instructions_set", InteractionStarterRecorded => "interaction_starter_recorded", PermissionBatchDecided => "permission_batch_decided", PermissionGrantIssued => "permission_grant_issued", PermissionGrantBudgetChanged => "permission_grant_budget_changed", PermissionGrantRevoked => "permission_grant_revoked", JobStarted => "job_started", JobFinished => "job_finished", JobNotified => "job_notified"];
     structs: [
         SessionCreated: [parent, agent, model, workdir, project, kind],
         InitialContextRecorded: [text],
         SessionAgentModelOverrideSet: [agent, model],
         SessionPermissionModeSet: [mode],
+        SessionRootsSet: [roots],
         SessionTitled: [title],
         SessionMetadataSet: [metadata],
         SessionEphemeralSet: [ephemeral],

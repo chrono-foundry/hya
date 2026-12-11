@@ -869,6 +869,7 @@ pub enum FinishReason {
     ToolCalls = 3,
     Cancelled = 4,
     Error = 5,
+    Refusal = 6,
 }
 impl FinishReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -883,6 +884,7 @@ impl FinishReason {
             Self::ToolCalls => "FINISH_REASON_TOOL_CALLS",
             Self::Cancelled => "FINISH_REASON_CANCELLED",
             Self::Error => "FINISH_REASON_ERROR",
+            Self::Refusal => "FINISH_REASON_REFUSAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -894,6 +896,7 @@ impl FinishReason {
             "FINISH_REASON_TOOL_CALLS" => Some(Self::ToolCalls),
             "FINISH_REASON_CANCELLED" => Some(Self::Cancelled),
             "FINISH_REASON_ERROR" => Some(Self::Error),
+            "FINISH_REASON_REFUSAL" => Some(Self::Refusal),
             _ => None,
         }
     }
@@ -1226,6 +1229,13 @@ pub struct SessionPermissionModeSet {
     #[prost(string, tag = "1")]
     #[serde(rename = "mode", skip_serializing_if = "String::is_empty")]
     pub mode: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionRootsSet {
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "roots", skip_serializing_if = "Vec::is_empty")]
+    pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1793,7 +1803,7 @@ pub struct AttachedEvent {
 pub struct Event {
     #[prost(
         oneof = "event::Payload",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47"
     )]
     pub payload: ::core::option::Option<event::Payload>,
 }
@@ -1892,6 +1902,8 @@ pub mod event {
         /// Read-only host records with no typed v3 representation yet.
         #[prost(message, tag = "45")]
         AttachedEvent(super::AttachedEvent),
+        #[prost(message, tag = "47")]
+        SessionRootsSet(super::SessionRootsSet),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

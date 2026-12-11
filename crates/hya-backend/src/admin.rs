@@ -856,7 +856,15 @@ pub(crate) async fn cmd_config(
 }
 
 pub(crate) fn preflight_trust(dir: &Path, cli_trust: Option<ProjectTrust>) -> Result<()> {
-    let v = config::inspect_project_trust(&active_config_path(), dir)?;
+    preflight_trust_at(&active_config_path(), dir, cli_trust)
+}
+
+pub(crate) fn preflight_trust_at(
+    config_path: &Path,
+    dir: &Path,
+    cli_trust: Option<ProjectTrust>,
+) -> Result<()> {
+    let v = config::inspect_project_trust(config_path, dir)?;
     ensure!(
         v.trust != Some(ProjectTrust::None),
         "project {} is blocked by permissions.toml; run `hya trust <path> limited|all` to allow opening",
@@ -1497,6 +1505,56 @@ pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
         r.endpoint,
         r.kind,
     )
+}
+
+pub(crate) async fn cmd_acp_login(
+    provider: String,
+    api_key_stdin: bool,
+    db: &str,
+    flags: &crate::app::RuntimeFlags,
+) -> Result<()> {
+    let mut oauth_type = None;
+    if !api_key_stdin && std::io::stdin().is_terminal() {
+        let declaration = config::provider_declarations()?
+            .into_iter()
+            .find(|d| d.id == provider);
+        if let Some(d) = declaration {
+            let kinds = provider_kinds::load_for_selection(
+                flags.bare,
+                flags.bundles.as_deref(),
+                flags.pure,
+            )
+            .await?;
+            if let Some(protocol) = kinds.protocol(&d.kind) {
+                oauth_type = kinds
+                    .oauth_types()
+                    .find(|t| {
+                        kinds
+                            .oauth_kind(t)
+                            .is_some_and(|k| k.protocol.kind() == protocol.kind())
+                    })
+                    .map(str::to_owned);
+            }
+        }
+    }
+    cmd_auth(
+        AuthCommand::Login {
+            provider,
+            oauth_type,
+            account: None,
+            new_account: false,
+            label: None,
+            loopback: false,
+            no_browser: false,
+            browser: false,
+            register_model: None,
+            base_url: None,
+            api_key_stdin,
+        },
+        db,
+        flags,
+    )
+    .await
 }
 
 pub(crate) async fn cmd_auth(

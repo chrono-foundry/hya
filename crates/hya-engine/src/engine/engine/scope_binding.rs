@@ -749,6 +749,9 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     fn validate_scope_trust(&self, _w: &Path, _roots: &[PathBuf]) -> R<()> {
         Ok(())
     }
+    fn validate_additional_root_trust(&self, root: &Path) -> R<()> {
+        self.validate_scope_trust(root, &[])
+    }
     fn refresh_explicit<'a>(&'a self, rt: &'a RuntimeRegistry) -> F<'a, bool> {
         self.refresh_if_changed(rt)
     }

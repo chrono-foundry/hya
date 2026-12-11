@@ -246,6 +246,7 @@ impl HeadlessRt {
                 workdir: a.workdir.to_string_lossy().into_owned(),
                 project: Some(proj.id),
                 kind: hya_native_v3_wire::domain::SessionKind::Project,
+                additional_roots: Vec::new(),
             })
             .await?
         };

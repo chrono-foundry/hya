@@ -462,11 +462,12 @@ pub async fn drive(
         let had_calls = !round.tool_calls.is_empty();
         let finish_step = step_finished(session, message, step, round.finish, None);
         let notify = dropped.is_some() && !notice_sent && had_calls;
-        if !had_calls || round.finish == FR::Cancelled || round.deadline_cut.is_some() {
+        let terminal = matches!(round.finish, FR::Cancelled | FR::Refusal);
+        if !had_calls || terminal || round.deadline_cut.is_some() {
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
-        if round.finish == FR::Cancelled {
-            return Ok(FR::Cancelled);
+        if terminal {
+            return Ok(round.finish);
         }
         if let Some(cut) = round.deadline_cut {
             if let Some(dl) = crate::tool::deadline::current() {

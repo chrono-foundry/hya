@@ -783,6 +783,7 @@ impl AppHostRuntime {
                     workdir: wd.to_string_lossy().into_owned(),
                     project: None,
                     kind: SessionKind::Project,
+                    additional_roots: Vec::new(),
                 },
                 req.metadata,
                 false,

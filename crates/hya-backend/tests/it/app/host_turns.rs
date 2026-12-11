@@ -54,6 +54,7 @@ async fn fixture() -> Fixture {
         workdir: agent.workdir.to_string_lossy().into_owned(),
         project: None,
         kind: SessionKind::Project,
+        additional_roots: Vec::new(),
     };
     let root = built.engine().create(create(None)).await.unwrap();
     let child = built.engine().create(create(Some(root))).await.unwrap();
@@ -385,6 +386,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
             workdir: agent.workdir.to_string_lossy().into_owned(),
             project: None,
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

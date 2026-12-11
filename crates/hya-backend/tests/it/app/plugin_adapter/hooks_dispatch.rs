@@ -787,6 +787,7 @@ for line in sys.stdin:
                 workdir: agent.workdir.display().to_string(),
                 project: None,
                 kind: SessionKind::Project,
+                additional_roots: Vec::new(),
             })
             .await
             .unwrap();

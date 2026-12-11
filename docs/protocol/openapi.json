@@ -1026,17 +1026,6 @@
         "x-server-streaming": false
       }
     },
-    "/v2/sessions/{session}/summarize": {
-      "post": {
-        "operationId": "Session.SummarizeSession",
-        "summary": "Produce a summary message for a session (titles, handoffs).",
-        "tags": [
-          "Session"
-        ],
-        "x-grpc-method": "hya.v2.Session.SummarizeSession",
-        "x-server-streaming": false
-      }
-    },
     "/v2/sessions/{session}/todo": {
       "get": {
         "operationId": "Messages.GetSessionTodo",
@@ -2689,7 +2678,7 @@
       },
       "StreamEvent": {
         "type": "object",
-        "description": "One curated projected event from the event log.",
+        "description": "One curated projected event or live-only notification.",
         "properties": {
           "seq": {
             "type": "integer",
@@ -2779,6 +2768,9 @@
           },
           "job_updated": {
             "$ref": "#/components/schemas/JobUpdated"
+          },
+          "compaction_progress": {
+            "$ref": "#/components/schemas/CompactionProgress"
           },
           "session_cost_changed": {
             "$ref": "#/components/schemas/SessionCostChanged"
@@ -3131,6 +3123,18 @@
           },
           "cost": {
             "type": "number"
+          }
+        }
+      },
+      "CompactionProgress": {
+        "type": "object",
+        "description": "Live-only compaction progress (`seq` is 0); never returned by `ListEvents`. Delivered on the session stream and on ancestor streams with `include_descendants`. Pair frames in order within each session: every `active = true` is followed by exactly one `active = false`, also when the compaction fails or its caller goes away.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "manual": {
+            "type": "boolean"
           }
         }
       },
@@ -5260,6 +5264,15 @@
               "$ref": "#/components/schemas/BackgroundJob"
             }
           },
+          "instructions": {
+            "type": "string"
+          },
+          "additional_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "own_cost": {
             "$ref": "#/components/schemas/SessionCost"
           },
@@ -5347,6 +5360,15 @@
           },
           "temp_chat": {
             "type": "boolean"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "additional_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -5404,6 +5426,18 @@
           }
         }
       },
+      "AdditionalRoots": {
+        "type": "object",
+        "description": "A complete replacement list of additional workspace roots. An empty list clears the existing roots. The same validation as for creation applies.",
+        "properties": {
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "UpdateSessionRequest": {
         "type": "object",
         "description": "",
@@ -5428,6 +5462,21 @@
           },
           "archived": {
             "type": "boolean"
+          },
+          "additional_roots": {
+            "$ref": "#/components/schemas/AdditionalRoots"
+          },
+          "instructions": {
+            "$ref": "#/components/schemas/SessionInstructionsPatch"
+          }
+        }
+      },
+      "SessionInstructionsPatch": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },
@@ -5490,24 +5539,6 @@
             "format": "int64"
           },
           "strategy": {
-            "type": "string"
-          }
-        }
-      },
-      "SummarizeSessionRequest": {
-        "type": "object",
-        "description": "",
-        "properties": {
-          "session": {
-            "type": "string"
-          }
-        }
-      },
-      "SummarizeSessionResponse": {
-        "type": "object",
-        "description": "",
-        "properties": {
-          "summary_message": {
             "type": "string"
           }
         }
@@ -5842,7 +5873,8 @@
           "FINISH_REASON_TOOL_CALLS",
           "FINISH_REASON_LENGTH",
           "FINISH_REASON_CANCELLED",
-          "FINISH_REASON_ERROR"
+          "FINISH_REASON_ERROR",
+          "FINISH_REASON_REFUSAL"
         ]
       },
       "FinishCause": {

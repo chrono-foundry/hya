@@ -158,7 +158,6 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/sessions/{id}" => get(core::get_session).patch(core::update_session).delete(core::delete_session);
         "/v2/sessions/{id}/fork" => post(core::fork_session);
         "/v2/sessions/{id}/compact" => post(core::compact_session);
-        "/v2/sessions/{id}/summarize" => post(core::summarize_session);
         "/v2/sessions/{id}/refresh-context" => post(core::refresh_session_context);
         "/v2/sessions/{id}/revert" => post(core::revert_session);
         "/v2/sessions/{id}/turns" => post(core::create_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES));
@@ -222,6 +221,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/relay/link" => get(ex::relay_link);
         "/v2/relay/rotate" => post(ex::relay_rotate);
     }
+    .route(core::ACP_SESSION_DEFAULTS_PATH, post(core::acp_session_defaults))
 }
 
 pub(crate) struct Json<T>(pub(crate) T);
@@ -388,6 +388,7 @@ impl From<crate::core_kernel::CoreError> for V2Error {
         let code = match &error {
             E::TurnAlreadyActive { .. } => Code::SessionBusy,
             E::Invalid(_) => Code::InvalidArgument,
+            E::ProjectUntrusted(_) => Code::ProjectUntrusted,
             E::Cancelled => Code::Unavailable,
             E::Tool(e) if matches!(&**e, crate::tool::ToolError::Overloaded(_)) => Code::Overloaded,
             _ => Code::Internal,

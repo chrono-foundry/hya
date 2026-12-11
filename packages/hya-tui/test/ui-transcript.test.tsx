@@ -59,6 +59,19 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(frame).toContain("Streamed hello back")
   })
 
+  test("shows the refusal text, notice, and ready status after a refused turn", async () => {
+    app = await renderApp({
+      seed: {
+        autoReply: () => ({ text: "I can't help with that request.", finish: "FINISH_REASON_REFUSAL" }),
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+      },
+    })
+    await app.submit("example prompt")
+    const frame = await app.waitForText("! The model refused to answer")
+    await app.waitFor(() => app!.store.state.status === "Ready · the model refused to answer", "refusal ready status")
+    expect(frame).toContain("I can't help with that request.")
+  })
+
   test("renders tool cards and toggles expansion with /tools", async () => {
     app = await renderApp({
       seed: {
@@ -139,6 +152,36 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     })
     await runCmd(app, "/copy")
     expect(app.terminal.copied).toEqual(["Copyable reply"])
+  })
+
+  test("/status shows the current instructions' UTF-8 length and first line only", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", instructions: "Old instructions" }] },
+    })
+    app.backend.sessions[0]!.instructions = "Use café.\nSecond line"
+    await runCmd(app, "/status")
+    const frame = await app.waitForText(/Instructions\s+22 bytes · Use café\./)
+    expect(frame).not.toContain("Old instructions")
+    expect(frame).not.toContain("Second line")
+
+    delete app.backend.sessions[0]!.instructions
+    await runCmd(app, "/status")
+    await app.waitForGone("Instructions")
+  })
+
+  test("/status opens from the store while the session request is unanswered", async () => {
+    let unanswered = 0
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", instructions: "Stored instructions" }],
+        onRequest: (method, path) => method === "GET" && path === "/v2/sessions/s1" && app ? (unanswered++, new Promise<Response>(() => {})) : undefined,
+      },
+    })
+    await runCmd(app, "/status")
+    await app.waitForText(/Instructions\s+19 bytes · Stored instructions/)
+    expect(unanswered).toBe(1)
+    // The PTY e2e helper `statusField` reads each row as one word, two or more spaces, then the value.
+    for (const row of app.store.state.statusText.split("\n")) expect(row).toMatch(/^[A-Z][A-Za-z]*\s{2,}\S/)
   })
 
   test("/resources prints loaded context, skills, and bundles into transcript", async () => {

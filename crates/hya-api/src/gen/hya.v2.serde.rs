@@ -981,7 +981,7 @@ crate::protojson::impl_de_msg!(
         (revoked, "revoked", plain),
     ]
 );
-crate::protojson::impl_enum!(FinishReason, ["FINISH_REASON_UNSPECIFIED", "FINISH_REASON_STOP", "FINISH_REASON_TOOL_CALLS", "FINISH_REASON_LENGTH", "FINISH_REASON_CANCELLED", "FINISH_REASON_ERROR"]);
+crate::protojson::impl_enum!(FinishReason, ["FINISH_REASON_UNSPECIFIED", "FINISH_REASON_STOP", "FINISH_REASON_TOOL_CALLS", "FINISH_REASON_LENGTH", "FINISH_REASON_CANCELLED", "FINISH_REASON_ERROR", "FINISH_REASON_REFUSAL"]);
 crate::protojson::impl_enum!(FinishCause, ["FINISH_CAUSE_UNSPECIFIED", "FINISH_CAUSE_USER_CANCEL", "FINISH_CAUSE_SHUTDOWN", "FINISH_CAUSE_LEADER_FAILED", "FINISH_CAUSE_INTERRUPTED", "FINISH_CAUSE_PROVIDER_ERROR", "FINISH_CAUSE_OTHER", "FINISH_CAUSE_ARCHIVED", "FINISH_CAUSE_HANDOFF"]);
 crate::protojson::impl_enum!(Role, ["ROLE_UNSPECIFIED", "ROLE_USER", "ROLE_ASSISTANT", "ROLE_SYSTEM", "ROLE_TOOL"]);
 crate::protojson::impl_enum!(ToolExecutionState, ["TOOL_EXECUTION_STATE_UNSPECIFIED", "TOOL_EXECUTION_STATE_PENDING", "TOOL_EXECUTION_STATE_RUNNING", "TOOL_EXECUTION_STATE_OK", "TOOL_EXECUTION_STATE_ERROR", "TOOL_EXECUTION_STATE_DENIED"]);
@@ -1272,6 +1272,7 @@ crate::protojson::impl_oneof_msg!(
         ("partDeleted" | "part_deleted") => PartDeleted(plain),
         ("sessionGrantChanged" | "session_grant_changed") => SessionGrantChanged(plain),
         ("jobUpdated" | "job_updated") => JobUpdated(plain),
+        ("compactionProgress" | "compaction_progress") => CompactionProgress(plain),
         ("sessionCostChanged" | "session_cost_changed") => SessionCostChanged(plain),
     }
 );
@@ -1492,6 +1493,14 @@ crate::protojson::impl_de_msg!(
         (usage, "usage", opt_plain),
         (model, "model", plain),
         (cost, "cost", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CompactionProgress,
+    fields: [
+        (active, "active", plain),
+        (manual, "manual", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -1937,6 +1946,8 @@ crate::protojson::impl_de_msg!(
         (temp_chat, "tempChat" | "temp_chat", plain),
         (bundles_outdated, "bundlesOutdated" | "bundles_outdated", plain),
         (jobs, "jobs", plain),
+        (instructions, "instructions", opt_plain),
+        (additional_roots, "additionalRoots" | "additional_roots", plain),
         (own_cost, "ownCost" | "own_cost", opt_plain),
         (total_cost, "totalCost" | "total_cost", opt_plain),
     ]
@@ -1981,6 +1992,8 @@ crate::protojson::impl_de_msg!(
         (project_id, "projectId" | "project_id", plain),
         (kind, "kind", enum(crate::v2::SessionKind)),
         (temp_chat, "tempChat" | "temp_chat", plain),
+        (instructions, "instructions", opt_plain),
+        (additional_roots, "additionalRoots" | "additional_roots", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2018,6 +2031,13 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    AdditionalRoots,
+    fields: [
+        (roots, "roots", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     UpdateSessionRequest,
     fields: [
         (session, "session", plain),
@@ -2027,6 +2047,15 @@ crate::protojson::impl_de_msg!(
         (background, "background", opt_plain),
         (permission_mode, "permissionMode" | "permission_mode", opt_plain),
         (archived, "archived", opt_plain),
+        (additional_roots, "additionalRoots" | "additional_roots", opt_plain),
+        (instructions, "instructions", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SessionInstructionsPatch,
+    fields: [
+        (text, "text", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2073,20 +2102,6 @@ crate::protojson::impl_de_msg!(
     fields: [
         (compacted_until_seq, "compactedUntilSeq" | "compacted_until_seq", num),
         (strategy, "strategy", plain),
-    ]
-);
-crate::protojson::impl_de_msg!(
-    deny_unknown: true,
-    SummarizeSessionRequest,
-    fields: [
-        (session, "session", plain),
-    ]
-);
-crate::protojson::impl_de_msg!(
-    deny_unknown: true,
-    SummarizeSessionResponse,
-    fields: [
-        (summary_message, "summaryMessage" | "summary_message", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

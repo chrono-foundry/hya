@@ -206,6 +206,7 @@ fn binding_bytes(session: &SessionProjection) -> usize {
         + session.model.as_ref().map_or(0, |model| model.0.capacity())
         + optional_string(&session.workdir)
         + optional_string(&session.initial_context)
+        + optional_string(&session.instructions)
         + optional_string(&session.permission_mode)
         + optional_string(&session.title)
 }
@@ -237,6 +238,7 @@ pub(crate) fn projection_bytes(projection: &Projection) -> usize {
     size_of_val(projection)
         + 2 * size_of::<usize>()
         + binding_bytes(session)
+        + vec_bytes(&session.additional_roots, String::capacity)
         + permission_bytes(session)
         + optional_json(&session.metadata)
         + todos_bytes(&session.todos)
@@ -335,10 +337,12 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             Event::SessionCreated { .. }
             | Event::InitialContextRecorded { .. }
             | Event::InitialContextInvalidated { .. }
+            | Event::SessionInstructionsSet { .. }
             | Event::SessionPermissionModeSet { .. }
             | Event::SessionTitled { .. }
             | Event::AgentSwitched { .. }
             | Event::ModelSwitched { .. } => binding_bytes(session),
+            Event::SessionRootsSet { .. } => vec_bytes(&session.additional_roots, String::capacity),
             Event::SessionMetadataSet { .. } | Event::InteractionStarterRecorded { .. } => {
                 optional_json(&session.metadata)
             }

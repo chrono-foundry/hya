@@ -1101,6 +1101,10 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     fn validate_scope_trust(&self, workdir: &Path, roots: &[PathBuf]) -> Result<(), CoreError> {
         ProjectScopeRefresh::validate_scope_trust(self, workdir, roots)
     }
+    fn validate_additional_root_trust(&self, root: &Path) -> Result<(), CoreError> {
+        crate::admin::preflight_trust_at(self.installed.config_file(), root, None)
+            .map_err(|e| CoreError::ProjectUntrusted(e.to_string()))
+    }
     fn refresh_if_changed<'a>(
         &'a self,
         r: &'a RuntimeRegistry,

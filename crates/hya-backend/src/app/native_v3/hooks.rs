@@ -1139,7 +1139,7 @@ impl NativeHook for Hook {
                 HeadlessRunPhase::TurnEnded { finish } => (b::HeadlessPhase::TurnEnded, match finish {
                     FinishReason::Stop => w::FinishReason::Stop, FinishReason::Length => w::FinishReason::Length,
                     FinishReason::ToolCalls => w::FinishReason::ToolCalls, FinishReason::Cancelled => w::FinishReason::Cancelled,
-                    FinishReason::Error => w::FinishReason::Error,
+                    FinishReason::Error => w::FinishReason::Error, FinishReason::Refusal => w::FinishReason::Refusal,
                 }),
             };
             let val = Input::Headless(b::HeadlessInput { phase: phase as i32, finish_reason: finish as i32 });

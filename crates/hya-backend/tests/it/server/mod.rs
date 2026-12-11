@@ -13,5 +13,6 @@ mod v2_interactions_and_tools;
 mod v2_projects_and_scope;
 mod v2_providers_and_agents;
 mod v2_relay_and_host_guard;
+mod v2_session_roots;
 mod v2_sessions_lifecycle;
 mod v2_streaming_and_shutdown;

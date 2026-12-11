@@ -4379,6 +4379,8 @@ pub enum FinishReason {
     Cancelled = 4,
     /// Hard provider/tool failure after the assistant message started.
     Error = 5,
+    /// The model refused to answer. The turn finished normally, not with an error.
+    Refusal = 6,
 }
 impl FinishReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -4393,6 +4395,7 @@ impl FinishReason {
             Self::Length => "FINISH_REASON_LENGTH",
             Self::Cancelled => "FINISH_REASON_CANCELLED",
             Self::Error => "FINISH_REASON_ERROR",
+            Self::Refusal => "FINISH_REASON_REFUSAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4404,6 +4407,7 @@ impl FinishReason {
             "FINISH_REASON_LENGTH" => Some(Self::Length),
             "FINISH_REASON_CANCELLED" => Some(Self::Cancelled),
             "FINISH_REASON_ERROR" => Some(Self::Error),
+            "FINISH_REASON_REFUSAL" => Some(Self::Refusal),
             _ => None,
         }
     }
@@ -4859,11 +4863,10 @@ pub struct StreamSessionEventsRequest {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub since_seq: u64,
-    /// Also deliver the live interaction frames (`permissionRequested`,
-    /// `questionRequested`, `interactionResolved`) of every descendant session
-    /// (subagents at any depth). Such a frame's `session` names the descendant
-    /// that asked, not the streamed session. Also deliver SessionCostChanged
-    /// when a descendant records usage. Durable events stay per session.
+    /// Also deliver live interaction and compaction progress frames of every
+    /// descendant session (subagents at any depth). Such a frame's `session`
+    /// names the originating descendant. Also deliver SessionCostChanged when a
+    /// descendant records usage. Durable events stay per session.
     #[prost(bool, tag = "3")]
     #[serde(
         rename = "includeDescendants",
@@ -4942,7 +4945,7 @@ pub struct ResyncFrame {
     )]
     pub last_seq: u64,
 }
-/// One curated projected event from the event log.
+/// One curated projected event or live-only notification.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StreamEvent {
     /// Monotonic sequence number within the session; 0 (omitted in protojson)
@@ -4958,7 +4961,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -5072,10 +5075,13 @@ pub mod stream_event {
         /// `SessionInfo.jobs`, or append it when the id is new.
         #[prost(message, tag = "29")]
         JobUpdated(super::JobUpdated),
+        /// A compaction started or ended (live-only).
+        #[prost(message, tag = "30")]
+        CompactionProgress(super::CompactionProgress),
         /// A descendant recorded usage. On scoped streams with include_descendants,
         /// this live-only notice (seq 0) names the watched ancestor. Re-read its
         /// SessionInfo for the current descendant-inclusive cost.
-        #[prost(message, tag = "30")]
+        #[prost(message, tag = "31")]
         SessionCostChanged(super::SessionCostChanged),
     }
 }
@@ -5521,6 +5527,23 @@ pub struct TokensRecorded {
     #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
     pub cost: ::core::option::Option<f64>,
 }
+/// Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
+/// Delivered on the session stream and on ancestor streams with
+/// `include_descendants`. Pair frames in order within each session: every
+/// `active = true` is followed by exactly one `active = false`, also when the
+/// compaction fails or its caller goes away.
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CompactionProgress {
+    /// True when compaction starts, false when it ends.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "active", skip_serializing_if = "crate::protojson::is_default")]
+    pub active: bool,
+    /// True for a manually requested compaction.
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "manual", skip_serializing_if = "crate::protojson::is_default")]
+    pub manual: bool,
+}
 /// A compaction folded part of the context behind a summary. Emitted by the
 /// automatic mid-turn strategies and by a manual `CompactSession`.
 #[derive(serde::Serialize)]
@@ -5534,8 +5557,9 @@ pub struct CompactionApplied {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub until_seq: u64,
-    /// Strategy that fired: `native`, `local_summarizer`, `snap_compact`,
-    /// `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`).
+    /// Strategy recorded by the host: `rewrite` for a host fold, or `native`
+    /// when a bundle rewriter folded the context. Older records may carry
+    /// other strategy names.
     #[prost(string, tag = "2")]
     #[serde(rename = "strategy", skip_serializing_if = "String::is_empty")]
     pub strategy: ::prost::alloc::string::String,
@@ -7623,6 +7647,15 @@ pub struct SessionInfo {
     #[prost(message, repeated, tag = "26")]
     #[serde(rename = "jobs", skip_serializing_if = "Vec::is_empty")]
     pub jobs: ::prost::alloc::vec::Vec<BackgroundJob>,
+    /// Client instructions appended to the agent's system prompt. Unset when none.
+    #[prost(string, optional, tag = "28")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
+    /// Additional workspace roots recorded on this session, excluding its
+    /// workdir and Project roots.
+    #[prost(string, repeated, tag = "29")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Vec::is_empty")]
+    pub additional_roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Cost of this session's own calls, including title and summarizer calls.
     /// Unset until there is at least one priced call.
     #[prost(message, optional, tag = "27")]
@@ -7630,7 +7663,7 @@ pub struct SessionInfo {
     pub own_cost: ::core::option::Option<SessionCost>,
     /// Cost of this session and its descendants at every depth.
     /// Unset until there is at least one priced call in the tree.
-    #[prost(message, optional, tag = "28")]
+    #[prost(message, optional, tag = "30")]
     #[serde(rename = "totalCost", skip_serializing_if = "Option::is_none")]
     pub total_cost: ::core::option::Option<SessionCost>,
 }
@@ -7766,6 +7799,17 @@ pub struct CreateSessionRequest {
     #[prost(bool, tag = "10")]
     #[serde(rename = "tempChat", skip_serializing_if = "crate::protojson::is_default")]
     pub temp_chat: bool,
+    /// Append client instructions to the system prompt. If set, must be
+    /// nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents.
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
+    /// Additional workspace roots. Each must be an existing absolute
+    /// directory without `..` components. Invalid roots fail with
+    /// `invalid_argument`; untrusted roots fail with `project_untrusted`.
+    #[prost(string, repeated, tag = "13")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Vec::is_empty")]
+    pub additional_roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7826,6 +7870,15 @@ pub struct ListSessionsResponse {
     #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+/// A complete replacement list of additional workspace roots. An empty list
+/// clears the existing roots. The same validation as for creation applies.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdditionalRoots {
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "roots", skip_serializing_if = "Vec::is_empty")]
+    pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateSessionRequest {
@@ -7867,6 +7920,24 @@ pub struct UpdateSessionRequest {
     #[prost(bool, optional, tag = "7")]
     #[serde(rename = "archived", skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
+    /// Replace the session's additional workspace roots when present;
+    /// leave them unchanged when unset.
+    #[prost(message, optional, tag = "10")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Option::is_none")]
+    pub additional_roots: ::core::option::Option<AdditionalRoots>,
+    /// Replace client instructions starting with the next turn.
+    /// Unset leaves them unchanged.
+    #[prost(message, optional, tag = "9")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<SessionInstructionsPatch>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionInstructionsPatch {
+    /// New instructions (at most 64 KiB in UTF-8 bytes); empty clears them.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "text", skip_serializing_if = "String::is_empty")]
+    pub text: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7946,27 +8017,11 @@ pub struct CompactSessionResponse {
     )]
     pub compacted_until_seq: u64,
     /// Compaction strategy that ran, the same name the recorded
-    /// `CompactionApplied.strategy` carries. A manual compaction is always
-    /// `local_summarizer`.
+    /// `CompactionApplied.strategy` carries: `rewrite` for a host fold, or
+    /// `native` when a bundle rewriter folded the context.
     #[prost(string, tag = "2")]
     #[serde(rename = "strategy", skip_serializing_if = "String::is_empty")]
     pub strategy: ::prost::alloc::string::String,
-}
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionRequest {
-    /// Session identifier to summarize.
-    #[prost(string, tag = "1")]
-    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
-    pub session: ::prost::alloc::string::String,
-}
-#[derive(serde::Serialize)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SummarizeSessionResponse {
-    /// Id of the generated summary message.
-    #[prost(string, tag = "1")]
-    #[serde(rename = "summaryMessage", skip_serializing_if = "String::is_empty")]
-    pub summary_message: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8392,33 +8447,6 @@ pub mod session_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Session", "CompactSession"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Produce a summary message for a session (titles, handoffs).
-        ///
-        /// hya.http: POST /v2/sessions/{session}/summarize
-        pub async fn summarize_session(
-            &mut self,
-            request: impl tonic::IntoRequest<super::SummarizeSessionRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SummarizeSessionResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Session/SummarizeSession",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Session", "SummarizeSession"));
             self.inner.unary(req, path, codec).await
         }
         /// Re-record a session's initial context at its next turn: the

@@ -504,6 +504,7 @@ impl TurnNestedTools {
                 agent: AgentName::new(&sid),
                 model: spec.model.clone(),
                 workdir: workdir.to_string_lossy().into_owned(),
+                additional_roots: Vec::new(),
                 project: None,
                 kind: SessionKind::Project,
             })

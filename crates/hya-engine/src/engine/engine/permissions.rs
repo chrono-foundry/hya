@@ -8,7 +8,8 @@ use crate::engine::permission_mode::{
 };
 use crate::engine::store_bridge::commit_permission_change;
 use crate::tool::permission_batch::{
-    ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
+    ApprovalGroupKey, ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk,
+    ScopedGrant,
 };
 use crate::tool::{
     Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
@@ -98,6 +99,8 @@ struct SessionPolicy {
     roots: Vec<PathBuf>,
     scope: ProjectScope,
     external_dirs: Vec<PathBuf>,
+    grant_base: Vec<PathBuf>,
+    additional_roots: Vec<PathBuf>,
     grant_scope: GrantScope,
     view: Arc<dyn Fn() -> StepView + Send + Sync>,
     scan: ScanView,
@@ -105,8 +108,9 @@ struct SessionPolicy {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LiveParentRoots {
-    pub(super) project: ProjectId,
+    pub(super) project: Option<ProjectId>,
     pub(super) roots: Vec<PathBuf>,
+    pub(super) workdir: Option<PathBuf>,
 }
 pub(super) struct ToolPermission {
     current: PolicyView,
@@ -204,21 +208,40 @@ impl ToolPermission {
         if self.approver.session == root {
             return None;
         }
-        let project = self.approver.modes.grants.inherited_project(root)?;
-        let roots = match self.store.get_project(project).await {
-            Ok(Some(f)) if !f.archived => f
-                .roots
-                .into_iter()
-                .map(PathBuf::from)
-                .map(|r| crate::tool::project_scope::resolve_path(&r).unwrap_or(r))
-                .collect(),
-            Ok(_) => Vec::new(),
+        if !self.approver.modes.grants.has_inheritable_grants(root) {
+            return None;
+        }
+        let proj = match self.store.read_projection_core(root).await {
+            Ok(proj) => proj,
             Err(error) => {
-                tracing::warn!(%project, %error, "could not refresh inherited grant roots");
-                Vec::new()
+                tracing::warn!(%root, %error, "could not refresh inherited grant roots");
+                return None;
             }
         };
-        Some(LiveParentRoots { project, roots })
+        let canon = |r: PathBuf| crate::tool::project_scope::resolve_path(&r).unwrap_or(r);
+        let project = proj.session.project;
+        let mut roots: Vec<_> = match project {
+            Some(project) => match self.store.get_project(project).await {
+                Ok(Some(f)) if !f.archived => {
+                    f.roots.into_iter().map(PathBuf::from).map(canon).collect()
+                }
+                Ok(_) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(%project, %error, "could not refresh inherited project roots");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        roots.extend(super::roots::intact_session_roots(
+            &proj.session.additional_roots,
+        ));
+        let workdir = super::session_state::projection_workdir(&proj).map(canon);
+        Some(LiveParentRoots {
+            project,
+            roots,
+            workdir,
+        })
     }
     pub(super) fn apply_grants(
         &self,
@@ -382,6 +405,14 @@ impl PermissionInterceptor for LiveModeApprover {
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
         Box::pin(async move {
+            // An "Always" approval under a session-only root is a Session grant on the exact ask.
+            if self
+                .modes
+                .grants
+                .allows_exact(self.session, &ApprovalGroupKey::exact(&a, r))
+            {
+                return Some(Decision::AllowOnce);
+            }
             let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
                 self.modes.mode(self.session, self.root)
             else {
@@ -496,7 +527,7 @@ impl SessionEngine {
         {
             let proj = self.store.read_projection_core(session).await?;
             let wd = binding.workdir();
-            let ws = self.session_workspace(session, &proj, wd).await;
+            let ws = self.session_workspace(session, &proj, wd).await?;
             if !ProjectScope::new(wd, &ws.roots)
                 .contains(&crate::tool::path::resolve_file(wd, path))
             {
@@ -721,8 +752,15 @@ impl SessionEngine {
             let policy = rlock(cell);
             grant.issued_at_generation = (policy.view)().0;
             let project = match &policy.grant_scope {
-                GrantScope::Project(p) => p.parse().ok(),
-                GrantScope::Session(_) => None,
+                GrantScope::Project(p)
+                    if !grant
+                        .selector()
+                        .file_target()
+                        .is_some_and(|path| (policy.view)().1.is_session_root_path(path)) =>
+                {
+                    p.parse().ok()
+                }
+                _ => None,
             };
             ledger.prepare_issue(
                 session,
@@ -873,7 +911,12 @@ impl SessionEngine {
             let src = source
                 .with_permission_workdir(binding.workdir().to_path_buf())
                 .for_session(session)
-                .with_grant_scope(workspace.grant_scope.clone());
+                .with_grant_scope(workspace.grant_scope.clone())
+                .with_session_root_scopes(
+                    binding.workdir(),
+                    &workspace.grant_base,
+                    &workspace.additional_roots,
+                );
             let (modes, watches, paths) = (
                 Arc::downgrade(&self.session_permissions),
                 self.workspace_watches.clone(),
@@ -906,6 +949,8 @@ impl SessionEngine {
                 roots: workspace.roots.clone(),
                 scope: ProjectScope::new(binding.workdir(), &workspace.roots),
                 external_dirs: external_dirs.to_vec(),
+                grant_base: workspace.grant_base.clone(),
+                additional_roots: workspace.additional_roots.clone(),
                 grant_scope: workspace.grant_scope.clone(),
                 view,
                 scan,
@@ -921,7 +966,9 @@ impl SessionEngine {
                         || cur.workdir != binding.workdir()
                         || cur.roots != workspace.roots
                         || cur.external_dirs != external_dirs
-                        || cur.grant_scope != workspace.grant_scope)
+                        || cur.grant_scope != workspace.grant_scope
+                        || cur.grant_base != workspace.grant_base
+                        || cur.additional_roots != workspace.additional_roots)
                 {
                     *cur = make_policy();
                 } else if cur.binding.generation() == binding.generation() {
@@ -1006,6 +1053,8 @@ mod tests {
         let binding = engine.bind_root_runtime(dir.path()).await.unwrap();
         let workspace = super::super::roots::SessionWorkspace {
             roots: vec![dir.path().to_path_buf()],
+            grant_base: vec![dir.path().to_path_buf()],
+            additional_roots: Vec::new(),
             grant_scope: GrantScope::Session(session),
         };
         let mut perm = engine

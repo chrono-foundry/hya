@@ -81,6 +81,7 @@ IGNORED_EXACT_FILES = {
     ".gitattributes",
     ".gitignore",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/scripts/release_ci.py",
     ".github/workflows/install-smoke.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/release.yml",
@@ -164,6 +165,7 @@ ABI_V3_PREFIXES = (
 ABI_V3_FILES = {
     ".github/scripts/abi-v3-matrix.sh",
     ".github/scripts/abi-v3-release-matrix.py",
+    ".github/scripts/release_ci.py",
     ".github/workflows/release.yml",
     "Cargo.lock",
     "Cargo.toml",

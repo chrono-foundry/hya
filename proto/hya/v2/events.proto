@@ -14,7 +14,8 @@
 // protojson omits: the assistant text deltas of an in-flight provider round
 // (`partStarted` / `partAppended` / `partReplaced` / `partCompleted` for a
 // text part) and the pending-interaction frames (`permissionRequested`,
-// `questionRequested`, `interactionResolved`). Live frames are never
+// `questionRequested`, `interactionResolved`) and compaction progress
+// (`compactionProgress`). Live frames are never
 // persisted and never replayed. When the round ends, the durable log
 // records each text part once as `partStarted` + `partReplaced` (full
 // text) + `partCompleted` with the same message and part ids the live
@@ -90,11 +91,10 @@ message StreamSessionEventsRequest {
   // Skip durable events with `seq` at or below this watermark. Live-only
   // frames (`seq = 0`) are always delivered. No history is replayed.
   uint64 since_seq = 2;
-  // Also deliver the live interaction frames (`permissionRequested`,
-  // `questionRequested`, `interactionResolved`) of every descendant session
-  // (subagents at any depth). Such a frame's `session` names the descendant
-  // that asked, not the streamed session. Also deliver SessionCostChanged
-  // when a descendant records usage. Durable events stay per session.
+  // Also deliver live interaction and compaction progress frames of every
+  // descendant session (subagents at any depth). Such a frame's `session`
+  // names the originating descendant. Also deliver SessionCostChanged when a
+  // descendant records usage. Durable events stay per session.
   bool include_descendants = 3;
 }
 
@@ -139,7 +139,7 @@ message ResyncFrame {
   uint64 last_seq = 1;
 }
 
-// One curated projected event from the event log.
+// One curated projected event or live-only notification.
 message StreamEvent {
   // Monotonic sequence number within the session; 0 (omitted in protojson)
   // for live-only frames, which `ListEvents` never returns.
@@ -229,10 +229,12 @@ message StreamEvent {
     // delivered (durable). Merge it into the job with the same id in
     // `SessionInfo.jobs`, or append it when the id is new.
     JobUpdated job_updated = 29;
+    // A compaction started or ended (live-only).
+    CompactionProgress compaction_progress = 30;
     // A descendant recorded usage. On scoped streams with include_descendants,
     // this live-only notice (seq 0) names the watched ancestor. Re-read its
     // SessionInfo for the current descendant-inclusive cost.
-    SessionCostChanged session_cost_changed = 30;
+    SessionCostChanged session_cost_changed = 31;
   }
 }
 
@@ -495,13 +497,26 @@ message TokensRecorded {
   optional double cost = 4;
 }
 
+// Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
+// Delivered on the session stream and on ancestor streams with
+// `include_descendants`. Pair frames in order within each session: every
+// `active = true` is followed by exactly one `active = false`, also when the
+// compaction fails or its caller goes away.
+message CompactionProgress {
+  // True when compaction starts, false when it ends.
+  bool active = 1;
+  // True for a manually requested compaction.
+  bool manual = 2;
+}
+
 // A compaction folded part of the context behind a summary. Emitted by the
 // automatic mid-turn strategies and by a manual `CompactSession`.
 message CompactionApplied {
   // Sequence of this compaction record.
   uint64 until_seq = 1;
-  // Strategy that fired: `native`, `local_summarizer`, `snap_compact`,
-  // `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`).
+  // Strategy recorded by the host: `rewrite` for a host fold, or `native`
+  // when a bundle rewriter folded the context. Older records may carry
+  // other strategy names.
   string strategy = 2;
   // System message carrying the summary (the transcript divider).
   string message = 3;

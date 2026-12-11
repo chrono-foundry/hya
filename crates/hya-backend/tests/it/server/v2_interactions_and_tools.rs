@@ -62,6 +62,7 @@ fn bash_ask(
             remember: RememberScope {
                 pattern: cmd.into(),
                 scope: Some(GrantScope::Project("prj_test".into())),
+                session_root: false,
             },
             reply,
         },

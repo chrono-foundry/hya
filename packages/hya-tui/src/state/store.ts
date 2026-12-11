@@ -109,7 +109,7 @@ export const forkSourceText = (src: ForkSource | undefined, sessions: readonly S
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
   // Full ProtoJSON session snapshots omit busy when it is false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; return merged
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; if (row.instructions === undefined) delete merged.instructions; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
@@ -621,11 +621,11 @@ export class ScrollFollow {
 export const compactedMarker = "HYA_COMPACTED_CONTEXT", shellMarker = "The following tool was executed by the user", transcriptLimit = 200
 export type Role = "user" | "assistant" | "system" | "tool" | "unknown" | "divider"
 export type Block = { kind: "text"; id: string; text: string } | { kind: "reasoning"; id: string; text: string; words: number; active: boolean } | { kind: "tool"; id: string; callId?: string; card: ToolCardView; shell?: boolean } | { kind: "attachment"; id: string; name: string; mime?: string; size?: string }
-export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
+export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length" | "refusal"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
 const roleMap: Record<string, Role> = { ROLE_USER: "user", ROLE_ASSISTANT: "assistant", ROLE_SYSTEM: "system", ROLE_TOOL: "tool" }
 const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>()
 
-export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : undefined
+export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : m.finish === "FINISH_REASON_REFUSAL" ? { kind: "refusal" as const, text: "! The model refused to answer" } : undefined
 function countWords(text: string): number {
   let words = 0, inWord = false
   for (let i = 0; i < text.length; i++) {
@@ -740,7 +740,7 @@ export function activityText(state: AppState): string | undefined {
 }
 /** A turn runs in the open session: one this client started, or one the projection reports busy (another client, or before a reopen). */
 export const turnActive = (s: Pick<AppState, "running" | "selected">) => s.running || s.selected?.busy === true
-export const workingLineText = (s: AppState, now: number) => { if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -754,7 +754,7 @@ export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl
 const initialState = () => ({
   ready: false, sessions: [] as SessionInfo[], messages: [] as MessageInfo[], hasOlderMessages: false, olderMessagesCursor: undefined as string | undefined,
   interactions: [] as Interaction[], descendantIds: [] as readonly string[], agents: [] as AgentSummary[], models: [] as ModelSummary[], providers: [] as ProviderSummary[], backendCommands: [] as CommandSummary[],
-  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], running: false, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
+  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], running: false, compacting: undefined as { manual: boolean } | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
   view: "chat" as View, paneLayout: defaultPaneLayout() as PaneLayout, structure: builtinPreset("workspace") as TuiStructure, startupNotices: [] as readonly string[],
   skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
   contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
@@ -903,7 +903,7 @@ export function createAppStore() {
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
     batch(() => {
       set("selected", session); set("view", "chat"); set("cursor", fold.lastSeq); set("messages", []); set("hasOlderMessages", false); set("olderMessagesCursor", undefined)
-      set("descendantIds", []); flushOverlay(); set("queued", []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined)
+      set("descendantIds", []); flushOverlay(); set("queued", []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined); set("compacting", undefined)
       set("jobs", session?.jobs ?? [])
       if (!session) set("todos", []); else mapRow(session.id, (r) => sessionRow(r, session))
     })
@@ -946,6 +946,11 @@ export function createAppStore() {
       if (e.sessionReverted && eff.durable) { fold.reset(fold.lastSeq); flushOverlay() }
       const sel = state.selected
       if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }
+      if (sel && (!e.session || e.session === sel.id)) {
+        if (e.compactionProgress) set("compacting", e.compactionProgress.active ? { manual: e.compactionProgress.manual === true } : undefined)
+        const fin = eff.finished
+        if (fin?.finish && fin.finish !== toolCallsFinish && (fin.role ?? state.messages.find((m) => m.id === fin.message)?.role) === assistantRole) set("compacting", undefined)
+      }
       if (e.compactionApplied && eff.durable) addNotice(compactionText(e.compactionApplied), `divider-${e.seq}`, e.compactionApplied.message)
       if (e.todoUpdated && eff.durable) set("todos", e.todoUpdated.items ?? [])
       if (e.jobUpdated?.job?.id && eff.durable && (!e.session || e.session === state.selected?.id)) set("jobs", mergeJob(state.jobs, e.jobUpdated.job))
@@ -955,7 +960,7 @@ export function createAppStore() {
       if (e.sessionUpdated?.archived !== undefined && e.session) applyArchived(e.session, e.sessionUpdated.archived)
       return eff
     },
-    isProjectedFinished: (id: string) => finishedMessages().has(id), markLiveLost: () => fold.markLiveLost(),
+    isProjectedFinished: (id: string) => finishedMessages().has(id), markLiveLost: () => { fold.markLiveLost(); set("compacting", undefined) },
     enqueue: (text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt => { const item: QueuedPrompt = { id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued" }; set("queued", [...state.queued, item]); return item },
     setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
     dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),
@@ -994,7 +999,7 @@ export function createAppStore() {
     // Calls onWrite for every field write made in run's async context (awaits and timers included), whoever else writes meanwhile.
     observeWrites: <T,>(onWrite: WriteSink, run: () => T): T => writeSinks.run(onWrite, run),
     followTranscript: () => batch(() => { set("view", "chat"); set("followTick", state.followTick + 1) }),
-    beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("turnId", ""); set("turnStartedAt", undefined) }),
+    beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("compacting", undefined); set("turnId", ""); set("turnStartedAt", undefined) }),
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
     setProjects: (v: ProjectInfo[]) => { set("projects", v); set("projectsError", undefined) },
     setProjectsFocus: (focus: boolean) => { const ls = paneLeaves(state.paneLayout.root), act = ls.find((p) => p.id === state.paneLayout.active), target = focus ? ls.find((p) => p.kind === "projects") : act?.kind === "projects" ? ls.find((p) => p.kind === "composer") : undefined; if (target) set("paneLayout", { ...state.paneLayout, active: target.id }) },

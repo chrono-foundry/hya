@@ -180,6 +180,10 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly session: SessionId
   readonly metadata: unknown
 }) |
+({ readonly type: "session_instructions_set" } & {
+  readonly session: SessionId
+  readonly text: string | null
+}) |
 ({ readonly type: "interaction_starter_recorded" } & {
   readonly session: SessionId
   readonly bundle: string
@@ -194,6 +198,10 @@ export type Event = ({ readonly type: "session_created" } & {
 ({ readonly type: "session_ephemeral_set" } & {
   readonly session: SessionId
   readonly ephemeral: boolean
+}) |
+({ readonly type: "session_roots_set" } & {
+  readonly session: SessionId
+  readonly roots: ReadonlyArray<string>
 }) |
 ({ readonly type: "agent_switched" } & {
   readonly session: SessionId
@@ -499,7 +507,8 @@ export type FinishReason = ("stop") |
 ("tool_calls") |
 ("length") |
 ("cancelled") |
-("error")
+("error") |
+("refusal")
 
 export type HookId = HookName | `${string}:${string}`
 
@@ -1188,10 +1197,12 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "session_permission_mode_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("mode" in value && typeof value["mode"] === "string")) ||
     (isRecord(value) && value["type"] === "session_titled" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("title" in value && typeof value["title"] === "string")) ||
     (isRecord(value) && value["type"] === "session_metadata_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("metadata" in value && true)) ||
+    (isRecord(value) && value["type"] === "session_instructions_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("text" in value && (value["text"] === null || typeof value["text"] === "string"))) ||
     (isRecord(value) && value["type"] === "interaction_starter_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("bundle" in value && typeof value["bundle"] === "string")) ||
     (isRecord(value) && value["type"] === "session_archived" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("archived" in value && (typeof value["archived"] === "number" && Number.isFinite(value["archived"])))) ||
     (isRecord(value) && value["type"] === "session_unarchived" && isRecord(value) && ("session" in value && isSessionId(value["session"]))) ||
     (isRecord(value) && value["type"] === "session_ephemeral_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("ephemeral" in value && typeof value["ephemeral"] === "boolean")) ||
+    (isRecord(value) && value["type"] === "session_roots_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("roots" in value && (Array.isArray(value["roots"]) && value["roots"].every((item: unknown) => typeof item === "string")))) ||
     (isRecord(value) && value["type"] === "agent_switched" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("agent" in value && isAgentName(value["agent"]))) ||
     (isRecord(value) && value["type"] === "model_switched" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("model" in value && isModelRef(value["model"]))) ||
     (isRecord(value) && value["type"] === "command_executed" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("command" in value && typeof value["command"] === "string") && ("arguments" in value && typeof value["arguments"] === "string") && ("message" in value && isMessageId(value["message"]))) ||
@@ -1276,7 +1287,8 @@ export function isFinishReason(value: unknown): value is FinishReason {
     (value === "tool_calls") ||
     (value === "length") ||
     (value === "cancelled") ||
-    (value === "error")
+    (value === "error") ||
+    (value === "refusal")
 }
 
 export function isHookId(value: unknown): value is HookId { return typeof value === "string" && (isHookName(value) || /^[^:]+:[^:]+$/.test(value)) }

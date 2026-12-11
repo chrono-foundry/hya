@@ -36,6 +36,7 @@ impl SessionEngine {
             TurnLog {
                 engine: self,
                 actor_claim: None,
+                cancel: None,
                 errors: &errors,
             },
             TurnModels {

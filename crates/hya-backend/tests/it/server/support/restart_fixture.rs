@@ -92,6 +92,7 @@ pub(super) async fn fixture() -> (
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
