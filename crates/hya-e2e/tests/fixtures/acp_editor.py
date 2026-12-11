@@ -362,7 +362,7 @@ async def reopen(binary, db, first):
         missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
         assert missing["error"]["code"] == -32002, missing
 
-        # Fork, resume, and load apply `configOptions` like `session/new`; a duplicate changes nothing.
+        # Fork, resume, and load apply `configOptions` like `session/new`; a request that fails changes nothing.
         plan = {"configId": "mode", "type": "select", "value": "plan"}
         forked = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd), mcpServers=[],
                                             configOptions=[plan]))
@@ -370,15 +370,17 @@ async def reopen(binary, db, first):
         assert fork != first and option(forked["result"], "mode")["currentValue"] == "plan", forked
         await c.commands(fork)
         setup = dict(sessionId=fork, cwd=str(cwd), mcpServers=[])
+        broken = dict(peer("broken"), command="/missing/acp-fixture")
         for method, mode in (("session/resume", "accept_edits"), ("session/load", "default")):
             await c.result("session/close", sessionId=fork)
             before = option(await c.result("session/options", cwd=str(cwd), sessionId=fork), "mode")["currentValue"]
             entry = {**plan, "value": mode}
-            bad = await c.response(c.request(method, **setup, configOptions=[entry, entry]))
-            assert bad["error"]["code"] == -32602, (method, bad)
-            assert (await c.result("session/status", sessionId=fork))["status"] == "saved"
-            kept = await c.result("session/options", cwd=str(cwd), sessionId=fork)
-            assert before != mode and option(kept, "mode")["currentValue"] == before, (method, kept)
+            for code, servers, entries in ((-32602, [], [entry, entry]), (-32012, [broken], [entry])):
+                bad = await c.response(c.request(method, **{**setup, "mcpServers": servers}, configOptions=entries))
+                assert bad["error"]["code"] == code, (method, bad)
+                assert (await c.result("session/status", sessionId=fork))["status"] == "saved"
+                kept = await c.result("session/options", cwd=str(cwd), sessionId=fork)
+                assert before != mode and option(kept, "mode")["currentValue"] == before, (method, code, kept)
             opened = await c.response(c.request(method, **setup, configOptions=[entry]))
             assert option(opened["result"], "mode")["currentValue"] == mode, (method, opened)
             await c.commands(fork)
