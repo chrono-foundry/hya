@@ -98,6 +98,7 @@ cli_structs! {
     AcpArgs [Args, Clone, Debug, PartialEq, Eq] {
         #[arg(long)] temp: bool,
         #[arg(long, value_name = "PROVIDER", help = "Sign in on the terminal instead of serving ACP")] login: Option<String>,
+        #[arg(long = "api-key-stdin", requires = "login", help = "With --login, read the API key from stdin without prompting")] api_key_stdin: bool,
     }
     ExecArgs [Args, Clone, Debug, PartialEq, Eq] {
         prompt: String, #[arg(long)] json: bool, #[arg(long, requires = "json")] include_subagents: bool,

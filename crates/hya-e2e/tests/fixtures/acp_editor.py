@@ -506,6 +506,10 @@ async def auth_status(binary, base_url):
             args = by_id["login:acp_fixture"]["args"]
             out, err = await hya(db, "acp", *args, data=b"", succeeds=False)
             assert not out and b"no API key on stdin" in err, (out, err)
+            # The flag that message names is accepted by `hya acp --login`.
+            assert b"`--api-key-stdin`" in err, err
+            out, err = await hya(db, "acp", *args, "--api-key-stdin", data=b"", succeeds=False)
+            assert not out and b"empty API key on stdin" in err, (out, err)
             key = "acp-fixture-secret"
             out, _ = await hya(db, "--model", "acp_fixture/model", "acp", "--temp", *args,
                                data=(key + "\n").encode())

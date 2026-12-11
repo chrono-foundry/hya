@@ -1501,11 +1501,12 @@ pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
 
 pub(crate) async fn cmd_acp_login(
     provider: String,
+    api_key_stdin: bool,
     db: &str,
     flags: &crate::app::RuntimeFlags,
 ) -> Result<()> {
     let mut oauth_type = None;
-    if std::io::stdin().is_terminal() {
+    if !api_key_stdin && std::io::stdin().is_terminal() {
         let declaration = config::provider_declarations()?
             .into_iter()
             .find(|d| d.id == provider);
@@ -1540,7 +1541,7 @@ pub(crate) async fn cmd_acp_login(
             browser: false,
             register_model: None,
             base_url: None,
-            api_key_stdin: false,
+            api_key_stdin,
         },
         db,
         flags,
