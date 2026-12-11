@@ -577,11 +577,23 @@ async def system_prompts(binary, db, daemon):
 
         params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
         unstartable = dict(params, mcpServers=[dict(peer("unused"), command="/missing/acp-fixture")])
+        accept = {"configId": "mode", "type": "select", "value": "accept_edits"}
+
+        async def mode():
+            options = await editor.result("session/options", cwd=str(cwd), sessionId=session)
+            return option(options, "mode")["currentValue"]
+
+        stored = await mode()
+        assert stored != accept["value"]
         for method in ("session/load", "session/resume"):
-            for prompt in invalid:
-                failed = await editor.response(editor.request(method, **params, systemPrompt=prompt))
+            # A request with one invalid part applies neither its prompt nor its `configOptions`.
+            rejected = [dict(systemPrompt=prompt, configOptions=[accept]) for prompt in invalid]
+            rejected.append(dict(systemPrompt=replacement, configOptions=[accept, accept]))
+            for parts in rejected:
+                failed = await editor.response(editor.request(method, **params, **parts))
                 assert failed["error"]["code"] == -32602, failed
                 assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+                assert await mode() == stored, failed
             # A setup that fails keeps the stored instructions: the next turn still gets the original.
             failed = await editor.response(editor.request(method, **unstartable, systemPrompt=replacement))
             assert failed["error"]["code"] == -32012, failed
@@ -589,7 +601,8 @@ async def system_prompts(binary, db, daemon):
         await editor.result("session/load", **params)
         await editor.commands(session)
         await editor.turn(session, "load retained instructions", "ACP_OK")
-        await editor.result("session/load", **params, systemPrompt=replacement)
+        loaded = await editor.result("session/load", **params, systemPrompt=replacement, configOptions=[accept])
+        assert option(loaded, "mode")["currentValue"] == accept["value"], loaded
         await editor.commands(session)
         await editor.turn(session, "load replacement instructions", "ACP_OK")
         await editor.result("session/resume", **params, systemPrompt=replacement)
