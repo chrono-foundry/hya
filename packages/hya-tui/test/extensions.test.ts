@@ -91,6 +91,25 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     expect(scopeContext(full, ["tui.extension_state.read"], { bundleId: "hya/workflow", authorizedBundles: ["hya/multi-agent"] }).extension_state).toEqual({ "hya/workflow": { active: 1 }, "hya/multi-agent": { workers: 3 } })
   })
 
+  test("pending interaction details require their own read permission", () => {
+    const store = createAppStore()
+    const build = (permissions: Parameters<typeof extensionContext>[3]) => extensionContext(store.state, { width: 80, height: 24 }, { server: "local", items: [] }, permissions)
+    const allowed = new Set(["tui.interactions.read"] as const)
+    expect(build(allowed).interactions).toEqual([])
+    store.set("interactions", [
+      { id: "req", session: "session", type: "INTERACTION_TYPE_QUESTION", title: "Continue?", options: ["yes"] },
+      { id: "perm", session: "", type: "INTERACTION_TYPE_PERMISSION", title: "Allow?", detail: "", options: [] },
+    ])
+    const full = build(allowed)
+    expect(full.interactions).toEqual([
+      { id: "req", session: "session", type: "question", title: "Continue?", options: ["yes"] },
+      { id: "perm", type: "permission", title: "Allow?" },
+    ])
+    expect(build(new Set(["tui.sessions.read"])).interactions).toBeUndefined()
+    expect(scopeContext(full, ["tui.sessions.read"]).interactions).toBeUndefined()
+    expect(scopeContext(full, [...allowed]).interactions).toEqual(full.interactions)
+  })
+
   test("catalog verification, read-only materialization, SDK compatibility, and locateSdk", async () => {
     const row = catalogRow("acme/x", { "tui/main.ts": "export default 1" }, [])
     expect(typeof parseCatalogEntry(row)).toBe("object")

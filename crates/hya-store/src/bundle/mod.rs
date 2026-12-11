@@ -127,6 +127,7 @@ const TUI_PERMS: &[&str] = &[
     "workspace.git.read",
     "tui.action",
     "tui.sessions.read",
+    "tui.interactions.read",
     "tui.projects.read",
     "tui.todos.read",
     "tui.status.read",
