@@ -12,6 +12,7 @@ use crate::common::{
     BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, fake_requests_from,
     http_error_step, text_step, tool_step,
 };
+use hya_e2e::test_command;
 use hya_native_v3_wire::domain::{Envelope, Event};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -927,7 +928,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .build()
         .await
         .unwrap();
-    let output = tokio::process::Command::new("python3")
+    let output = tokio::process::Command::from(test_command("python3"))
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/acp_editor.py"

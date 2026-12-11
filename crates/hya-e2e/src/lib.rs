@@ -12,7 +12,8 @@ use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{Envelope, SessionId};
 
 pub use backend::{
-    BackendProcess, BackendSpec, default_backend_bin, parse_listen_url, unique_temp_dir,
+    BackendProcess, BackendSpec, default_backend_bin, parse_listen_url, test_command,
+    unique_temp_dir,
 };
 pub use fake_llm::{FakeLlm, FakeState, Route, ScriptStep};
 
