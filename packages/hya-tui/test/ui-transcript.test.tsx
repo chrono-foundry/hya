@@ -156,6 +156,21 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     await app.waitForGone("Instructions")
   })
 
+  test("/status opens from the store while the session request is unanswered", async () => {
+    let unanswered = 0
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", instructions: "Stored instructions" }],
+        onRequest: (method, path) => method === "GET" && path === "/v2/sessions/s1" && app ? (unanswered++, new Promise<Response>(() => {})) : undefined,
+      },
+    })
+    await runCmd(app, "/status")
+    await app.waitForText(/Instructions\s+19 bytes · Stored instructions/)
+    expect(unanswered).toBe(1)
+    // The PTY e2e helper `statusField` reads each row as one word, two or more spaces, then the value.
+    for (const row of app.store.state.statusText.split("\n")) expect(row).toMatch(/^[A-Z][A-Za-z]*\s{2,}\S/)
+  })
+
   test("/resources prints loaded context, skills, and bundles into transcript", async () => {
     app = await renderApp({
       seed: {
