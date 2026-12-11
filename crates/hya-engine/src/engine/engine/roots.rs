@@ -46,12 +46,17 @@ impl SessionEngine {
         } else {
             &proj.session.additional_roots
         };
-        extend_roots(&mut roots, additional);
+        let additional_roots: Vec<PathBuf> = intact_session_roots(additional).collect();
+        for root in &additional_roots {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
         Ok(SessionWorkspace {
             roots,
             grant_scope,
             grant_base,
-            additional_roots: additional.iter().map(PathBuf::from).collect(),
+            additional_roots,
         })
     }
 
@@ -67,9 +72,19 @@ impl SessionEngine {
         let mut base = vec![workdir.to_path_buf()];
         base.extend_from_slice(project_roots);
         let base = crate::tool::ProjectScope::new(workdir, &base);
-        let mut roots = self.validate_additional_roots(supplied)?;
-        roots.retain(|root| !base.roots().iter().any(|r| Path::new(root).starts_with(r)));
-        Ok(roots)
+        let valid = self.validate_additional_roots(supplied)?;
+        // A root inside another session root would stay a root after being replaced by a symlink.
+        Ok(valid
+            .iter()
+            .filter(|root| {
+                let root = Path::new(root);
+                !base.roots().iter().any(|r| root.starts_with(r))
+                    && !valid
+                        .iter()
+                        .any(|other| Path::new(other) != root && root.starts_with(other))
+            })
+            .cloned()
+            .collect())
     }
 
     pub fn validate_additional_roots(&self, supplied: &[String]) -> Result<Vec<String>, CoreError> {
@@ -103,6 +118,15 @@ impl SessionEngine {
         }
         Ok(roots)
     }
+}
+
+/// The stored session roots that still canonicalize to themselves. A root that was replaced by
+/// a symlink, moved, or deleted is left out; it is never followed.
+pub(super) fn intact_session_roots(stored: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
+    stored
+        .iter()
+        .map(PathBuf::from)
+        .filter(|root| std::fs::canonicalize(root).is_ok_and(|c| c == *root))
 }
 
 fn extend_roots(merged: &mut Vec<PathBuf>, roots: &[String]) {

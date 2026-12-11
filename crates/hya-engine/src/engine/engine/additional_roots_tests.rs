@@ -380,3 +380,120 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     engine.set_additional_roots(root, vec![]).await.unwrap();
     assert!(inherited(&policy(child).await).await.is_empty());
 }
+
+async fn engine_on(
+    store: crate::store::SessionStore,
+    provider: FakeProvider,
+) -> (
+    SessionEngine,
+    tokio::sync::mpsc::UnboundedReceiver<crate::tool::AskRequest>,
+) {
+    let (plane, asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+        plane,
+        EventBus::default(),
+    );
+    (engine, asks)
+}
+
+#[tokio::test]
+async fn session_roots_replaced_by_symlinks_leave_the_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let [cwd, outer, solo, private] = ["cwd", "outer", "solo", "private"].map(|n| dir.join(n));
+    let inner = outer.join("inner");
+    for p in [&cwd, &outer, &inner, &solo, &private] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let secret = private.join("secret");
+    std::fs::write(&secret, "SECRET").unwrap();
+    let read = || {
+        vec![
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": secret}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ]
+    };
+    let stop = || vec![FakeStep::Finish(FinishReason::Stop)];
+    let provider = FakeProvider::scripted_turns(vec![read(), stop(), read(), stop()]);
+    let (engine, mut asks) = engine_on(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        provider,
+    )
+    .await;
+    let project = engine
+        .store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let nested_roots = vec![path(&outer), path(&inner)];
+    let nested = engine
+        .create(spec(&cwd, Some(project), nested_roots.clone()))
+        .await
+        .unwrap();
+    let stored = engine.store.read_projection_core(nested).await.unwrap();
+    assert_eq!(stored.session.additional_roots, [path(&outer)]);
+    // A log written before nested roots were dropped can still hold one.
+    engine
+        .emit_interactive(
+            nested,
+            Event::SessionRootsSet {
+                session: nested,
+                roots: nested_roots,
+            },
+        )
+        .await
+        .unwrap();
+    let single = engine
+        .create(spec(&cwd, Some(project), vec![path(&solo)]))
+        .await
+        .unwrap();
+    for root in [&inner, &solo] {
+        std::fs::remove_dir(root).unwrap();
+        std::os::unix::fs::symlink(&private, root).unwrap();
+    }
+    let agent = AgentSpec {
+        name: AgentName::new("hya-main"),
+        model: ModelRef::new("fake"),
+        system_prompt: String::new(),
+        workdir: cwd.clone(),
+        reasoning: None,
+    };
+    for session in [nested, single] {
+        engine
+            .admit_user_prompt(session, "read the file".into())
+            .await
+            .unwrap();
+        let result = engine.run_turn(session, &agent, CancellationToken::new());
+        tokio::pin!(result);
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    end = &mut result => { end.unwrap(); break; }
+                    ask = asks.recv() => {
+                        let ask = ask.unwrap();
+                        seen.push(ask.action.clone());
+                        ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, [Action::ExternalDirectory]);
+        let projection = engine.store.read_projection_core(session).await.unwrap();
+        assert!(
+            !serde_json::to_string(&projection.session.messages)
+                .unwrap()
+                .contains("SECRET")
+        );
+    }
+}
+

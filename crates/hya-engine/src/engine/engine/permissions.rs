@@ -232,13 +232,9 @@ impl ToolPermission {
             },
             None => Vec::new(),
         };
-        roots.extend(
-            proj.session
-                .additional_roots
-                .iter()
-                .map(PathBuf::from)
-                .map(canon),
-        );
+        roots.extend(super::roots::intact_session_roots(
+            &proj.session.additional_roots,
+        ));
         let workdir = super::session_state::projection_workdir(&proj).map(canon);
         Some(LiveParentRoots {
             project,

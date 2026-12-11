@@ -6,7 +6,9 @@ Hya gives you three clear layers of safety: **checkout trust** decides whether r
 
 A session can add directories to its workspace without adding them to the Project. Tools see the workdir first, then Project roots (if any), then the session roots. This works in both Project sessions and temporary chats. A session-only root does not load project bundles, `AGENTS.md`, or project configuration, and a grant approved for a path there is session-scoped, not shared with other sessions in the Project. Subagents see the root session's current roots at the start of each turn.
 
-Over hya.v2, send `additionalRoots: ["/absolute/dir"]` on create or `additionalRoots: {"roots": ["/absolute/dir"]}` on update. Omit the wrapper in an update to preserve the saved list or send `{"roots": []}` to clear it. Roots are canonicalized, and duplicates and paths already covered by the workdir or a Project root are dropped. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. `/status` shows the session roots but does not edit them.
+A saved root is used only while it still resolves to the saved path. A root that was deleted, moved, or replaced by a symlink is left out of the workspace from the next turn and is never followed.
+
+Over hya.v2, send `additionalRoots: ["/absolute/dir"]` on create or `additionalRoots: {"roots": ["/absolute/dir"]}` on update. Omit the wrapper in an update to preserve the saved list or send `{"roots": []}` to clear it. Roots are canonicalized, and duplicates and paths already covered by the workdir, a Project root, or another session root are dropped. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. `/status` shows the session roots but does not edit them.
 
 ## Checkout trust on new folders
 
