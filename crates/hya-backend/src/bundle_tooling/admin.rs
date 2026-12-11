@@ -1,7 +1,7 @@
 //! Bundle administration shared by `hya bundle` and server routes.
 
 use crate::app::installed_bundle_refresh::{
-    UnmetPrerequisites, bundle_requirements, partition_prerequisites,
+    PrerequisiteFailures, UnmetPrerequisites, bundle_requirements, partition_prerequisites,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -614,11 +614,20 @@ pub(crate) async fn inventory(
     }
     // Project scopes overlay the published user catalog. A user bundle must
     // first satisfy its requirements in user scope before it can be overlaid.
-    let (user_kept, user_unmet) = partition_prerequisites(
-        user_candidates.iter().collect(),
-        off.iter().filter(|(i, _)| rows[*i].scope == SCOPE_USER),
-        |(_, b)| bundle_requirements(b),
-    );
+    let (user_off, project_off): (Vec<_>, Vec<_>) =
+        off.iter().partition(|(i, _)| rows[*i].scope == SCOPE_USER);
+    let mut blocked = PrerequisiteFailures::default();
+    blocked.add_disabled(user_off, |(_, b)| bundle_requirements(b));
+    let (user_kept, user_unmet) =
+        partition_prerequisites(user_candidates.iter().collect(), &blocked, |(_, b)| {
+            bundle_requirements(b)
+        });
+    blocked.add_disabled(project_off, |(_, b)| bundle_requirements(b));
+    for ((i, b), reasons) in &user_unmet {
+        if rows[*i].state != "shadowed" {
+            blocked.record(bundle_requirements(b), reasons);
+        }
+    }
     let scoped = candidates
         .iter()
         .chain(
@@ -627,7 +636,7 @@ pub(crate) async fn inventory(
                 .filter(|(i, _)| rows[*i].state == "active"),
         )
         .collect();
-    let (_, unmet) = partition_prerequisites(scoped, &off, |(_, b)| bundle_requirements(b));
+    let (_, unmet) = partition_prerequisites(scoped, &blocked, |(_, b)| bundle_requirements(b));
     let mut inactive = BTreeMap::new();
     for ((idx, _), reasons) in user_unmet.into_iter().chain(unmet) {
         let row = &mut rows[*idx];

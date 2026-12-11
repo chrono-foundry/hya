@@ -93,8 +93,10 @@ pub(crate) struct SelectedBundle {
     pub artifact: Option<RegistryArtifact>,
 }
 pub(crate) struct PrerequisiteProvider {
+    pub(crate) id: String,
     pub(crate) version: Version,
-    pub(crate) installed_id: Option<String>,
+    pub(crate) requires: Vec<String>,
+    pub(crate) installed: bool,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,7 @@ struct ResolveState<'a> {
     nodes: BTreeMap<String, bool>,
     out: Vec<SelectedBundle>,
     installed_prerequisites: BTreeSet<String>,
+    visited_providers: BTreeSet<String>,
 }
 
 reg_doc! {
@@ -927,9 +930,7 @@ impl ResolveState<'_> {
             }
         }
         for (_, dep) in &self.options.requires {
-            if self.provider(&dep.id, spec_pins.get(&dep.id)).is_none()
-                && visited.insert(dep.id.clone())
-            {
+            if visited.insert(dep.id.clone()) {
                 frontier.push(dep.id.clone());
             }
         }
@@ -937,7 +938,8 @@ impl ResolveState<'_> {
             let to_fetch: Vec<String> = frontier
                 .iter()
                 .filter(|id| {
-                    !self.manifests.contains_key(id.as_str())
+                    self.provider(id, spec_pins.get(id.as_str())).is_none()
+                        && !self.manifests.contains_key(id.as_str())
                         && !self.prefetch_errors.contains_key(id.as_str())
                 })
                 .cloned()
@@ -971,22 +973,25 @@ impl ResolveState<'_> {
             }
             let mut next_frontier = Vec::new();
             for id in frontier {
-                let Some((_, man)) = self.manifests.get(&id) else {
-                    continue;
+                let requires = if let Some(provider) = self.provider(&id, spec_pins.get(&id)) {
+                    provider.requires.clone()
+                } else {
+                    let Some((_, man)) = self.manifests.get(&id) else {
+                        continue;
+                    };
+                    let Ok((ver, _)) =
+                        select_for_install(man, spec_pins.get(&id), self.target, self.from_source)
+                    else {
+                        continue;
+                    };
+                    ver.requires
                 };
-                let Ok((ver, _)) =
-                    select_for_install(man, spec_pins.get(&id), self.target, self.from_source)
-                else {
-                    continue;
-                };
-                for raw in &ver.requires {
+                for raw in requires {
                     let Ok(dep) = raw.parse::<BundleSpec>() else {
                         continue;
                     };
                     let _ = add_pin(&mut spec_pins, &dep);
-                    if self.provider(&dep.id, spec_pins.get(&dep.id)).is_none()
-                        && visited.insert(dep.id.clone())
-                    {
+                    if visited.insert(dep.id.clone()) {
                         next_frontier.push(dep.id);
                     }
                 }
@@ -999,8 +1004,16 @@ impl ResolveState<'_> {
             if let Some(provider) =
                 self.provider(id, self.observed.get(id).or_else(|| self.pins.get(id)))
             {
-                if let Some(id) = provider.installed_id.clone() {
-                    self.installed_prerequisites.insert(id);
+                let (owner, requires, installed) = (
+                    provider.id.clone(),
+                    provider.requires.clone(),
+                    provider.installed,
+                );
+                if self.visited_providers.insert(owner.clone()) {
+                    if installed {
+                        self.installed_prerequisites.insert(owner.clone());
+                    }
+                    self.visit_requirements(&owner, &requires).await?;
                 }
                 return Ok(());
             }
@@ -1024,19 +1037,7 @@ impl ResolveState<'_> {
                 self.from_source,
             )?;
             if !self.options.no_deps {
-                let deps: Vec<BundleSpec> = ver
-                    .requires
-                    .iter()
-                    .map(|s| s.parse())
-                    .collect::<anyhow::Result<_>>()?;
-                for d in &deps {
-                    add_pin(&mut self.observed, d)?;
-                }
-                for d in deps {
-                    if let Err(error) = self.visit(&d.id).await {
-                        return Err(requirement_error(error, id, &d));
-                    }
-                }
+                self.visit_requirements(id, &ver.requires).await?;
             }
             self.nodes.insert(id.into(), true);
             self.out.push(SelectedBundle {
@@ -1047,6 +1048,21 @@ impl ResolveState<'_> {
             });
             Ok(())
         })
+    }
+    async fn visit_requirements(&mut self, owner: &str, requires: &[String]) -> anyhow::Result<()> {
+        let deps = requires
+            .iter()
+            .map(|s| s.parse::<BundleSpec>())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for dep in &deps {
+            add_pin(&mut self.observed, dep)?;
+        }
+        for dep in deps {
+            self.visit(&dep.id)
+                .await
+                .map_err(|error| requirement_error(error, owner, &dep))?;
+        }
+        Ok(())
     }
 }
 
@@ -1517,7 +1533,7 @@ pub(crate) async fn resolve_selected(
     roots: &[BundleSpec],
     target: &ArtifactTarget,
     from_source: bool,
-    options: ResolveOptions,
+    options: &ResolveOptions,
 ) -> anyhow::Result<ResolvedInstall> {
     let mut root_pins = BTreeMap::new();
     for r in roots {
@@ -1526,7 +1542,7 @@ pub(crate) async fn resolve_selected(
     let mut st = ResolveState {
         clients,
         roots: roots.iter().map(|r| r.id.as_str()).collect(),
-        options: &options,
+        options,
         target,
         from_source,
         pins: root_pins.clone(),
@@ -1536,6 +1552,7 @@ pub(crate) async fn resolve_selected(
         nodes: BTreeMap::new(),
         out: Vec::new(),
         installed_prerequisites: BTreeSet::new(),
+        visited_providers: BTreeSet::new(),
     };
     let mut seen = BTreeSet::new();
     loop {
@@ -1546,6 +1563,7 @@ pub(crate) async fn resolve_selected(
         st.nodes.clear();
         st.out.clear();
         st.installed_prerequisites.clear();
+        st.visited_providers.clear();
         st.observed.clone_from(&root_pins);
         st.prefetch(roots).await;
         let res: anyhow::Result<()> = async {
@@ -1589,7 +1607,7 @@ pub(crate) async fn mirror_profile(
         &roots,
         target,
         false,
-        ResolveOptions::default(),
+        &ResolveOptions::default(),
     )
     .await?;
     let mut index = client.index().await?;
@@ -2554,7 +2572,7 @@ mod tests {
             &roots,
             &target,
             false,
-            ResolveOptions::default(),
+            &ResolveOptions::default(),
         )
         .await
         .unwrap();
@@ -2578,7 +2596,7 @@ mod tests {
             &cyc_roots,
             &target,
             false,
-            ResolveOptions::default(),
+            &ResolveOptions::default(),
         )
         .await
         .unwrap_err();

@@ -262,6 +262,7 @@ assets:
     );
     let active = ActiveBundles {
         unsatisfied: Vec::new(),
+        prerequisite_failures: Default::default(),
         installed: vec![prepared.clone(), other],
         disabled: Default::default(),
         unreadable: Vec::new(),
@@ -615,6 +616,7 @@ assets:
     .unwrap();
     let active = ActiveBundles {
         unsatisfied: Vec::new(),
+        prerequisite_failures: Default::default(),
         installed: vec![prepared],
         disabled: Default::default(),
         unreadable: Vec::new(),
@@ -949,6 +951,7 @@ assets:
     .unwrap();
     let active = ActiveBundles {
         unsatisfied: Vec::new(),
+        prerequisite_failures: Default::default(),
         installed: vec![prepared],
         disabled: Default::default(),
         unreadable: Vec::new(),

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use crate::app::bundle_registry::{BundleCliCacheEntry, BundleRegistry};
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, UnmetPrerequisites, bundle_registry_path, partition_prerequisites,
-    resolve_active_bundles, retain_satisfied,
+    ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_registry_path,
+    bundle_requirements, partition_prerequisites, resolve_active_bundles, retain_satisfied,
 };
 use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
@@ -78,9 +78,14 @@ pub(crate) async fn cli_resolution_for(
     let (enabled, off): (Vec<_>, Vec<_>) = all
         .iter()
         .partition(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id));
-    let (active, inactive) = partition_prerequisites(enabled, off, |e| {
+    fn requirements(
+        e: &BundleCliCacheEntry,
+    ) -> crate::app::installed_bundle_refresh::Requirements<'_> {
         (&e.bundle_id, e.overrides.as_deref(), &e.requires)
-    });
+    }
+    let mut blocked = PrerequisiteFailures::default();
+    blocked.add_disabled(off, requirements);
+    let (active, inactive) = partition_prerequisites(enabled, &blocked, requirements);
     Ok(CliResolution {
         active: active
             .into_iter()
@@ -252,6 +257,7 @@ fn build_read_only_scope_snapshot(
     let trusted_dirs =
         crate::engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
     let mut pcats = Vec::new();
+    let mut blocked = active.prerequisite_failures.clone();
     if !pure {
         let (mut sids, mut sns) = (BTreeSet::new(), BTreeSet::new());
         for root in &trust.trusted_all_roots {
@@ -284,29 +290,28 @@ fn build_read_only_scope_snapshot(
             }
             dirs.sort_unstable();
             for d in dirs {
-                if bundle_manifests_are_local(&d)
+                let disabled = bundle_manifests_are_local(&d)
                     && crate::bundle::prepare::read_bundle_identity(&d)
                         .ok()
-                        .is_some_and(|(id, _)| active.disabled.contains(&id))
-                {
-                    continue;
-                }
+                        .is_some_and(|(id, _)| active.disabled.contains(&id));
                 match prepare_project_bundle_dir(&d) {
                     Ok(c) => {
                         let (id, ns) = (
                             c.bundles()[0].identity().id.clone(),
                             c.bundles()[0].namespace().to_string(),
                         );
-                        if !active.disabled.contains(&id)
-                            && !sids.contains(&id)
-                            && !sns.contains(&ns)
-                        {
+                        if active.disabled.contains(&id) {
+                            blocked.add_disabled([&c], |c| bundle_requirements(&c.bundles()[0]));
+                        } else if !sids.contains(&id) && !sns.contains(&ns) {
                             sids.insert(id);
                             sns.insert(ns);
                             pcats.push(c);
                         }
                     }
-                    Err(e) => diags.push(format!("project bundle {}: {e}", d.display())),
+                    Err(e) if !disabled => {
+                        diags.push(format!("project bundle {}: {e}", d.display()))
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -323,6 +328,7 @@ fn build_read_only_scope_snapshot(
             })
             .chain(pcats.iter())
             .collect(),
+        &mut blocked,
     );
     diags.extend(unsat.into_iter().map(|(_, w)| w));
     let bcat = BundleCatalog::from_verified_catalogs(&refs)

@@ -12,6 +12,9 @@ use crate::app::bundle_registry::{
     VerifiedInstallCandidate, trust_tier_label,
 };
 use crate::app::config::state_profile;
+use crate::app::installed_bundle_refresh::{
+    PrerequisiteFailures, bundle_requirements, capabilities, partition_prerequisites,
+};
 use crate::bundle::{PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
 use crate::bundle_tooling::admin::{self as bundle_admin, Removed, SelfCheck};
@@ -348,10 +351,11 @@ async fn prove_activation_many(
     db: &str,
     scope: WriteScope,
     items: &[(String, String)],
+    reused: &[(String, String)],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
-    let here = prove_activation_here(db, scope, items, reg, fb).await;
+    let here = prove_activation_here(db, scope, items, reused, reg, fb).await;
     if scope == WriteScope::User && !items.is_empty() {
         refresh_other_profiles(db, fb).await;
     }
@@ -361,6 +365,7 @@ async fn prove_activation_here(
     db: &str,
     scope: WriteScope,
     items: &[(String, String)],
+    reused: &[(String, String)],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
@@ -386,16 +391,18 @@ async fn prove_activation_here(
     let inventory =
         bundle_admin::inventory(&state_profile()?, directory.as_deref(), Some(&selection)).await?;
     let mut expected: BTreeSet<&str> = BTreeSet::new();
-    for (id, _) in items {
+    for (index, (id, _)) in items.iter().chain(reused).enumerate() {
         if let Some(unmet) = inventory
             .inactive
             .get(&(scope.as_str().to_owned(), id.clone()))
         {
-            eprint!("warning: {id} installed but inactive ({unmet})");
-            for prerequisite in &unmet.disabled {
-                eprint!("; run 'hya bundle enable {prerequisite}'");
+            if index < items.len() {
+                eprint!("warning: {id} installed but inactive ({unmet})");
+                for prerequisite in &unmet.disabled {
+                    eprint!("; run 'hya bundle enable {prerequisite}'");
+                }
+                eprintln!();
             }
-            eprintln!();
         } else if !disabled.contains(id) {
             expected.insert(id.as_str());
         }
@@ -432,14 +439,18 @@ async fn prove_activation_here(
                 .message
                 .starts_with(&format!("bundle `{}` is not loaded: ", error.bundle_id))
     });
-    let installed: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+    let installed: BTreeSet<&str> = items
+        .iter()
+        .chain(reused)
+        .map(|(id, _)| id.as_str())
+        .collect();
     report_refresh_errors_for(Some(&installed), &body.errors)
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
     if let Some(status) = inactive {
         println!("activation: {status}");
         return Ok(());
     }
-    let missing = items.iter().find_map(|(id, digest)| {
+    let missing = items.iter().chain(reused).find_map(|(id, digest)| {
         (expected.contains(id.as_str())
             && !body
                 .bundles
@@ -825,6 +836,7 @@ pub(super) async fn reg_info(id: &str, reg: Option<&str>) -> anyhow::Result<()> 
 }
 struct BundleMeta {
     id: String,
+    namespace: String,
     version: String,
     kind: &'static str,
     digest: String,
@@ -883,6 +895,7 @@ fn prepare_inspected_bundle(
     crate::app::bundle_registry::check_reserved_agents(b, &bundle_admin::reserved_agent_ids())?;
     let meta = BundleMeta {
         id: b.identity().id.clone(),
+        namespace: b.namespace().to_owned(),
         version: b.identity().version.clone(),
         kind: b.kind().as_str(),
         digest: b.digest().to_string(),
@@ -1049,7 +1062,7 @@ async fn install_project_ready_list(
         );
         activation.push((item.meta.id, item.meta.digest));
     }
-    prove_activation_many(o.db, WriteScope::Project, &activation, None, o.fb).await
+    prove_activation_many(o.db, WriteScope::Project, &activation, &[], None, o.fb).await
 }
 
 async fn install_user_ready_list(
@@ -1143,19 +1156,14 @@ async fn install_user_ready_list(
     Ok(Some(reg))
 }
 
-async fn install_selected_list(
-    resolved: ResolvedInstall,
-    local: Vec<AcquiredBundle>,
+async fn acquire_selected(
+    bundles: Vec<SelectedBundle>,
     installed: &BTreeMap<String, InstalledBundleSummary>,
-    reg: Option<BundleRegistry>,
+    reg: Option<&BundleRegistry>,
     target: &ArtifactTarget,
     auto_tc: bool,
     o: &RegOpts<'_>,
-) -> anyhow::Result<()> {
-    let ResolvedInstall {
-        bundles,
-        installed_prerequisites,
-    } = resolved;
+) -> anyhow::Result<Vec<AcquiredBundle>> {
     // Pre-fetch advisories once per unique registry before fanning out concurrent downloads.
     let mut advisory_regs: Vec<(RegistryClient, bool)> = Vec::new();
     for b in &bundles {
@@ -1183,13 +1191,11 @@ async fn install_selected_list(
         client.prefetch_advisories(*need_signed).await?;
     }
 
-    let offset = local.len();
-    let mut slots: Vec<_> = local.into_iter().enumerate().collect();
+    let mut slots = Vec::with_capacity(bundles.len());
     let mut prebuilt_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
     let mut source_queue: Vec<(usize, SelectedBundle, bool)> = Vec::new();
 
-    for (index, b) in bundles.into_iter().enumerate() {
-        let idx = index + offset;
+    for (idx, b) in bundles.into_iter().enumerate() {
         let strict = o.require_official
             || b.registry.is_official()
             || (o.scope == WriteScope::User
@@ -1242,7 +1248,7 @@ async fn install_selected_list(
     // Stage archives during confirmed user installs to bound memory. Staged
     // archives are removed on drop, including when a batch fails before commit.
     let pre_archive_dir = if o.scope == WriteScope::User && o.yes {
-        if let Some(r) = reg.as_ref() {
+        if let Some(r) = reg {
             r.archive_cache_dir().map(|p| Arc::new(p.to_path_buf()))
         } else {
             crate::app::bundle_registry::user_registry_cache_dirs()
@@ -1344,11 +1350,21 @@ async fn install_selected_list(
     }
 
     slots.sort_by_key(|(idx, _)| *idx);
+    Ok(slots.into_iter().map(|(_, item)| item).collect())
+}
 
+async fn install_acquired(
+    items: Vec<AcquiredBundle>,
+    installed_prerequisites: BTreeSet<String>,
+    installed: &BTreeMap<String, InstalledBundleSummary>,
+    reg: Option<BundleRegistry>,
+    o: &RegOpts<'_>,
+) -> anyhow::Result<()> {
     let mut ready_user = Vec::new();
     let mut ready_project = Vec::new();
     let mut required_unchanged: Vec<_> = installed_prerequisites
         .into_iter()
+        .filter(|_| o.scope == WriteScope::User)
         .map(|id| {
             let r = &installed[&id];
             RequiredUnchangedBundle {
@@ -1359,14 +1375,15 @@ async fn install_selected_list(
             }
         })
         .collect();
-    let mut activation_items: Vec<_> = required_unchanged
+    let reused: Vec<_> = required_unchanged
         .iter()
         .map(|dep| {
             let id = &dep.bundle_id;
             (id.clone(), installed[id].bundle.digest().to_owned())
         })
         .collect();
-    for (_, item) in slots {
+    let mut activation_items = Vec::new();
+    for item in items {
         match item {
             AcquiredBundle::Unchanged {
                 required,
@@ -1389,7 +1406,15 @@ async fn install_selected_list(
     match o.scope {
         WriteScope::User => {
             let reg = install_user_ready_list(ready_user, reg, &required_unchanged, o).await?;
-            prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
+            prove_activation_many(
+                o.db,
+                o.scope,
+                &activation_items,
+                &reused,
+                reg.as_ref(),
+                o.fb,
+            )
+            .await
         }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
@@ -1506,24 +1531,47 @@ pub(super) async fn install_targets(
         no_deps: t.no_deps,
         ..ResolveOptions::default()
     };
+    let disabled = if !t.no_deps
+        && o.scope == WriteScope::Project
+        && let Some(reg) = &reg
+    {
+        reg.disabled_bundle_ids(&state_profile()?).await?
+    } else {
+        BTreeSet::new()
+    };
     if !t.no_deps {
-        let disabled = if o.scope == WriteScope::Project
-            && let Some(reg) = &reg
-        {
-            reg.disabled_bundle_ids(&state_profile()?).await?
-        } else {
-            BTreeSet::new()
-        };
+        // A project can overlay the user catalog, but it cannot recover a
+        // user bundle by installing that bundle's missing files in the project.
+        let user_catalog = (o.scope == WriteScope::Project).then(|| {
+            partition_prerequisites(
+                installed.values().map(|r| &r.bundle).collect(),
+                &PrerequisiteFailures::default(),
+                bundle_requirements,
+            )
+            .0
+            .into_iter()
+            .map(|b| b.identity().id.as_str())
+            .collect::<BTreeSet<_>>()
+        });
         let mut ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
         let mut project_shadows = BTreeSet::new();
         let candidates = local_bundles
             .iter()
             .copied()
-            .map(|b| (b, None))
-            .chain(project.iter().map(|p| (p.bundle(), None)))
-            .chain(installed.values().map(|r| (&r.bundle, Some(r))));
-        for (bundle, installed_record) in candidates {
+            .map(|b| (b, false, None))
+            .chain(project.iter().map(|p| (p.bundle(), true, None)))
+            .chain(
+                installed
+                    .values()
+                    .filter(|r| {
+                        user_catalog
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(r.bundle_id.as_str()))
+                    })
+                    .map(|r| (&r.bundle, true, Some(r))),
+            );
+        for (bundle, reused, installed_record) in candidates {
             let scope = installed_record.map_or(o.scope, |_| WriteScope::User);
             let id = &bundle.identity().id;
             let ns = bundle.namespace();
@@ -1545,19 +1593,16 @@ pub(super) async fn install_targets(
                 continue;
             }
             let version = Version::parse(&bundle.identity().version)?;
-            for key in [Some(id.as_str()), bundle.overrides()]
-                .into_iter()
-                .flatten()
-            {
+            for key in capabilities(bundle_requirements(bundle)) {
                 options
                     .provided
                     .entry(key.to_owned())
                     .or_default()
                     .push(PrerequisiteProvider {
+                        id: id.clone(),
                         version: version.clone(),
-                        installed_id: installed_record
-                            .filter(|_| o.scope == WriteScope::User)
-                            .map(|r| r.bundle_id.clone()),
+                        requires: bundle.requires().to_vec(),
+                        installed: reused,
                     });
             }
         }
@@ -1569,17 +1614,27 @@ pub(super) async fn install_targets(
             }
         }
     }
-    if !needs_registry
-        && options
-            .requires
-            .iter()
-            .any(|(_, dep)| !options.provided.contains_key(&dep.id))
-    {
-        clients = RegistryConfig::load()?.clients(None)?;
-    }
-    let bundles = resolve_selected(&clients, &roots, &target, t.from_source, options)
-        .await
-        .map_err(|e| {
+    let opts = RegOpts {
+        require_official: req_off,
+        ..*o
+    };
+    let mut registry_loaded = needs_registry;
+    let (registry, used) = loop {
+        let resolution = resolve_selected(&clients, &roots, &target, t.from_source, &options).await;
+        if !registry_loaded
+            && matches!(
+                resolution
+                    .as_ref()
+                    .err()
+                    .and_then(anyhow::Error::downcast_ref),
+                Some(RegistryError::BundleNotFound(_))
+            )
+        {
+            clients = RegistryConfig::load()?.clients(None)?;
+            registry_loaded = true;
+            continue;
+        }
+        let ResolvedInstall { bundles, installed_prerequisites } = resolution.map_err(|e| {
             if let Some(RegistryError::NoMatchingNativeArtifact {
                 bundle_id,
                 version,
@@ -1597,23 +1652,61 @@ pub(super) async fn install_targets(
             }
             e
         })?;
-    let local = local
+        let acquired = acquire_selected(
+            bundles,
+            &installed,
+            reg.as_ref(),
+            &target,
+            t.auto_toolchain,
+            &opts,
+        )
+        .await?;
+        if (o.scope == WriteScope::User && o.policy != NamespaceInstallPolicy::OverwriteConflicts)
+            || installed_prerequisites.is_empty()
+        {
+            break (acquired, installed_prerequisites);
+        }
+        let claims: Vec<_> = acquired
+            .iter()
+            .filter_map(|item| match item {
+                AcquiredBundle::User(b) => Some(&b.meta),
+                AcquiredBundle::Project(b) => Some(&b.meta),
+                AcquiredBundle::Unchanged { .. } => None,
+            })
+            .collect();
+        let replaced: BTreeSet<_> = installed_prerequisites
+            .iter()
+            .filter(|id| {
+                let project_bundle = project.iter().find(|p| p.bundle_id() == id.as_str());
+                let existing = project_bundle
+                    .map(ProjectBundle::bundle)
+                    .or_else(|| installed.get(id.as_str()).map(|r| &r.bundle));
+                let shadows_user = o.scope == WriteScope::Project && project_bundle.is_none();
+                existing.is_some_and(|b| {
+                    claims.iter().any(|c| {
+                        let claims_namespace = if shadows_user {
+                            !disabled.contains(&c.id)
+                        } else {
+                            o.policy == NamespaceInstallPolicy::OverwriteConflicts
+                        };
+                        c.id == **id || (claims_namespace && c.namespace == b.namespace())
+                    })
+                })
+            })
+            .collect();
+        if replaced.is_empty() {
+            break (acquired, installed_prerequisites);
+        }
+        for providers in options.provided.values_mut() {
+            providers.retain(|p| !p.installed || !replaced.contains(&p.id));
+        }
+    };
+    let mut items = local
         .into_iter()
         .map(|(public, provenance)| prepare_inspected_bundle(public, None, o.scope, provenance))
-        .collect::<anyhow::Result<_>>()?;
-    install_selected_list(
-        bundles,
-        local,
-        &installed,
-        reg,
-        &target,
-        t.auto_toolchain,
-        &RegOpts {
-            require_official: req_off,
-            ..*o
-        },
-    )
-    .await
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    items.extend(registry);
+    install_acquired(items, used, &installed, reg, &opts).await
 }
 
 pub(super) async fn reg_upgrade(
@@ -1691,15 +1784,22 @@ pub(super) async fn reg_upgrade(
         println!("no bundle upgrades available");
         return Ok(());
     }
-    let bundles =
-        resolve_selected(&clients, &roots, &target, false, ResolveOptions::default()).await?;
-    install_selected_list(
-        bundles,
-        Vec::new(),
+    let resolved =
+        resolve_selected(&clients, &roots, &target, false, &ResolveOptions::default()).await?;
+    let items = acquire_selected(
+        resolved.bundles,
         &installed,
-        existing_reg,
+        existing_reg.as_ref(),
         &target,
         false,
+        o,
+    )
+    .await?;
+    install_acquired(
+        items,
+        resolved.installed_prerequisites,
+        &installed,
+        existing_reg,
         o,
     )
     .await

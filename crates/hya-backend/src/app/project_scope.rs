@@ -10,7 +10,8 @@ use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust}
 use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 use crate::app::file_changes::{FileChanges, WatchPath};
 use crate::app::installed_bundle_refresh::{
-    BaseCatalogs, InstalledBundleRefresh, SourceKey, Unsatisfied, compose, retain_satisfied,
+    BaseCatalogs, InstalledBundleRefresh, PrerequisiteFailures, SourceKey, Unsatisfied,
+    bundle_requirements, compose, partition_catalog_selection, retain_satisfied,
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
@@ -674,8 +675,7 @@ impl ProjectScopeRefresh {
                 state.bundles[d]
                     .published
                     .as_ref()
-                    .filter(|b| b.enabled)
-                    .map(|b| &b.catalog)
+                    .map(|b| (&b.catalog, b.enabled))
             });
             let (bundles, proj_cats, unsat) = compose_scope_catalog(
                 proj_iter,
@@ -889,29 +889,36 @@ fn claim_bundle(
     ids: &mut BTreeSet<String>,
     nss: &mut BTreeSet<String>,
 ) -> bool {
+    if disabled.contains(id) {
+        return true;
+    }
     if ids.contains(id) || nss.contains(ns) {
         return false;
     }
-    if !disabled.contains(id) {
-        ids.insert(id.into());
-        nss.insert(ns.into());
-    }
+    ids.insert(id.into());
+    nss.insert(ns.into());
     true
 }
 
 fn compose_scope_catalog<'a>(
-    project: impl Iterator<Item = &'a PreparedCatalog>,
+    project: impl Iterator<Item = (&'a PreparedCatalog, bool)>,
     installed: impl Iterator<Item = &'a PreparedCatalog>,
     disabled: &BTreeSet<String>,
     selection: &BuiltinBundleSelection,
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
-    let (installed, _) = retain_satisfied(
-        installed
-            .filter(|c| {
-                let id = &c.bundles()[0].identity().id;
-                selection.is_enabled(id) && !disabled.contains(id)
-            })
-            .collect(),
+    let (installed, off) = partition_catalog_selection(installed, selection, disabled);
+    let mut blocked = PrerequisiteFailures::default();
+    let req = |c: &'a PreparedCatalog| bundle_requirements(&c.bundles()[0]);
+    blocked.add_disabled(off, req);
+    let (installed, _) = retain_satisfied(installed, &mut blocked);
+    let (project, off): (Vec<_>, Vec<_>) = project
+        .filter(|_| !selection.is_bare())
+        .partition(|(_, enabled)| *enabled);
+    blocked.add_disabled(
+        off.into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| disabled.contains(&c.bundles()[0].identity().id)),
+        req,
     );
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
     let mut claim = |c: &&PreparedCatalog| {
@@ -920,11 +927,12 @@ fn compose_scope_catalog<'a>(
         !disabled.contains(id) && claim_bundle(id, b.namespace(), disabled, &mut ids, &mut nss)
     };
     let proj: Vec<_> = project
-        .filter(|_| !selection.is_bare())
+        .into_iter()
+        .map(|(c, _)| c)
         .filter(&mut claim)
         .collect();
     let inst = installed.into_iter().filter(&mut claim);
-    let (cats, unsat) = retain_satisfied(proj.iter().copied().chain(inst).collect());
+    let (cats, unsat) = retain_satisfied(proj.iter().copied().chain(inst).collect(), &mut blocked);
     let proj_cats = cats
         .iter()
         .copied()
