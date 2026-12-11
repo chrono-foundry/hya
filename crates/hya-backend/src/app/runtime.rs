@@ -288,7 +288,7 @@ impl RuntimeConfig {
     }
 }
 
-fn selection_override(
+pub(crate) fn selection_override(
     bare: bool,
     bundles: Option<&str>,
 ) -> anyhow::Result<Option<BuiltinBundleSelection>> {

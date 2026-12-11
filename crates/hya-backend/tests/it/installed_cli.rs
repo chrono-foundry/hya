@@ -1751,3 +1751,54 @@ fn bundle_profile_command_uses_leading_selectors() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn bundle_profile_hint_uses_the_candidate_bundle_selection() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-hint-selection")?;
+    let package = pack_profile_command(&scratch, "bot", "parent: []")?;
+    let install = scratch
+        .hya()
+        .args(["bundle", "install", "-y", "--profile-setup"])
+        .arg(package)
+        .output()?;
+    assert_success("install dedicated bundle", &install);
+
+    let profiles = scratch.0.join("config/hya/profiles");
+    let bare = "[bundles.builtin]\nprofile = \"bare\"\n";
+    let full = "[bundles.builtin]\nprofile = \"full\"\n";
+    let hint = "`bot-run` is provided by local/bot in profile bot";
+    std::fs::write(profiles.join("bot.toml"), bare)?;
+    let out = scratch.hya().arg("bot-run").output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+    assert!(
+        !combined_text(&out).contains(hint),
+        "{}",
+        combined_text(&out)
+    );
+    let out = scratch
+        .hya()
+        .args(["--profile", "bot", "bot-run", "--help"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+
+    std::fs::write(profiles.join("bot.toml"), full)?;
+    std::fs::write(profiles.join("minimal.toml"), bare)?;
+    let out = scratch
+        .hya()
+        .env("HYA_PROFILE", "minimal")
+        .arg("bot-run")
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+    assert!(
+        combined_text(&out).contains(hint),
+        "{}",
+        combined_text(&out)
+    );
+    let out = scratch
+        .hya()
+        .env("HYA_PROFILE", "minimal")
+        .args(["--profile", "bot", "bot-run", "--help"])
+        .output()?;
+    assert_success("follow profile hint", &out);
+    Ok(())
+}

@@ -38,7 +38,7 @@ pub(crate) struct CliResolution {
 }
 struct ProfileLookup {
     registry: BundleRegistry,
-    selection: crate::bundle::BuiltinBundleSelection,
+    selection_override: Option<crate::bundle::BuiltinBundleSelection>,
     current: String,
     entries: Vec<BundleCliCacheEntry>,
 }
@@ -48,7 +48,7 @@ impl CliResolution {
         &self,
         parent: &[String],
         name: &str,
-    ) -> Result<Vec<(String, String)>, crate::app::bundle_registry::BundleRegistryError> {
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let Some(lookup) = &self.profile_lookup else {
             return Ok(Vec::new());
         };
@@ -62,7 +62,7 @@ impl CliResolution {
         let profiles: BTreeSet<_> = lookup
             .entries
             .iter()
-            .filter(|e| matches(e) && lookup.selection.is_enabled(&e.bundle_id))
+            .filter(|e| matches(e))
             .filter_map(|e| e.dedicated_profile.as_deref())
             .filter(|profile| {
                 *profile != lookup.current
@@ -71,9 +71,20 @@ impl CliResolution {
             .collect();
         let mut hints = Vec::new();
         for profile in profiles {
+            let configured;
+            let selection = match &lookup.selection_override {
+                Some(selection) => selection,
+                None => {
+                    configured =
+                        super::config::configured_builtin_bundles_for_profile(&config, profile)
+                            .with_context(|| {
+                                format!("load bundle selection for profile {profile}")
+                            })?;
+                    &configured
+                }
+            };
             let overrides = lookup.registry.profile_overrides(profile).await?;
-            let (active, _) =
-                resolve_cli_entries(&lookup.entries, &lookup.selection, profile, &overrides);
+            let (active, _) = resolve_cli_entries(&lookup.entries, selection, profile, &overrides);
             hints.extend(
                 active
                     .into_iter()
@@ -106,11 +117,17 @@ pub(crate) async fn cli_resolution_for(
     if bare && bundles.is_some() {
         return Ok(CliResolution::default());
     }
-    let (sel, path) = (
-        crate::app::runtime::builtin_selection_for(bare, bundles)?,
-        bundle_registry_path(),
-    );
-    if pure || sel.is_bare() || !path.is_file() {
+    let selection_override = crate::app::runtime::selection_override(bare, bundles)?;
+    let path = bundle_registry_path();
+    let configured;
+    let selection = match &selection_override {
+        Some(selection) => selection,
+        None => {
+            configured = super::config::configured_builtin_bundles()?;
+            &configured
+        }
+    };
+    if pure || selection_override.as_ref().is_some_and(|s| s.is_bare()) || !path.is_file() {
         return Ok(CliResolution::default());
     }
     let reg = BundleRegistry::connect(&path.to_string_lossy())
@@ -125,7 +142,7 @@ pub(crate) async fn cli_resolution_for(
             .await
             .context("read verified bundle CLI contributions")?,
     );
-    let (active, inactive) = resolve_cli_entries(&all, &sel, &profile, &overrides);
+    let (active, inactive) = resolve_cli_entries(&all, selection, &profile, &overrides);
     Ok(CliResolution {
         active: active
             .into_iter()
@@ -142,7 +159,7 @@ pub(crate) async fn cli_resolution_for(
             .collect(),
         profile_lookup: Some(ProfileLookup {
             registry: reg,
-            selection: sel,
+            selection_override,
             current: profile,
             entries: all,
         }),

@@ -424,6 +424,17 @@ pub(crate) fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelect
         .builtin)
 }
 
+pub(crate) fn configured_builtin_bundles_for_profile(
+    cfg: &Path,
+    profile: &str,
+) -> anyhow::Result<BuiltinBundleSelection> {
+    Ok(load_layers_for_profile(cfg, &[], Some(profile))?
+        .settings
+        .file
+        .bundles
+        .builtin)
+}
+
 pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     let path = active_config_path();
     if path.exists() {
@@ -990,6 +1001,14 @@ pub(crate) fn load_existing_layers(
     cfg: &Path,
     roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
+    load_layers_for_profile(cfg, roots, None)
+}
+
+fn load_layers_for_profile(
+    cfg: &Path,
+    roots: &[PathBuf],
+    profile: Option<&str>,
+) -> anyhow::Result<EffectiveConfigReport> {
     let base = read_table(cfg).context("parse hya config.toml")?;
     if let Some(b) = &base {
         ensure!(
@@ -1040,7 +1059,9 @@ pub(crate) fn load_existing_layers(
             active = (n.into(), s.clone());
         }
     }
-    let (name, src) = cli_profile()
+    let (name, src) = profile
+        .map(str::to_owned)
+        .or_else(cli_profile)
         .map(|n| (n, CS::Cli("--profile".into())))
         .or_else(|| {
             std::env::var("HYA_PROFILE")
