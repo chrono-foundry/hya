@@ -42,7 +42,7 @@ These flags apply only at the root and are rejected when combined with subcomman
 
 ### Shared flags
 
-Global flags work before or after subcommands. Every command enforces a strict capability mask and exits with an error instead of silently ignoring an inapplicable flag.
+Global flags work before or after core subcommands. For bundle-contributed commands, put `--config` and `--profile` before the bundle subcommand. You can also set `HYA_CONFIG` and `HYA_PROFILE`. Every command rejects flags outside its capability mask.
 
 | Flag | Default | Description |
 | --- | --- | --- |

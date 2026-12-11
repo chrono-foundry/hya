@@ -54,10 +54,10 @@ profile = \"full\"
 ";
 
 macro_rules! cli_slot {
-    ($st:ident: $t:ty; $vs:vis $set:ident, $vc:vis $clr:ident, $vg:vis $get:ident) => {
+    ($st:ident: $t:ty; $vs:vis $set:ident, $vg:vis $get:ident $(, $vc:vis $clr:ident)?) => {
         static $st: RwLock<Option<$t>> = RwLock::new(None);
         $vs fn $set(v: $t) { if let Ok(mut s) = $st.write() { *s = Some(v); } }
-        $vc fn $clr() { if let Ok(mut s) = $st.write() { *s = None; } }
+        $( $vc fn $clr() { if let Ok(mut s) = $st.write() { *s = None; } } )?
         $vg fn $get() -> Option<$t> { $st.read().ok().and_then(|s| s.clone()) }
     };
 }
@@ -85,8 +85,8 @@ macro_rules! str_enum {
 }
 pub(crate) use str_enum;
 
-cli_slot!(CLI_CONFIG: PathBuf; pub(crate) set_cli_config_path, pub(crate) clear_cli_config_path, cli_config_raw);
-cli_slot!(CLI_PROFILE: String; pub set_cli_profile, pub clear_cli_profile, pub cli_profile);
+cli_slot!(CLI_CONFIG: PathBuf; pub(crate) set_cli_config_path, cli_config_raw);
+cli_slot!(CLI_PROFILE: String; pub set_cli_profile, pub cli_profile, pub clear_cli_profile);
 
 pub mod schema {
     #[must_use]

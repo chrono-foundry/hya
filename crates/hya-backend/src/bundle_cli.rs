@@ -102,7 +102,7 @@ pub(crate) struct FlagScan {
     bare: bool,
     bundles: Option<String>,
     pure: bool,
-    ambiguous: bool,
+    late_config_selector: Option<&'static str>,
     /// Subcommands named before any `-h`/`--help`: the command a help request targets.
     path: Vec<String>,
     unknown_command: Option<(Vec<String>, String)>,
@@ -129,17 +129,11 @@ fn split_long_flag(token: &OsStr) -> Option<(&str, Option<&OsStr>)> {
     }
 }
 
-fn may_be_global_value(token: &OsString) -> bool {
-    // Bundle options cannot take a separate value beginning with `--profile`.
-    // Keep the profile visible when scanning before bundle commands are mounted.
-    matches!(
-        split_long_flag(token),
-        Some(("--config" | "--bundles", _) | ("--bare" | "--pure", None))
-    )
-}
-
-fn takes_val(a: &Arg) -> bool {
-    a.get_action().takes_values() && a.get_num_args().is_none_or(|r| r.min_values() >= 1)
+fn takes_val(a: &Arg, next: Option<&OsString>) -> bool {
+    a.get_action().takes_values()
+        && a.get_num_args().is_none_or(|r| {
+            r.min_values() >= 1 || next.is_some_and(|v| !v.as_bytes().starts_with(b"-"))
+        })
 }
 
 fn find_arg<'a>(st: &[&'a ClapCommand], pred: impl Fn(&Arg) -> bool) -> Option<&'a Arg> {
@@ -149,11 +143,12 @@ fn find_arg<'a>(st: &[&'a ClapCommand], pred: impl Fn(&Arg) -> bool) -> Option<&
     })
 }
 
-fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
+fn scan_global_flags(argv: &[OsString], root: &ClapCommand, mounted: &MountedMap<'_>) -> FlagScan {
     let (mut s, mut act, mut i) = (FlagScan::default(), vec![root], 1);
     // Clap prints help for the command that owns the first help flag; names after it are ignored.
     let mut path_done = false;
-    while i < argv.len() {
+    let mut in_bundle = false;
+    'scan: while i < argv.len() {
         let Some((tok, eq)) = split_long_flag(&argv[i]) else {
             i += 1;
             continue;
@@ -196,6 +191,15 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 i += step;
                 continue;
             }
+            if in_bundle && tok != "--bundles" {
+                s.late_config_selector = Some(if tok == "--config" {
+                    "--config"
+                } else {
+                    "--profile"
+                });
+                i += step;
+                continue;
+            }
             match tok {
                 "--config" => s.config = value.map(Into::into),
                 "--profile" => s.profile = value.and_then(OsStr::to_str).map(str::to_owned),
@@ -209,18 +213,13 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
             continue;
         }
         if let Some(rest) = tok.strip_prefix("--") {
-            let extra = eq.is_none()
-                && match find_arg(&act, |a| {
-                    a.get_long() == Some(rest)
-                        || a.get_all_aliases().into_iter().flatten().any(|x| x == rest)
-                }) {
-                    Some(a) => takes_val(a),
-                    None => {
-                        s.ambiguous = true;
-                        argv.get(i + 1).is_some_and(may_be_global_value)
-                    }
-                };
-            i += 1 + usize::from(extra);
+            let Some(arg) = find_arg(&act, |a| {
+                a.get_long() == Some(rest)
+                    || a.get_all_aliases().into_iter().flatten().any(|x| x == rest)
+            }) else {
+                break;
+            };
+            i += 1 + usize::from(eq.is_none() && takes_val(arg, argv.get(i + 1)));
         } else if tok.starts_with('-') && tok.len() > 1 {
             let (mut cs, mut adv) = (tok[1..].chars().peekable(), 1);
             while let Some(ch) = cs.next() {
@@ -231,7 +230,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                             .flatten()
                             .any(|x| x == ch)
                 }) {
-                    Some(a) if takes_val(a) => {
+                    Some(a) if takes_val(a, argv.get(i + 1)) => {
                         if cs.peek().is_none() {
                             adv = 2;
                         }
@@ -243,13 +242,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                         (s.help, path_done) = (true, true);
                         break;
                     }
-                    None => {
-                        s.ambiguous = true;
-                        if cs.peek().is_none() && argv.get(i + 1).is_some_and(may_be_global_value) {
-                            adv = 2;
-                        }
-                        break;
-                    }
+                    None => break 'scan,
                 }
             }
             i += adv;
@@ -262,10 +255,19 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     s.path.push(sub.get_name().to_owned());
                 }
                 act.push(sub);
+                if !in_bundle && !mounted.is_empty() {
+                    let path = act[1..]
+                        .iter()
+                        .map(|c| c.get_name().to_owned())
+                        .collect::<Vec<_>>();
+                    in_bundle = mounted.contains_key(&path);
+                }
             } else if tok == "help" && act.last().is_some_and(|c| c.has_subcommands()) {
                 s.help = true;
-            } else if !path_done && s.unknown_command.is_none() {
+            } else if act.last().is_some_and(|c| c.has_subcommands()) {
+                // The rest of an unmounted command belongs to its unknown argument grammar.
                 s.unknown_command = Some((s.path.clone(), tok.to_owned()));
+                break;
             }
             i += 1;
         }
@@ -312,7 +314,7 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
             if let Some(p) = &cli.config {
                 crate::app::config::set_cli_config_path(std::path::absolute(p)?);
             }
-            let scan = scan_global_flags(argv, &Cli::command());
+            let scan = scan_global_flags(argv, &Cli::command(), &MountedMap::new());
             if let Some(p) = &scan.profile {
                 crate::app::config::set_cli_profile(p.clone());
             }
@@ -320,63 +322,38 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, FlagScan>> {
             Ok(Ok(cli))
         }
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => e.exit(),
-        Err(e) => {
-            let init = scan_global_flags(argv, &Cli::command());
-            if init.bare {
-                let mut root = Cli::command();
-                root.build();
-                let core = scan_global_flags(argv, &root);
-                if core.bare && !core.ambiguous && !init.login_help() {
-                    e.exit();
-                }
-            }
+        Err(_) => {
+            let init = scan_global_flags(argv, &Cli::command(), &MountedMap::new());
             Ok(Err(init))
         }
     }
 }
 
 pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result<Parsed> {
-    let apply = |s: &FlagScan, clear: bool| -> Result<()> {
-        match &s.config {
-            Some(p) => crate::app::config::set_cli_config_path(std::path::absolute(p)?),
-            None if clear => crate::app::config::clear_cli_config_path(),
-            None => {}
-        }
-        match &s.profile {
-            Some(p) => crate::app::config::set_cli_profile(p.clone()),
-            None if clear => crate::app::config::clear_cli_profile(),
-            None => {}
-        }
-        Ok(())
-    };
+    if let Some(path) = &init.config {
+        crate::app::config::set_cli_config_path(std::path::absolute(path)?);
+    }
+    if let Some(profile) = &init.profile {
+        crate::app::config::set_cli_profile(profile.clone());
+    }
     let loaded = async {
-        apply(&init, false)?;
-        anyhow::Ok(if init.ambiguous {
-            let cand = crate::app::cli_resolution_for(false, None, init.pure)
+        let candidate =
+            crate::app::cli_resolution_for(init.bare, init.bundles.as_deref(), init.pure)
                 .await
                 .context("load bundle CLI contributions")?;
-            let r = build_command(&cand.active)
-                .map_or_else(|_| init.clone(), |(f, _)| scan_global_flags(&argv, &f));
-            apply(&r, true)?;
-            if r.config != init.config
-                || r.profile != init.profile
-                || r.bare
-                || r.bundles.is_some()
-                || (r.pure && !init.pure)
-            {
-                let c = crate::app::cli_resolution_for(r.bare, r.bundles.as_deref(), r.pure)
+        if let Ok((command, mounted)) = build_command(&candidate.active)
+            && let scan = scan_global_flags(&argv, &command, &mounted)
+            && scan.late_config_selector.is_none()
+            && (scan.bare != init.bare || scan.bundles != init.bundles || scan.pure != init.pure)
+        {
+            let resolution =
+                crate::app::cli_resolution_for(scan.bare, scan.bundles.as_deref(), scan.pure)
                     .await
                     .context("load bundle CLI contributions")?;
-                (c, (r.bare, r.bundles, r.pure))
-            } else {
-                (cand, (false, None, init.pure))
-            }
+            Ok((resolution, (scan.bare, scan.bundles, scan.pure)))
         } else {
-            let c = crate::app::cli_resolution_for(init.bare, init.bundles.as_deref(), init.pure)
-                .await
-                .context("load bundle CLI contributions")?;
-            (c, (init.bare, init.bundles.clone(), init.pure))
-        })
+            Ok((candidate, (init.bare, init.bundles, init.pure)))
+        }
     }
     .await;
     let is_help = |e: &anyhow::Error| {
@@ -398,9 +375,13 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
     let mut res = parse_with(argv.clone(), contribs, None);
     // OAuth types come from the loaded provider bundles, so only a help request pays to load them.
     // The full command tree decides the help target: bundle options can look like `auth login`.
-    if matches!(&res, Err(e) if is_help(e))
-        && scan_global_flags(&argv, &build_command(contribs)?.0).login_help()
-    {
+    let scan = if res.is_err() {
+        let (command, mounted) = build_command(contribs)?;
+        scan_global_flags(&argv, &command, &mounted)
+    } else {
+        FlagScan::default()
+    };
+    if matches!(&res, Err(e) if is_help(e)) && scan.login_help() {
         // A bundle that fails to load must not hide the help itself.
         match crate::app::provider_kinds::load_for_selection(bare, bundles.as_deref(), pure).await {
             Ok(kinds) => {
@@ -410,29 +391,46 @@ pub(crate) async fn parse_bundled(argv: Vec<OsString>, init: FlagScan) -> Result
             Err(e) => eprintln!("hya: cannot list OAuth types: {e:#}"),
         }
     }
-    res.map_err(|e| match e.downcast::<clap::Error>() {
-        Ok(c) => {
-            use clap::error::{ContextKind, ContextValue, ErrorKind};
-            if c.kind() == ErrorKind::InvalidSubcommand
-                && let Some(ContextValue::String(invalid)) = c.get(ContextKind::InvalidSubcommand)
-                && let Ok((mut command, _)) = build_command(contribs)
+    let error = match res {
+        Ok(parsed) => return Ok(parsed),
+        Err(error) => error.downcast::<clap::Error>()?,
+    };
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() == ErrorKind::InvalidSubcommand
+        && let Some(ContextValue::String(invalid)) = error.get(ContextKind::InvalidSubcommand)
+        && let Some((parent, name)) = scan.unknown_command
+        && name == *invalid
+    {
+        let path = parent
+            .iter()
+            .chain([&name])
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (entry, unmet) in &resolution.inactive {
+            if entry
+                .cli
+                .iter()
+                .any(|cmd| cmd.parent == parent && cmd.name == name)
             {
-                command.build();
-                if let Some((parent, name)) = scan_global_flags(&argv, &command).unknown_command
-                    && name == *invalid
-                {
-                    for (entry, unmet) in &resolution.inactive {
-                        if entry.cli.iter().any(|cmd| cmd.parent == parent && cmd.name == name) {
-                            let path = parent.iter().chain([&name]).cloned().collect::<Vec<_>>().join(" ");
-                            eprintln!("note: subcommand '{path}' is provided by bundle '{}', which is not loaded ({unmet})", entry.bundle_id);
-                        }
-                    }
+                eprintln!(
+                    "note: subcommand '{path}' is provided by bundle '{}', which is not loaded ({unmet})",
+                    entry.bundle_id
+                );
+            }
+        }
+        match resolution.profile_hints(&parent, &name).await {
+            Ok(hints) => {
+                for (bundle, profile) in hints {
+                    eprintln!(
+                        "note: `{path}` is provided by {bundle} in profile {profile}; run `hya --profile {profile} {path} ...`"
+                    );
                 }
             }
-            c.exit()
+            Err(error) => eprintln!("hya: cannot check bundle commands in other profiles: {error}"),
         }
-        Err(e) => e,
-    })
+    }
+    error.exit()
 }
 
 fn oauth_help(types: &[&str]) -> String {
@@ -572,7 +570,15 @@ fn parse_with(
             })
         });
     }
-    let scan = scan_global_flags(&argv, &cmd);
+    let scan = scan_global_flags(&argv, &cmd, &mounted);
+    if let Some(flag) = scan.late_config_selector {
+        return Err(cmd
+            .error(
+                clap::error::ErrorKind::UnknownArgument,
+                format!("place {flag} before the bundle subcommand"),
+            )
+            .into());
+    }
     let mut matches = cmd.try_get_matches_from(argv)?;
     let (mut path, mut cur, mut deepest) = (Vec::new(), &matches, None);
     while let Some((n, sub)) = cur.subcommand() {
@@ -782,8 +788,15 @@ mod tests {
         ] {
             assert!(build_command(&contribs("acme/b", bad)).is_err(), "{bad}");
         }
-        assert!(!scan_global_flags(&argv("hya -p --bare"), &cmd).bare);
-        assert!(scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()).bare);
+        assert!(!scan_global_flags(&argv("hya -p --bare"), &cmd, &MountedMap::new()).bare);
+        assert!(
+            scan_global_flags(
+                &argv("hya --bare --pure -p hi"),
+                &Cli::command(),
+                &MountedMap::new()
+            )
+            .bare
+        );
     }
 
     #[test]
@@ -792,7 +805,7 @@ mod tests {
         let mut args = argv("hya --bare --pure --profile=bot --bundles=example");
         let config = OsStr::from_bytes(b"--config=alt-\xff.toml");
         args.push(config.to_owned());
-        let scan = scan_global_flags(&args, &root);
+        let scan = scan_global_flags(&args, &root, &MountedMap::new());
         assert!(scan.bare && scan.pure);
         assert_eq!(scan.profile.as_deref(), Some("bot"));
         assert_eq!(scan.bundles.as_deref(), Some("example"));
@@ -801,19 +814,33 @@ mod tests {
             Some(OsStr::from_bytes(b"alt-\xff.toml"))
         );
 
+        let resume = scan_global_flags(
+            &argv("hya --resume id --profile bot"),
+            &root,
+            &MountedMap::new(),
+        );
+        assert_eq!(resume.profile.as_deref(), Some("bot"));
+
         let mut args = argv("hya --unknown-option");
         args.push(config.to_owned());
-        let scan = scan_global_flags(&args, &root);
-        assert!(scan.ambiguous);
+        let scan = scan_global_flags(&args, &root, &MountedMap::new());
         assert!(scan.config.is_none());
 
         for token in [b"--profile=\xff".as_slice(), b"--bundles=\xff"] {
             let token = OsStr::from_bytes(token).to_owned();
-            let scan = scan_global_flags(&["hya".into(), token, "--bare".into()], &root);
+            let scan = scan_global_flags(
+                &["hya".into(), token, "--bare".into()],
+                &root,
+                &MountedMap::new(),
+            );
             assert!(scan.bare);
             assert!(scan.profile.is_none() && scan.bundles.is_none());
         }
-        let scan = scan_global_flags(&argv("hya --bare=true --pure=true"), &root);
+        let scan = scan_global_flags(
+            &argv("hya --bare=true --pure=true"),
+            &root,
+            &MountedMap::new(),
+        );
         assert!(!scan.bare && !scan.pure);
     }
 
@@ -827,16 +854,24 @@ mod tests {
             "hya --profile p auth login x -h",
             "hya --bare auth login --help",
         ] {
-            assert!(scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
+            assert!(
+                scan_global_flags(&argv(cmd), &root, &MountedMap::new()).login_help(),
+                "{cmd}"
+            );
         }
-        assert!(scan_global_flags(&argv("hya auth login -hh"), &root).login_help());
+        assert!(
+            scan_global_flags(&argv("hya auth login -hh"), &root, &MountedMap::new()).login_help()
+        );
         for cmd in [
             "hya auth --help login",
             "hya auth -hh login --help",
             "hya auth login x",
             "hya auth -h",
         ] {
-            assert!(!scan_global_flags(&argv(cmd), &root).login_help(), "{cmd}");
+            assert!(
+                !scan_global_flags(&argv(cmd), &root, &MountedMap::new()).login_help(),
+                "{cmd}"
+            );
         }
         // Bundle option values that spell `auth login` do not target login help.
         let lp = contribs(
@@ -845,12 +880,31 @@ mod tests {
         );
         let full = build_command(&lp).unwrap().0;
         let bundle_help = argv("hya loop --target auth --until login --help");
-        assert!(!scan_global_flags(&bundle_help, &full).login_help());
-        assert!(scan_global_flags(&argv("hya auth login --help"), &full).login_help());
+        assert!(!scan_global_flags(&bundle_help, &full, &MountedMap::new()).login_help());
+        assert!(
+            scan_global_flags(&argv("hya auth login --help"), &full, &MountedMap::new())
+                .login_help()
+        );
         // A help flag takes no value: the selector after it still counts.
-        assert!(scan_global_flags(&argv("hya auth login --help --pure"), &root).pure);
-        assert!(scan_global_flags(&argv("hya auth login -h --pure"), &root).pure);
-        assert!(scan_global_flags(&argv("hya auth login -hm --pure"), &root).pure);
+        assert!(
+            scan_global_flags(
+                &argv("hya auth login --help --pure"),
+                &root,
+                &MountedMap::new()
+            )
+            .pure
+        );
+        assert!(
+            scan_global_flags(&argv("hya auth login -h --pure"), &root, &MountedMap::new()).pure
+        );
+        assert!(
+            scan_global_flags(
+                &argv("hya auth login -hm --pure"),
+                &root,
+                &MountedMap::new()
+            )
+            .pure
+        );
         let help = |t| {
             let e = parse_with(argv("hya auth login --help"), &[], Some(t))
                 .err()

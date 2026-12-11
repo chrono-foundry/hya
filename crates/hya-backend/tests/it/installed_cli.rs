@@ -174,7 +174,7 @@ fn server_only_bundle_services_skip_headless_cli() -> TestResult {
     assert!(!started.exists(), "exec started a server-only service");
 
     for args in [
-        &["example-echo", "--text", "hi", "--loud", "--profile", "bot"][..],
+        &["--profile", "bot", "example-echo", "--text", "hi", "--loud"][..],
         &["--profile", "bot", "example-db-status"][..],
     ] {
         let out = command().args(args).output()?;
@@ -1606,17 +1606,34 @@ fn bundle_round2_converges_on_pins_in_either_target_order() -> TestResult {
     Ok(())
 }
 
-fn install_profile_command(scratch: &Scratch, profile: &str, parent: &str) -> TestResult {
+fn pack_profile_command(
+    scratch: &Scratch,
+    profile: &str,
+    parent: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let src = scratch.0.join(profile);
     std::fs::create_dir(&src)?;
     std::fs::write(src.join(LIB), stripped_example_bytes()?)?;
     std::fs::write(
         src.join("bundle.yaml"),
         format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: local/{profile}, version: 1.0.0, publisher: local }}\n\
-             runtime: {{ kind: native, abi_version: 3, library: {LIB}, capabilities: [drivers] }}\n\
-             profile: {{ name: {profile} }}\n\
-             cli:\n  - name: bot-run\n    {parent}\n    driver: echo\n    args: [{{ id: loud, short: l, long: loud, value: flag }}]\n"
+            r#"kind: Bundle
+schema_version: 2
+identity: {{ id: local/{profile}, version: 1.0.0, publisher: local }}
+runtime: {{ kind: native, abi_version: 3, library: {LIB}, capabilities: [drivers] }}
+profile: {{ name: {profile} }}
+cli:
+  - name: bot-run
+    {parent}
+    driver: echo
+    args:
+      - {{ id: loud, short: l, long: loud, value: flag }}
+      - {{ id: print, short: p, long: print, value: flag }}
+      - {{ id: port, long: web-port, value: flag }}
+      - {{ id: host, long: allow-host, value: flag }}
+      - {{ id: kind, long: kind }}
+      - {{ id: op, long: op }}
+"#
         ),
     )?;
     let pkg = scratch.0.join(format!("{profile}.hyabundle"));
@@ -1627,41 +1644,110 @@ fn install_profile_command(scratch: &Scratch, profile: &str, parent: &str) -> Te
         .arg(&pkg)
         .output()?;
     assert_success("pack command fixture", &out);
-    let out = scratch
+    Ok(pkg)
+}
+
+#[test]
+fn bundle_profile_command_uses_leading_selectors() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-cli")?;
+    let first = pack_profile_command(&scratch, "first", "parent: []")?;
+    let second = pack_profile_command(&scratch, "second", "parent: []")?;
+    let nested = pack_profile_command(&scratch, "nested", "parent: [session]")?;
+    let install = scratch
         .hya()
         .args(["bundle", "install", "-y", "--profile-setup"])
-        .arg(pkg)
+        .args([first, second, nested])
         .output()?;
-    assert_success("install command fixture", &out);
-    Ok(())
-}
+    assert_success("install all profiles in one batch", &install);
+    let profile_dir = scratch.0.join("config/hya/profiles");
+    for profile in ["first", "second", "nested"] {
+        assert!(profile_dir.join(format!("{profile}.toml")).is_file());
+    }
 
-#[test]
-fn bundle_profile_trailing_flag_on_parent_mounted_command() -> TestResult {
-    let scratch = Scratch::new("bundle-profile-parent-cli")?;
-    install_profile_command(&scratch, "bot", "parent: [session]")?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    let diagnostics = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = run(args)?;
+        assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+        Ok(combined_text(&out))
+    };
+    let assert_hint = |error: &str, profile: &str, command: &str| {
+        let hint = format!(
+            "`{command}` is provided by local/{profile} in profile {profile}; run `hya --profile {profile} {command} ...`"
+        );
+        assert!(error.contains(&hint), "{error}");
+    };
+
+    for args in [
+        &["--loud"][..],
+        &["-l"],
+        &["-p"],
+        &["--print"],
+        &["--web-port"],
+        &["--allow-host"],
+        &["--kind", "bundle", "--op", "install"],
+        &["--kind", "bundle", "--op", "mirror"],
+    ] {
+        let mut leading = vec!["--profile", "first", "bot-run"];
+        leading.extend_from_slice(args);
+        leading.push("--help");
+        let out = run(&leading)?;
+        assert_success("leading profile selects the bundle command", &out);
+        assert!(String::from_utf8(out.stdout)?.contains("[from: local/first]"));
+
+        let mut trailing = vec!["bot-run"];
+        trailing.extend_from_slice(args);
+        trailing.extend_from_slice(&["--profile", "first"]);
+        let error = diagnostics(&trailing)?;
+        assert_hint(&error, "first", "bot-run");
+        assert_hint(&error, "second", "bot-run");
+    }
+
     let out = scratch
         .hya()
-        .args(["session", "bot-run", "--loud", "--profile", "bot", "--help"])
+        .env("HYA_PROFILE", "second")
+        .args(["bot-run", "--help"])
         .output()?;
-    assert_success("show parent-mounted command help", &out);
-    assert!(String::from_utf8(out.stdout)?.contains("[from: local/bot]"));
-    Ok(())
-}
+    assert_success("select the profile via the environment", &out);
+    assert!(String::from_utf8(out.stdout)?.contains("[from: local/second]"));
+    assert_hint(
+        &diagnostics(&["session", "bot-run", "--loud", "--profile=nested"])?,
+        "nested",
+        "session bot-run",
+    );
+    assert_success(
+        "mount a parent-scoped command",
+        &run(&["--profile=nested", "session", "bot-run", "--help"])?,
+    );
+    assert!(
+        diagnostics(&["--profile=first", "bot-run", "--profile=second"])?
+            .contains("place --profile before the bundle subcommand")
+    );
 
-#[test]
-fn bundle_profile_trailing_flag_selects_between_same_named_commands() -> TestResult {
-    let scratch = Scratch::new("bundle-profile-colliding-cli")?;
-    install_profile_command(&scratch, "first", "parent: []")?;
-    install_profile_command(&scratch, "second", "parent: []")?;
-    for profile in ["first", "second"] {
-        let flag = format!("--profile={profile}");
+    let alt = scratch.0.join("alt");
+    std::fs::create_dir_all(alt.join("profiles"))?;
+    std::fs::rename(
+        profile_dir.join("second.toml"),
+        alt.join("profiles/second.toml"),
+    )?;
+    let config = alt.join("config.toml");
+    std::fs::write(&config, "schema_version = 3\nprofile = \"second\"\n")?;
+    let config = config.to_str().expect("UTF-8 fixture path");
+    let equals = format!("--config={config}");
+    for flags in [&["--config", config][..], &[equals.as_str()]] {
         let out = scratch
             .hya()
-            .args(["bot-run", "-l", &flag, "--help"])
+            .args(flags)
+            .args(["bot-run", "--help"])
             .output()?;
-        assert_success("show help for selected profile's command", &out);
-        assert!(String::from_utf8(out.stdout)?.contains(&format!("[from: local/{profile}]")));
+        assert_success("load the profile from the leading alternate config", &out);
+        assert!(String::from_utf8(out.stdout)?.contains("[from: local/second]"));
+        let mut trailing = vec!["bot-run", "--loud"];
+        trailing.extend_from_slice(flags);
+        assert_hint(&diagnostics(&trailing)?, "first", "bot-run");
+        trailing.extend_from_slice(&["--profile", "second"]);
+        let error = diagnostics(&trailing)?;
+        assert_hint(&error, "first", "bot-run");
+        assert!(!error.contains("in profile second"), "{error}");
     }
     Ok(())
 }
