@@ -180,6 +180,10 @@ export type Event = ({ readonly type: "session_created" } & {
   readonly session: SessionId
   readonly metadata: unknown
 }) |
+({ readonly type: "session_instructions_set" } & {
+  readonly session: SessionId
+  readonly text: string | null
+}) |
 ({ readonly type: "interaction_starter_recorded" } & {
   readonly session: SessionId
   readonly bundle: string
@@ -1188,6 +1192,7 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "session_permission_mode_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("mode" in value && typeof value["mode"] === "string")) ||
     (isRecord(value) && value["type"] === "session_titled" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("title" in value && typeof value["title"] === "string")) ||
     (isRecord(value) && value["type"] === "session_metadata_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("metadata" in value && true)) ||
+    (isRecord(value) && value["type"] === "session_instructions_set" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("text" in value && (value["text"] === null || typeof value["text"] === "string"))) ||
     (isRecord(value) && value["type"] === "interaction_starter_recorded" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("bundle" in value && typeof value["bundle"] === "string")) ||
     (isRecord(value) && value["type"] === "session_archived" && isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("archived" in value && (typeof value["archived"] === "number" && Number.isFinite(value["archived"])))) ||
     (isRecord(value) && value["type"] === "session_unarchived" && isRecord(value) && ("session" in value && isSessionId(value["session"]))) ||

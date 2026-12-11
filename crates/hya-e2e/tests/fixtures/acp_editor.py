@@ -8,6 +8,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import urllib.request
 
 
 def mcp_result(req, name):
@@ -75,6 +76,7 @@ class Editor:
         self.proc = proc
         self.seq = 0
         self.auth_updates = []
+        self.capabilities = {}
 
     def send(self, **frame):
         self.proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
@@ -211,7 +213,7 @@ async def launch(binary, db, version=1, *flags, env=None, model=None):
     req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
-    capabilities = result["agentCapabilities"]
+    capabilities = editor.capabilities = result["agentCapabilities"]
     assert capabilities["loadSession"] is True, result
     assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
@@ -542,8 +544,90 @@ async def editor_main(binary, db, base_url):
                 await editor.proc.wait()
 
 
+def stored_sessions(daemon):
+    """IDs of the daemon's sessions, including the unused ones that `session/list` hides."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{daemon}/v2/sessions?page.limit=500&includeArchived=true") as response:
+        return {s["id"] for s in json.load(response).get("sessions", [])}
+
+
+async def system_prompts(binary, db, daemon):
+    """Drive the ACP lifecycle; Rust checks what the fake model actually received."""
+    cwd = Path.cwd()
+
+    def append(*texts):
+        return {"mode": "append", "content": [{"type": "text", "text": text} for text in texts]}
+
+    original = append("ACP fixture first instruction.", "ACP fixture second instruction.")
+    replacement = append("ACP fixture replacement instruction.")
+    invalid = [dict(original, mode="override"), append(),
+               {"mode": "append", "content": [{"type": "image", "mimeType": "image/png", "data": "AA=="}]},
+               append("x" * (64 * 1024 + 1))]
+    editor = await launch(binary, db)
+    try:
+        assert editor.capabilities["sessionCapabilities"]["systemPrompt"] == {}
+        before = stored_sessions(daemon)
+        for prompt in invalid:
+            failed = await editor.new(cwd, [], systemPrompt=prompt)
+            assert failed["error"]["code"] == -32602, failed
+            assert stored_sessions(daemon) == before, failed
+        opened = await editor.new(cwd, [], systemPrompt=original)
+        session = opened["result"]["sessionId"]
+        # The same query sees a session that `session/new` creates.
+        assert stored_sessions(daemon) == before | {session}
+        await editor.turn(session, "new instructions", "ACP_OK")
+        await editor.result("session/close", sessionId=session)
+
+        params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
+        unstartable = dict(params, mcpServers=[dict(peer("unused"), command="/missing/acp-fixture")])
+        accept = {"configId": "mode", "type": "select", "value": "accept_edits"}
+
+        async def mode():
+            options = await editor.result("session/options", cwd=str(cwd), sessionId=session)
+            return option(options, "mode")["currentValue"]
+
+        stored = await mode()
+        assert stored != accept["value"]
+        for method in ("session/load", "session/resume"):
+            # A request with one invalid part applies neither its prompt nor its `configOptions`.
+            rejected = [dict(systemPrompt=prompt, configOptions=[accept]) for prompt in invalid]
+            rejected.append(dict(systemPrompt=replacement, configOptions=[accept, accept]))
+            for parts in rejected:
+                failed = await editor.response(editor.request(method, **params, **parts))
+                assert failed["error"]["code"] == -32602, failed
+                assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+                assert await mode() == stored, failed
+            # A setup that fails keeps the stored mode and instructions: the next turn still gets the original.
+            parts = dict(systemPrompt=replacement, configOptions=[accept])
+            failed = await editor.response(editor.request(method, **unstartable, **parts))
+            assert failed["error"]["code"] == -32012, failed
+            assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+            assert await mode() == stored, failed
+        await editor.result("session/load", **params)
+        await editor.commands(session)
+        await editor.turn(session, "load retained instructions", "ACP_OK")
+        loaded = await editor.result("session/load", **params, systemPrompt=replacement, configOptions=[accept])
+        assert option(loaded, "mode")["currentValue"] == accept["value"], loaded
+        await editor.commands(session)
+        await editor.turn(session, "load replacement instructions", "ACP_OK")
+        await editor.result("session/resume", **params, systemPrompt=replacement)
+        await editor.commands(session)
+        await editor.turn(session, "resume same instructions", "ACP_OK")
+        fork = (await editor.result("session/fork", **params))["sessionId"]
+        await editor.commands(fork)
+        await editor.turn(fork, "fork inherited instructions", "ACP_OK")
+        editor.proc.stdin.close()
+        assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+            await editor.proc.wait()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--system-prompts":
+        asyncio.run(system_prompts(*sys.argv[2:]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

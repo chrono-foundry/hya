@@ -2,6 +2,15 @@
 
 Every model has a finite context window—the working desk shown in your status bar as `ctx ━━─── 42%`. Hya keeps long sessions fast and accurate with three simple tools: **`AGENTS.md`** for permanent repo knowledge, the **`todo`** list for active task state, and **automatic compaction** when the window reaches 80%.
 
+## What goes into the system prompt
+
+Hya sends these sources as separate system-level blocks, in order:
+
+1. Hya's built-in kernel tool rules.
+2. The agent's configured system prompt, if set.
+3. Per-session instructions supplied by a client, if set. See [Editor Integration](editor-integration.md#adding-instructions-to-a-session) for an example.
+4. The recorded initial context: the session environment and any loaded `AGENTS.md` files.
+
 ## Teaching Hya your repo conventions (`AGENTS.md`)
 
 Instead of repeating build commands, folder boundaries, and style rules in every new chat, drop an **`AGENTS.md`** file in your repository.

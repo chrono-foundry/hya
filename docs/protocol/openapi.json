@@ -5253,6 +5253,9 @@
             "items": {
               "$ref": "#/components/schemas/BackgroundJob"
             }
+          },
+          "instructions": {
+            "type": "string"
           }
         }
       },
@@ -5323,6 +5326,9 @@
           },
           "temp_chat": {
             "type": "boolean"
+          },
+          "instructions": {
+            "type": "string"
           }
         }
       },
@@ -5404,6 +5410,18 @@
           },
           "archived": {
             "type": "boolean"
+          },
+          "instructions": {
+            "$ref": "#/components/schemas/SessionInstructionsPatch"
+          }
+        }
+      },
+      "SessionInstructionsPatch": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },
