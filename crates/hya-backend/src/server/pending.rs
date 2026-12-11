@@ -92,6 +92,7 @@ pub(crate) struct PermissionRequests {
     attendance: Arc<std::sync::Mutex<Attendance>>,
     attendance_changed: Arc<tokio::sync::Notify>,
     plane: Option<PermissionPlane>,
+    engine: Option<Arc<SessionEngine>>,
     events: broadcast::Sender<PendingEvent>,
     store: SessionStore,
 }
@@ -241,6 +242,7 @@ impl PermissionRequests {
             attendance: Arc::default(),
             attendance_changed: Arc::default(),
             plane: None,
+            engine: None,
             events: broadcast::channel(4096).0,
             store,
         }
@@ -253,6 +255,7 @@ impl PermissionRequests {
     ) -> Self {
         let mut reqs = Self::new(store.clone());
         reqs.plane = engine.as_ref().map(|e| e.permission_plane().clone());
+        reqs.engine.clone_from(&engine);
         let mut batches = engine.as_ref().map(|e| e.attach_step_approvals());
         let mut turn_events = engine.as_ref().map(|e| e.bus().subscribe());
         let b = reqs.clone();
@@ -730,19 +733,27 @@ impl PermissionRequests {
         let selector = normalized_selector(entry);
         let ext = entry.action == Action::ExternalDirectory;
         if entry.remember.session_root {
-            // A session-only root must never reach the project or global rule store,
-            // even when normalized approvals would otherwise be saved there.
-            if let Some(plane) = &self.plane {
-                let _g = self.saved_lock.lock().await;
-                plane
-                    .grant_scoped(
-                        GrantScope::Session(session),
-                        entry.action.clone(),
-                        entry.remember.pattern(),
+            // A session-only root never reaches the project or global rule store. The approval
+            // is a Session grant in the ledger, so replay rebuilds it and the user can revoke it.
+            let (Some(engine), Some(key)) = (&self.engine, &entry.group.key) else {
+                return Err(V2Error::internal("session grant ledger is unavailable"));
+            };
+            engine
+                .issue_scoped_grant(
+                    session,
+                    ScopedGrant::new(key.clone(), ApprovalScope::Session, None, 0),
+                    None,
+                )
+                .await?
+                .ok_or_else(|| {
+                    V2Error::new(
+                        Code::FailedPrecondition,
+                        "the requested approval scope is no longer active",
                     )
-                    .await;
-            }
-        } else if let Some(ctrl) = control.filter(|_| !batch || normalized || ext) {
+                })?;
+            return Ok(());
+        }
+        if let Some(ctrl) = control.filter(|_| !batch || normalized || ext) {
             let root = self.grant_project_root(session, &entry.remember).await?;
             let key = entry.group.key.as_ref().filter(|_| normalized);
             let display = key.map_or(pattern.as_str(), |k| {
@@ -818,11 +829,7 @@ impl PermissionRequests {
         let grant = PermissionGrant {
             id: id.to_owned(),
             source: PermissionSource::User,
-            scope: if entry.remember.session_root {
-                PermissionGrantScope::Session
-            } else {
-                PermissionGrantScope::Always
-            },
+            scope: PermissionGrantScope::Always,
             pattern: grant_pat,
             snapshot_generation: 0,
             binding: None,

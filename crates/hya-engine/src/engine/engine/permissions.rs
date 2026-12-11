@@ -8,7 +8,8 @@ use crate::engine::permission_mode::{
 };
 use crate::engine::store_bridge::commit_permission_change;
 use crate::tool::permission_batch::{
-    ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
+    ApprovalGroupKey, ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk,
+    ScopedGrant,
 };
 use crate::tool::{
     Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
@@ -404,6 +405,14 @@ impl PermissionInterceptor for LiveModeApprover {
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
         Box::pin(async move {
+            // An "Always" approval under a session-only root is a Session grant on the exact ask.
+            if self
+                .modes
+                .grants
+                .allows_exact(self.session, &ApprovalGroupKey::exact(&a, r))
+            {
+                return Some(Decision::AllowOnce);
+            }
             let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
                 self.modes.mode(self.session, self.root)
             else {
@@ -746,8 +755,8 @@ impl SessionEngine {
                 GrantScope::Project(p)
                     if !grant
                         .selector()
-                        .file_target_directory()
-                        .is_some_and(|dir| (policy.view)().1.is_session_root_path(dir)) =>
+                        .file_target()
+                        .is_some_and(|path| (policy.view)().1.is_session_root_path(path)) =>
                 {
                     p.parse().ok()
                 }

@@ -162,7 +162,7 @@ impl ApprovalGroupKey {
         pub fn effect -> EffectClass: |s| s.effect;
         pub fn canonical_directory -> Option<&Path>: |s| (s.tool == "ExternalDir").then(|| s.directory.as_deref().map(Path::new)).flatten();
         pub fn is_web_origin -> bool: |s| s.tool == "WebFetch" && web_origin(&s.pattern).as_deref() == Some(s.pattern.as_str());
-        pub fn file_target_directory -> Option<&Path>: |s| s.directory.as_deref().map(Path::new);
+        pub fn file_target -> Option<&Path>: |s| s.directory.as_deref().map(Path::new).or_else(|| s.is_legacy().then(|| Path::new(&s.pattern)));
         pub fn is_file_directory -> bool: |s| s.tool != "ExternalDir" && s.directory.is_some();
     }
     fn new(tool: &str, pattern: String, effect: EffectClass) -> Self {

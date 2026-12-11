@@ -4,7 +4,7 @@ Hya gives you three clear layers of safety: **checkout trust** decides whether r
 
 ## Per-session workspace roots
 
-A session can add directories to its workspace without adding them to the Project. Tools see the workdir first, then Project roots (if any), then the session roots. This works in both Project sessions and temporary chats. A session-only root does not load project bundles, `AGENTS.md`, or project configuration, and a grant approved for a path there is session-scoped, not shared with other sessions in the Project. Subagents see the root session's current roots at the start of each turn.
+A session can add directories to its workspace without adding them to the Project. Tools see the workdir first, then Project roots (if any), then the session roots. This works in both Project sessions and temporary chats. A session-only root does not load project bundles, `AGENTS.md`, or project configuration, and a grant approved for a path there is session-scoped, not shared with other sessions in the Project. An "always" approval for a path there is recorded as a session grant: it is never saved as a Project or global rule, it survives a server restart, and `GET /v2/permissions/grants` lists it so that you can revoke it. Subagents see the root session's current roots at the start of each turn.
 
 A saved root is used only while it still resolves to the saved path. A root that was deleted, moved, or replaced by a symlink is left out of the workspace from the next turn and is never followed.
 

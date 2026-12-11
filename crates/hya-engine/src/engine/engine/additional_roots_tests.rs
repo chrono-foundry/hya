@@ -611,3 +611,126 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     assert!(inherited(&in_more).await.is_empty());
 }
 
+#[tokio::test]
+async fn always_under_a_session_root_is_a_listed_revocable_replayed_session_grant() {
+    use crate::tool::Resource;
+    use crate::tool::permission_batch::{ApprovalGroupKey, ApprovalScope, ScopedGrant};
+
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
+    let (engine, mut asks) = engine_on(store.clone(), FakeProvider::scripted_turns(vec![])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let (cwd, more) = (dir.join("cwd"), dir.join("more"));
+    for p in [&cwd, &more] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let project = store
+        .create_project("sample", &[path(&cwd)])
+        .await
+        .unwrap()
+        .id;
+    let root = engine
+        .create(spec(&cwd, Some(project), vec![path(&more)]))
+        .await
+        .unwrap();
+    let sibling = engine
+        .create(spec(&cwd, Some(project), vec![path(&more)]))
+        .await
+        .unwrap();
+    let plane = async |engine: &SessionEngine, s| {
+        let binding = engine.bind_root_runtime(&cwd).await.unwrap();
+        let projection = engine.store.read_projection_core(s).await.unwrap();
+        let workspace = engine
+            .session_workspace(s, &projection, &cwd)
+            .await
+            .unwrap();
+        engine
+            .tool_call_permission(
+                &binding,
+                s,
+                &AgentName::new("hya-main"),
+                &[],
+                &workspace,
+                None,
+            )
+            .await
+            .unwrap()
+            .plane()
+    };
+    let resource = Resource::Path(path(&more.join("file")));
+    // `Some(session_root)` when the edit asked, `None` when it was allowed without asking.
+    let asked =
+        async |plane: PermissionPlane,
+               asks: &mut tokio::sync::mpsc::UnboundedReceiver<crate::tool::AskRequest>| {
+            let check = plane.assert(Action::Edit, resource.clone());
+            tokio::pin!(check);
+            tokio::select! {
+                biased;
+                allowed = &mut check => { allowed.unwrap(); None }
+                ask = asks.recv() => {
+                    let ask = ask.unwrap();
+                    let session_root = ask.remember.session_root;
+                    ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+                    check.await.unwrap_err();
+                    Some(session_root)
+                }
+            }
+        };
+    assert_eq!(
+        asked(plane(&engine, root).await, &mut asks).await,
+        Some(true)
+    );
+
+    // What the server records for an "Always" reply to that ask.
+    let key = ApprovalGroupKey::exact(&Action::Edit, &resource);
+    let grant = engine
+        .issue_scoped_grant(
+            root,
+            ScopedGrant::new(key, ApprovalScope::Session, None, 0),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = engine.list_session_grants(root).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (listed[0].0, listed[0].1.scope),
+        (grant, ApprovalScope::Session)
+    );
+    let projection = store.read_projection_core(root).await.unwrap();
+    let recorded: Vec<_> = projection.session.active_grants.values().collect();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].binding.as_ref().unwrap().project, None);
+    assert_eq!(asked(plane(&engine, root).await, &mut asks).await, None);
+    assert_eq!(
+        asked(plane(&engine, sibling).await, &mut asks).await,
+        Some(true)
+    );
+    assert!(
+        engine
+            .list_session_grants(sibling)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A new process rebuilds the grant from the event log.
+    let (restarted, mut restarted_asks) =
+        engine_on(store.clone(), FakeProvider::scripted_turns(vec![])).await;
+    assert_eq!(
+        asked(plane(&restarted, root).await, &mut restarted_asks).await,
+        None
+    );
+    assert_eq!(
+        asked(plane(&restarted, sibling).await, &mut restarted_asks).await,
+        Some(true)
+    );
+
+    assert!(engine.revoke_session_grant(root, grant).await.unwrap());
+    assert!(engine.list_session_grants(root).await.unwrap().is_empty());
+    assert_eq!(
+        asked(plane(&engine, root).await, &mut asks).await,
+        Some(true)
+    );
+}

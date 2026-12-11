@@ -11,11 +11,13 @@ use hya_api::v2 as pb;
 use hya_backend::core_kernel::CoreError;
 use hya_backend::engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 use hya_backend::server::router;
+use hya_backend::tool::permission::{Action, AskRequest, GrantScope, RememberScope, Resource};
+use hya_native_v3_wire::domain::{PermissionRequestId, SessionId};
 use serde_json::json;
 
 use super::harness::{
-    TextProvider, assert_bad, grpc_channel, ok_get, ok_patch, ok_post, patch, post, state_of,
-    state_with_provider,
+    TextProvider, assert_bad, create_session_id, grpc_channel, ok_del, ok_get, ok_patch, ok_post,
+    patch, post, run_prompt, state_of, state_with_provider,
 };
 
 struct RejectRoot(PathBuf);
@@ -138,3 +140,79 @@ async fn session_roots_http_and_grpc_preserve_reject_and_clear() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["sessions"][0]["additionalRoots"], json!([root]));
 }
+
+#[tokio::test]
+async fn always_under_a_session_root_is_a_listed_revocable_session_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (workdir, root) = (dir.join("workdir"), dir.join("root"));
+    for path in [&workdir, &root] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let (ask_tx, ask_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = state_with_provider(TextProvider)
+        .await
+        .with_permission_requests(ask_rx)
+        .build();
+    let app = router(state);
+    let session =
+        create_session_id(&app, json!({"workdir": workdir, "additionalRoots": [root]})).await;
+    run_prompt(&app, &session, "hello").await;
+
+    // The ask a tool makes for an edit under the session root.
+    let sid: SessionId = session.parse().unwrap();
+    let file = root.join("file").to_str().unwrap().to_owned();
+    let (reply, _decision) = tokio::sync::oneshot::channel();
+    let id = PermissionRequestId::new();
+    ask_tx
+        .send(AskRequest {
+            expires_after: None,
+            id,
+            session: Some(sid),
+            message_id: None,
+            call_id: None,
+            action: Action::Edit,
+            resource: Resource::Path(file.clone()),
+            remember: RememberScope {
+                pattern: file.clone(),
+                scope: Some(GrantScope::Session(sid)),
+                session_root: true,
+            },
+            reply,
+        })
+        .unwrap();
+    let pending = format!("/v2/interactions?session={session}");
+    while !ok_get(&app, &pending).await["interactions"].is_array() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let answered = ok_post(
+        &app,
+        &format!("/v2/interactions/{id}/respond"),
+        json!({"permission": {"allowed": true, "persist": true}}),
+    )
+    .await;
+    assert_eq!(answered["applied"], json!(true));
+
+    assert!(
+        ok_get(&app, "/v2/permissions/rules")
+            .await
+            .get("rules")
+            .is_none()
+    );
+    let grants_uri = format!("/v2/permissions/grants?session={session}");
+    let grants = ok_get(&app, &grants_uri).await["grants"].clone();
+    assert_eq!(grants.as_array().map(Vec::len), Some(1), "{grants}");
+    assert_eq!(
+        (&grants[0]["scope"], &grants[0]["pattern"]),
+        (&json!("APPROVAL_SCOPE_SESSION"), &json!(file))
+    );
+    let grant = grants[0]["id"].as_str().unwrap();
+    let revoked = ok_del(
+        &app,
+        &format!("/v2/permissions/grants/{grant}?session={session}"),
+    )
+    .await;
+    assert_eq!(revoked["revoked"], json!(true));
+    assert!(ok_get(&app, &grants_uri).await.get("grants").is_none());
+}
+

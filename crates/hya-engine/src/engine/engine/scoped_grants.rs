@@ -406,6 +406,14 @@ impl ScopedGrants {
                 e.active() && matches!(e.grant.scope, ApprovalScope::Step | ApprovalScope::Call)
             })
     }
+    /// Whether `session` itself holds an active Session grant for exactly this ask.
+    pub(super) fn allows_exact(&self, session: SessionId, key: &ApprovalGroupKey) -> bool {
+        self.state().grants.get(&session).is_some_and(|grants| {
+            grants.iter().any(|e| {
+                e.active() && e.grant.scope == ApprovalScope::Session && e.grant.matches(key)
+            })
+        })
+    }
     pub(super) fn has_inheritable_grants(&self, root: SessionId) -> bool {
         self.state().grants.get(&root).is_some_and(|grants| {
             grants.iter().any(|e| {
