@@ -1004,6 +1004,28 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             tool_step("mcp__web__gamma", json!({})),
             text_step("LOADED"),
             text_step("TITLE"),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+            ),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+            ),
+            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+            text_step("PLAN_DONE"),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+            ),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+            ),
+            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+            text_step("PLAN_DONE"),
+            tool_step("mcp__peer__stale", json!({})),
+            text_step("STALE_DECISION"),
         ])
         .build()
         .await
@@ -1023,6 +1045,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .arg(&env.backend.spec.binary)
         .arg(env.backend.db())
         .arg(&env.fake.base_url)
+        .env("HYA_ACP_FIXTURE_BACKEND", &env.backend.url)
         .current_dir(env.backend.project())
         .env_remove("HYA_HOME")
         .env_remove("HYA_MODEL")

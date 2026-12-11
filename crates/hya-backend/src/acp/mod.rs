@@ -1,4 +1,5 @@
 //! ACP v1 stdio frontend to the local database's backend.
+use crate::app::config;
 use crate::daemon;
 use crate::server::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse, QuestionInfo,
@@ -12,8 +13,8 @@ use agent_client_protocol::{
 use base64::Engine as _;
 use futures::{
     FutureExt, StreamExt,
-    future::BoxFuture,
-    stream::{BoxStream, FuturesUnordered},
+    future::{BoxFuture, poll_fn},
+    stream::BoxStream,
 };
 use hya_api::{
     sdk::{Sdk, SdkError, SessionMirror},
@@ -31,6 +32,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{net::UnixListener, process::Command, sync::Notify};
@@ -160,6 +162,31 @@ async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
         )
     });
     Ok(models)
+}
+
+/// Terminal sign-in methods for the providers declared in `models.toml` that lack a
+/// usable credential. A declared provider is `Unauthenticated` when it has no credential
+/// source. Local runtimes, declared or found by local discovery, need no credential.
+fn sign_in_methods(
+    declared: &HashSet<String>,
+    providers: Vec<pb::ProviderSummary>,
+) -> impl Iterator<Item = AuthMethod> + '_ {
+    providers.into_iter().filter_map(move |p| {
+        (declared.contains(&p.id)
+            && !config::is_local_provider(&p.id)
+            && matches!(
+                AuthStatus::try_from(p.auth),
+                Ok(AuthStatus::Unauthenticated
+                    | AuthStatus::AuthRequired
+                    | AuthStatus::AuthRejected)
+            ))
+        .then(|| {
+            AuthMethod::Terminal(
+                AuthMethodTerminal::new(format!("login:{}", p.id), format!("Sign in to {}", p.id))
+                    .args(vec!["--login".into(), p.id]),
+            )
+        })
+    })
 }
 
 fn auth_snapshot(models: &[pb::ModelSummary], saved: Vec<String>) -> AuthStatusResponse {
@@ -550,6 +577,7 @@ struct Session {
     active: Mutex<Option<CancellationToken>>,
     idle: Arc<Notify>,
     seen: AtomicU64,
+    plan_operations: bool,
     stopping: AtomicBool,
     peers: Option<Peers>,
     config: Mutex<Config>,
@@ -649,7 +677,9 @@ impl Session {
                         )?;
                     }
                 }
-                Some(P::TodoUpdated(t)) => self.send(c, plan(&t.items))?,
+                Some(P::TodoUpdated(t)) => {
+                    self.send(c, plan(&t.items, &self.id, self.plan_operations))?;
+                }
                 _ => {}
             }
         }
@@ -689,6 +719,46 @@ impl Agent {
             .get(id)
             .cloned()
             .ok_or_else(|| unk(&id.0))
+    }
+    async fn opened_root(&self, id: &SessionId) -> Result<Arc<Session>> {
+        self.ready()?;
+        // Only root sessions are ever inserted here, and a session's parent is immutable.
+        if let Ok(s) = self.session(id) {
+            return Ok(s);
+        }
+        let sdk = self.backend.sdk("").await?;
+        root_session(&sdk, &id.0).await?;
+        Err(unk(&id.0))
+    }
+    async fn terminal_auth_methods(&self) -> Result<Vec<AuthMethod>> {
+        let declared: HashSet<String> = config::provider_declarations()
+            .map_err(|e| Error::internal_error().data(format!("{e:#}")))?
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        let url = self.backend.live(true).await?;
+        let transport = tonic::transport::Endpoint::from_shared(url)
+            .map_err(Error::into_internal_error)?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .connect_lazy();
+        let mut cli = pb::catalog_client::CatalogClient::new(transport);
+        let (mut methods, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let r = cli
+                .list_providers(pb::ListProvidersRequest {
+                    page: Some(pb::PageRequest { cursor, limit: 500 }),
+                    ..Default::default()
+                })
+                .await
+                .map_err(Error::into_internal_error)?
+                .into_inner();
+            methods.extend(sign_in_methods(&declared, r.providers));
+            let Some(next) = r.page.filter(|p| p.has_more) else {
+                return Ok(methods);
+            };
+            cursor = next.next_cursor;
+        }
     }
     async fn read_auth(&self) -> Result<AuthStatusResponse> {
         let url = self.backend.live(true).await?;
@@ -752,7 +822,8 @@ impl Agent {
             tracing::debug!(%e, "ACP auth status refresh failed");
         }
     }
-    fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
+    async fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
+        let terminal_auth = req.client_capabilities.auth.terminal;
         self.client
             .set(req.client_capabilities)
             .map_err(|_| Error::invalid_request())?;
@@ -776,18 +847,24 @@ impl Agent {
             .mcp_capabilities(m)
             .session_capabilities(s);
         let info = Implementation::new("hya", crate::version::VERSION);
+        let methods = if terminal_auth {
+            self.terminal_auth_methods().await?
+        } else {
+            Vec::new()
+        };
         Ok(InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(info)
-            .agent_capabilities(caps))
+            .agent_capabilities(caps)
+            .auth_methods(methods))
     }
-    fn prompt(
+    async fn prompt(
         self: &Arc<Self>,
         req: PromptRequest,
         rp: Responder<PromptResponse>,
         c: Editor,
     ) -> Result<()> {
-        let prep = (|| -> Result<_> {
-            let s = self.session(&req.session_id)?;
+        let prep: Result<_> = async {
+            let s = self.opened_root(&req.session_id).await?;
             let kind = prompt_turn(req.prompt, &s.commands)?;
             let (wants, cancel) = (
                 self.ready().map_or(0, wants_of),
@@ -799,7 +876,8 @@ impl Agent {
             }
             *a = Some(cancel.clone());
             Ok((s.clone(), kind, wants, cancel))
-        })();
+        }
+        .await;
         let (s, kind, wants, cancel) = match prep {
             Ok(v) => v,
             Err(e) => return rp.respond_with_error(e),
@@ -932,8 +1010,19 @@ impl Agent {
         CancellationToken,
         u8,
     )> {
-        let wants = wants_of(self.ready()?);
+        let client = self.ready()?;
+        let wants = wants_of(client);
+        let plan_operations = client.plan.is_some();
         if fork && self.temp {
+            // The method is normally unavailable for temp agents, but child IDs are
+            // explicitly invalid even here. Do not start a daemon for a disabled method.
+            if let Some(id) = existing
+                && let Ok(url) = self.backend.live(false).await
+                && let Ok(sdk) = Sdk::for_local_daemon(url, "")
+                && let Ok(info) = sdk.get_session(id).await
+            {
+                require_root(&info)?;
+            }
             return Err(Error::method_not_found());
         }
         let canon = checked_cwd(cwd).await?;
@@ -941,7 +1030,10 @@ impl Agent {
         let url = self.backend.live(true).await?;
         let sdk = Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
         let (id, created, replace) = match (existing, fork) {
-            (Some(id), true) => (sok(id, sdk.fork_session(id).await)?.id, true, true),
+            (Some(id), true) => {
+                root_session(&sdk, id).await?;
+                (sok(id, sdk.fork_session(id).await)?.id, true, true)
+            }
             (Some(id), false) => (id.to_owned(), false, true),
             (None, _) => {
                 let req = pb::CreateSessionRequest {
@@ -956,7 +1048,7 @@ impl Agent {
             }
         };
         let res = async {
-            let mut info = sok(&id, sdk.get_session(&id).await)?;
+            let mut info = root_session(&sdk, &id).await?;
             let mut cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
@@ -986,7 +1078,7 @@ impl Agent {
                 }
                 let todo = ok(sdk.todo(&id).await)?;
                 if !todo.items.is_empty() {
-                    replay.push(plan(&todo.items));
+                    replay.push(plan(&todo.items, &id, plan_operations));
                 }
             }
             let has_p = !servers.is_empty();
@@ -1036,6 +1128,7 @@ impl Agent {
                 active: Mutex::default(),
                 idle: Arc::default(),
                 seen: AtomicU64::new(info.last_seq),
+                plan_operations,
                 stopping: AtomicBool::default(),
                 peers,
                 commands: names,
@@ -1110,6 +1203,7 @@ impl Agent {
         }
         let id = req.session_id.0.as_ref();
         let sdk = self.backend.sdk("").await?;
+        root_session(&sdk, id).await?;
         let info = sok(
             id,
             sdk.update_session(pb::UpdateSessionRequest {
@@ -1124,6 +1218,7 @@ impl Agent {
     async fn set_archived(&self, id: &SessionId, archived: bool) -> Result<()> {
         self.ready()?;
         let sdk = self.backend.sdk("").await?;
+        root_session(&sdk, &id.0).await?;
         if archived && let Some(s) = lock(&self.sessions).remove(id) {
             s.cancel();
         }
@@ -1156,7 +1251,7 @@ impl Agent {
         val: SessionConfigOptionValue,
         c: &Editor,
     ) -> Result<Vec<SessionConfigOption>> {
-        let s = self.session(id)?;
+        let s = self.opened_root(id).await?;
         s.rebind(true, false).await?;
         let sdk = s.sdk();
         let refi = if opt == Some("effort") {
@@ -1194,6 +1289,20 @@ impl Agent {
         }
         Ok(opts)
     }
+}
+
+fn require_root(info: &pb::SessionInfo) -> Result<()> {
+    if info.parent.is_empty() {
+        Ok(())
+    } else {
+        Err(inv("Subagent child sessions are not available over ACP"))
+    }
+}
+
+async fn root_session(sdk: &Sdk, id: &str) -> Result<pb::SessionInfo> {
+    let info = sok(id, sdk.get_session(id).await)?;
+    require_root(&info)?;
+    Ok(info)
 }
 
 async fn watch_run(
@@ -1293,15 +1402,44 @@ async fn when_idle<T>(s: &Weak<Session>, f: impl FnOnce(&Session) -> T) -> Optio
     }
 }
 
-fn tool_kind(n: &str) -> ToolKind {
+fn tool_kind(n: &str, input: Option<&Value>) -> ToolKind {
     match n {
-        "read" => ToolKind::Read,
+        "read" | "ls" | "skill" | "list_agents" | "list_channel" | "project_activity" => {
+            ToolKind::Read
+        }
         "write" | "edit" => ToolKind::Edit,
-        "bash" => ToolKind::Execute,
-        "grep" => ToolKind::Search,
-        "todo" => ToolKind::Think,
-        "webfetch" | "websearch" => ToolKind::Fetch,
+        "apply_patch" | "patch" => input.and_then(patch_kind).unwrap_or(ToolKind::Edit),
+        "bash" | "job" | "task" | "workflow" => ToolKind::Execute,
+        "grep" | "glob" | "find" | "lsp" | "search_agent" => ToolKind::Search,
+        "todo" | "rewrite" => ToolKind::Think,
+        "webfetch" | "websearch" | "fetch" | "search" => ToolKind::Fetch,
+        "plan_exit" | "plan" => ToolKind::SwitchMode,
         _ => ToolKind::Other,
+    }
+}
+
+fn patch_kind(input: &Value) -> Option<ToolKind> {
+    let patch = match (input.get("patchText"), input.get("patch")) {
+        (Some(p), None) | (None, Some(p)) => p.as_str()?,
+        _ => return None,
+    };
+    let mut lines = patch.trim().lines();
+    if lines.next()? != "*** Begin Patch" || lines.next_back()? != "*** End Patch" {
+        return None;
+    }
+    let first = lines.next()?;
+    let targets = hya_tools::tool::path::patch_input_paths(input).count();
+    match targets {
+        1 if first.starts_with("*** Delete File: ") && lines.next().is_none() => {
+            Some(ToolKind::Delete)
+        }
+        2 if first.starts_with("*** Update File: ")
+            && lines.next()?.starts_with("*** Move to: ")
+            && lines.all(|l| l.starts_with([' ', '+', '-', '@']) || l == "*** End of File") =>
+        {
+            Some(ToolKind::Move)
+        }
+        _ => None,
     }
 }
 
@@ -1446,7 +1584,7 @@ async fn run_turn(
         Updates(session.workdir.clone(), HashMap::new(), HashMap::new()),
         wants,
         HashSet::new(),
-        FuturesUnordered::new(),
+        HashMap::new(),
         crate::headless::Asks::new(sid.clone()),
         None,
         None,
@@ -1456,6 +1594,8 @@ async fn run_turn(
         out.drive(live, cancel).await
     }
     .await;
+    // Withdraw before any further RPC on the error path, too.
+    out.8.clear();
     if res.is_err() {
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
     }
@@ -1486,8 +1626,8 @@ struct Output<'a>(
     SessionMirror,
     Updates,
     u8,
-    HashSet<String>,
-    FuturesUnordered<BoxFuture<'a, Result<()>>>,
+    HashSet<String>, // Forwarded or already resolved interaction IDs.
+    HashMap<String, BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
     Option<Usage>,
     Option<String>, // Assistant message that owns this turn’s usage.
@@ -1507,19 +1647,35 @@ impl Output<'_> {
             let info = loop {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled(), if !cancelling => { cancelling = true; ok(sdk.cancel_matching_turn(&sid, &turn).await)?; }
-                    Some(r) = self.8.next(), if !self.8.is_empty() => r?,
+                    () = cancel.cancelled(), if !cancelling => {
+                        cancelling = true;
+                        self.8.clear();
+                        ok(sdk.cancel_matching_turn(&sid, &turn).await)?;
+                    }
+                    // Observe turn stops and interaction resolutions before a ready editor answer.
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
                         Some(Some(e)) => self.event(e)?,
                         Some(None) => { self.resync(); self.replay().await?; }
                         None => { self.resync(); reconn = true; }
-                    }
+                    },
+                    r = poll_fn(|cx| {
+                        let ready = self.8.iter_mut().find_map(|(id, task)| {
+                            match task.as_mut().poll(cx) {
+                                Poll::Ready(result) => Some((id.clone(), result)),
+                                Poll::Pending => None,
+                            }
+                        });
+                        let Some((id, result)) = ready else { return Poll::Pending };
+                        self.8.remove(&id);
+                        Poll::Ready(result)
+                    }), if !cancelling && !self.8.is_empty() => r?,
                 }
             };
             if let Ok(TurnState::Finished | TurnState::Cancelled | TurnState::Failed) =
                 TurnState::try_from(info.state)
             {
+                self.8.clear();
                 self.replay().await?;
                 if cancelling || cancel.is_cancelled() || info.state == TurnState::Cancelled as i32
                 {
@@ -1586,6 +1742,12 @@ impl Output<'_> {
                 if let Some(a) = &q.interaction {
                     self.ask(a.clone());
                 }
+            }
+            Some(P::InteractionResolved(r)) => {
+                // Dropping an unanswered SDK request sends $/cancel_request. Remember the
+                // ID even if the request hasn't reached the editor yet.
+                self.7.insert(r.request.clone());
+                self.8.remove(&r.request);
             }
             _ => {}
         }
@@ -1658,8 +1820,10 @@ impl Output<'_> {
     }
     fn ask(&mut self, a: pb::Interaction) {
         if self.7.insert(a.id.clone()) {
-            self.8
-                .push(answer_ask(self.0, self.1.clone(), (self.6 & 1) != 0, a).boxed());
+            self.8.insert(
+                a.id.clone(),
+                answer_ask(self.0, self.1.clone(), (self.6 & 1) != 0, a).boxed(),
+            );
         }
     }
 }
@@ -2083,7 +2247,7 @@ impl Updates {
         let mut flds = ToolCallUpdateFields::new()
             .status(status)
             .title(title)
-            .kind(tool_kind(&t.tool));
+            .kind(tool_kind(&t.tool, inp.as_ref()));
         flds = flds
             .content(content)
             .locations(locs)
@@ -2132,7 +2296,12 @@ fn ask_fields(
             .filter(|p| p.is_absolute())
             .map(|p| norm_path(p, true));
         let (locs, diff) = file_details(name, input, path);
-        (tool_kind(name), locs, diff)
+        let kind_name = if matches!(tool, "apply_patch" | "patch") {
+            tool
+        } else {
+            name
+        };
+        (tool_kind(kind_name, input), locs, diff)
     };
     ToolCallUpdateFields::new()
         .kind(kind)
@@ -2185,7 +2354,11 @@ fn file_details(
         diff.map(ToolCallContent::Diff),
     )
 }
-fn plan(items: &[pb::TodoItem]) -> SessionUpdate {
+fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUpdate {
+    // There is one todo list per session; use its session ID on replay and live updates.
+    if operations && items.is_empty() {
+        return SessionUpdate::PlanRemoved(PlanRemoved::new(session_id.to_owned()));
+    }
     let mut out = Vec::with_capacity(items.len());
     for i in items {
         let st = match TodoStatus::try_from(i.status) {
@@ -2195,7 +2368,14 @@ fn plan(items: &[pb::TodoItem]) -> SessionUpdate {
         };
         out.push(PlanEntry::new(&*i.content, PlanEntryPriority::Medium, st));
     }
-    SessionUpdate::Plan(Plan::new(out))
+    if operations {
+        SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
+            session_id.to_owned(),
+            out,
+        )))
+    } else {
+        SessionUpdate::Plan(Plan::new(out))
+    }
 }
 
 pub(super) async fn run(
@@ -2272,7 +2452,11 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = agent_client_protocol::Agent.v1().name("hya");
     let b = on!(b, a, |_r: AuthStatusRequest, rp, _| a.auth_status(rp).await);
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
-        .respond_with_result(a.initialize(r)));
+        .respond_with_result(a.initialize(r).await));
+    let b = on!(b, _a, |_r: AuthenticateRequest, rp, _| rp
+        .respond_with_error(inv(
+            "hya does not support agent-side authentication"
+        )));
     let b = open!(b, r: NewSessionRequest, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
     let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
     let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
@@ -2301,6 +2485,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         let res = async {
             a.ready()?;
             let sdk = a.backend.sdk("").await?;
+            root_session(&sdk, &r.session_id.0).await?;
             let out = sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
                 .map(|()| DeleteSessionResponse::new());
             if let Some(s) = lock(&a.sessions).remove(&r.session_id) {
@@ -2326,9 +2511,9 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
                 .map(SetSessionConfigOptionResponse::new),
         )
     });
-    let b = on!(b, a, |r: PromptRequest, rp, c| a.prompt(r, rp, c));
+    let b = on!(b, a, |r: PromptRequest, rp, c| a.prompt(r, rp, c).await);
     let b = on!(b, a, |r: CloseSessionRequest, rp, _| {
-        let res = a.session(&r.session_id).map(|s| {
+        let res = a.opened_root(&r.session_id).await.map(|s| {
             lock(&a.sessions).remove(&r.session_id);
             s.cancel();
             CloseSessionResponse::new()
@@ -2359,6 +2544,57 @@ mod tests {
         path::{Path, PathBuf},
         time::Duration,
     };
+
+    #[test]
+    fn builtin_tool_kinds() {
+        for (name, kind) in [
+            ("plan_exit", ToolKind::SwitchMode),
+            ("apply_patch", ToolKind::Edit),
+            ("glob", ToolKind::Search),
+            ("find", ToolKind::Search),
+            ("ls", ToolKind::Read),
+            ("lsp", ToolKind::Search),
+            ("job", ToolKind::Execute),
+            ("rewrite", ToolKind::Think),
+            ("ask_user", ToolKind::Other),
+        ] {
+            assert_eq!(tool_kind(name, None), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn patch_tool_kind_uses_a_special_kind_only_for_one_delete_or_move() {
+        for (patch, kind) in [
+            ("*** Delete File: old.txt", ToolKind::Delete),
+            (
+                "*** Update File: old.txt\n*** Move to: new.txt",
+                ToolKind::Move,
+            ),
+            (
+                "*** Update File: old.txt\n*** Move to: new.txt\n@@\n-old\n+new",
+                ToolKind::Move,
+            ),
+            ("*** Add File: new.txt\n+contents", ToolKind::Edit),
+            (
+                "*** Delete File: a.txt\n*** Delete File: b.txt",
+                ToolKind::Edit,
+            ),
+            (
+                "*** Update File: a.txt\n*** Move to: b.txt\n*** Delete File: c.txt",
+                ToolKind::Edit,
+            ),
+        ] {
+            let patch = format!("*** Begin Patch\n{patch}\n*** End Patch");
+            for key in ["patchText", "patch"] {
+                let input = json!({key: patch});
+                assert_eq!(
+                    tool_kind("apply_patch", Some(&input)),
+                    kind,
+                    "{key}: {patch}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn system_prompt_joins_text_blocks_and_limits_bytes() {
@@ -2545,10 +2781,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn initialize_advertises_auth_status() {
+    #[tokio::test]
+    async fn initialize_advertises_auth_status() {
         let response = Agent::default()
             .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .await
             .unwrap();
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["agentCapabilities"]["auth"]["status"], json!({}));
@@ -2587,6 +2824,7 @@ mod tests {
             };
             let caps = agent
                 .initialize(InitializeRequest::new(ProtocolVersion::V1))
+                .await
                 .unwrap();
             let wire = serde_json::to_value(caps).unwrap();
             let advertised = &wire["agentCapabilities"]["sessionCapabilities"]["options"];
@@ -2625,6 +2863,40 @@ mod tests {
             ))
             .unwrap(),
             json!({"state": "authenticated", "accounts": [{"label": "openai"}, {"label": "other"}]})
+        );
+    }
+
+    #[test]
+    fn sign_in_is_offered_only_for_declared_providers_that_lack_a_credential() {
+        let row = |id: &str, auth: AuthStatus| pb::ProviderSummary {
+            id: id.into(),
+            auth: auth as i32,
+            ..Default::default()
+        };
+        let declared = [
+            "no_key", "expired", "rejected", "saved", "process", "ollama",
+        ]
+        .map(String::from)
+        .into();
+        let rows = vec![
+            row("no_key", AuthStatus::Unauthenticated),
+            row("expired", AuthStatus::AuthRequired),
+            row("rejected", AuthStatus::AuthRejected),
+            row("saved", AuthStatus::Credentialed),
+            row("process", AuthStatus::NotApplicable),
+            // A declared local runtime, then two providers that are not declared.
+            row("ollama", AuthStatus::Unauthenticated),
+            row("lmstudio", AuthStatus::Unauthenticated),
+            row("discovered", AuthStatus::AuthRequired),
+        ];
+        let wire = serde_json::to_value(sign_in_methods(&declared, rows).collect::<Vec<_>>());
+        assert_eq!(
+            wire.unwrap(),
+            json!([
+                {"type": "terminal", "id": "login:no_key", "name": "Sign in to no_key", "args": ["--login", "no_key"]},
+                {"type": "terminal", "id": "login:expired", "name": "Sign in to expired", "args": ["--login", "expired"]},
+                {"type": "terminal", "id": "login:rejected", "name": "Sign in to rejected", "args": ["--login", "rejected"]},
+            ])
         );
     }
 
@@ -2738,6 +3010,7 @@ mod tests {
             ..Default::default()
         };
         a.initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .await
             .unwrap();
         let id = SessionId::new("session");
         let status = || a.session_status(SessionStatusRequest::new(id.clone()));
@@ -2764,6 +3037,7 @@ mod tests {
                 active: Mutex::new(Some(cancel.clone())),
                 idle: Arc::default(),
                 seen: AtomicU64::default(),
+                plan_operations: false,
                 stopping: AtomicBool::default(),
                 peers: None,
                 config: Mutex::default(),
@@ -2817,6 +3091,98 @@ mod tests {
                 .sessions
                 .is_empty()
         );
+
+        lock(&row).parent = "parent".into();
+        let before = lock(&row).clone();
+        let agent = Arc::new(Agent {
+            backend: a.backend.clone(),
+            ..Default::default()
+        });
+        let (mut editor, adapter) = Channel::duplex();
+        let task = tokio::spawn(endpoint(&agent).connect_to(adapter));
+        let tx = editor.tx.clone();
+        let send = |id, method: &str, params: Value| {
+            let mut frame = json!({"jsonrpc":"2.0", "method": method, "params": params});
+            if let Some(id) = id {
+                frame["id"] = json!(id);
+            }
+            tx.unbounded_send(TransportFrame::Single(
+                serde_json::from_value(frame).unwrap(),
+            ))
+            .unwrap();
+        };
+        send(Some(1_u64), "initialize", json!({"protocolVersion":1}));
+        let Some(TransportFrame::Single(frame)) =
+            tokio::time::timeout(Duration::from_secs(10), editor.rx.next())
+                .await
+                .unwrap()
+        else {
+            panic!("expected initialize response");
+        };
+        assert_eq!(
+            serde_json::to_value(frame).unwrap()["result"]["protocolVersion"],
+            1
+        );
+        let workdir = std::env::current_dir().unwrap();
+        // The child check comes before `configOptions` are applied.
+        let open = json!({
+            "cwd": workdir,
+            "mcpServers": [],
+            "configOptions": [{"configId":"mode","type":"select","value":"plan"}],
+        });
+        for (i, (method, extra)) in [
+            ("load", open.clone()),
+            ("resume", open.clone()),
+            ("fork", open),
+            (
+                "prompt",
+                json!({"prompt":[{"type":"text","text":"child prompt"}]}),
+            ),
+            ("close", json!({})),
+            ("delete", json!({})),
+            ("set_mode", json!({"modeId":"plan"})),
+            (
+                "set_config_option",
+                json!({"configId":"mode","value":"plan"}),
+            ),
+            ("set_title", json!({"title":"Changed"})),
+            ("archive", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut params = extra;
+            params["sessionId"] = json!(id.0);
+            send(Some(i as u64 + 2), &format!("session/{method}"), params);
+        }
+        send(None, "session/cancel", json!({"sessionId":id.0}));
+        send(Some(12), "session/list", json!({}));
+        drop(tx);
+        let mut by_id = HashMap::new();
+        for _ in 0..11 {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(10), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a response");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            by_id.insert(wire["id"].as_u64().unwrap(), wire);
+        }
+        for n in 2..=11 {
+            let wire = &by_id[&n];
+            assert_eq!(wire["error"]["code"], -32602, "{wire}");
+            assert_eq!(
+                wire["error"]["data"],
+                "Subagent child sessions are not available over ACP"
+            );
+        }
+        assert_eq!(by_id[&12]["result"]["sessions"], json!([]));
+        assert_eq!(*lock(&row), before);
+        assert!(lock(&agent.sessions).is_empty());
+        drop(editor);
+        let _ = task.await;
         server.abort();
     }
 

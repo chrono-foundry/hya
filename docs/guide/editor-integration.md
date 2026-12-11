@@ -36,7 +36,13 @@ Want a separate entry pinned to a specific starting model? Pass `--model` before
 }
 ```
 
-### Connecting ACP orchestrators (Paseo, T3 Code)
+## Sign in from your editor
+
+If your editor supports ACP terminal sign-in, Hya offers **Sign in to `<provider>`** for each configured provider without usable credentials. The editor opens a terminal and appends `--login <PROVIDER>` to its configured Hya command. Follow the API-key prompt or the provider's default OAuth flow. The sign-in process exits when finished; it does not start an ACP server.
+
+If your editor does not offer terminal sign-in, run [`hya auth login <PROVIDER>`](../reference/cli.md#hya-auth) yourself. Hya does not offer editor logout: credentials are shared with the TUI and other clients of the daemon, so editor logout would sign those clients out too. Use `hya auth logout <PROVIDER>` to sign out of a specific provider.
+
+## Connecting ACP orchestrators (Paseo, T3 Code)
 
 Desktop orchestrators connect via `hya acp` the same way, and often open short-lived background sessions to generate thread titles, branch names, or commit messages. Give metadata generation its own `--temp` entry so throwaway threads clean themselves up automatically without cluttering `/sessions`:
 
@@ -133,6 +139,30 @@ controls in your editor depends on your ACP client.
 Auth state is `authenticated` if a usable model has credentials, `not_required`
 if usable models exist and none require credentials (for example, with
 `hya --model hya/offline acp`), or `unauthenticated` if no models are usable.
+
+Hya also adapts to these client capabilities:
+
+| Client capability | Behavior |
+| --- | --- |
+| `auth.terminal` | `initialize` returns `authMethods` with one `terminal` method for each provider declared in `models.toml` that lacks a usable credential. Its `id` is `login:<provider>`, its `name` is `Sign in to <provider>`, and its `args` are `["--login", "<provider>"]`. Providers that need no credential are not listed, including the local runtimes `ollama` and `lmstudio`. Without this capability, `authMethods` is empty. |
+| `plan` | The todo list is sent as `plan_update` with `plan.type` set to `"items"`. `plan.planId` is the session ID, so it stays the same for the whole session. Clearing the list sends `plan_removed` with that `planId`. Clients without this capability receive whole `plan` updates, with empty `entries` after the list is cleared. |
+
+Hya advertises no `agent` sign-in method, so `authenticate` returns `-32602` for
+every `methodId`.
+
+Subagent child sessions are not available over ACP. `session/list` leaves them
+out, and `session/cancel` for a child session ID is ignored. These methods
+return `-32602` for a child session ID and leave the session unchanged:
+`session/load`, `session/resume`, `session/fork`, `session/prompt`,
+`session/close`, `session/delete`, `session/set_mode`,
+`session/set_config_option`, `session/set_title`, `session/archive`, and
+`session/unarchive`.
+
+A pending `session/request_permission` or `elicitation/create` request can be
+resolved outside the editor, for example when the question is answered in the
+TUI or the turn stops. Hya then sends `$/cancel_request` with the `requestId`
+of that request. Hya ignores a response that arrives afterwards, so the
+recorded decision does not change.
 
 Clients can also set initial options in `session/new`, `session/load`,
 `session/resume`, and `session/fork`. Use the IDs and values returned by
