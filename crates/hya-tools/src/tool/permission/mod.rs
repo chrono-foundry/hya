@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 pub use hya_native_v3_wire::domain::hook_matcher::glob_match;
 pub use hya_native_v3_wire::domain::tool_error::{Action, PermissionError, Resource};
 use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
+use policy::{Subject, invocation_subjects};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
@@ -398,6 +399,17 @@ impl PolicyBackend {
             Self::Live { current, .. } => batch::live_combined_resource(current, a, r, inv, wd),
         }
     }
+    fn deny_reason(&self, m: PermissionModel, subjects: &[Subject]) -> Option<String> {
+        match self {
+            Self::Static(p) => p.deny_reason(m, subjects),
+            Self::Snapshot(s) => s.deny_reason(subjects),
+            Self::Live { current, .. } => {
+                let (_, plane) = current();
+                let policy = plane.current_policy();
+                policy.deny_reason(plane.active_model(&policy), subjects)
+            }
+        }
+    }
     fn semantic_spec_json(&self) -> Option<Vec<u8>> {
         match self {
             Self::Static(p) => serde_json::to_vec(&p.spec).ok(),
@@ -564,7 +576,15 @@ impl PermissionPlane {
         let policy = self.current_policy();
         let (m, (a, r)) = (self.active_model(&policy), inv.permission());
         let d = policy.invocation_decision(m, inv, self.permission_workdir.as_deref());
-        self.enforce_policy_decision(m, d.mode, a.clone(), r.clone())
+        let reason = if d.mode == Mode::Deny {
+            policy.deny_reason(
+                m,
+                &invocation_subjects(inv, self.permission_workdir.as_deref()),
+            )
+        } else {
+            None
+        };
+        self.enforce_policy_decision(m, d.mode, a.clone(), r.clone(), reason)
             .await?;
         let mut p = self.clone();
         p.invoked_operation = inv.operation();
@@ -593,10 +613,11 @@ impl PermissionPlane {
         mode: Mode,
         a: Action,
         r: Resource,
+        reason: Option<String>,
     ) -> Result<(), PermissionError> {
         match mode {
             Mode::Allow => Ok(()),
-            Mode::Deny => Err(denied(a, r, None)),
+            Mode::Deny => Err(denied_with_reason(a, r, reason)),
             Mode::Ask if self.approves_own(&a) && m != PermissionModel::DontAsk => Ok(()),
             Mode::Ask => {
                 let rem = RememberScope {
@@ -694,8 +715,20 @@ impl PermissionPlane {
     ) -> Result<(), PermissionError> {
         let p = self.current_policy();
         let mode = self.resource_mode_with_policy(&p, &a, &r, true, terminal);
-        self.enforce_policy_decision(self.active_model(&p), mode, a, r)
-            .await
+        let m = self.active_model(&p);
+        let reason = if mode == Mode::Deny {
+            p.deny_reason(
+                m,
+                &[Subject::new(
+                    a.clone(),
+                    &r,
+                    self.permission_workdir.as_deref(),
+                )],
+            )
+        } else {
+            None
+        };
+        self.enforce_policy_decision(m, mode, a, r, reason).await
     }
     pub async fn check_non_interactive(
         &self,
@@ -704,17 +737,22 @@ impl PermissionPlane {
         inv: Option<&Invocation>,
     ) -> Result<(), PermissionError> {
         let p = self.current_policy();
-        let mode = p.combined_resource(
-            self.active_model(&p),
-            &a,
-            r,
-            inv,
-            self.permission_workdir.as_deref(),
-        );
-        if mode == Mode::Allow {
-            Ok(())
-        } else {
-            Err(denied(a, r.clone(), None))
+        let m = self.active_model(&p);
+        let wd = self.permission_workdir.as_deref();
+        match p.combined_resource(m, &a, r, inv, wd) {
+            Mode::Allow => Ok(()),
+            Mode::Ask => Err(denied(a, r.clone(), None)),
+            Mode::Deny => {
+                let mut subjects = vec![Subject::new(a.clone(), r, wd)];
+                if let Some(inv) = inv {
+                    subjects.extend(invocation_subjects(inv, wd));
+                }
+                Err(denied_with_reason(
+                    a,
+                    r.clone(),
+                    p.deny_reason(m, &subjects),
+                ))
+            }
         }
     }
     /// Apply a prompt answer to this call. Remembered approvals are persisted
@@ -740,7 +778,20 @@ pub fn denied(action: Action, resource: Resource, feedback: Option<String>) -> P
     PermissionError::Denied {
         action,
         resource,
+        reason: None,
         feedback,
+    }
+}
+fn denied_with_reason(
+    action: Action,
+    resource: Resource,
+    reason: Option<String>,
+) -> PermissionError {
+    PermissionError::Denied {
+        action,
+        resource,
+        reason,
+        feedback: None,
     }
 }
 fn push_allow(rules: &mut Vec<Rule>, a: Action, pat: &str) {

@@ -338,7 +338,7 @@ impl Subject {
             sh.requires_explicit_allow |= terminal;
         }
     }
-    fn new(a: Action, r: &Resource, wd: Option<&Path>) -> Self {
+    pub(super) fn new(a: Action, r: &Resource, wd: Option<&Path>) -> Self {
         Self::resolve(a, r, wd, &mut resolve_path)
     }
     pub(crate) fn resolve(
@@ -648,33 +648,44 @@ impl PermissionPolicy {
     pub(crate) fn decision(&self, m: PermissionModel, subs: &[Subject]) -> Option<Mode> {
         self.decision_with_rules(m, subs, |_, _| {})
     }
+    fn deny_rule(&self, m: PermissionModel, subs: &[Subject]) -> Option<&ParsedRule> {
+        if m == PermissionModel::Bypass && self.spec.bypass_ignores_deny {
+            return None;
+        }
+        self.deny.matching(subs, true)
+    }
+    pub(super) fn deny_reason(&self, m: PermissionModel, subs: &[Subject]) -> Option<String> {
+        let rule = self.deny_rule(m, subs)?;
+        let detail = if rule.action == Action::Bash
+            && subs
+                .iter()
+                .any(|s| matches!(&s.target, Target::Shell(sh) if sh.unanalyzable))
+        {
+            " because static shell analysis failed (syntax error or unsupported shell construct)"
+        } else {
+            ""
+        };
+        Some(format!("blocked by deny rule {}{detail}", rule.selector))
+    }
     pub(crate) fn decision_with_rules(
         &self,
         m: PermissionModel,
         subs: &[Subject],
         mut matched: impl FnMut(&str, &str),
     ) -> Option<Mode> {
-        if !(m == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && let Some(r) = self.deny.matching(subs, true)
-        {
+        if let Some(r) = self.deny_rule(m, subs) {
             matched("deny", &r.selector);
             return Some(Mode::Deny);
         }
-        let unanalyzable = subs
-            .iter()
-            .any(|s| matches!(&s.target, Target::Shell(sh) if sh.unanalyzable));
         if let Some(r) = self.ask.matching(subs, true) {
             matched("ask", &r.selector);
-            if !unanalyzable {
-                return Some(m.resolve_ask());
-            }
+            return Some(m.resolve_ask());
         }
-        if unanalyzable {
-            return Some(if m == PermissionModel::DontAsk {
-                Mode::Deny
-            } else {
-                Mode::Ask
-            });
+        if subs
+            .iter()
+            .any(|s| matches!(&s.target, Target::Shell(sh) if sh.unanalyzable))
+        {
+            return Some(m.resolve_ask());
         }
         let compound = || {
             subs.iter().filter_map(|s| match &s.target {
@@ -833,7 +844,7 @@ impl PermissionPolicy {
     }
 }
 
-fn invocation_subjects(inv: &Invocation, wd: Option<&Path>) -> Vec<Subject> {
+pub(super) fn invocation_subjects(inv: &Invocation, wd: Option<&Path>) -> Vec<Subject> {
     let mut p = HashMap::new();
     resolved_invocation_subjects(inv, wd, &mut |x| resolve_once(&mut p, x, &resolve_path))
 }

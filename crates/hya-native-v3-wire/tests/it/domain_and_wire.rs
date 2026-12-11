@@ -310,11 +310,22 @@ fn tool_error_custom_action_and_default_title() {
     let denied = PermissionError::Denied {
         action: Action::custom("lsp"),
         resource: Resource::Path("a.rs".into()),
+        reason: None,
         feedback: Some("no".into()),
     };
     assert_eq!(
         denied.to_string(),
         "permission denied: Custom(\"lsp\") on Path(\"a.rs\") — user says: no"
+    );
+    let denied = PermissionError::Denied {
+        action: Action::Bash,
+        resource: Resource::Command("rm -rf build".into()),
+        reason: Some("blocked by deny rule Bash(rm -rf *)".into()),
+        feedback: None,
+    };
+    assert_eq!(
+        denied.to_string(),
+        r#"permission denied: Bash on Command("rm -rf build") — blocked by deny rule Bash(rm -rf *)"#
     );
     assert!(is_default_or_fallback_title(
         "Untitled Session_2023-11-14-22-13"

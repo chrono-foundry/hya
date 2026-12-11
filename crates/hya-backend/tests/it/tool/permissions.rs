@@ -849,13 +849,9 @@ fn deeply_nested_parameter_expansion_keeps_deny() {
             p.evaluate_resource(&Action::Bash, &resource, None)
         };
         assert_eq!(eval(&rules, "; echo hidden"), Mode::Deny, "{depth}");
-        let (plain, bypassed) = if analyzable {
-            (Mode::Ask, Mode::Allow)
-        } else {
-            (Mode::Deny, Mode::Ask)
-        };
+        let plain = if analyzable { Mode::Ask } else { Mode::Deny };
         assert_eq!(eval(&rules, ""), plain, "{depth}");
-        assert_eq!(eval(&bypass, ""), bypassed, "{depth}");
+        assert_eq!(eval(&bypass, ""), Mode::Allow, "{depth}");
     }
 }
 
@@ -913,9 +909,15 @@ fn shell_expansion_ambiguity_keeps_deny() {
 }
 
 #[test]
-fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
+fn unanalyzable_shell_resolves_approval_by_mode() {
     let alternating = |n| format!("git diff {}x{}", "${x:-$(echo ".repeat(n), ")}".repeat(n));
-    for default_mode in [PermissionModel::Default, PermissionModel::Bypass] {
+    for (default_mode, unresolved) in [
+        (PermissionModel::Default, Mode::Ask),
+        (PermissionModel::AcceptEdits, Mode::Ask),
+        (PermissionModel::Plan, Mode::Ask),
+        (PermissionModel::DontAsk, Mode::Deny),
+        (PermissionModel::Bypass, Mode::Allow),
+    ] {
         for (cmd, unanalyzable) in [
             ("git diff ${ echo a; }".to_owned(), true),
             (r#"git diff "${x:-unclosed""#.to_owned(), true),
@@ -927,12 +929,20 @@ fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
                 (
                     vec!["Read(*)"],
                     vec![],
-                    if unanalyzable { Mode::Ask } else { Mode::Allow },
+                    if unanalyzable {
+                        unresolved
+                    } else {
+                        Mode::Allow
+                    },
                 ),
                 (
                     vec!["Read(*)"],
                     vec!["Bash(other*)"],
-                    if unanalyzable { Mode::Ask } else { Mode::Allow },
+                    if unanalyzable {
+                        unresolved
+                    } else {
+                        Mode::Allow
+                    },
                 ),
                 (
                     vec!["Bash(other*)"],
@@ -958,6 +968,66 @@ fn unanalyzable_shell_requires_approval_without_a_bash_deny() {
                     "{default_mode:?}: {cmd:?}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bypass_shell_denials_explain_the_rule() {
+    let (plane, _asks) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
+        default_mode: PermissionModel::Bypass,
+        deny: vec!["Bash(rm -rf *)".into()],
+        ..Default::default()
+    }));
+    for (cmd, analysis_failed) in [
+        ("rm -rf build", false),
+        ("time --help", true),
+        ("echo a | time cat", true),
+        ("case x in a) echo hi; fi", true),
+        ("echo 'it's'", true),
+    ] {
+        let error = plane
+            .assert(Action::Bash, Resource::Command(cmd.into()))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("blocked by deny rule Bash(rm -rf *)"),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("static shell analysis failed"),
+            analysis_failed,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn bypass_allows_unanalyzable_bash_without_an_active_bash_deny() {
+    for (deny, bypass_ignores_deny) in [
+        (vec![], false),
+        (vec!["Read(.env)".into()], false),
+        (vec!["Bash(rm -rf *)".into()], true),
+    ] {
+        let policy = spec_policy(PermissionRuleSpec {
+            default_mode: PermissionModel::Bypass,
+            deny,
+            bypass_ignores_deny,
+            ..Default::default()
+        });
+        for cmd in [
+            "time --help",
+            "echo a | time cat",
+            "case x in a) echo hi; fi",
+            "echo 'it's'",
+        ] {
+            let invocation = Invocation::command("bash", cmd);
+            assert_eq!(
+                policy.evaluate_invocation(&invocation, None).mode,
+                Mode::Allow,
+                "{cmd}"
+            );
         }
     }
 }
@@ -1998,7 +2068,7 @@ fn shell_analysis_guards_fail_closed() {
     for cmd in &cases {
         let resource = Resource::Command(cmd.clone());
         for (default_mode, deny, expected) in [
-            (PermissionModel::Bypass, "Read(*)", Mode::Ask),
+            (PermissionModel::Bypass, "Read(*)", Mode::Allow),
             (PermissionModel::Bypass, "Bash(rm -rf *)", Mode::Deny),
             (PermissionModel::Default, "Read(*)", Mode::Ask),
             (PermissionModel::DontAsk, "Read(*)", Mode::Deny),
