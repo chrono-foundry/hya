@@ -160,6 +160,20 @@ message SessionInfo {
   // Additional workspace roots recorded on this session, excluding its
   // workdir and Project roots.
   repeated string additional_roots = 29;
+  // Cost of this session's own calls, including title and summarizer calls.
+  // Unset until there is at least one priced call.
+  SessionCost own_cost = 27;
+  // Cost of this session and its descendants at every depth.
+  // Unset until there is at least one priced call in the tree.
+  SessionCost total_cost = 30;
+}
+
+// A sum of the known record-time costs of provider calls.
+message SessionCost {
+  // Amount in USD. Zero is a known cost, not an unknown price.
+  double amount = 1;
+  // True when the sum excludes one or more calls with no recorded cost.
+  bool partial = 2;
 }
 
 // Source of a session's effective reasoning effort.

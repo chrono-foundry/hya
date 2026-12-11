@@ -93,7 +93,8 @@ message StreamSessionEventsRequest {
   uint64 since_seq = 2;
   // Also deliver live interaction and compaction progress frames of every
   // descendant session (subagents at any depth). Such a frame's `session`
-  // names the originating descendant. Durable events stay per session.
+  // names the originating descendant. Also deliver SessionCostChanged when a
+  // descendant records usage. Durable events stay per session.
   bool include_descendants = 3;
 }
 
@@ -230,8 +231,14 @@ message StreamEvent {
     JobUpdated job_updated = 29;
     // A compaction started or ended (live-only).
     CompactionProgress compaction_progress = 30;
+    // A descendant recorded usage. On scoped streams with include_descendants,
+    // this live-only notice (seq 0) names the watched ancestor. Re-read its
+    // SessionInfo for the current descendant-inclusive cost.
+    SessionCostChanged session_cost_changed = 31;
   }
 }
+
+message SessionCostChanged {}
 
 // A background job changed. A start carries every field of the job; an end
 // carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
@@ -485,6 +492,9 @@ message TokensRecorded {
   TokenUsage usage = 2;
   // Model that served the call (`provider/model`).
   string model = 3;
+  // USD charged for this call, using the price resolved at record time.
+  // Unset when the price is unknown; zero is an explicitly known cost.
+  optional double cost = 4;
 }
 
 // Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.

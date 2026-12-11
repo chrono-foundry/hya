@@ -12,6 +12,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Runs before `main` in this test binary, so no test fetches the remote model
+/// catalogs (models.dev, LiteLLM) by default: in-process config resolution and
+/// every child that inherits the environment see `HYA_DISABLE_MODELS_FETCH=1`.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+static DISABLE_MODELS_FETCH: extern "C" fn() = {
+    extern "C" fn init() {
+        // SAFETY: no other thread exists before `main`.
+        unsafe { std::env::set_var("HYA_DISABLE_MODELS_FETCH", "1") };
+    }
+    init
+};
+
+#[tokio::test]
+async fn test_process_disables_remote_catalogs_by_default() {
+    let _env = crate::app::support::env_read_lock().await;
+    assert_eq!(
+        std::env::var("HYA_DISABLE_MODELS_FETCH").as_deref(),
+        Ok("1")
+    );
+}
+
 /// A `default`-mode permission policy with `permissions.toml`-style rules.
 pub fn policy(allow: &[&str], deny: &[&str]) -> hya_backend::tool::PermissionPolicy {
     let list = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();

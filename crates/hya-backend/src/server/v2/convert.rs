@@ -19,8 +19,8 @@ use hya_api::protobuf::{
 use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
 use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
 use hya_native_v3_wire::domain::{
-    Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId, PartId, Role,
-    SessionId, SessionKind, TokenUsage, ToolPartState,
+    CostTotal, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId,
+    PartId, Role, SessionId, SessionKind, TokenUsage, ToolPartState,
 };
 use serde_json::Value as J;
 use tokio::sync::broadcast::{
@@ -97,6 +97,13 @@ fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
     p
 }
 
+pub(crate) fn session_cost(cost: CostTotal) -> Option<pb::SessionCost> {
+    cost.amount.map(|amount| pb::SessionCost {
+        amount,
+        partial: cost.partial,
+    })
+}
+
 pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) -> pb::SessionInfo {
     let s = &proj.session;
     let exts = (!proj.extensions.is_empty()).then(|| {
@@ -147,6 +154,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         last_seq: proj.last_seq,
         extensions: exts,
         usage,
+        own_cost: session_cost(s.cost),
         forked_from,
         revert,
         archived: s.is_archived(),
@@ -552,11 +560,13 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             message,
             model,
             tokens,
+            cost,
             ..
         } => P::TokensRecorded(pb::TokensRecorded {
             message: opt_str(message.as_ref()),
             usage: Some(token_usage(tokens)),
             model: model.to_string(),
+            cost: *cost,
         }),
         Event::TodosUpdated { todos, .. } => P::TodoUpdated(pb::TodoUpdated {
             items: super::extra::todo_list(todos).items,
@@ -1035,6 +1045,28 @@ fn sse(
                         }
                         SseAction::Other
                     }
+                    res = async {
+                        match s.descendant_usage.as_mut() {
+                            Some((target, rx)) => (*target, rx.recv().await),
+                            None => std::future::pending().await,
+                        }
+                    }, if s.descendant_usage.is_some() => {
+                        let frame = match res {
+                            (target, Ok(env)) => match env.event.session() {
+                                Some(session) if is_descendant(&s.st, session, target).await => {
+                                    Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {})))
+                                }
+                                _ => None,
+                            },
+                            (target, Err(RecvError::Lagged(_))) => Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {}))),
+                            (_, Err(RecvError::Closed)) => { s.descendant_usage = None; None }
+                        };
+                        if let Some(f) = frame {
+                            write_sse_frame(&mut buf, &f);
+                            count += 1;
+                        }
+                        SseAction::Other
+                    }
                     res = s.bus.recv(), if s.open[0] => {
                         match res {
                             Ok(ev) => {
@@ -1134,6 +1166,7 @@ struct SubState {
     _interaction_client: Option<super::super::pending::InteractionClient>,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     bus: Receiver<Arc<BusEvent>>,
+    descendant_usage: Option<(SessionId, Receiver<Envelope>)>,
     perms: Receiver<PendingEvent>,
     quests: Receiver<PendingEvent>,
     grants: Receiver<SessionGrantChange>,
@@ -1168,6 +1201,18 @@ impl SubState {
                 interactions_only: false,
             } => st.engine.bus().subscribe_stream_arc(),
         };
+        let descendant_usage = match scope {
+            StreamScope::Session {
+                session,
+                descendants: true,
+            } => {
+                let rx = st.engine.bus().subscribe_filtered(Arc::new(move |env| {
+                    matches!(&env.event, Event::UsageRecorded { session: source, .. } if *source != session)
+                }));
+                Some((session, rx))
+            }
+            _ => None,
+        };
         let interaction_client = match scope {
             StreamScope::Global { .. } => None,
             StreamScope::Session {
@@ -1179,6 +1224,7 @@ impl SubState {
             _interaction_client: interaction_client,
             closed: Box::pin(st.streams.closed()),
             bus,
+            descendant_usage,
             perms: st.permission_requests.subscribe(),
             quests: st.question_requests.subscribe(),
             grants: st.engine.subscribe_session_grants(),
@@ -1249,6 +1295,20 @@ pub(crate) fn frame_stream(
                 res = s.perms.recv(), if s.open[1] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await,
                 res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
                 res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
+                res = async {
+                    match s.descendant_usage.as_mut() {
+                        Some((target, rx)) => (*target, rx.recv().await),
+                        None => std::future::pending().await,
+                    }
+                }, if s.descendant_usage.is_some() => match res {
+                    (target, Ok(env)) => {
+                        let Some(session) = env.event.session() else { continue; };
+                        is_descendant(&s.st, session, target).await
+                            .then(|| notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {})))
+                    }
+                    (target, Err(RecvError::Lagged(_))) => Some(notice_frame(&target.to_string(), P::SessionCostChanged(pb::SessionCostChanged {}))),
+                    (_, Err(RecvError::Closed)) => { s.descendant_usage = None; None }
+                },
                 res = s.bus.recv(), if s.open[0] => match res {
                     Ok(ev) => {
                         if bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await { bus_stream_frame(&ev.frame) } else { None }
@@ -1263,6 +1323,20 @@ pub(crate) fn frame_stream(
             }
         }
     })
+}
+
+async fn is_descendant(st: &ServerState, mut session: SessionId, ancestor: SessionId) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(session) {
+        let Some(Some(parent)) = st.frames.resolve_parent(st, session).await else {
+            break;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        session = parent;
+    }
+    false
 }
 
 async fn bus_frame_allowed(

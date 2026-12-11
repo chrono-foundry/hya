@@ -64,6 +64,8 @@ Hya snapshots file changes made through structured tools such as `write`, `edit`
 
 By default, Hya uses the single-column `statusline` layout: conversation on top, boxed composer underneath, and a compact status bar showing your model, permission mode, Git branch, and context usage.
 
+The status bar shows the session's recorded model cost in USD next to context usage. You can also run `/status` to see the cost in any layout. The total includes all descendant subagents. A `(partial)` label means some calls were unpriced and only the known costs are included; if no cost is known, Hya hides it.
+
 On a wide monitor (150+ columns), try the multi-pane workspace:
 
 ```text

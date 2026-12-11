@@ -2771,6 +2771,9 @@
           },
           "compaction_progress": {
             "$ref": "#/components/schemas/CompactionProgress"
+          },
+          "session_cost_changed": {
+            "$ref": "#/components/schemas/SessionCostChanged"
           }
         }
       },
@@ -3117,6 +3120,9 @@
           },
           "model": {
             "type": "string"
+          },
+          "cost": {
+            "type": "number"
           }
         }
       },
@@ -5266,6 +5272,24 @@
             "items": {
               "type": "string"
             }
+          },
+          "own_cost": {
+            "$ref": "#/components/schemas/SessionCost"
+          },
+          "total_cost": {
+            "$ref": "#/components/schemas/SessionCost"
+          }
+        }
+      },
+      "SessionCost": {
+        "type": "object",
+        "description": "A sum of the known record-time costs of provider calls.",
+        "properties": {
+          "amount": {
+            "type": "number"
+          },
+          "partial": {
+            "type": "boolean"
           }
         }
       },

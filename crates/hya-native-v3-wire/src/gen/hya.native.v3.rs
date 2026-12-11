@@ -1711,6 +1711,10 @@ pub struct UsageRecorded {
     #[prost(message, optional, tag = "5")]
     #[serde(rename = "tokens", skip_serializing_if = "Option::is_none")]
     pub tokens: ::core::option::Option<TokenUsage>,
+    /// USD at recording time
+    #[prost(double, optional, tag = "6")]
+    #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost: ::core::option::Option<f64>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

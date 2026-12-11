@@ -24,6 +24,27 @@ describe("UI Commands, Pickers, Layout Tree, Config, Help, and Keybindings", () 
     await app.waitForText("Backend")
   })
 
+  test("shows projected session cost next to context usage and in /status", async () => {
+    app = await renderApp({
+      width: 100,
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        models: [{ id: "fake/model", contextLimit: "1000" }],
+        messages: { s1: [{ id: "m1", role: "ROLE_ASSISTANT", model: "fake/model", roundUsage: { input: "420" } }] },
+      },
+    })
+    await app.waitForText(/ctx .*42%/)
+    await runCmd(app, "/status")
+    await app.waitForText("Backend")
+    expect(app.frame()).not.toContain("Cost")
+    // A descendant invalidates the session without patching the transcript or supplying an amount in SSE.
+    Object.assign(app.backend.sessions[0]!, { ownCost: { amount: 0.01 }, totalCost: { amount: 0.023, partial: true } })
+    app.backend.emitSessionFrame("s1", { event: { session: "s1", sessionCostChanged: {} } })
+    await app.waitForText(/ctx .*42% · \$0\.02 \(partial\)/)
+    await runCmd(app, "/status")
+    await app.waitForText(/Cost +\$0\.02 \(partial\) USD/)
+  })
+
   test("/status shows current additional roots from the session projection", async () => {
     app = await renderApp({
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", additionalRoots: ["/extra/design", "/extra/tests"] }] },

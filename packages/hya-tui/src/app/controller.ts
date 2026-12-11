@@ -404,7 +404,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   const refreshLater = createDebounce(readProjection, dbOpts), quietRefresh = createDebounce(() => { refreshLater.cancel(); readProjection() }, { wait: 120 }), projectsRefreshLater = createDebounce(() => { void refreshProjects().catch(() => undefined) }, dbOpts)
   const catalogRefreshLater = createDebounce(() => { void Promise.all([client.listModels(), client.listProviders(), refreshSession()]).then(([m, p]) => store.setProviderCatalog(p, m)).catch(() => undefined); void refreshExtensions() }, dbOpts)
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
-  const extensionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
+  const sessionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
   const flushNow = () => {
     clearTimeout(flushTimer); flushTimer = undefined
     const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
@@ -429,7 +429,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
     const eff = store.applyEvent(ev, { deferCursor: true })
     if (ev.compactionProgress) return
-    if (ev.extensionEvent) { if (eff.durable || !ev.seq) extensionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
+    if (ev.extensionEvent) { if (eff.durable || !ev.seq) sessionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
     if (eff.changed) scheduleFlush(true)
     const fp = eff.foldedPartMessage, folded = fp !== undefined && !store.isProjectedFinished(fp), delta = ev.partAppended || ev.partReplaced || (!eff.durable && (ev.partStarted || ev.partCompleted)) || folded, ask = ev.permissionRequested || ev.questionRequested || ev.interactionResolved || ev.todoUpdated, asked = ev.permissionRequested?.interaction ?? ev.questionRequested?.interaction
     if (asked) notifyAsk(asked.id, ev.permissionRequested ? "permission" : "question", asked.title ?? "")
@@ -454,7 +454,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       if (frame.resync) return (async () => { store.markLiveLost(); await gapFill(sid); await refreshInteractions().catch(() => undefined); refreshLater.schedule() })()
       if (!frame.event) return
       const route = askFrameRoute(frame.event, sid)
-      if (route === "own") applyEvent(frame.event)
+      if (route === "own" && frame.event.sessionCostChanged) sessionRefreshLater.schedule()
+      else if (route === "own") applyEvent(frame.event)
       else if (route === "descendantAsk") store.applyAsk(frame.event, { descendantOf: sid })
     }
     void (async () => {
@@ -472,7 +473,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     const ev = frame.event; if (!ev) return
     if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
     const sid = ev.session
-    if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || store.inSelectedTree(sid))) extensionRefreshLater.schedule(); return }
+    if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || store.inSelectedTree(sid))) sessionRefreshLater.schedule(); return }
     if (sid && ev.sessionStarted) { if (!store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule(); return }
     if (sid && ev.sessionDeleted) {
       const own = selfDeleting.delete(sid), wasOpen = store.state.selected?.id === sid
@@ -509,7 +510,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); extensionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`

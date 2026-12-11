@@ -1,4 +1,4 @@
-//! JSON caches for provider discovery and the synced model registry.
+//! JSON caches for provider discovery and the synced catalogs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,58 @@ use crate::provider::{
 const DISCOVERY_DIR: &str = "models-discovered";
 const REGISTRY_FILE: &str = "models-registry.json";
 const REGISTRY_URL: &str = "https://models.dev/api.json";
+const LITELLM_FILE: &str = "models-litellm.json";
+const LITELLM_URL: &str =
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+
+#[derive(Debug)]
+pub(crate) struct LiteLlmPrices(BTreeMap<String, (String, ModelCost)>);
+
+impl LiteLlmPrices {
+    fn parse(raw: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct Row {
+            litellm_provider: String,
+            input_cost_per_token: f64,
+            output_cost_per_token: f64,
+            cache_read_input_token_cost: Option<f64>,
+            cache_creation_input_token_cost: Option<f64>,
+        }
+
+        let rows: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_str(raw)?;
+        let per_million = |price| price * 1_000_000.0;
+        Ok(Self(
+            rows.into_iter()
+                .filter_map(|(id, entry)| {
+                    let row: Row = serde_json::from_str(entry.get()).ok()?;
+                    let cost = ModelCost::checked(
+                        per_million(row.input_cost_per_token),
+                        per_million(row.output_cost_per_token),
+                        row.cache_read_input_token_cost.map(per_million),
+                        row.cache_creation_input_token_cost.map(per_million),
+                    )?;
+                    Some((id, (row.litellm_provider, cost)))
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn get(&self, provider: &str, model: &str) -> Option<ModelCost> {
+        // These built-in provider IDs differ from their names in LiteLLM.
+        let provider = match provider {
+            "google" => "gemini",
+            "grok" => "xai",
+            other => other,
+        };
+        let matching = |id: &str| {
+            self.0
+                .get(id)
+                .filter(|(family, _)| family == provider)
+                .map(|(_, cost)| *cost)
+        };
+        matching(&format!("{provider}/{model}")).or_else(|| matching(model))
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct CachedModel {
@@ -181,12 +233,12 @@ pub(crate) fn remove_provider(provider_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn reg_path(enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> {
+fn catalog_path(file: &str, enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> {
     if !enabled || std::env::var_os("HYA_DISABLE_MODELS_FETCH").is_some_and(|v| v == "1") {
         return None;
     }
     Some((
-        crate::version::paths::cache_dir()?.join(REGISTRY_FILE),
+        crate::version::paths::cache_dir()?.join(file),
         Duration::from_secs(ttl_hours.saturating_mul(3600)),
     ))
 }
@@ -209,28 +261,32 @@ fn is_fresh(path: &Path, ttl: Duration) -> bool {
         .is_some_and(|a| a < ttl)
 }
 
-async fn fetch_reg(path: PathBuf) -> anyhow::Result<ModelRegistry> {
+async fn fetch_catalog<T>(
+    path: PathBuf,
+    url: &str,
+    parse: fn(&str) -> serde_json::Result<T>,
+) -> anyhow::Result<T> {
     let cli = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut resp = cli.get(REGISTRY_URL).send().await?.error_for_status()?;
+    let mut resp = cli.get(url).send().await?.error_for_status()?;
     let mut bytes = Vec::new();
     while let Some(c) = resp.chunk().await? {
         anyhow::ensure!(
             bytes.len().saturating_add(c.len()) <= 32 * 1024 * 1024,
-            "models.dev registry exceeds 32 MiB"
+            "model catalog exceeds 32 MiB: {url}"
         );
         bytes.extend_from_slice(&c);
     }
     let raw = String::from_utf8(bytes)?;
-    let reg = parse_models_dev_json(&raw)?;
+    let catalog = parse(&raw)?;
     let _ = tokio::task::spawn_blocking(move || {
         crate::app::agent_model_config::atomic_replace(&path, &raw, None)
     })
     .await;
-    Ok(reg)
+    Ok(catalog)
 }
 
 pub(crate) async fn startup_registry(
@@ -238,37 +294,75 @@ pub(crate) async fn startup_registry(
     ttl: u64,
     families: Option<&BTreeSet<&str>>,
 ) -> Option<ModelRegistry> {
-    let (path, ttl) = reg_path(enabled, ttl)?;
+    let (path, ttl) = catalog_path(REGISTRY_FILE, enabled, ttl)?;
     let cached = read_reg(&path, families);
     if !is_fresh(&path, ttl) || cached.is_none() {
         tokio::spawn(async move {
-            let _ = fetch_reg(path).await;
+            let _ = fetch_catalog(path, REGISTRY_URL, parse_models_dev_json).await;
         });
     }
     cached
 }
 
 pub(crate) async fn synced_registry(enabled: bool, ttl: u64, force: bool) -> Option<ModelRegistry> {
-    let (path, ttl) = reg_path(enabled, ttl)?;
+    let (path, ttl) = catalog_path(REGISTRY_FILE, enabled, ttl)?;
     if !force
         && is_fresh(&path, ttl)
         && let Some(c) = read_reg(&path, None)
     {
         return Some(c);
     }
-    fetch_reg(path.clone())
+    fetch_catalog(path.clone(), REGISTRY_URL, parse_models_dev_json)
         .await
         .ok()
         .or_else(|| read_reg(&path, None))
 }
 
 pub(crate) async fn read_cached_full_registry() -> Option<ModelRegistry> {
-    read_reg(&reg_path(true, 0)?.0, None)
+    read_reg(&catalog_path(REGISTRY_FILE, true, 0)?.0, None)
+}
+
+fn read_litellm(path: &Path) -> Option<LiteLlmPrices> {
+    LiteLlmPrices::parse(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+pub(crate) fn startup_litellm(enabled: bool, ttl: u64) -> Option<LiteLlmPrices> {
+    let (path, ttl) = catalog_path(LITELLM_FILE, enabled, ttl)?;
+    let cached = read_litellm(&path);
+    if !is_fresh(&path, ttl) || cached.is_none() {
+        tokio::spawn(async move {
+            let _ = fetch_catalog(path, LITELLM_URL, LiteLlmPrices::parse).await;
+        });
+    }
+    cached
+}
+
+pub(crate) async fn synced_litellm(enabled: bool, ttl: u64, force: bool) -> Option<LiteLlmPrices> {
+    let (path, ttl) = catalog_path(LITELLM_FILE, enabled, ttl)?;
+    if !force
+        && is_fresh(&path, ttl)
+        && let Some(c) = read_litellm(&path)
+    {
+        return Some(c);
+    }
+    fetch_catalog(path.clone(), LITELLM_URL, LiteLlmPrices::parse)
+        .await
+        .ok()
+        .or_else(|| read_litellm(&path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `test_env` sets `HYA_DISABLE_MODELS_FETCH=1` before `main`, so a test
+    // reaches a remote catalog only if it opts in.
+    #[test]
+    fn test_processes_disable_remote_catalogs_by_default() {
+        let _env = crate::app::test_env::StableEnvGuard::new();
+        assert!(catalog_path(REGISTRY_FILE, true, 24).is_none());
+        assert!(catalog_path(LITELLM_FILE, true, 24).is_none());
+    }
 
     #[test]
     fn catalog_scope_normalizes_header_names_only() {

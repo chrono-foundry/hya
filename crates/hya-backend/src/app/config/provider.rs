@@ -19,7 +19,7 @@ use crate::app::{
         AuthCredential, CachedAuth, CachedCredential, JsonFileCredentialStore, SignedOutCredential,
         cached_auth_file, merge_account_headers,
     },
-    model_cache::{self as mc, CachedModel, CatalogScope},
+    model_cache::{self as mc, CachedModel, CatalogScope, LiteLlmPrices},
     provider_kinds::ProviderKinds,
 };
 use crate::provider::{
@@ -93,6 +93,7 @@ pub(crate) struct ParsedProvider {
     exclude: Vec<String>,
     accounts: Vec<ParsedAccount>,
     registry: Option<Arc<ModelRegistry>>,
+    litellm: Option<Arc<LiteLlmPrices>>,
     auth_disc: bool,
 }
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -172,6 +173,7 @@ struct LiveAuth {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct CatalogFile {
     pub(super) models_dev: bool,
+    pub(super) litellm: bool,
     pub(super) refresh_ttl_hours: u64,
     pub(super) discover_local: bool,
 }
@@ -179,6 +181,7 @@ impl Default for CatalogFile {
     fn default() -> Self {
         Self {
             models_dev: true,
+            litellm: true,
             refresh_ttl_hours: 24,
             discover_local: true,
         }
@@ -935,11 +938,22 @@ fn eff_model(
         synced.and_then(|m| m.cost),
         offline.and_then(|m| m.cost),
     ];
-    let cost = costs.into_iter().flatten().next().map(|c| ModelCost {
-        cache_read: costs.into_iter().flatten().find_map(|x| x.cache_read),
-        cache_write: costs.into_iter().flatten().find_map(|x| x.cache_write),
-        ..c
-    });
+    let litellm = || p.litellm.as_ref()?.get(&p.id, id);
+    let cost = match costs.into_iter().flatten().next() {
+        Some(c) => {
+            // LiteLLM never prices a model that an earlier source prices. It
+            // only fills a cache rate that a user override leaves out.
+            let last = costs[0].and_then(|_| litellm());
+            let rate =
+                |f: fn(&ModelCost) -> Option<f64>| costs.iter().flatten().chain(&last).find_map(f);
+            Some(ModelCost {
+                cache_read: rate(|x| x.cache_read),
+                cache_write: rate(|x| x.cache_write),
+                ..c
+            })
+        }
+        None => litellm(),
+    };
     ModelEntry {
         id: id.into(),
         kind: kind.into(),
@@ -1980,8 +1994,14 @@ pub async fn resolve(
             p.registry.clone_from(&reg);
         }
     }
+    let litellm = if providers.is_empty() {
+        None
+    } else {
+        mc::startup_litellm(models.catalog.litellm, models.catalog.refresh_ttl_hours).map(Arc::new)
+    };
     let mut pending_discovery = Vec::new();
     for (mut p, cred, pr, cached) in providers {
+        p.litellm.clone_from(&litellm);
         p.auth_disc = cached.is_some();
         let (cached, implicit, fetch) = (
             cached.unwrap_or_default(),
@@ -2123,16 +2143,18 @@ pub(crate) async fn rebuild_providers(
             true,
         )?;
         let force = matches!(mode, DiscoverMode::Always);
-        if force || selected.iter().any(|p| !is_local(&p.id)) {
-            let reg = mc::synced_registry(
-                parsed.models.catalog.models_dev,
-                parsed.models.catalog.refresh_ttl_hours,
-                force,
-            )
-            .await
-            .map(Arc::new);
+        if !selected.is_empty() {
+            let catalog = &parsed.models.catalog;
+            let sync_models_dev =
+                catalog.models_dev && (force || selected.iter().any(|p| !is_local(&p.id)));
+            let (reg, litellm) = tokio::join!(
+                mc::synced_registry(sync_models_dev, catalog.refresh_ttl_hours, force),
+                mc::synced_litellm(catalog.litellm, catalog.refresh_ttl_hours, force),
+            );
+            let (reg, litellm) = (reg.map(Arc::new), litellm.map(Arc::new));
             for p in &mut selected {
                 p.registry.clone_from(&reg);
+                p.litellm.clone_from(&litellm);
             }
         }
     }
@@ -2971,6 +2993,156 @@ assets:
     }
 
     #[tokio::test]
+    async fn litellm_prices_are_a_provider_scoped_last_fallback() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", tmp.path());
+        env.remove("HYA_DISABLE_MODELS_FETCH");
+        let config = tmp.path().join("config");
+        let cache = crate::version::paths::cache_dir().unwrap();
+        std::fs::create_dir_all(&config)?;
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(
+            cache.join("models-litellm.json"),
+            include_str!("../../../tests/fixtures/litellm_prices.json"),
+        )?;
+        std::fs::write(
+            cache.join("models-registry.json"),
+            r#"{"openai":{"models":{
+                "hya-fixture-synced":{"cost":{"input":3.0,"output":4.0}},
+                "hya-fixture-override":{"cost":{"input":3.0,"output":4.0,"cache_read":0.75}}
+            }}}"#,
+        )?;
+        let models = config.join("models.toml");
+        let source = r#"schema_version = 1
+[catalog]
+discover_local = false
+[providers.openai]
+api_key = "fixture-key"
+[providers.openai.models.hya-fixture-base]
+[providers.openai.models.hya-fixture-bare]
+[providers.openai.models.hya-fixture-mismatch]
+[providers.openai.models.hya-fixture-invalid]
+[providers.openai.models.hya-fixture-non-base-only]
+[providers.openai.models.hya-fixture-synced]
+[providers.openai.models.gpt-5]
+[providers.openai.models.hya-fixture-override]
+cost = { input = 12.0, output = 17.0 }
+[providers.relay]
+kind = "openai"
+base_url = "https://relay.invalid/v1"
+api_key = "fixture-key"
+models = ["hya-fixture-base", "hya-fixture-bare"]
+"#;
+        let kinds = Arc::new(ProviderKinds::core());
+        let cost = |cfg: &ResolvedConfig, provider: &str, model: &str| {
+            cfg.catalog
+                .models()
+                .iter()
+                .find(|r| r.provider_id == provider && r.model_id == model)
+                .unwrap()
+                .capabilities
+                .cost
+        };
+        std::fs::write(&models, source)?;
+        let cfg = resolve(parse()?.unwrap(), &kinds).await?;
+        assert_eq!(
+            cost(&cfg, "openai", "hya-fixture-base"),
+            ModelCost::checked(1.25, 10.0, Some(0.125), Some(2.5))
+        );
+        assert_eq!(
+            cost(&cfg, "openai", "hya-fixture-bare"),
+            ModelCost::checked(1.0, 2.0, None, None)
+        );
+        for model in [
+            "hya-fixture-mismatch",
+            "hya-fixture-invalid",
+            "hya-fixture-non-base-only",
+        ] {
+            assert_eq!(cost(&cfg, "openai", model), None);
+        }
+        assert_eq!(cost(&cfg, "relay", "hya-fixture-base"), None);
+        assert_eq!(cost(&cfg, "relay", "hya-fixture-bare"), None);
+        assert_eq!(
+            cost(&cfg, "openai", "hya-fixture-synced"),
+            ModelCost::checked(3.0, 4.0, None, None)
+        );
+        let offline = embedded_registry()
+            .get("openai", "gpt-5")
+            .and_then(|m| m.cost);
+        assert!(offline.is_some());
+        assert_eq!(cost(&cfg, "openai", "gpt-5"), offline);
+        // The override's rates win. models.dev fills the cache-read rate
+        // before LiteLLM can; only LiteLLM has the cache-write rate.
+        assert_eq!(
+            cost(&cfg, "openai", "hya-fixture-override"),
+            ModelCost::checked(12.0, 17.0, Some(0.75), Some(0.5))
+        );
+
+        std::fs::write(
+            &models,
+            source.replace("[catalog]", "[catalog]\nlitellm = false"),
+        )?;
+        let disabled = resolve(parse()?.unwrap(), &kinds).await?;
+        assert_eq!(cost(&disabled, "openai", "hya-fixture-base"), None);
+        assert_eq!(
+            cost(&disabled, "openai", "hya-fixture-synced"),
+            ModelCost::checked(3.0, 4.0, None, None)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_cost_override_keeps_fetched_cache_rates() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut env = crate::app::test_env::EnvGuard::new();
+        env.set("HYA_HOME", tmp.path());
+        env.remove("HYA_DISABLE_MODELS_FETCH");
+        let config = tmp.path().join("config");
+        let cache = crate::version::paths::cache_dir().unwrap();
+        std::fs::create_dir_all(&config)?;
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(
+            cache.join("models-registry.json"),
+            r#"{"openai":{"models":{"hya-fixture-cached":{"cost":{
+                "input":9.0,"output":9.0,"cache_read":0.3,"cache_write":3.75
+            }}}}}"#,
+        )?;
+        std::fs::write(
+            config.join("models.toml"),
+            r#"schema_version = 1
+[catalog]
+discover_local = false
+litellm = false
+[providers.openai]
+api_key = "fixture-key"
+[providers.openai.models.hya-fixture-cached]
+cost = { input = 3.0, output = 15.0 }
+"#,
+        )?;
+        let cfg = resolve(parse()?.unwrap(), &Arc::new(ProviderKinds::core())).await?;
+        let price = cfg
+            .catalog
+            .models()
+            .iter()
+            .find(|r| r.model_id == "hya-fixture-cached")
+            .unwrap()
+            .capabilities
+            .cost;
+        assert_eq!(price, ModelCost::checked(3.0, 15.0, Some(0.3), Some(3.75)));
+        let usd = price
+            .unwrap()
+            .usd_for(hya_native_v3_wire::domain::TokenUsage {
+                input: 10_000,
+                output: 5_000,
+                cache_read: 2_000_000,
+                ..Default::default()
+            });
+        assert!((usd.unwrap() - 0.705).abs() < 1e-12, "{usd:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_saved_credential_only_disables_its_provider() {
         let tmp = tempfile::tempdir().unwrap();
         let mut env = crate::app::test_env::EnvGuard::new();
@@ -2983,6 +3155,7 @@ assets:
 [catalog]
 discover_local = false
 models_dev = false
+litellm = false
 [providers.anthropic]
 kind = "openai"
 base_url = "http://127.0.0.1:9/v1"

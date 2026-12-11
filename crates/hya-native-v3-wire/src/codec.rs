@@ -727,9 +727,21 @@ mod views {
             .map(|r| Ok((r.bundle, body_atts(atts, &r.value)?)))
             .collect::<Result<_>>()?;
         Ok(p::Projection {
-            session: s,
+            session: p::SessionProjection {
+                cost: decode_recorded_cost(view.cost)?,
+                ..s
+            },
             extensions,
             last_seq: view.through_seq,
+        })
+    }
+
+    fn decode_recorded_cost(cost: Option<h::RecordedCost>) -> Result<p::CostTotal> {
+        cost.map_or(Ok(p::CostTotal::default()), |cost| {
+            Ok(p::CostTotal {
+                amount: WireField::from_wire(&[], cost.amount)?,
+                partial: cost.partial,
+            })
         })
     }
 
@@ -795,6 +807,7 @@ mod views {
             config_generation: row.config_generation.map(p::ConfigGeneration::from_raw),
             cause: nz(row.finish_cause, decode_cause)?,
             usage: None,
+            cost: decode_recorded_cost(row.cost)?,
             context_seq: 0,
             files: WireField::from_wire(atts, row.files)?,
             agents: WireField::from_wire(atts, row.agents)?,
@@ -884,6 +897,7 @@ macro_rules! wire_impl {
     )*};
 }
 wire_impl! {
+    f64 => f64 { |s, _a| Ok(*s); |_a, w| if w.is_finite() && w >= 0.0 { Ok(w) } else { Err(invalid("invalid recorded cost")) } }
     String => Vec<u8> { |s, _a| Ok(s.as_bytes().to_vec()); |_a, w| utf8(w) }
     p::EventSeq => u64 { |s, _a| Ok(s.0); |_a, w| Ok(p::EventSeq(w)) }
     p::ModelRef => w::ModelRef { |s, _a| Ok(model(s)); |_a, w| Ok(model_ref(&w)) }
@@ -992,7 +1006,7 @@ event_codec! {
         ToolError(EventToolError): [message, part, call, message_text, value, authorization],
         ToolPartUpdated: [message, part, state],
         SessionForked: [source, before_message],
-        UsageRecorded: [message, step, model, purpose, tokens],
+        UsageRecorded: [message, step, model, purpose, tokens, cost],
         Extension(EventExtension): [bundle, kind, payload],
         ContextCompacted: [message, strategy, from_message, to_message, folded_count, input_tokens_est, threshold, step_cut],
         TodosUpdated: [todos],

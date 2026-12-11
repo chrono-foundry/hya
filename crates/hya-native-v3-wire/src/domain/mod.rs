@@ -91,7 +91,9 @@ pub use projection::{
 pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
 pub use todo::{TodoItem, TodoStatus};
 pub use tool_error::{Action, PermissionError, Resource, ToolError};
-pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals};
+pub use usage::{
+    CostTotal, MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals,
+};
 
 /// Targeted state access for host projection reducers.
 pub trait ProjectionExtensionState {

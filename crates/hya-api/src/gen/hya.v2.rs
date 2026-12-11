@@ -4865,7 +4865,8 @@ pub struct StreamSessionEventsRequest {
     pub since_seq: u64,
     /// Also deliver live interaction and compaction progress frames of every
     /// descendant session (subagents at any depth). Such a frame's `session`
-    /// names the originating descendant. Durable events stay per session.
+    /// names the originating descendant. Also deliver SessionCostChanged when a
+    /// descendant records usage. Durable events stay per session.
     #[prost(bool, tag = "3")]
     #[serde(
         rename = "includeDescendants",
@@ -4960,7 +4961,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -5077,8 +5078,16 @@ pub mod stream_event {
         /// A compaction started or ended (live-only).
         #[prost(message, tag = "30")]
         CompactionProgress(super::CompactionProgress),
+        /// A descendant recorded usage. On scoped streams with include_descendants,
+        /// this live-only notice (seq 0) names the watched ancestor. Re-read its
+        /// SessionInfo for the current descendant-inclusive cost.
+        #[prost(message, tag = "31")]
+        SessionCostChanged(super::SessionCostChanged),
     }
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SessionCostChanged {}
 /// A background job changed. A start carries every field of the job; an end
 /// carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
 /// carries `id` and `notified`. Fields left unset did not change.
@@ -5512,6 +5521,11 @@ pub struct TokensRecorded {
     #[prost(string, tag = "3")]
     #[serde(rename = "model", skip_serializing_if = "String::is_empty")]
     pub model: ::prost::alloc::string::String,
+    /// USD charged for this call, using the price resolved at record time.
+    /// Unset when the price is unknown; zero is an explicitly known cost.
+    #[prost(double, optional, tag = "4")]
+    #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost: ::core::option::Option<f64>,
 }
 /// Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
 /// Delivered on the session stream and on ancestor streams with
@@ -7642,6 +7656,29 @@ pub struct SessionInfo {
     #[prost(string, repeated, tag = "29")]
     #[serde(rename = "additionalRoots", skip_serializing_if = "Vec::is_empty")]
     pub additional_roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Cost of this session's own calls, including title and summarizer calls.
+    /// Unset until there is at least one priced call.
+    #[prost(message, optional, tag = "27")]
+    #[serde(rename = "ownCost", skip_serializing_if = "Option::is_none")]
+    pub own_cost: ::core::option::Option<SessionCost>,
+    /// Cost of this session and its descendants at every depth.
+    /// Unset until there is at least one priced call in the tree.
+    #[prost(message, optional, tag = "30")]
+    #[serde(rename = "totalCost", skip_serializing_if = "Option::is_none")]
+    pub total_cost: ::core::option::Option<SessionCost>,
+}
+/// A sum of the known record-time costs of provider calls.
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SessionCost {
+    /// Amount in USD. Zero is a known cost, not an unknown price.
+    #[prost(double, tag = "1")]
+    #[serde(rename = "amount", skip_serializing_if = "crate::protojson::is_default")]
+    pub amount: f64,
+    /// True when the sum excludes one or more calls with no recorded cost.
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "partial", skip_serializing_if = "crate::protojson::is_default")]
+    pub partial: bool,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]

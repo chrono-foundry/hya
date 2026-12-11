@@ -526,6 +526,7 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
                         message: Some(turn.message),
                         step: Some(1),
                         model: ModelRef::new("paced/model"),
+                        cost: None,
                         purpose: UsagePurpose::Turn,
                         tokens: TokenUsage {
                             input: 7_000,

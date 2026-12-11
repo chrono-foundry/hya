@@ -1694,7 +1694,7 @@ async fn run_compact(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break None,
-                Some(frame) = live.next() => out.frame(frame)?,
+                Some(frame) = live.next() => out.frame(frame).await?,
                 result = &mut request => break Some(result),
             }
         }
@@ -1713,7 +1713,7 @@ async fn run_compact(
                 let Some(frame) = live.next().await else {
                     break;
                 };
-                out.frame(frame)?;
+                out.frame(frame).await?;
             }
             Ok::<(), Error>(())
         })
@@ -1782,6 +1782,7 @@ struct Output<'a>(
     Option<String>,       // Assistant message that owns this turn’s usage.
     Option<CompactionId>, // Active ACP compaction, if any.
     bool,                 // A compaction ended without a fold; its outcome is still open.
+    Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -1800,12 +1801,13 @@ impl<'a> Output<'a> {
             None,
             None,
             false,
+            None,
         )
     }
 
-    fn frame(&mut self, frame: SdkRes<pb::StreamFrame>) -> Result<()> {
+    async fn frame(&mut self, frame: SdkRes<pb::StreamFrame>) -> Result<()> {
         match frame.ok().map(ev_of) {
-            Some(Some(ev)) => self.event(ev),
+            Some(Some(ev)) => self.event(ev).await,
             _ => {
                 self.resync();
                 Ok(())
@@ -1847,7 +1849,7 @@ impl<'a> Output<'a> {
                     // Observe turn stops and interaction resolutions before a ready editor answer.
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
-                        Some(Some(e)) => self.event(e)?,
+                        Some(Some(e)) => self.event(e).await?,
                         Some(None) => { self.resync(); self.replay().await?; }
                         None => { self.resync(); reconn = true; }
                     },
@@ -1870,10 +1872,21 @@ impl<'a> Output<'a> {
                 self.8.clear();
                 while let Some(Some(Ok(frame))) = live.next().now_or_never() {
                     if let Some(event) = ev_of(frame) {
-                        self.event(event)?;
+                        self.event(event).await?;
                     }
                 }
                 self.replay().await?;
+                // A side call or descendant may have recorded cost after the latest
+                // context update. Refresh from the projection, not the event stream.
+                if let Some(mut usage) = self.14.take()
+                    && let Ok(session) = sdk.get_session(&sid).await
+                {
+                    let cost = session.total_cost.map(|c| Cost::new(c.amount, "USD"));
+                    if usage.cost != cost {
+                        usage.cost = cost;
+                        self.0.send(&self.1, SessionUpdate::UsageUpdate(usage))?;
+                    }
+                }
                 if cancelling || cancel.is_cancelled() || info.state == TurnState::Cancelled as i32
                 {
                     self.finish_compaction(CompactionStatus::Cancelled, None)?;
@@ -1924,13 +1937,13 @@ impl<'a> Output<'a> {
                 {
                     return Ok(());
                 }
-                self.event(ev)?;
+                self.event(ev).await?;
             }
             self.4.last_seq = next;
         }
         Ok(())
     }
-    fn event(&mut self, ev: pb::StreamEvent) -> Result<()> {
+    async fn event(&mut self, ev: pb::StreamEvent) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.4.last_seq {
             return Ok(());
         }
@@ -2011,10 +2024,17 @@ impl<'a> Output<'a> {
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
-                self.0.send(
-                    &self.1,
-                    SessionUpdate::UsageUpdate(UsageUpdate::new(used, sz)),
-                )?;
+                let cost = self
+                    .0
+                    .sdk()
+                    .get_session(&self.0.id)
+                    .await
+                    .ok()
+                    .and_then(|s| s.total_cost)
+                    .map(|c| Cost::new(c.amount, "USD"));
+                let usage = UsageUpdate::new(used, sz).cost(cost);
+                self.14 = Some(usage.clone());
+                self.0.send(&self.1, SessionUpdate::UsageUpdate(usage))?;
             }
         }
         let frame = pb::StreamFrame {

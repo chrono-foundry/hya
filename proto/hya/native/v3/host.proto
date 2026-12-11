@@ -80,11 +80,17 @@ message ProjectionView {
   optional string forked_from = 15;
   optional string forked_before = 16;
   map<string, ModelRef> agent_model_overrides = 17;
+  RecordedCost cost = 18;
 }
 
 message TodoView {
   repeated TodoItem items = 1;
   uint64 last_id = 2;
+}
+
+message RecordedCost {
+  optional double amount = 1; // USD
+  bool partial = 2;
 }
 
 message UsageTotals {
@@ -123,6 +129,7 @@ message ProjectedMessage {
   // When present, supplies Message in the negotiated encoding. Its nested
   // references select attachments from the containing ReadProjection packet.
   AttachmentRef message_body = 12;
+  RecordedCost cost = 13;
 }
 
 message ExtensionState {

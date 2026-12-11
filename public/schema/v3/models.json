@@ -29,6 +29,10 @@
           "type": "boolean",
           "default": true
         },
+        "litellm": {
+          "type": "boolean",
+          "default": true
+        },
         "refresh_ttl_hours": {
           "type": "integer",
           "format": "uint64",

@@ -132,6 +132,16 @@ Hya executes reads, edits, and shell commands inside its daemon and applies your
 | **Always allow** | Saves a permanent rule in `permissions.toml` (when offered) |
 | **Deny** | Rejects the tool call or group |
 
+### Context usage and estimated cost
+
+Hya includes the cumulative session cost in ACP `usage_update.cost` as
+`{ "amount": ..., "currency": "USD" }` when it has priced usage. The total
+includes subagents at any depth. If only some calls have a known price, the
+amount covers only those calls; ACP has no separate partial marker. If no calls
+have a known price, Hya omits `cost`. These are estimates based on the prices
+resolved when the usage was recorded, not a provider invoice. See
+[model pricing configuration](../reference/configuration.md).
+
 ### How editor sessions behave
 
 - **Unused chats leave zero clutter:** Opening the Agent panel without sending a message creates a temporary placeholder that disappears automatically when closed.

@@ -308,6 +308,25 @@ macro_rules! setters {
 }
 
 impl SessionEngine {
+    /// Combine the supplied session fold with the folds of all of its descendants.
+    pub async fn session_total_cost(
+        &self,
+        projection: &hya_native_v3_wire::domain::Projection,
+    ) -> Result<hya_native_v3_wire::domain::CostTotal, CoreError> {
+        let mut cost = projection.session.cost;
+        if let Some(root) = projection.session.id {
+            let mut visited = std::collections::HashSet::from([root]);
+            let mut children = self.store.list_child_sessions(root).await?;
+            while let Some(child) = children.pop() {
+                if visited.insert(child) {
+                    cost.merge(self.store.read_projection_shared(child).await?.session.cost);
+                    children.extend(self.store.list_child_sessions(child).await?);
+                }
+            }
+        }
+        Ok(cost)
+    }
+
     pub fn new(
         store: SessionStore,
         providers: Arc<ProviderRouter>,

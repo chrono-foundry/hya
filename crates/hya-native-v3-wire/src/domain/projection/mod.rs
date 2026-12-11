@@ -14,10 +14,10 @@ use crate::domain::message::{FinishCause, FinishReason, Role, TokenUsage, ToolPa
 use crate::domain::model::{AgentName, ModelRef, ToolName};
 use crate::domain::permission::{PermissionGrant, PermissionGrantScope};
 use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
-use crate::domain::usage::{MessageUsage, SessionUsage};
+use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 24;
+pub const PROJECTION_REDUCER_VERSION: u32 = 25;
 
 /// Host-managed bundle lineage, populated by `InteractionStarterRecorded`.
 pub const INTERACTION_STARTERS_KEY: &str = "hya.interaction_starters";
@@ -162,6 +162,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] files: BTreeMap<String, FileStamp>,
         #[serde(default, skip_serializing_if = "Option::is_none")] revert: Option<RevertProjection>,
         #[serde(default, skip_serializing_if = "SessionUsage::is_empty")] usage: SessionUsage,
+        #[serde(default, skip_serializing_if = "CostTotal::is_empty")] cost: CostTotal,
         #[serde(default, skip_serializing_if = "Option::is_none")] todos: Option<Vec<crate::domain::TodoItem>>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] jobs: BTreeMap<String, crate::domain::JobProjection>,
         #[serde(skip)] todo_last_id: u64,
@@ -179,6 +180,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] cause: Option<FinishCause>,
         #[serde(default, skip_serializing_if = "Option::is_none")] tokens: Option<TokenUsage>,
         #[serde(default, skip_serializing_if = "Option::is_none")] usage: Option<MessageUsage>,
+        #[serde(default, skip_serializing_if = "CostTotal::is_empty")] cost: CostTotal,
         /// Compaction event sequence for a marker, usage event sequence for an assistant.
         #[serde(default, skip_serializing_if = "is_zero")] context_seq: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<Value>,
@@ -683,6 +685,7 @@ impl Projection {
                         cause: None,
                         tokens: None,
                         usage: None,
+                        cost: CostTotal::default(),
                         context_seq: 0,
                         files: Vec::new(),
                         agents: Vec::new(),
@@ -974,12 +977,15 @@ impl Projection {
                 model,
                 purpose,
                 tokens,
+                cost,
                 ..
             } => {
                 self.session.usage.record(model, *purpose, tokens);
+                self.session.cost.record(*cost);
                 if let Some(id) = *message {
                     self.with_msg(id, |m| {
                         m.context_seq = seq.0;
+                        m.cost.record(*cost);
                         match &mut m.usage {
                             Some(u) => u.add(model, tokens),
                             None => m.usage = Some(MessageUsage::first(model, tokens)),

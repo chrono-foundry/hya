@@ -348,6 +348,27 @@ async fn open_model_rx(
 }
 
 impl AppHostRuntime {
+    // Native title/summarizer bundles report usage after a host-model call.
+    // Their event names the model returned by that call. Price the side call
+    // before it enters the log, not when rebuilding projections.
+    fn price_side_call(router: &crate::provider::ProviderRouter, event: &mut Event) {
+        if let Event::UsageRecorded {
+            model,
+            purpose:
+                hya_native_v3_wire::domain::UsagePurpose::Title
+                | hya_native_v3_wire::domain::UsagePurpose::Compaction,
+            tokens,
+            cost,
+            ..
+        } = event
+        {
+            *cost = router
+                .route(model)
+                .and_then(|route| route.capabilities().cost)
+                .and_then(|price| price.usd_for(*tokens));
+        }
+    }
+
     pub(crate) fn attach_interactions(self: &Arc<Self>, state: &crate::server::AppState) {
         let st = &**state;
         let _ = self.interactions.set(InteractionQueues {
@@ -1162,12 +1183,22 @@ impl HostRuntime for AppHostRuntime {
         read_projection(session: SessionId) -> Arc<Projection> { let _p = self.pin_proj(session); self.storage.read_projection(session).await }
         append_events(session: SessionId, claim: Option<ActorClaim>, events: Vec<Event>) -> Vec<Envelope> {
             let _p = self.pin_proj(session);
+            let mut events = events;
+            if let Ok(engine) = self.engine() {
+                let router = engine.provider_router();
+                for event in &mut events { Self::price_side_call(&router, event); }
+            }
             let app = self.storage.append_events(session, claim, events).await?;
             self.publish_and_close_archived(&app).await;
             Ok(app)
         }
         append_batch(batch: AppendBatch) -> AppendedBatch {
             let fences: Vec<_> = batch.release.iter().filter_map(lease_fence).collect();
+            let mut batch = batch;
+            if let Ok(engine) = self.engine() {
+                let router = engine.provider_router();
+                for (_, event) in &mut batch.events { Self::price_side_call(&router, event); }
+            }
             let app = self.storage.append_batch(batch).await?;
             self.publish_and_close_archived(&app.envelopes).await;
             for f in &fences { self.fenced_sidecars.release(f).await; }

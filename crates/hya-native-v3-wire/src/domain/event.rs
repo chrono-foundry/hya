@@ -149,6 +149,8 @@ event_enum! {
             #[serde(default, skip_serializing_if = "Option::is_none")] message: Option<MessageId>,
             #[serde(default, skip_serializing_if = "Option::is_none")] step: Option<u32>,
             model: ModelRef, purpose: UsagePurpose, tokens: TokenUsage,
+            /// USD cost of the call at recording time, if priced.
+            #[serde(default, skip_serializing_if = "Option::is_none")] cost: Option<f64>,
         },
         TodosUpdated { todos: Vec<crate::domain::TodoItem> },
         FilesChanged {

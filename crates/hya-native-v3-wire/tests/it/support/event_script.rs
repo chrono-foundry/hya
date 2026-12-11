@@ -195,6 +195,7 @@ impl Script {
                     message,
                     step: Some(self.rng.below(5) as u32),
                     model: model.into(),
+                    cost: None,
                     purpose,
                     tokens: self.tokens(),
                 }

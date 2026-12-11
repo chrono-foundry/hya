@@ -39,7 +39,7 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **State** | `tui-state.json` | Interactive TUI state (theme, `/keybind` overrides, pane layout, extension trust). |
 | **State** | `prompt-history/<hash>.jsonl` | TUI prompt history per launch directory (`0600`; stored under `<state>/prompt-history/` for `default` and `<state>/profiles/<name>/prompt-history/` for non-default profiles; see [Prompt history](../guide/interactive.md#prompt-history)). |
 | **State** | `hya.log` | Terminal launcher and WebUI host log (`0600`; rotates at 4 MiB). The same permission rules apply as for the daemon log. |
-| **Cache** | `models-registry.json`, `models-discovered/` | Cached `models.dev` catalog and per-provider `/models` discovery results. |
+| **Cache** | `models-registry.json`, `models-litellm.json`, `models-discovered/` | Cached `models.dev` catalog, cached LiteLLM price catalog, and per-provider `/models` discovery results. |
 | **Cache** | `registry/`, `scratch/<session_id>/` | Verified bundle download cache and temporary `--temp` session directories. |
 
 ### Project-local folder (`<project-root>/.hya/`)
@@ -79,7 +79,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `HYA_DISABLE_MODELS_FETCH` | `0` | Set `1` to disable remote `models.dev` catalog fetches. |
+| `HYA_DISABLE_MODELS_FETCH` | `0` | Set `1` to disable the remote `models.dev` and LiteLLM catalogs: Hya fetches neither and ignores their cached copies, including cached LiteLLM prices. |
 | `HYA_DISABLE_LOCAL_DISCOVERY` | `0` | Set `1` to skip automatic local Ollama / LM Studio discovery. |
 | `HYA_REGISTRY_URL` | Official GitHub registry | Override default `official` Registry v2 URL. |
 | `HYA_REGISTRY_NO_CACHE` | `0` | Set `1` to bypass the bundle artifact download cache. |

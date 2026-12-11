@@ -662,7 +662,8 @@ wire_conv! {
         Ok(h::ProjectedMessage {
             message: Some(w::Message { message_id: row.id.to_string(), role: role(row.role), parts, agent: row.agent.as_ref().map(|a| a.0.clone()), model: row.model.as_ref().map(model), last_step_start: row.last_step_start.map(|o| o as u64), finish: row.finish.map_or(0, finish), tokens: row.tokens.map(usage), ..Default::default() }),
             created_millis: row.time_created, updated_millis: row.time_updated, config_generation: row.config_generation.map(|g| g.get()),
-            finish_cause: row.cause.map_or(0, cause), folded_parts: row.folded_parts as u64, ..Default::default()
+            finish_cause: row.cause.map_or(0, cause), folded_parts: row.folded_parts as u64,
+            cost: (!row.cost.is_empty()).then_some(h::RecordedCost { amount: row.cost.amount, partial: row.cost.partial }), ..Default::default()
         })
     };
 }
@@ -1376,6 +1377,7 @@ rpc_impl! { session_store {
         let mut reply = Packet::<h::ReadProjectionResponse, _>::default();
         let mut out = h::ProjectionView { revision: proj.last_seq, through_seq: proj.last_seq, ..Default::default() };
         if sel.contains("session") {
+            out.cost = (!v.cost.is_empty()).then_some(h::RecordedCost { amount: v.cost.amount, partial: v.cost.partial });
             out.session = v.id.map(|id| summary(&mut reply, abi::SessionSummaryMeta { session: id, parent: v.parent, agent: v.agent.clone(), model: v.model.clone(), workdir: v.workdir.clone(), title: v.title.clone(), project: v.project, archived: v.is_archived(), metadata: v.metadata.clone().unwrap_or(Value::Null), event_count: proj.last_seq })).transpose()?;
             (out.session_kind, out.ephemeral, out.permission_mode) = (session_kind(v.kind), v.ephemeral, v.permission_mode.as_deref().map(|m| crate::engine::permission_mode::SessionPermissionMode::from_recorded(m).as_wire()));
         }

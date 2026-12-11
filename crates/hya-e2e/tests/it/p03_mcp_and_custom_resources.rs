@@ -904,6 +904,71 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     );
 }
 
+#[tokio::test]
+async fn acp_usage_cost() {
+    let mut env = E2eEnvBuilder::new()
+        .scripts(vec![
+            text_step("CHILD"),
+            text_step("PRICED"),
+            text_step("UNKNOWN"),
+        ])
+        .build_headless()
+        .await
+        .unwrap();
+    let config = env.backend.xdg_config_home().join("hya/models.toml");
+    let mut models = std::fs::read_to_string(&config).unwrap();
+    models.push_str(
+        r#"
+limit = { context = 8192, output = 1024 }
+
+[[providers.fake.models]]
+id = "priced"
+limit = { context = 8192, output = 1024 }
+cost = { input = 2, output = 5 }
+"#,
+    );
+    std::fs::write(config, models).unwrap();
+    let env = tokio::task::spawn_blocking(move || {
+        env.reopen().unwrap();
+        env
+    })
+    .await
+    .unwrap();
+    let body =
+        json!({"workdir": env.backend.workdir_str(), "agent": "hya-bare", "model": "fake/priced"});
+    let parent = env.post_json("/v2/sessions", &body).await.unwrap();
+    let parent = parent["session"]["id"].as_str().unwrap();
+    let mut body = body;
+    body["parent"] = json!(parent);
+    let child = env.post_json("/v2/sessions", &body).await.unwrap();
+    let child = child["session"]["id"].as_str().unwrap();
+    env.fake.set_usage(100, 20, 0).unwrap();
+    env.prompt(child.parse().unwrap(), "priced child")
+        .await
+        .unwrap();
+    env.fake.set_usage(200, 40, 0).unwrap();
+    let output = tokio::process::Command::from(test_command("python3"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/acp_editor.py"
+        ))
+        .arg("--usage")
+        .arg(&env.backend.spec.binary)
+        .arg(env.backend.db())
+        .arg(parent)
+        .current_dir(env.backend.project())
+        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_session_system_prompts() {
     let env = E2eEnvBuilder::new()

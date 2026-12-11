@@ -58,6 +58,7 @@ async fn configured_model_image_requests() {
             r#"schema_version = 1
 [catalog]
 models_dev = false
+litellm = false
 discover_local = false
 [providers.image-fixture]
 kind = "openai"

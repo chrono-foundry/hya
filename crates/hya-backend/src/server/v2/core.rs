@@ -174,7 +174,7 @@ async fn build_session_infos(
         }
     }
     if missing.is_empty() {
-        return Ok(cached.into_iter().flatten().collect());
+        return attach_session_costs(st, rows, cached.into_iter().flatten().collect()).await;
     }
     ctx.prewarm_bindings(st, missing).await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -203,7 +203,35 @@ async fn build_session_infos(
         }
     }
     st.session_cache.put_sessions_batch(epoch, to_cache);
-    Ok(out)
+    attach_session_costs(st, rows, out).await
+}
+
+// Descendant usage can change without changing the ancestor projection or its
+// metadata epoch. Do not store the tree total in the session metadata cache.
+async fn attach_session_costs(
+    st: &ServerState,
+    rows: &[&ScannedRow],
+    infos: Vec<pb::SessionInfo>,
+) -> Result<Vec<pb::SessionInfo>, V2Error> {
+    let mut pending = Vec::with_capacity(infos.len());
+    for ((_, proj), info) in rows.iter().zip(infos) {
+        pending.push(attach_session_cost(st, proj, info));
+    }
+    futures::stream::iter(pending)
+        .buffered(12)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
+}
+
+async fn attach_session_cost(
+    st: &ServerState,
+    proj: &Projection,
+    mut info: pb::SessionInfo,
+) -> Result<pb::SessionInfo, V2Error> {
+    info.total_cost = convert::session_cost(st.engine.session_total_cost(proj).await?);
+    Ok(info)
 }
 fn collect_trust(
     st: &ServerState,
@@ -406,6 +434,7 @@ pub(super) async fn hydrate_tui(
                     Some(&mut info_ctx),
                 )
                 .await?;
+                let info = attach_session_cost(&st, p, info).await?;
                 (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p.clone()));
             } else {
                 init_missing = " · no earlier session in this project".into();
@@ -434,7 +463,7 @@ pub(super) async fn hydrate_tui(
                     Some(&mut info_ctx),
                 )
                 .await?;
-                (info, fresh)
+                (attach_session_cost(&st, &fresh, info).await?, fresh)
             } else {
                 let i = match sessions
                     .iter()
@@ -443,14 +472,15 @@ pub(super) async fn hydrate_tui(
                 {
                     Some(i) => i,
                     None => {
-                        proj_info(
+                        let info = proj_info(
                             &st,
                             r.session,
                             p,
                             (r.started_millis, r.updated_millis),
                             Some(&mut info_ctx),
                         )
-                        .await?
+                        .await?;
+                        attach_session_cost(&st, p, info).await?
                     }
                 };
                 (i, p.clone())
@@ -1558,13 +1588,13 @@ async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::Ses
         .session_cache
         .get_session(epoch, session, &proj, times, busy)
     {
-        return Ok(info);
+        return attach_session_cost(st, &proj, info).await;
     }
     let mut ctx = SessionInfoContext::load(st).await?;
     let info = proj_info(st, session, &proj, times, Some(&mut ctx)).await?;
     st.session_cache
         .put_session(epoch, session, &proj, times, info.clone());
-    Ok(info)
+    attach_session_cost(st, &proj, info).await
 }
 async fn proj_info(
     st: &ServerState,

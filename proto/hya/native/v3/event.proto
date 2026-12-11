@@ -314,6 +314,7 @@ message UsageRecorded {
   ModelRef model = 3;
   UsagePurpose purpose = 4;
   TokenUsage tokens = 5;
+  optional double cost = 6; // USD at recording time
 }
 
 message TodosUpdated {

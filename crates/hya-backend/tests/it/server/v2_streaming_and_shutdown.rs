@@ -872,6 +872,94 @@ async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> Ap
     state_of(engine, workdir).build()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
+    let dir = support::tempdir("status-cost");
+    let store = SessionStore::connect_memory().await.unwrap();
+    let bus = EventBus::default();
+    let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
+    let engine = Arc::new(SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        support::test_runtime(support::hashline_tools()),
+        perm,
+        bus.clone(),
+    ));
+    let app = router(state_of(engine, dir.clone()).build());
+    let root = create_session(&app, &dir).await;
+    let child = create_session_id(&app, json!({"parent": root, "workdir": dir})).await;
+    let leaf = create_session_id(&app, json!({"parent": child, "workdir": dir})).await;
+    let root_path = format!("/v2/sessions/{root}");
+    let before = ok_get(&app, &root_path).await;
+    assert!(before.get("totalCost").is_none());
+    let mut collector = None;
+    for (id, cost) in [(&child, None), (&leaf, Some(0.125))] {
+        // Subscribe after the child's event so only the grandchild can trigger
+        // the ancestor's live refresh.
+        if id == &leaf {
+            collector = Some(
+                collect_sse(
+                    &app,
+                    &format!("{root_path}/events/stream?includeDescendants=true"),
+                    |f| f["event"].get("sessionCostChanged").is_some(),
+                )
+                .await,
+            );
+        }
+        let session = id.parse().unwrap();
+        let envelopes = store
+            .append_events(
+                session,
+                vec![Event::UsageRecorded {
+                    session,
+                    message: None,
+                    step: None,
+                    purpose: hya_native_v3_wire::domain::UsagePurpose::Title,
+                    model: ModelRef::new("fake"),
+                    tokens: TokenUsage {
+                        input: 100,
+                        ..Default::default()
+                    },
+                    cost,
+                }],
+            )
+            .await
+            .unwrap();
+        for envelope in envelopes {
+            bus.publish(envelope);
+        }
+    }
+    let frames = collector.expect("leaf collector").await.unwrap();
+    let events = frame_events(&frames);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["session"] == root && e.get("sessionCostChanged").is_some()),
+        "{frames:?}"
+    );
+    assert!(of_kind(events, "tokensRecorded").is_empty());
+    let after = ok_get(&app, &root_path).await;
+    assert_eq!(after["lastSeq"], before["lastSeq"]);
+    assert!(after.get("ownCost").is_none());
+    assert_eq!(
+        after["totalCost"],
+        json!({"amount": 0.125, "partial": true})
+    );
+    let leaf_path = format!("/v2/sessions/{leaf}");
+    assert_eq!(
+        ok_get(&app, &leaf_path).await["ownCost"],
+        json!({"amount": 0.125})
+    );
+    let events = ok_get(&app, &format!("{leaf_path}/events")).await;
+    assert_eq!(
+        of_kind(
+            events["events"].as_array().unwrap().clone(),
+            "tokensRecorded"
+        )[0]["cost"],
+        0.125
+    );
+}
+
 fn second_stop() -> impl Fn(&Value) -> bool + Send + 'static {
     let stops = AtomicUsize::new(0);
     move |f| {
