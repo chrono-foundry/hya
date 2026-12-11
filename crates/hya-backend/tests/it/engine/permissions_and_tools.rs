@@ -1800,3 +1800,168 @@ async fn session_control_barrier_does_not_block_other_sessions() {
         "written"
     );
 }
+
+struct RetargetAlias;
+
+impl Tool for RetargetAlias {
+    fn name(&self) -> &str {
+        "retarget_alias"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new(self.name()),
+            description: "Retarget the workspace fixture alias".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async {
+            let new_link = ctx.workdir.join("new-link");
+            std::os::unix::fs::symlink("first.txt", &new_link)?;
+            std::fs::rename(new_link, ctx.workdir.join("alias.txt"))?;
+            Ok(json!({"output": "retargeted"}))
+        })
+    }
+}
+
+struct YieldingEdit;
+
+impl Tool for YieldingEdit {
+    fn name(&self) -> &str {
+        "edit"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new(self.name()),
+            description: "Replace the requested text in the fixture file".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let file = ctx.workdir.join(input["path"].as_str().unwrap());
+            let text = std::fs::read_to_string(&file)?;
+            // Both calls read before either writes if the scheduler admits both.
+            tokio::task::yield_now().await;
+            std::fs::write(
+                file,
+                text.replace(
+                    input["old"].as_str().unwrap(),
+                    input["new"].as_str().unwrap(),
+                ),
+            )?;
+            Ok(json!({"output": "edited"}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn queued_effects_refresh_after_tools_that_can_retarget_paths() {
+    use hya_backend::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+    use hya_backend::tool::{ResolvedTool, ToolPermission};
+
+    let mut stale = Vec::new();
+    for (permission, effect) in [
+        (ToolPermission::Task, EffectClass::SessionControl),
+        (ToolPermission::Tool, EffectClass::Irreversible),
+        (ToolPermission::Mcp, EffectClass::NetworkExternal),
+    ] {
+        let dir = support::TestDir::new("retarget-queued-effects");
+        std::fs::write(dir.path().join("first.txt"), "AAA BBB").unwrap();
+        std::fs::write(dir.path().join("second.txt"), "AAA BBB").unwrap();
+        std::os::unix::fs::symlink("second.txt", dir.path().join("alias.txt")).unwrap();
+
+        let tools = support::stand_in_registry();
+        tools.remove("edit");
+        tools
+            .register_resolved(
+                ResolvedTool::new(Arc::new(YieldingEdit), ToolPermission::Tool).with_effects(
+                    Arc::new(|input, wd| {
+                        ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                            .with_path(wd, input["path"].as_str(), true, true)
+                    }),
+                ),
+                &[],
+                None,
+            )
+            .unwrap();
+        tools
+            .register_resolved(
+                ResolvedTool::new(Arc::new(RetargetAlias), permission).with_effects(Arc::new(
+                    move |_, _| ToolCallEffects::new(effect, Exclusivity::Exclusive),
+                )),
+                &[],
+                None,
+            )
+            .unwrap();
+        let script = vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: "retarget_alias".into(),
+                    input: json!({}),
+                },
+                FakeStep::ToolCall {
+                    name: "edit".into(),
+                    input: json!({"path":"first.txt","old":"AAA","new":"aaa"}),
+                },
+                FakeStep::ToolCall {
+                    name: "edit".into(),
+                    input: json!({"path":"alias.txt","old":"BBB","new":"bbb"}),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text("done".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+        ];
+        let (perm, _) = PermissionPlane::new(crate::common::bypass());
+        let engine = Arc::new(SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
+            support::test_runtime(Arc::new(tools)),
+            perm,
+            EventBus::default(),
+        ));
+        let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        assert_eq!(
+            join_turn(spawn_mode_turn(&engine, session, dir.path())).await,
+            FinishReason::Stop
+        );
+        let events = engine.replay(session).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, Event::ToolResult { .. }))
+                .count(),
+            3,
+            "{effect:?}"
+        );
+        let text = std::fs::read_to_string(dir.path().join("first.txt")).unwrap();
+        if text != "aaa bbb" {
+            stale.push((effect, text));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("second.txt")).unwrap(),
+            "AAA BBB"
+        );
+    }
+    assert!(
+        stale.is_empty(),
+        "stale footprints let aliased edits overlap: {stale:?}"
+    );
+}

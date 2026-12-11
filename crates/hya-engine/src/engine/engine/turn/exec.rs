@@ -1605,14 +1605,11 @@ impl TurnToolGate<'_> {
                                         .acquire_leaf(resolved, ctx.session, ctx.depth, &ctx.cancel)
                                         .await?;
                                     fcap = cap;
+                                    // Opaque and session-control calls can change path resolution too.
                                     ran_mutating = effects.as_ref().is_some_and(|e| {
-                                        !e.write_set.is_empty()
-                                            || !(e.is_batch_barrier()
-                                                || matches!(
-                                                    e.effect_class,
-                                                    EffectClass::ReadOnly
-                                                        | EffectClass::NetworkExternal
-                                                ))
+                                        e.effect_class != EffectClass::ReadOnly
+                                            || e.exclusivity == Exclusivity::Exclusive
+                                            || !e.write_set.is_empty()
                                     });
                                     let body = staged.scope(execute_body(
                                         &ctx,
