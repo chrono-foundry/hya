@@ -20,7 +20,6 @@ pub type EffectsFn = Arc<dyn Fn(&Value, &Path) -> ToolCallEffects + Send + Sync>
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ResourceKey {
-    WorkspaceTree,
     Path(PathResource),
     Uri(String),
 }
@@ -46,6 +45,13 @@ pub struct ToolCallEffects {
     pub exclusivity: Exclusivity,
     pub barrier: bool,
 }
+enum BatchRole {
+    Read,
+    Write,
+    Exec,
+    Serial,
+}
+
 pub struct Candidate<'a> {
     pub input: &'a Value,
     pub raw: Option<&'a str>,
@@ -99,8 +105,6 @@ impl ResourceKey {
                     || ((l.subtree || l.inode.is_none()) && r.path.starts_with(&l.path))
                     || ((r.subtree || r.inode.is_none()) && l.path.starts_with(&r.path))
             }
-            (Self::WorkspaceTree, Self::Path(_) | Self::WorkspaceTree)
-            | (Self::Path(_), Self::WorkspaceTree) => true,
             (Self::Uri(l), Self::Uri(r)) => l == r,
             _ => false,
         }
@@ -135,29 +139,51 @@ impl ToolCallEffects {
             }
         }
     }
-    pub fn conflicts_with(&self, o: &Self) -> bool {
-        self.is_global_barrier()
-            || o.is_global_barrier()
-            || ((self.exclusivity == Exclusivity::Exclusive
-                || o.exclusivity == Exclusivity::Exclusive)
-                && self.exclusivity_applies_to(o))
-            || self.resource_conflicts_with(o)
-    }
-    pub fn is_global_barrier(&self) -> bool {
+    pub fn is_batch_barrier(&self) -> bool {
         self.barrier
             || matches!(
                 self.effect_class,
                 EffectClass::SessionControl | EffectClass::Irreversible
             )
     }
-    pub fn is_network_only(&self) -> bool {
-        self.effect_class == EffectClass::NetworkExternal
-            && self.write_set.is_empty()
-            && !self.barrier
+
+    /// Whether a later call has to wait for an unfinished earlier call in its batch.
+    pub fn waits_for_earlier(earlier: Option<&Self>, later: Option<&Self>) -> bool {
+        use BatchRole::{Exec, Read, Serial, Write};
+
+        let (Some(earlier), Some(later)) = (earlier, later) else {
+            return true;
+        };
+        match (earlier.batch_role(), later.batch_role()) {
+            (Serial, _) | (_, Serial) | (Exec, Read | Write) | (Write, Exec) => true,
+            (Read | Exec, Exec) | (Read, Read) => false,
+            (Write, Write) => earlier.resource_conflicts_with(later),
+            (Read, Write) => earlier.read_may_conflict(later),
+            (Write, Read) => later.read_may_conflict(earlier),
+        }
     }
-    pub fn exclusivity_applies_to(&self, o: &Self) -> bool {
-        self.effect_class == o.effect_class || !(self.is_network_only() || o.is_network_only())
+
+    fn batch_role(&self) -> BatchRole {
+        if self.is_batch_barrier() || self.exclusivity == Exclusivity::Exclusive {
+            return BatchRole::Serial;
+        }
+        match self.effect_class {
+            EffectClass::ProcessExec => BatchRole::Exec,
+            EffectClass::ReadOnly if !self.write_set.is_empty() => BatchRole::Serial,
+            _ if !self.write_set.is_empty() => BatchRole::Write,
+            EffectClass::ReadOnly | EffectClass::NetworkExternal => BatchRole::Read,
+            _ => BatchRole::Serial,
+        }
     }
+
+    fn read_may_conflict(&self, write: &Self) -> bool {
+        if self.read_set.is_empty() {
+            self.effect_class != EffectClass::NetworkExternal
+        } else {
+            self.resource_conflicts_with(write)
+        }
+    }
+
     pub fn resource_conflicts_with(&self, o: &Self) -> bool {
         let hit = |a: &BTreeSet<ResourceKey>, b: &BTreeSet<ResourceKey>| {
             a.iter().any(|x| b.iter().any(|y| x.overlaps(y)))
@@ -225,9 +251,6 @@ pub fn grep_effects(input: &Value, wd: &Path) -> ToolCallEffects {
         .map_or(Some("."), Value::as_str)
         .and_then(|p| ResourceKey::for_path(wd, p))
     {
-        Some(ResourceKey::Path(p)) if p.subtree => {
-            eff.read_set.insert(ResourceKey::WorkspaceTree);
-        }
         Some(k) => {
             eff.read_set.insert(k);
         }
@@ -256,288 +279,97 @@ impl ReportedEffects {
     }
 }
 
-/// Recognizes literal simple commands and pipelines, assuming standard utilities
-/// and the host's trusted shell environment and utility configuration.
-pub fn is_read_only_shell_command(cmd: &str) -> bool {
-    let mut chars = cmd.chars().peekable();
-    let mut words = Vec::new();
-    let mut word = None::<String>;
-    while let Some(c) = chars.next() {
-        match c {
-            ' ' | '\t' | '|' => {
-                words.extend(word.take());
-                if c == '|' {
-                    if !read_only_shell_stage(&words) {
-                        return false;
-                    }
-                    words.clear();
-                }
-            }
-            '\'' | '"' => {
-                let word = word.get_or_insert_with(String::new);
-                loop {
-                    match chars.next() {
-                        Some(end) if end == c => break,
-                        Some(ch)
-                            if !ch.is_control()
-                                && (c == '\'' || !matches!(ch, '$' | '`' | '\\')) =>
-                        {
-                            word.push(ch);
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            '[' | ']'
-                if word.is_none() && chars.peek().is_none_or(|c| matches!(c, ' ' | '\t' | '|')) =>
-            {
-                word = Some(c.to_string());
-            }
-            '<' | '>' | '$' | '`' | '\\' | '&' | ';' | '(' | ')' | '{' | '}' | '*' | '?' | '['
-            | ']' | '!' | '#' | '~' => return false,
-            c if c.is_control() => return false,
-            _ => word.get_or_insert_with(String::new).push(c),
-        }
-    }
-    words.extend(word);
-    read_only_shell_stage(&words)
-}
-
-fn read_only_shell_stage(words: &[String]) -> bool {
-    let Some((program, args)) = words.split_first() else {
-        return false;
+pub fn bash_effects(input: &Value, wd: &Path) -> ToolCallEffects {
+    let cwd_resolves = input
+        .get("cwd")
+        .map_or(Some("."), Value::as_str)
+        .and_then(|cwd| ResourceKey::for_path(wd, cwd))
+        .is_some();
+    let exclusivity = if input["command"].is_string() && cwd_resolves {
+        Exclusivity::Concurrent
+    } else {
+        Exclusivity::Exclusive
     };
-    match program.as_str() {
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "stat" | "which" | "uname"
-        | "printenv" | "id" | "whoami" | "true" | "false" | "grep" | "egrep" | "fgrep" | "cut"
-        | "tr" | "diff" | "readlink" | "realpath" | "basename" | "dirname" | "test" | "[" => true,
-        "env" => args.is_empty(),
-        "printf" => args.first().is_none_or(|arg| !arg.starts_with("-v")),
-        "date" => args
-            .iter()
-            .all(|arg| arg.starts_with('+') || matches!(arg.as_str(), "-u" | "--utc")),
-        // uniq takes an optional output filename as its second operand.
-        "uniq" => {
-            let (flags, operands) = args.split_at(
-                args.iter()
-                    .take_while(|arg| arg.starts_with('-') && !matches!(arg.as_str(), "-" | "--"))
-                    .count(),
-            );
-            let operands = match operands {
-                [end, rest @ ..] if end == "--" => rest,
-                _ => operands,
-            };
-            operands.len() <= 1
-                && shell_read_flags(flags, "-c -d -u -i -z --count --repeated --unique")
-        }
-        "sort" => shell_read_flags(
-            args,
-            "-b -d -f -g -h -i -M -n -r -u -V -z --reverse --unique --numeric-sort --version-sort",
-        ),
-        "file" => shell_read_flags(args, "-b -h -i -L --mime --mime-type --brief"),
-        "tree" => shell_read_flags(args, "-a -d -f -L -I -P --gitignore"),
-        "rg" => shell_read_flags(
-            args,
-            "-n -i -S -F -w -l -c -e -g -A -B -C -m --line-number --files --hidden --no-ignore --fixed-strings --glob",
-        ),
-        "find" => shell_read_flags(
-            args,
-            "-H -L -P -name -iname -path -ipath -type -maxdepth -mindepth -size -mtime -mmin -empty -print -print0 -prune -o -a -not",
-        ),
-        "awk" => {
-            let args = match args.first().map(String::as_str) {
-                Some("-F") if args.len() >= 2 => &args[2..],
-                Some(arg) if arg.starts_with("-F") => &args[1..],
-                _ => args,
-            };
-            args.split_first().is_some_and(|(program, files)| {
-                !program.starts_with('-')
-                    && !program.contains(['<', '>', '|', '@', '\\'])
-                    && !program.contains("system")
-                    && !program.contains("getline")
-                    && files.iter().all(|f| !f.starts_with('-') || f == "-")
-            })
-        }
-        "git" => read_only_git(args),
-        _ => false,
-    }
-}
-
-fn shell_read_flags(args: &[String], allowed: &str) -> bool {
-    args.iter().all(|arg| {
-        !arg.starts_with('-')
-            || arg == "-"
-            || arg == "--"
-            || allowed.split_ascii_whitespace().any(|flag| flag == arg)
-    })
-}
-
-fn read_only_git(args: &[String]) -> bool {
-    let (global, command) = args.split_at(
-        args.iter()
-            .take_while(|arg| matches!(arg.as_str(), "--no-pager" | "--no-optional-locks"))
-            .count(),
-    );
-    let Some((subcommand, options)) = command.split_first() else {
-        return false;
-    };
-    let no_optional_locks = global.iter().any(|arg| arg == "--no-optional-locks");
-    let flags = match subcommand.as_str() {
-        // Plain status and working-tree diff can write out a refreshed index.
-        "status" if no_optional_locks => {
-            "-s -b -sb -uno -z --short --branch --porcelain --porcelain=v1 --porcelain=v2 --untracked-files=no --no-renames"
-        }
-        "diff"
-            if no_optional_locks
-                && matches!(options, [ext, conv, ..] if ext == "--no-ext-diff" && conv == "--no-textconv") =>
-        {
-            "--no-ext-diff --no-textconv --stat --name-only --name-status --cached --staged --no-index"
-        }
-        "log" => "-1 -n --oneline --no-patch --graph --decorate --all",
-        "show" if options.first().is_some_and(|arg| arg == "--no-patch") => "--no-patch --oneline",
-        "rev-parse" => {
-            "--verify --short --show-toplevel --show-prefix --git-dir --is-inside-work-tree"
-        }
-        "ls-files" => "-z -c -o -m -d -s --cached --others --exclude-standard",
-        "blame" if options.first().is_some_and(|arg| arg == "--no-textconv") => {
-            "--no-textconv -w -L --line-porcelain"
-        }
-        "grep" => "-n -i -l -c -w -F -E -e --cached",
-        "describe" => "--tags --always --all --exact-match --long",
-        "branch" if options.first().is_some_and(|arg| arg == "--list") => "--list -a -r -v -vv",
-        "tag"
-            if options
-                .first()
-                .is_some_and(|arg| matches!(arg.as_str(), "-l" | "--list")) =>
-        {
-            "-l --list"
-        }
-        _ => return false,
-    };
-    shell_read_flags(options, flags)
+    ToolCallEffects::new(EffectClass::ProcessExec, exclusivity)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn recognizes_literal_shell_reads() {
-        for cmd in [
-            "pwd",
-            "ls -la | head -n 3",
-            "cat 'a file' | rg -n 'a|b' | sort -u | uniq -c",
-            "printf '%s\\n' 'literal > $(text) && `text`'",
-            "echo \"a;b\"",
-            "find . -maxdepth 2 -type f -name '*.rs' -print0",
-            "awk -F: '{print $1}' file",
-            "git --no-optional-locks status --short",
-            "git --no-optional-locks diff --no-ext-diff --no-textconv --stat",
-            "git log --oneline -1",
-            "git show --no-patch HEAD",
-            "git rev-parse --show-toplevel",
-            "git branch --list",
-            "git ls-files",
-            "git blame --no-textconv file",
-            "git grep -n pattern",
-            "git describe --tags",
-            "git tag -l 'v*'",
-            "[ -f file ]",
-            "env",
-            "date -u +%F",
+    fn batch_dependencies_follow_read_write_exec_order() {
+        let wd = Path::new(".");
+        let read = ToolCallEffects::read_only().with_path(wd, Some("a"), true, false);
+        let write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+            .with_path(wd, Some("a"), true, true);
+        let exec = bash_effects(&json!({"command": "echo hi > a"}), wd);
+        for (earlier, expected) in [
+            (&read, [false, true, false]),
+            (&write, [true, true, true]),
+            (&exec, [true, true, false]),
         ] {
-            assert!(is_read_only_shell_command(cmd), "{cmd}");
+            assert_eq!(
+                [&read, &write, &exec].map(|later| {
+                    ToolCallEffects::waits_for_earlier(Some(earlier), Some(later))
+                }),
+                expected,
+                "earlier: {earlier:?}",
+            );
         }
+        let other = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+            .with_path(wd, Some("b"), true, true);
+        assert!(!ToolCallEffects::waits_for_earlier(
+            Some(&write),
+            Some(&other)
+        ));
+        assert!(!ToolCallEffects::waits_for_earlier(
+            Some(&read),
+            Some(&other)
+        ));
+        assert!(!ToolCallEffects::waits_for_earlier(
+            Some(&other),
+            Some(&read)
+        ));
     }
 
     #[test]
-    fn rejects_shell_syntax_and_options_that_can_change_state() {
-        for cmd in [
-            "",
-            "  ",
-            "echo > file",
-            "echo >> file",
-            "echo >| file",
-            "cat <> file",
-            "cat <<EOF",
-            "cat <(touch file)",
-            "echo $(touch file)",
-            "echo \"$(touch file)\"",
-            "echo `touch file`",
-            "echo \"$USER\"",
-            "(echo hello)",
-            "echo hello && touch file",
-            "echo hello || touch file",
-            "echo hello; touch file",
-            "echo hello\ntouch file",
-            "echo hello &",
-            "echo hello | tee file",
-            "echo hello |",
-            "echo hello || pwd",
-            "echo hello # comment",
-            "ls *.rs",
-            "ls a{b,c}",
-            "cat 'unterminated",
-            "./ls",
-            "X=y ls",
-            "env FOO=x touch file",
-            "printf '-v' variable value",
-            "date -s tomorrow",
-            "date 12061200",
-            "file -C",
-            "sort -ro file",
-            "sort --output=file",
-            "sort --compress-program=cmd",
-            "uniq infile outfile",
-            "uniq -- -c outfile",
-            "tree -o outfile",
-            "rg --pre cmd",
-            "rg --hostname-bin=cmd",
-            "find . '-de'lete",
-            "find . -exec tool '{}' ';'",
-            "find . -execdir tool '{}' '+'",
-            "find . -ok tool '{}' ';'",
-            "find . -okdir tool '{}' ';'",
-            "find . -fprint file",
-            "awk 'BEGIN {system(\"touch file\")}'",
-            "awk 'BEGIN {getline < \"file\"}'",
-            "awk '{print > \"file\"}'",
-            "awk '@load \"ext\"'",
-            "awk '{print | \"cat\"}' notes.txt",
-            "awk 'BEGIN{print \"x\" |& \"cat\"}'",
-            "awk -f script",
-            "sed -i 's/a/b/' file",
-            "sed -n 'w file'",
-            "git status",
-            "git diff --no-index a b",
-            "git --no-optional-locks diff --no-ext-diff --no-textconv --output=file",
-            "git --no-optional-locks diff --no-ext-diff --no-textconv --ext-diff",
-            "git commit",
-            "git checkout main",
-            "git -c core.fsmonitor=tool status",
-            "git branch topic",
-            "git branch --list -D topic",
-            "git tag -l -d v1",
-            "git tag v1",
-            "git grep --open-files-in-pager=tool pattern",
-            "git log --output=file",
-            "git describe --dirty",
+    fn unresolved_and_barrier_calls_order_both_sides_of_the_batch() {
+        let wd = Path::new(".");
+        let read = ToolCallEffects::read_only();
+        let exec = bash_effects(&json!({"command": "pwd"}), wd);
+        let mut ends_turn = read.clone();
+        ends_turn.barrier = true;
+        for serial in [
+            None,
+            Some(ToolCallEffects::for_permission(ToolPermission::Mcp)),
+            Some(ToolCallEffects::new(
+                EffectClass::SessionControl,
+                Exclusivity::Concurrent,
+            )),
+            Some(ToolCallEffects::new(
+                EffectClass::Irreversible,
+                Exclusivity::Concurrent,
+            )),
+            Some(ToolCallEffects::new(
+                EffectClass::WorkspaceWrite,
+                Exclusivity::Concurrent,
+            )),
+            Some(ToolCallEffects::read_only().with_path(wd, None, true, false)),
+            Some(bash_effects(&json!({"command": "pwd", "cwd": ""}), wd)),
+            Some(ends_turn),
         ] {
-            assert!(!is_read_only_shell_command(cmd), "{cmd}");
+            for call in [&read, &exec] {
+                assert!(ToolCallEffects::waits_for_earlier(
+                    serial.as_ref(),
+                    Some(call)
+                ));
+                assert!(ToolCallEffects::waits_for_earlier(
+                    Some(call),
+                    serial.as_ref()
+                ));
+            }
         }
-    }
-
-    #[test]
-    fn network_only_exclusivity_leaves_local_tools_eligible_for_same_wave() {
-        let network = ToolCallEffects::for_permission(ToolPermission::Mcp);
-        for local in [
-            ToolCallEffects::read_only(),
-            ToolCallEffects::for_permission(ToolPermission::Command),
-        ] {
-            assert!(!network.conflicts_with(&local));
-            assert!(!local.conflicts_with(&network));
-        }
-        assert!(network.conflicts_with(&network));
-        assert!(network.conflicts_with(&ToolCallEffects::for_permission(ToolPermission::Task)));
     }
 }

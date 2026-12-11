@@ -1665,3 +1665,138 @@ async fn permissions_and_tools_suite_3() {
     session_lifecycle_hooks_fire_best_effort().await;
     compaction_commit_is_atomic_single_transaction().await;
 }
+
+#[derive(Default)]
+struct HoldBarrier {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Tool for HoldBarrier {
+    fn name(&self) -> &str {
+        "hold_barrier"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new(self.name()),
+            description: "Wait for the test to release the session barrier".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+
+    fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(json!({"output": "released"}))
+        })
+    }
+}
+
+#[tokio::test]
+async fn session_control_barrier_does_not_block_other_sessions() {
+    use hya_backend::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+    use hya_backend::tool::{ResolvedTool, ToolPermission};
+
+    let tools = support::stand_in_registry();
+    let hold = Arc::new(HoldBarrier::default());
+    tools
+        .register_resolved(
+            ResolvedTool::new(hold.clone(), ToolPermission::Tool).with_effects(Arc::new(|_, _| {
+                ToolCallEffects::new(EffectClass::SessionControl, Exclusivity::Exclusive)
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+    let steps = [
+        vec![
+            FakeStep::ToolCall {
+                name: "hold_barrier".into(),
+                input: json!({}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "printf shell > shell.txt"}),
+            },
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path": "write.txt", "content": "written"}),
+            },
+            FakeStep::ToolCall {
+                name: "read".into(),
+                input: json!({"path": "write.txt"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![
+            FakeStep::Text("other done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("barrier released".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ];
+    let (permission, _) = PermissionPlane::new(crate::common::bypass());
+    let engine = SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(steps.into())))),
+        support::test_runtime(Arc::new(tools)),
+        permission,
+        EventBus::default(),
+    );
+    let dir = support::TestDir::new("session-control");
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let holder = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let other = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    engine
+        .admit_user_prompt(holder, "hold".into())
+        .await
+        .unwrap();
+    engine.admit_user_prompt(other, "run".into()).await.unwrap();
+
+    let (held, other_turn) = tokio::join!(
+        engine.run_turn(holder, &agent, CancellationToken::new()),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+                .await
+                .expect("holder tool entered");
+            let finished = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.run_turn(other, &agent, CancellationToken::new()),
+            )
+            .await;
+            hold.release.notify_one();
+            finished
+        }
+    );
+    assert_eq!(held.unwrap(), FinishReason::Stop);
+    assert_eq!(
+        other_turn
+            .expect("other session finishes before the barrier is released")
+            .unwrap(),
+        FinishReason::Stop
+    );
+    let events = engine.replay(other).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, Event::ToolResult { .. }))
+            .count(),
+        3
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shell.txt")).unwrap(),
+        "shell"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("write.txt")).unwrap(),
+        "written"
+    );
+}

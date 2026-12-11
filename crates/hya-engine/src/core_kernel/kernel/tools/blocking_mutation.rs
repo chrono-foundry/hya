@@ -1,20 +1,17 @@
-//! Keep a tool's reservation alive across non-abortable filesystem work.
+//! Track non-abortable filesystem work through tool cancellation.
 
-use std::{future::Future, sync::Arc};
+use std::future::Future;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
-tokio::task_local! { static MUTATION: (TaskTracker, Arc<dyn Send + Sync>); }
+tokio::task_local! { static MUTATION: TaskTracker; }
 
-pub async fn with_reservation<T>(
-    tasks: TaskTracker,
-    res: Arc<dyn Send + Sync>,
-    body: impl Future<Output = T>,
-) -> T {
-    MUTATION.scope((tasks, res), body).await
+pub async fn track<T>(tasks: TaskTracker, body: impl Future<Output = T>) -> T {
+    MUTATION.scope(tasks, body).await
 }
+
 pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
-    let g = MUTATION.try_with(|(t, r)| (t.token(), r.clone())).ok();
+    let g = MUTATION.try_with(TaskTracker::token).ok();
     tokio::task::spawn_blocking(move || {
         let _g = g;
         work()

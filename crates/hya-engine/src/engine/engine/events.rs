@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use super::{SessionEngine, host_runtime::StagedEvent, tool_reservation::ToolReservation};
+use super::{SessionEngine, host_runtime::StagedEvent};
 use crate::core_kernel::CoreError;
 use crate::engine::catalog_scope::ScopePin;
 use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
@@ -233,7 +233,6 @@ impl SessionEngine {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_tool_result_with_staged(
         &self,
         claim: Option<&ActorClaim>,
@@ -241,7 +240,6 @@ impl SessionEngine {
         mut result: ToolResultBatch,
         staged: Vec<StagedEvent>,
         on_committed: Option<Box<dyn FnOnce() + Send>>,
-        reservation: Option<Arc<ToolReservation>>,
         completion: OwnedMutexGuard<()>,
     ) -> Result<(), CoreError> {
         let mut callbacks = Vec::new();
@@ -255,12 +253,10 @@ impl SessionEngine {
             vec![result],
             on_committed.into_iter().collect(),
             callbacks,
-            reservation.into_iter().collect(),
             completion,
         )
         .await
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn publish_tool_results(
         &self,
         claim: Option<&ActorClaim>,
@@ -268,7 +264,6 @@ impl SessionEngine {
         results: Vec<ToolResultBatch>,
         artifacts: Vec<Box<dyn FnOnce() + Send>>,
         callbacks: Vec<Box<dyn FnOnce() + Send>>,
-        reservations: Vec<Arc<ToolReservation>>,
         completion: OwnedMutexGuard<()>,
     ) -> Result<(), CoreError> {
         let (engine, activation) = (self.clone(), activation_hook_for(session));
@@ -278,7 +273,7 @@ impl SessionEngine {
                     scope_optional_activation_hooks(session, activation, async move {
                         let del = engine.publish_committed(envs);
                         callbacks.into_iter().for_each(|cb| cb());
-                        drop((completion, reservations));
+                        drop(completion);
                         engine.deliver_committed(del).await;
                     })
                 })
@@ -294,7 +289,7 @@ impl SessionEngine {
                     let fut = engine.emit_committed(envs);
                     scope_optional_activation_hooks(session, activation, fut).await;
                     callbacks.into_iter().for_each(|cb| cb());
-                    drop((completion, reservations));
+                    drop(completion);
                 },
             )
             .await?;

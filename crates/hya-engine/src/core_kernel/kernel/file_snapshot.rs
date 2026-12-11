@@ -2,7 +2,6 @@ use super::ToolFileCheckpoint;
 use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
-    tool::effects::is_read_only_shell_command,
 };
 use hya_native_v3_wire::domain::{
     Event, FileChange, FileState, MessageId, SessionId, ToolCallId, event::FileStamp,
@@ -12,19 +11,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Component, Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_SESSION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
-const STATUS_ARGS: &[&str] = &[
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--untracked-files=all",
-    "--no-renames",
-];
 #[derive(Clone, Debug)]
 enum Prior {
     Absent,
@@ -32,31 +24,17 @@ enum Prior {
     Content(Vec<u8>),
     Omitted(u64, Option<SystemTime>, &'static str),
 }
-#[derive(Clone, Debug)]
-struct GitSnap {
-    reservation_root: PathBuf,
-    root: PathBuf,
-    tree: Option<String>,
-    dirty: BTreeMap<String, Prior>,
-    skip: Option<String>,
-}
 #[derive(Clone, Debug, Default)]
 enum Capture {
     #[default]
     None,
     Read(Option<PathBuf>, Option<PathBuf>),
     Paths(Vec<(PathBuf, Prior)>),
-    Shell(Option<Box<GitSnap>>),
 }
 #[derive(Clone, Debug, Default)]
 pub struct FileCapture(Capture);
 impl FileCapture {
-    pub async fn full_watched(
-        tool: &str,
-        input: &Value,
-        wd: &Path,
-        _: &super::WorkspaceWatches,
-    ) -> Self {
+    pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
         match tool {
             "read" | "lsp" | "grep" => {
                 let raw = txt(input, "path")
@@ -83,14 +61,6 @@ impl FileCapture {
                 cap.add_paths(paths).await;
                 cap
             }
-            "bash" if txt(input, "command").is_some_and(is_read_only_shell_command) => {
-                Self::default()
-            }
-            "bash" | "shell" if txt(input, "command").is_some() => {
-                let cwd = txt(input, "cwd").map(|c| resolve(wd, c));
-                let snap = GitSnap::before(cwd.as_deref().unwrap_or(wd), wd).await;
-                Self(Capture::Shell(snap.map(Box::new)))
-            }
             _ => Self::default(),
         }
     }
@@ -100,7 +70,6 @@ impl FileCapture {
             let list = match &mut self.0 {
                 Capture::Paths(v) => v,
                 Capture::None | Capture::Read(..) => extra.get_or_insert_with(Vec::new),
-                Capture::Shell(_) => return,
             };
             if !list.iter().any(|(e, _)| e == &p) {
                 list.push((p.clone(), read_prior(&p, MAX_FILE_BYTES).await));
@@ -121,21 +90,7 @@ impl FileCapture {
                 }
             }
             Capture::None | Capture::Read(..) => self.0 = Capture::Paths(late),
-            Capture::Shell(_) => {}
         }
-    }
-    pub async fn shell_unchanged(&self, _: &super::WorkspaceWatches) -> bool {
-        matches!(&self.0, Capture::Shell(Some(s)) if s.unchanged().await)
-    }
-    pub fn covers_shell_cwd(&self, cwd: &Path) -> bool {
-        let Capture::Shell(Some(s)) = &self.0 else {
-            return false;
-        };
-        let canon = cwd.canonicalize().ok();
-        let base = canon.as_deref().unwrap_or(cwd);
-        // An explicit Bash cwd can reserve only part of the Git worktree.
-        base.starts_with(&s.reservation_root)
-            && base.ancestors().find(|d| d.join(".git").exists()) == Some(s.root.as_path())
     }
     pub async fn finish(
         self,
@@ -147,22 +102,17 @@ impl FileCapture {
         ws: (&super::WorkspaceWatches, &Path),
     ) -> Result<CapturedFiles, CoreError> {
         let mut b = BatchBlobBudget::default();
-        self.finish_span(store, session, message, Some(call), output, ws, &mut b)
-            .await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn finish_span(
-        self,
-        store: &SessionStore,
-        session: SessionId,
-        message: MessageId,
-        call: Option<ToolCallId>,
-        output: Option<&Value>,
-        ws: (&super::WorkspaceWatches, &Path),
-        budget: &mut BatchBlobBudget,
-    ) -> Result<CapturedFiles, CoreError> {
-        self.finish_in_wave(store, session, message, call, output, ws, budget, &mut None)
-            .await
+        self.finish_in_wave(
+            store,
+            session,
+            message,
+            Some(call),
+            output,
+            ws,
+            &mut b,
+            &mut None,
+        )
+        .await
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_in_wave(
@@ -180,11 +130,11 @@ impl FileCapture {
             return Ok((vec![], None, vec![]));
         }
         let ((watches, wd), mut stamps) = (ws, Vec::new());
-        if !matches!(self.0, Capture::Shell(_)) && checkpoint.is_none() {
+        if checkpoint.is_none() {
             *checkpoint = Some(watches.tool_cut(wd, session).await);
         }
-        let (changed, observed) = match self.0 {
-            Capture::None => (vec![], false),
+        let changed = match self.0 {
+            Capture::None => unreachable!("empty capture returned above"),
             Capture::Read(path, grep_wd) => {
                 if let Some(out) = output {
                     let mut ps: BTreeSet<PathBuf> = path.into_iter().collect();
@@ -206,7 +156,7 @@ impl FileCapture {
                         }
                     }
                 }
-                (vec![], false)
+                vec![]
             }
             Capture::Paths(paths) => {
                 let mut ch = Vec::new();
@@ -221,28 +171,7 @@ impl FileCapture {
                         ch.push((p, prior));
                     }
                 }
-                (ch, false)
-            }
-            Capture::Shell(snap) => {
-                *checkpoint = None;
-                let proj = store.read_projection_shared(session).await?;
-                let mut w = watches
-                    .changes(store, session, proj, BTreeMap::new(), false)
-                    .await;
-                let sc = std::mem::take(&mut w.files);
-                let ch = match snap {
-                    Some(s) => s.after().await,
-                    None => vec![],
-                };
-                for (p, _) in &ch {
-                    if let Some(s) = stamp(p).await {
-                        stamps.push(s);
-                    }
-                }
-                let seen: BTreeSet<_> = stamps.iter().map(|s| s.path.clone()).collect();
-                stamps.extend(sc.into_iter().filter(|s| !seen.contains(&s.path)));
-                w.tool_observed(&stamps);
-                (ch, true)
+                ch
             }
         };
         if let Some(cp) = checkpoint {
@@ -257,7 +186,7 @@ impl FileCapture {
             files.push(FileChange {
                 path: p.to_string_lossy().into_owned(),
                 before,
-                observed,
+                observed: false,
             });
         }
         let ev = Event::FilesChanged {
@@ -402,160 +331,6 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
         }
     }
 }
-async fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        // A promisor remote would lazily fetch via repo-configured programs.
-        .env("GIT_NO_LAZY_FETCH", "1")
-        // Older Git needs a nonempty entry that cannot name a remote alias.
-        .env("GIT_ALLOW_PROTOCOL", "!")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    out.status.success().then_some(out.stdout)
-}
-async fn git_tree(root: &Path) -> Option<String> {
-    let b = git(root, &["rev-parse", "-q", "--verify", "HEAD^{tree}"]).await?;
-    let s = String::from_utf8_lossy(&b).trim().to_owned();
-    (!s.is_empty()).then_some(s)
-}
-fn split_nul(b: &[u8]) -> impl Iterator<Item = String> + '_ {
-    b.split(|&c| c == 0)
-        .filter(|e| !e.is_empty())
-        .map(|e| String::from_utf8_lossy(e).into_owned())
-}
-impl GitSnap {
-    fn kept<'a>(
-        skip: Option<&'a str>,
-        status: &'a [u8],
-        strip3: bool,
-    ) -> impl Iterator<Item = String> + 'a {
-        split_nul(status)
-            .filter_map(move |e| {
-                if strip3 {
-                    e.get(3..).map(str::to_owned)
-                } else {
-                    Some(e)
-                }
-            })
-            .filter(move |r| !skip.is_some_and(|s| r.starts_with(s)))
-    }
-    async fn before(cwd: &Path, wd: &Path) -> Option<Self> {
-        let (cwd, wd) = (cwd.canonicalize().ok()?, wd.canonicalize().ok()?);
-        let raw = git(
-            &cwd,
-            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-        )
-        .await?;
-        let root = PathBuf::from(std::str::from_utf8(&raw).ok()?.trim());
-        if !root.is_absolute() {
-            return None;
-        }
-        let skip = wd
-            .join(".hya")
-            .strip_prefix(&root)
-            .ok()
-            .map(|r| format!("{}/", r.to_string_lossy()));
-        let (tree, status) = (git_tree(&root).await, git(&root, STATUS_ARGS).await?);
-        let (mut dirty, mut n, mut bytes) = (BTreeMap::new(), 0, 0u64);
-        for rel in Self::kept(skip.as_deref(), &status, true) {
-            let lim = if n < 2_000 && bytes < 16 * 1024 * 1024 {
-                MAX_FILE_BYTES.min(16 * 1024 * 1024 - bytes)
-            } else {
-                0
-            };
-            let prior = read_prior(&root.join(&rel), lim).await;
-            if let Prior::Content(ref b) = prior {
-                n += 1;
-                bytes += b.len() as u64;
-            }
-            dirty.insert(rel, prior);
-        }
-        Some(Self {
-            reservation_root: if cwd.starts_with(&wd) { wd } else { cwd },
-            root,
-            tree,
-            dirty,
-            skip,
-        })
-    }
-    async fn status_paths(&self) -> Option<BTreeSet<String>> {
-        let status = git(&self.root, STATUS_ARGS).await?;
-        Some(Self::kept(self.skip.as_deref(), &status, true).collect())
-    }
-    async fn unchanged(&self) -> bool {
-        if git_tree(&self.root).await != self.tree {
-            return false;
-        }
-        let Some(now) = self.status_paths().await else {
-            return false;
-        };
-        if now.len() != self.dirty.len() || !now.iter().all(|rel| self.dirty.contains_key(rel)) {
-            return false;
-        }
-        for (rel, prior) in &self.dirty {
-            if changed_since(&self.root.join(rel), prior).await {
-                return false;
-            }
-        }
-        true
-    }
-    async fn after(self) -> Vec<(PathBuf, Prior)> {
-        let Some(mut cands) = self.status_paths().await else {
-            return vec![];
-        };
-        cands.extend(self.dirty.keys().cloned());
-        let after_tree = git_tree(&self.root).await;
-        if after_tree != self.tree {
-            let args: &[&str] = match (&self.tree, &after_tree) {
-                (Some(a), Some(b)) => {
-                    &["diff-tree", "-r", "--name-only", "-z", "--no-renames", a, b]
-                }
-                (None, Some(t)) | (Some(t), None) => &["ls-tree", "-r", "--name-only", "-z", t],
-                (None, None) => &[],
-            };
-            if !args.is_empty()
-                && let Some(b) = git(&self.root, args).await
-            {
-                cands.extend(Self::kept(self.skip.as_deref(), &b, false));
-            }
-        }
-        let mut changed = vec![];
-        for rel in cands {
-            let path = self.root.join(&rel);
-            let prior = match self.dirty.get(&rel) {
-                Some(p) => p.clone(),
-                None => self.clean_prior(&rel).await,
-            };
-            if changed_since(&path, &prior).await {
-                changed.push((path, prior));
-            }
-        }
-        changed
-    }
-    async fn clean_prior(&self, rel: &str) -> Prior {
-        let Some(tree) = &self.tree else {
-            return Prior::Absent;
-        };
-        let spec = format!("{tree}:{rel}");
-        let Some(sz) = git(&self.root, &["cat-file", "-s", &spec]).await else {
-            return Prior::Absent;
-        };
-        let len: u64 = String::from_utf8_lossy(&sz).trim().parse().unwrap_or(0);
-        if len > MAX_FILE_BYTES {
-            return Prior::Omitted(len, None, "too_large");
-        }
-        git(&self.root, &["cat-file", "blob", &spec])
-            .await
-            .map_or(Prior::Omitted(len, None, "unreadable"), Prior::Content)
-    }
-}
 #[derive(Default)]
 enum BudgetState {
     #[default]
@@ -634,31 +409,11 @@ impl BatchBlobBudget {
     }
 }
 
-#[cfg(all(test, unix))]
-#[path = "../../../../hya-backend/tests/support/git_protocol_probe.rs"]
-mod git_protocol_probe;
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn snapshot_git_sets_transport_deny_sentinel() {
-        git_protocol_probe::check(
-            concat!(
-                module_path!(),
-                "::snapshot_git_sets_transport_deny_sentinel"
-            ),
-            async {
-                let cwd = tempfile::tempdir().unwrap();
-                assert!(git(cwd.path(), &["--version"]).await.is_some());
-            },
-        )
-        .await;
-    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {
@@ -671,13 +426,11 @@ mod tests {
         );
         let f = dir.path().join("a.txt");
         std::fs::write(&f, "before").unwrap();
-        let cap =
-            FileCapture::full_watched("edit", &json!({"path": "a.txt"}), dir.path(), &watches)
-                .await;
+        let cap = FileCapture::before("edit", &json!({"path": "a.txt"}), dir.path()).await;
         std::fs::write(&f, "after").unwrap();
         let mut budget = BatchBlobBudget::default();
         let (blobs, ev, stamps) = cap
-            .finish_span(
+            .finish_in_wave(
                 &store,
                 session,
                 msg,
@@ -685,6 +438,7 @@ mod tests {
                 Some(&json!({})),
                 (&watches, dir.path()),
                 &mut budget,
+                &mut None,
             )
             .await
             .unwrap();
@@ -694,12 +448,10 @@ mod tests {
 
         let f2 = dir.path().join("b.txt");
         std::fs::write(&f2, "before").unwrap();
-        let cap2 =
-            FileCapture::full_watched("write", &json!({"path": "b.txt"}), dir.path(), &watches)
-                .await;
+        let cap2 = FileCapture::before("write", &json!({"path": "b.txt"}), dir.path()).await;
         std::fs::write(&f2, "changed").unwrap();
         let (blobs2, _, _) = cap2
-            .finish_span(
+            .finish_in_wave(
                 &store,
                 session,
                 msg,
@@ -707,6 +459,7 @@ mod tests {
                 Some(&json!({})),
                 (&watches, dir.path()),
                 &mut budget,
+                &mut None,
             )
             .await
             .unwrap();
@@ -714,60 +467,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_bash_inside_git_repo_records_modified_and_created_files() {
+    async fn bash_records_no_file_changes_in_git_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.email", "t@t"],
-            &["config", "user.name", "t"],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        let nested = root.join("nested");
-        let other = root.join("other");
-        std::fs::create_dir(&nested).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        std::fs::write(nested.join("tracked.txt"), "v1").unwrap();
-        for args in [&["add", "."][..], &["commit", "-q", "-m", "init"]] {
-            assert!(
-                std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        let watches = super::super::WorkspaceWatches::default();
-        let read = FileCapture::full_watched(
-            "bash",
-            &json!({"command": "cat nested/tracked.txt | head -n 1"}),
-            root,
-            &watches,
-        )
-        .await;
-        assert!(matches!(read.0, Capture::None));
-        let cap = FileCapture::full_watched(
-            "bash",
-            &json!({"cwd": "../nested", "command": "echo v2 > tracked.txt; echo fresh > new.txt"}),
-            &other,
-            &watches,
-        )
-        .await;
-        assert!(cap.covers_shell_cwd(&nested));
-        assert!(!cap.covers_shell_cwd(&other));
-        std::fs::write(nested.join("tracked.txt"), "v2").unwrap();
-        std::fs::write(nested.join("new.txt"), "fresh").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cap =
+            FileCapture::before("bash", &json!({"command": "echo fresh > new.txt"}), root).await;
+        std::fs::write(root.join("new.txt"), "fresh").unwrap();
         let store = SessionStore::connect_memory().await.unwrap();
-        let (blobs, ev, stamps) = cap
+        let watches = super::super::WorkspaceWatches::default();
+        let (blobs, changes, stamps) = cap
             .finish(
                 &store,
                 SessionId::new(),
@@ -778,62 +494,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(blobs[0].1, b"v1");
-        assert!(
-            matches!(ev, Some(Event::FilesChanged { ref files, .. }) if files.len() == 2)
-                && stamps.len() >= 2
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn capture_does_not_run_repo_configured_upload_pack() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed: {out:?}");
-            out.stdout
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@t"]);
-        git(&["config", "user.name", "t"]);
-        std::fs::write(root.join("README.md"), "v1").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
-        let marker = root.join("upload-pack-ran");
-        let script = dir.path().join("upload-pack.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for (key, value) in [
-            ("core.repositoryformatversion", "1"),
-            ("extensions.partialClone", "origin"),
-            ("remote.origin.url", root.to_str().unwrap()),
-            ("remote.origin.promisor", "true"),
-            ("remote.origin.uploadpack", script.to_str().unwrap()),
-        ] {
-            git(&["config", key, value]);
-        }
-        let head = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
-        let (prefix, suffix) = head.trim().split_at(2);
-        std::fs::remove_file(root.join(".git/objects").join(prefix).join(suffix)).unwrap();
-
-        FileCapture::full_watched(
-            "bash",
-            &json!({"command": "echo v2 > README.md"}),
-            root,
-            &super::super::WorkspaceWatches::default(),
-        )
-        .await;
-        assert!(!marker.exists(), "repo-configured upload-pack ran");
+        assert!(blobs.is_empty() && changes.is_none() && stamps.is_empty());
     }
 }

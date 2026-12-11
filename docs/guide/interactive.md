@@ -53,10 +53,10 @@ Press **Up** (or **`Ctrl+P`**) on the first row of the composer to bring back an
 
 ## Reviewing changes, rewinding, and branching
 
-Every edit Hya makes is snapshotted per turn so you can inspect or roll back fearlessly:
+Hya snapshots file changes made through structured tools such as `write`, `edit`, and `apply_patch`.
 
 - **`/diff`** opens an interactive Git diff viewer for uncommitted changes and new files (`n` / `p` steps through files, `r` refreshes).
-- **`/undo`** rewinds one turn: it removes the last prompt and reply, **restores files Hya edited, created, or deleted** during that turn, and places your prompt back in the composer so you can reword it. Run `/undo` again to step back further. Hya leaves a file unchanged and reports it when the file changes during the undo or its current content cannot be saved for `/redo` (for example, a file larger than 2 MiB). If a snapshot operation fails, `/undo` changes no files.
+- **`/undo`** rewinds one turn: it removes the last prompt and reply, **restores files changed by structured tools** during that turn, and places your prompt back in the composer so you can reword it. Files changed only by shell commands stay as they are. Run `/undo` again to step back further. Hya leaves a file unchanged and reports it when the file changes during the undo or its current content cannot be saved for `/redo` (for example, a file larger than 2 MiB). If a snapshot operation fails, `/undo` changes no files.
 - **`/redo`** reapplies a turn you just undid (available until you send a new message). A file can still be restored after a later undo fails to write it. If a file has changed since the undo that left it in place, `/redo` reports the conflict and leaves the file unchanged.
 - **`/fork`** branches the conversation into a brand-new session—either from the latest message or from an earlier turn—so you can test a second approach side by side.
 

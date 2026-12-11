@@ -71,7 +71,7 @@ Use a form-capable client to answer those questions, such as Paseo with
 
 ### Approving tool calls in the editor
 
-Because Hya executes reads, edits, and shell commands inside its own daemon (keeping your [Project boundaries](projects-and-permissions.md) and `/undo` file snapshots intact), permission prompts appear right inside your editor panel. When several calls share a pattern, Hya groups them into a single prompt:
+Hya executes reads, edits, and shell commands inside its daemon and applies your [Project boundaries](projects-and-permissions.md). The daemon records `/undo` snapshots for structured edits such as `write`, `edit`, and `apply_patch`. Files changed only by shell commands stay as they are after `/undo`. Permission prompts appear in your editor panel, and Hya groups calls that share a pattern into a single prompt.
 
 | Editor choice | What it approves |
 | --- | --- |

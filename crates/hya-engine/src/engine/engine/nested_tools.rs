@@ -15,8 +15,7 @@ use tokio_util::task::TaskTracker;
 
 use super::stream_governor::Permit;
 use super::tool_completion::lock;
-use super::tool_reservation::ToolReservation;
-use super::turn::tool_gate::{ExecutionContext, TurnContext, execute_body, reserve_and_capture};
+use super::turn::tool_gate::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use super::{AgentSpec, CreateSession, authorize_tool_call};
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
@@ -38,7 +37,6 @@ pub(super) struct TurnNestedTools {
     pub(super) after_hooks: Option<Arc<HookChain>>,
     pub(super) hook_grants: TurnHookGrants,
     pub(super) shell_jobs: TaskTracker,
-    pub(super) parent_reservation: Arc<std::sync::Mutex<Weak<ToolReservation>>>,
     pub(super) caller: String,
     pub(super) stamps: Arc<Mutex<BTreeMap<String, FileStamp>>>,
     pub(super) base: ToolCtx,
@@ -131,23 +129,8 @@ impl TurnNestedTools {
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
-        let (result, mut capture, mut reservation) = loop {
-            let parent = lock(&self.parent_reservation).upgrade();
-            let Some((slot, res, cap, _, _)) = reserve_and_capture(
-                &self.tc,
-                &resolved,
-                &input,
-                &ctx,
-                Some(&ef),
-                reported.as_ref(),
-                parent,
-                None,
-                None,
-            )
-            .await?
-            else {
-                unreachable!("nested calls have no cached footprint")
-            };
+        let (result, mut capture) = loop {
+            let (slot, cap) = prepare_capture(&resolved, &input, &ctx, reported.as_ref()).await?;
             self.validate().await.map_err(core_err)?;
             let run_in = input.clone();
             if let Some(r) = perm
@@ -165,7 +148,7 @@ impl TurnNestedTools {
                             &resolved,
                             &ctx,
                             run_in,
-                            res.as_ref(),
+                            Some(&ef),
                             &self.shell_jobs,
                             &exec,
                             slot,
@@ -174,13 +157,12 @@ impl TurnNestedTools {
                 })
                 .await
             {
-                break (r, cap, res);
+                break (r, cap);
             }
-            drop(res);
             (ctx.permission, gen_id) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
         };
-        exec.take_secondary(&mut reservation, &mut capture).await;
+        exec.take_secondary(&mut capture).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
@@ -247,15 +229,7 @@ impl TurnNestedTools {
                 staged: Vec::new(),
             };
             self.engine
-                .emit_tool_result_with_staged(
-                    self.claim(),
-                    self.session,
-                    batch,
-                    staged,
-                    None,
-                    reservation,
-                    comp,
-                )
+                .emit_tool_result_with_staged(self.claim(), self.session, batch, staged, None, comp)
                 .await
                 .map_err(core_err)?;
         } else {

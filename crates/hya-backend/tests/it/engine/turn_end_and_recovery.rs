@@ -1260,17 +1260,6 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
         let (perm, _) = PermissionPlane::new(crate::common::bypass());
         let (engine, mut agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
         let dir = support::TestDir::new("completed-cancel");
-        if shell {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("init")
-                    .arg(dir.path())
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        }
         agent.workdir = dir.path().into();
         let session = support::create_root_session(
             &engine,
@@ -1309,10 +1298,11 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
                 .iter()
                 .any(|e| matches!(e.event, Event::ToolError { .. }))
         );
-        assert!(
+        assert_eq!(
             events
                 .iter()
-                .any(|e| matches!(e.event, Event::FilesChanged { .. }))
+                .any(|e| matches!(e.event, Event::FilesChanged { .. })),
+            !shell,
         );
     }
 

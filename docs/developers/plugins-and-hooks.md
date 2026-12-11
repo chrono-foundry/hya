@@ -179,7 +179,9 @@ When registering a tool (in `tools/<id>.json` inside a bundle, in `tool.<name>` 
 ```
 
 - `effect_class` is one of `read_only`, `workspace_write`, `process_exec`, `network_external`, `session_control`, or `irreversible`.
-- `read_set` and `write_set` are JSON Pointers into the tool's arguments (after `tool.execute.before` rewrites). Non-overlapping `read_only` and bounded `workspace_write` calls can run concurrently when `exclusivity` is `"concurrent"`; other effect classes run exclusively.
+- `read_set` and `write_set` are JSON Pointers into the tool's arguments after `tool.execute.before` rewrites. Declare the full resource set so Hya can run calls with disjoint targets together.
+- Hya orders dependencies among calls in the same assistant message. A read waits for earlier overlapping writes and earlier exec calls. A write waits for earlier overlapping reads and writes, and for earlier exec calls. An exec waits for earlier writes. Exec calls can run alongside each other and alongside earlier reads.
+- An exclusive or unresolvable effect, `session_control`, `irreversible`, or a tool that ends the turn waits for all earlier calls in its batch. Later calls in the batch wait for it. Sessions schedule calls independently.
 
 ## Calling Back into Hya (`host/capability`)
 

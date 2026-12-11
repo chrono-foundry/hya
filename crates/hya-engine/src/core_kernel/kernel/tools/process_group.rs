@@ -7,7 +7,6 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs::File, io};
 use tokio::io::{Interest, unix::AsyncFd};
@@ -17,18 +16,10 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const POLL: Duration = Duration::from_millis(15);
 tokio::task_local! {
-    static SHELL_JOB_CONTEXT: (Option<Arc<dyn Send + Sync>>, TaskTracker);
-    static CAPTURE_JOBS: TaskTracker;
+    static SHELL_JOB_CONTEXT: TaskTracker;
 }
-pub async fn with_shell_job_context<T>(
-    jobs: TaskTracker,
-    res: Option<Arc<dyn Send + Sync>>,
-    f: impl Future<Output = T>,
-) -> T {
-    SHELL_JOB_CONTEXT.scope((res, jobs), f).await
-}
-pub async fn track_capture_job<T>(jobs: TaskTracker, f: impl Future<Output = T>) -> T {
-    CAPTURE_JOBS.scope(jobs, f).await
+pub async fn with_shell_job_context<T>(jobs: TaskTracker, f: impl Future<Output = T>) -> T {
+    SHELL_JOB_CONTEXT.scope(jobs, f).await
 }
 pub enum GroupOutcome {
     Finished(ExitStatus),
@@ -165,12 +156,9 @@ impl BudgetGroup {
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
-        let host = SHELL_JOB_CONTEXT
-            .try_with(|(r, j)| (r.clone(), j.token()))
-            .ok();
-        let cap = CAPTURE_JOBS.try_with(TaskTracker::token).ok();
+        let host = SHELL_JOB_CONTEXT.try_with(TaskTracker::token).ok();
         tokio::spawn(async move {
-            let tokens = (cap, reg, host);
+            let tokens = (reg, host);
             let mut buf = vec![0; 64 * 1024];
             let fg = tokio::select! {
                 biased;
@@ -657,11 +645,8 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.current_dir(root).args(["-c", "echo hi > out"]);
         let jobs = TaskTracker::new();
-        let res = Arc::new(());
-        let weak = Arc::downgrade(&res);
         let out = with_shell_job_context(
             jobs.clone(),
-            Some(res),
             BudgetGroup::run(
                 cmd,
                 None,
@@ -675,7 +660,6 @@ mod tests {
         assert!(matches!(out.0, GroupOutcome::Finished(s) if s.success()));
         jobs.close();
         jobs.wait().await;
-        assert!(weak.upgrade().is_none());
 
         let mut cmd = Command::new("sh");
         cmd.current_dir(root)

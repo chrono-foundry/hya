@@ -234,7 +234,7 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         }
         BASH => (
             ToolPermission::Command,
-            Arc::new(|_, _| ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)),
+            Arc::new(crate::tool::effects::bash_effects),
         ),
         JOB => (
             ToolPermission::ReadOnly,

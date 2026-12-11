@@ -541,416 +541,69 @@ async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     assert!(std::fs::read_to_string(&file).unwrap() == edit);
 }
 
-async fn bash_git_and_concurrent_edit_revert_and_redo() {
-    // 1. Direct bash deletes, creates, and modifies tracked/untracked files in a git repo.
-    let dir = support::TestDir::new("revert-git");
-    let canon = dir.path().canonicalize().unwrap();
-    git_cmd(&canon, &["init", "-q"]);
-    std::fs::write(canon.join("orig.txt"), "orig").unwrap();
-    git_cmd(&canon, &["add", "orig.txt"]);
-    git_cmd(&canon, &["commit", "-q", "-m", "init"]);
-    std::fs::write(canon.join("dirty.txt"), "d0").unwrap();
-    let fx = revert_fixture(&canon, Vec::new()).await;
-
-    let (shell_msg, finish) = support::user_bash(
-        &fx.engine,
-        fx.session,
-        &fx.agent,
-        "rm orig.txt && printf new > made.txt && printf d1 > dirty.txt".into(),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(finish, FinishReason::Stop);
-    let projection = fx.engine.store().read_projection(fx.session).await.unwrap();
-    let msg = projection
-        .session
-        .messages
-        .iter()
-        .find(|m| m.id == shell_msg)
-        .unwrap();
-    let mut paths: Vec<_> = msg
-        .file_changes
-        .iter()
-        .map(|c| {
-            Path::new(&c.path)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    paths.sort();
-    assert_eq!(paths, vec!["dirty.txt", "made.txt", "orig.txt"]);
-
-    fx.engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert_eq!(read_opt(&canon.join("orig.txt")).as_deref(), Some("orig"));
-    assert!(!canon.join("made.txt").exists());
-    assert_eq!(read_opt(&canon.join("dirty.txt")).as_deref(), Some("d0"));
-
-    fx.engine.unrevert_session(fx.session).await.unwrap();
-    assert!(!canon.join("orig.txt").exists());
-    assert_eq!(read_opt(&canon.join("made.txt")).as_deref(), Some("new"));
-    assert_eq!(read_opt(&canon.join("dirty.txt")).as_deref(), Some("d1"));
-
-    // 2. Concurrent external edit during bash is observed, reverted, and redone.
-    let dir2 = support::TestDir::new("revert-concurrent");
-    let canon2 = dir2.path().canonicalize().unwrap();
-    git_cmd(&canon2, &["init", "-q"]);
-    let file = canon2.join("user.txt");
-    std::fs::write(&file, "original").unwrap();
-    git_cmd(&canon2, &["add", "user.txt"]);
-    git_cmd(&canon2, &["commit", "-q", "-m", "init"]);
-    let fx2 = revert_fixture(&canon2, Vec::new()).await;
-
-    let shell = support::user_bash(
-        &fx2.engine,
-        fx2.session,
-        &fx2.agent,
-        "touch ready; while [ ! -f release ]; do sleep 0.01; done".into(),
-        CancellationToken::new(),
-    );
-    let external = async {
-        assert!(
-            support::poll_until(std::time::Duration::from_secs(5), || async {
-                canon2.join("ready").exists()
-            })
-            .await
-        );
-        std::fs::write(&file, "user edited during command").unwrap();
-        std::fs::write(canon2.join("release"), "").unwrap();
-    };
-    let (res, ()) = tokio::join!(shell, external);
-    res.unwrap();
-    let outcome = fx2
-        .engine
-        .revert_session(fx2.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    let restored = outcome
-        .files
-        .iter()
-        .find(|c| c.path == file.to_string_lossy())
-        .expect("observed file reported");
-    assert!(restored.observed);
-    assert_eq!(read_opt(&file).as_deref(), Some("original"));
-    fx2.engine.unrevert_session(fx2.session).await.unwrap();
-    assert_eq!(
-        read_opt(&file).as_deref(),
-        Some("user edited during command")
-    );
-}
-
-async fn shared_bash_span_and_file_tool_keep_revert_attribution() {
-    let dir = support::TestDir::new("revert-bash-span");
+async fn undo_restores_structured_edits_and_leaves_shell_changes() {
+    let dir = support::TestDir::new("revert-structured");
     let root = dir.path().canonicalize().unwrap();
     git_cmd(&root, &["init", "-q"]);
-    // Workspace observations skip this tree, but tracked files there are revertible.
-    std::fs::create_dir(root.join("target")).unwrap();
-    std::fs::write(root.join("target/tracked"), "original").unwrap();
-    git_cmd(&root, &["add", "-f", "target/tracked"]);
-    git_cmd(
-        &root,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-qm",
-            "init",
+    std::fs::write(root.join("structured.txt"), "original").unwrap();
+    let script = vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "printf shell > from-shell.txt"}),
+            },
+            FakeStep::ToolCall {
+                name: "edit".into(),
+                input: json!({"path": "structured.txt", "old": "original", "new": "edited"}),
+            },
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path": "new.txt", "content": "new"}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
         ],
-    );
-    let mut script = vec![vec![
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({"command": "sh -c true", "cwd": "target"}),
-        },
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({"command": "printf edited > target/tracked; printf first > made"}),
-        },
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({
-                "cwd": "target",
-                "command": "git add tracked && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm shell && printf second > ../made",
-            }),
-        },
-        FakeStep::ToolCall {
-            name: "write".into(),
-            input: json!({"path": "made", "content": "third"}),
-        },
-        FakeStep::ToolCall {
-            name: "bash".into(),
-            input: json!({"command": "printf final > made"}),
-        },
-        FakeStep::Finish(FinishReason::ToolCalls),
-    ]];
-    script.extend(text_turn("done"));
+        vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ];
     let fx = revert_fixture(&root, script).await;
     fx.prompt("edit the files").await;
-
-    let events = fx.engine.replay(fx.session).await.unwrap();
-    let calls: Vec<_> = events
-        .iter()
-        .filter_map(|env| match &env.event {
-            Event::ToolCallRequested { call, .. } => Some(*call),
-            _ => None,
-        })
-        .collect();
-    let changes: Vec<_> = events
-        .iter()
-        .filter_map(|env| match &env.event {
-            Event::FilesChanged { call, files, .. } => Some((*call, files)),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        changes.iter().map(|(call, _)| *call).collect::<Vec<_>>(),
-        vec![None, Some(calls[2]), Some(calls[3]), Some(calls[4])]
+        read_opt(&root.join("from-shell.txt")).as_deref(),
+        Some("shell")
     );
-    assert_eq!(changes[0].1.len(), 2);
-    assert!(changes[0].1.iter().all(|change| change.observed));
-    assert!(!changes[2].1[0].observed);
-    assert_eq!(read_opt(&root.join("made")).as_deref(), Some("final"));
     assert_eq!(
-        read_opt(&root.join("target/tracked")).as_deref(),
+        read_opt(&root.join("structured.txt")).as_deref(),
         Some("edited")
     );
-
-    fx.engine
+    assert_eq!(read_opt(&root.join("new.txt")).as_deref(), Some("new"));
+    let undo = fx
+        .engine
         .revert_session(fx.session, RevertTarget::LastUserMessage)
         .await
         .unwrap();
-    assert!(!root.join("made").exists());
+    assert_eq!(undo.files.len(), 2);
     assert_eq!(
-        read_opt(&root.join("target/tracked")).as_deref(),
+        read_opt(&root.join("from-shell.txt")).as_deref(),
+        Some("shell")
+    );
+    assert_eq!(
+        read_opt(&root.join("structured.txt")).as_deref(),
         Some("original")
     );
+    assert!(!root.join("new.txt").exists());
+
     fx.engine.unrevert_session(fx.session).await.unwrap();
-    assert_eq!(read_opt(&root.join("made")).as_deref(), Some("final"));
     assert_eq!(
-        read_opt(&root.join("target/tracked")).as_deref(),
+        read_opt(&root.join("from-shell.txt")).as_deref(),
+        Some("shell")
+    );
+    assert_eq!(
+        read_opt(&root.join("structured.txt")).as_deref(),
         Some("edited")
     );
-}
-
-fn shell_step(inputs: impl IntoIterator<Item = serde_json::Value>) -> Vec<Vec<FakeStep>> {
-    let mut step = inputs
-        .into_iter()
-        .map(|input| FakeStep::ToolCall {
-            name: "bash".into(),
-            input,
-        })
-        .collect::<Vec<_>>();
-    step.push(FakeStep::Finish(FinishReason::ToolCalls));
-    let mut script = vec![step];
-    script.extend(text_turn("done"));
-    script
-}
-
-fn commit_fixture(root: &Path) {
-    git_cmd(
-        root,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-    );
-}
-
-async fn undo_after_git_exclude_changes(linked: bool) {
-    let dir = support::TestDir::new("revert-git-exclude");
-    let main = dir.path().join("main");
-    std::fs::create_dir(&main).unwrap();
-    git_cmd(&main, &["init", "-q"]);
-    std::fs::write(main.join("tracked"), "tracked").unwrap();
-    git_cmd(&main, &["add", "tracked"]);
-    commit_fixture(&main);
-    let root = if linked {
-        let root = dir.path().join("linked");
-        git_cmd(
-            &main,
-            &["worktree", "add", "-qb", "linked", root.to_str().unwrap()],
-        );
-        root
-    } else {
-        main.clone()
-    };
-    let exclude = main.join(".git/info/exclude");
-    std::fs::write(&exclude, "scratch\n").unwrap();
-    std::fs::write(root.join("scratch"), "original").unwrap();
-    let mut script = shell_step([json!({"command": "true"})]);
-    script.extend(shell_step([json!({"command": "printf changed > scratch"})]));
-    let fx = revert_fixture(&root, script).await;
-    fx.prompt("warm capture").await;
-    std::fs::write(exclude, "").unwrap();
-    fx.prompt("edit scratch").await;
-    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("changed"));
-    fx.engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
-}
-
-async fn undo_after_git_exclude_edit() {
-    undo_after_git_exclude_changes(false).await;
-}
-
-async fn undo_after_linked_worktree_git_exclude_edit() {
-    undo_after_git_exclude_changes(true).await;
-}
-
-async fn undo_keeps_earlier_bash_receipt_when_later_call_ignores_file() {
-    let dir = support::TestDir::new("revert-bash-ignore");
-    let root = dir.path();
-    git_cmd(root, &["init", "-q"]);
-    let fx = revert_fixture(
-        root,
-        shell_step([
-            json!({"command": "printf created > scratch"}),
-            json!({"command": "printf 'scratch\\n' > .gitignore"}),
-        ]),
-    )
-    .await;
-    fx.prompt("create and ignore scratch").await;
-    assert!(root.join("scratch").exists());
-    fx.engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert!(!root.join("scratch").exists());
-    assert!(!root.join(".gitignore").exists());
-}
-
-async fn undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir() {
-    let dir = support::TestDir::new("revert-bash-reinit");
-    let root = dir.path().join("repo");
-    std::fs::create_dir(&root).unwrap();
-    git_cmd(&root, &["init", "-q"]);
-    std::fs::write(root.join("scratch"), "original").unwrap();
-    git_cmd(&root, &["add", "scratch"]);
-    commit_fixture(&root);
-    let fx = revert_fixture(&root, shell_step([
-        json!({"command": "printf changed > scratch"}),
-        json!({"command": "mv .git ../previous.git && git init -q && git add scratch && git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm replacement"}),
-    ])).await;
-    fx.prompt("edit scratch and replace the repository").await;
-    assert!(dir.path().join("previous.git").exists());
-    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("changed"));
-    fx.engine
-        .revert_session(fx.session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
-}
-
-async fn abort_preserves_published_and_interrupted_bash_file_receipts() {
-    let dir = support::TestDir::new("revert-bash-abort");
-    let root = dir.path();
-    git_cmd(root, &["init", "-q"]);
-    let fx = revert_fixture(
-        root,
-        shell_step([
-            json!({"command": "printf first > scratch"}),
-            json!({"command": "printf second > interrupted; exec sleep 30"}),
-        ]),
-    )
-    .await;
-    fx.engine
-        .admit_user_prompt(fx.session, "write twice".into())
-        .await
-        .unwrap();
-    let engine = fx.engine.clone();
-    let session = fx.session;
-    let agent = fx.agent.clone();
-    let running = tokio::spawn(async move {
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-    });
-    assert!(
-        support::poll_until(std::time::Duration::from_secs(5), || async {
-            root.join("interrupted").exists()
-        })
-        .await
-    );
-    let events = fx.engine.replay(session).await.unwrap();
-    let receipt = events.iter().position(|env| matches!(&env.event,
-        Event::FilesChanged { files, .. } if files.iter().any(|file| file.path.ends_with("/scratch"))
-    ));
-    let result = events
-        .iter()
-        .position(|env| matches!(env.event, Event::ToolResult { .. }));
-    assert!(matches!((receipt, result), (Some(receipt), Some(result)) if receipt < result));
-
-    running.abort();
-    assert!(running.await.unwrap_err().is_cancelled());
-    assert!(
-        support::poll_until(std::time::Duration::from_secs(5), || async {
-            !fx.engine.turn_active(session)
-        })
-        .await
-    );
-    fx.engine
-        .revert_session(session, RevertTarget::LastUserMessage)
-        .await
-        .unwrap();
-    assert!(!root.join("scratch").exists());
-    assert!(!root.join("interrupted").exists());
-}
-
-async fn failed_bash_breaks_clean_span_before_the_next_mutation() {
-    for failed in [
-        json!({"command": "true", "timeout": 0}),
-        json!({"command": "exit 7"}),
-    ] {
-        let dir = support::TestDir::new("revert-bash-failed");
-        let root = dir.path();
-        git_cmd(root, &["init", "-q"]);
-        let fx = revert_fixture(
-            root,
-            shell_step([
-                json!({"command": "printf first > scratch"}),
-                json!({"command": "true"}),
-                failed,
-                json!({"command": "printf last > scratch"}),
-            ]),
-        )
-        .await;
-        fx.prompt("write, fail, and write again").await;
-        let events = fx.engine.replay(fx.session).await.unwrap();
-        let calls: Vec<_> = events
-            .iter()
-            .filter_map(|env| match &env.event {
-                Event::ToolCallRequested { call, .. } => Some(*call),
-                _ => None,
-            })
-            .collect();
-        let changes: Vec<_> = events
-            .iter()
-            .filter_map(|env| match &env.event {
-                Event::FilesChanged { call, .. } => Some(*call),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(changes, [Some(calls[0]), Some(calls[3])]);
-        fx.engine
-            .revert_session(fx.session, RevertTarget::LastUserMessage)
-            .await
-            .unwrap();
-        assert!(!root.join("scratch").exists());
-    }
+    assert_eq!(read_opt(&root.join("new.txt")).as_deref(), Some("new"));
 }
 
 async fn revert_validation_busy_oversized_and_read_timeout() {
@@ -2091,30 +1744,19 @@ fn reasoning_replay_estimation_matches_route_policies() {
 #[tokio::test]
 async fn revert_and_usage_suite_1() {
     write_revert_redo_and_prompt_commit().await;
-    bash_git_and_concurrent_edit_revert_and_redo().await;
-    shared_bash_span_and_file_tool_keep_revert_attribution().await;
-    undo_after_git_exclude_edit().await;
-    undo_after_linked_worktree_git_exclude_edit().await;
-}
-
-#[tokio::test]
-async fn revert_and_usage_suite_2() {
-    undo_keeps_earlier_bash_receipt_when_later_call_ignores_file().await;
-    undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir().await;
-    abort_preserves_published_and_interrupted_bash_file_receipts().await;
-    failed_bash_breaks_clean_span_before_the_next_mutation().await;
+    undo_restores_structured_edits_and_leaves_shell_changes().await;
     revert_validation_busy_oversized_and_read_timeout().await;
 }
 
 #[tokio::test]
-async fn revert_and_usage_suite_3() {
+async fn revert_and_usage_suite_2() {
     usage_attribution_across_fallback_retry_cancel_and_error().await;
     usage_projection_records_reported_and_never_estimates_missing().await;
     bundle_usage_tree_scope_folds_descendants_and_merges_totals().await;
 }
 
 #[test]
-fn revert_and_usage_suite_4() {
+fn revert_and_usage_suite_3() {
     calibrated_tokenizer_accuracy_safety_and_blobs();
     token_accounting_modes_cache_anchor_and_tool_payloads();
     reasoning_replay_estimation_matches_route_policies();

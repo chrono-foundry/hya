@@ -19,7 +19,6 @@ mod stream_round;
 mod summary;
 mod tool_completion;
 mod tool_error;
-mod tool_reservation;
 mod turn;
 mod turn_end;
 mod turn_gate;
