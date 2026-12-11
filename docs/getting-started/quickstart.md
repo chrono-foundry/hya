@@ -67,7 +67,7 @@ You can adjust modes (`Shift+Tab`) or edit saved rules anytime—see [Projects &
 ## 5. Review `/diff` and `/undo`
 
 - **Inspect changes:** Type `/diff` and press **Enter** to open a side-by-side Git diff of your working tree (`Esc` closes the view).
-- **Rewind safely:** Not happy with the last change? Run `/undo`. Hya rolls back both the last conversation turn *and* every file edit it made on disk (`/redo` brings it right back).
+- **Rewind a turn.** Run `/undo` to roll back the conversation and restore files changed with structured tools such as `write` and `edit`. Files changed only by shell commands stay as they are. Run `/redo` to restore the undone turn.
 
 ## Everyday cheat sheet
 

@@ -10,27 +10,183 @@ use hya_native_v3_wire::domain::{
     AgentName, FinishReason, ModelRef, PartProjection, Role, SessionKind, ToolCallId, ToolSchema,
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::stream_governor::Permit;
 use super::tool_completion::lock;
-use super::tool_reservation::ToolReservation;
-use super::turn::tool_gate::{ExecutionContext, TurnContext, execute_body, reserve_and_capture};
+use super::turn::tool_gate::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use super::{AgentSpec, CreateSession, authorize_tool_call};
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, ToolVisibilityOutcome, TurnHookGrants};
 use crate::engine::store_bridge::ToolResultBatch;
 use crate::provider::ReasoningEffort;
-use crate::tool::effects::Candidate;
+use crate::tool::effects::{Candidate, EffectClass, Exclusivity, ToolCallEffects};
 use crate::tool::{
     Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
     ToolError, ToolNamespace, ToolOperation, ToolPermission,
 };
 
+type ResolveEffects = Box<dyn Fn() -> ToolCallEffects + Send + Sync>;
+
+#[derive(Default)]
+pub(super) struct NestedCalls {
+    queue: std::sync::Mutex<NestedQueue>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct NestedQueue {
+    calls: Vec<PendingCall>,
+    path_generation: u64,
+    active_mutations: usize,
+}
+
+struct PendingCall {
+    id: ToolCallId,
+    prepared: Option<PreparedEffects>,
+    started: Option<ToolCallEffects>,
+}
+
+struct PreparedEffects {
+    resolve: ResolveEffects,
+    effects: ToolCallEffects,
+    generation: u64,
+}
+
+impl PreparedEffects {
+    fn current(&mut self, generation: u64, mutation_in_progress: bool) -> &ToolCallEffects {
+        if self.generation != generation || mutation_in_progress {
+            self.effects = (self.resolve)();
+            self.generation = generation;
+        }
+        &self.effects
+    }
+}
+
+fn may_mutate(effects: &ToolCallEffects) -> bool {
+    effects.effect_class != EffectClass::ReadOnly
+        || effects.exclusivity == Exclusivity::Exclusive
+        || !effects.write_set.is_empty()
+}
+
+struct NestedCall<'a> {
+    calls: &'a NestedCalls,
+    id: ToolCallId,
+}
+
+impl NestedCalls {
+    fn enqueue(&self, id: ToolCallId) -> NestedCall<'_> {
+        lock(&self.queue).calls.push(PendingCall {
+            id,
+            prepared: None,
+            started: None,
+        });
+        NestedCall { calls: self, id }
+    }
+}
+
+impl NestedCall<'_> {
+    async fn admit(
+        &self,
+        resolve: ResolveEffects,
+        cancel: &CancellationToken,
+    ) -> Result<ToolCallEffects, ToolError> {
+        let calls = self.calls;
+        {
+            let mut queue = lock(&calls.queue);
+            let prepared = PreparedEffects {
+                effects: resolve(),
+                resolve,
+                generation: queue.path_generation,
+            };
+            let call = queue
+                .calls
+                .iter_mut()
+                .find(|call| call.id == self.id)
+                .unwrap_or_else(|| unreachable!("queued nested call"));
+            call.prepared = Some(prepared);
+        }
+        calls.changed.notify_waiters();
+        loop {
+            let changed = calls.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            {
+                let mut queue = lock(&calls.queue);
+                let generation = queue.path_generation;
+                let mutation_in_progress = queue.active_mutations != 0;
+                let idx = queue
+                    .calls
+                    .iter()
+                    .position(|call| call.id == self.id)
+                    .unwrap_or_else(|| unreachable!("queued nested call"));
+                let (earlier, rest) = queue.calls.split_at_mut(idx);
+                let call = &mut rest[0];
+                let effects = call
+                    .prepared
+                    .as_mut()
+                    .unwrap_or_else(|| unreachable!("prepared nested call"))
+                    .current(generation, mutation_in_progress);
+                // A running mutation may already have retargeted a path. Keep
+                // comparing against both the refreshed and original footprints.
+                if !earlier.iter_mut().any(|entry| {
+                    let current = entry
+                        .prepared
+                        .as_mut()
+                        .map(|prepared| prepared.current(generation, mutation_in_progress));
+                    ToolCallEffects::waits_for_earlier(current, Some(effects))
+                        || entry.started.as_ref().is_some_and(|started| {
+                            ToolCallEffects::waits_for_earlier(Some(started), Some(effects))
+                        })
+                }) {
+                    let effects = effects.clone();
+                    call.started = Some(effects.clone());
+                    queue.active_mutations += usize::from(may_mutate(&effects));
+                    return Ok(effects);
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = changed => {}
+            }
+        }
+    }
+}
+
+impl Drop for NestedCall<'_> {
+    fn drop(&mut self) {
+        {
+            let mut queue = lock(&self.calls.queue);
+            let idx = queue
+                .calls
+                .iter()
+                .position(|call| call.id == self.id)
+                .unwrap_or_else(|| unreachable!("queued nested call"));
+            if queue
+                .calls
+                .remove(idx)
+                .started
+                .as_ref()
+                .is_some_and(may_mutate)
+            {
+                queue.active_mutations -= 1;
+                queue.path_generation += 1;
+            }
+        }
+        self.calls.changed.notify_waiters();
+    }
+}
+
 pub(super) struct TurnNestedTools {
     pub(super) tc: Arc<TurnContext>,
+    pub(super) calls: NestedCalls,
     pub(super) overloaded: Arc<AtomicBool>,
     pub(super) leaf: Weak<std::sync::Mutex<Option<Permit>>>,
     pub(super) activation_hooks: Option<Arc<HookChain>>,
@@ -38,7 +194,6 @@ pub(super) struct TurnNestedTools {
     pub(super) after_hooks: Option<Arc<HookChain>>,
     pub(super) hook_grants: TurnHookGrants,
     pub(super) shell_jobs: TaskTracker,
-    pub(super) parent_reservation: Arc<std::sync::Mutex<Weak<ToolReservation>>>,
     pub(super) caller: String,
     pub(super) stamps: Arc<Mutex<BTreeMap<String, FileStamp>>>,
     pub(super) base: ToolCtx,
@@ -71,6 +226,7 @@ impl TurnNestedTools {
         }
         self.release_leaf();
         let call = ToolCallId::new();
+        let nested_call = self.calls.enqueue(call);
         let mut hctx = self.hook_ctx(
             call,
             name,
@@ -110,6 +266,22 @@ impl TurnNestedTools {
         } else {
             None
         };
+        let input = Arc::new(input);
+        let reported = reported.map(Arc::new);
+        let ef = nested_call
+            .admit(
+                Box::new({
+                    let (tc, resolved, input, reported) = (
+                        self.tc.clone(),
+                        resolved.clone(),
+                        input.clone(),
+                        reported.clone(),
+                    );
+                    move || tc.effects(&resolved, &input, reported.as_deref())
+                }),
+                &self.base.cancel,
+            )
+            .await?;
         let perm = self
             .perm(self.activation_hooks.as_ref())
             .await
@@ -121,35 +293,19 @@ impl TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
-        let ef = self.effects(&resolved, &input, reported.as_ref());
         hctx.effect = self.after_hooks.as_ref().map(|_| ef.effect_class);
         let mut after_hooks = self
             .after_hooks
             .as_deref()
             .filter(|h| h.has_tool_after(name, hctx.effect));
-        let mut after_in = after_hooks.map(|_| input.clone());
+        let mut after_in = after_hooks.map(|_| (*input).clone());
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
-        let (result, mut capture, mut reservation) = loop {
-            let parent = lock(&self.parent_reservation).upgrade();
-            let Some((slot, res, cap, _, _)) = reserve_and_capture(
-                &self.tc,
-                &resolved,
-                &input,
-                &ctx,
-                Some(&ef),
-                reported.as_ref(),
-                parent,
-                None,
-                None,
-            )
-            .await?
-            else {
-                unreachable!("nested calls have no cached footprint")
-            };
+        let (result, mut capture) = loop {
+            let (slot, cap) = prepare_capture(&resolved, &input, &ctx, reported.as_deref()).await?;
             self.validate().await.map_err(core_err)?;
-            let run_in = input.clone();
+            let run_in = (*input).clone();
             if let Some(r) = perm
                 .dispatch(gen_id, async {
                     let _p = self.engine.stream_governor.leaf(
@@ -165,7 +321,7 @@ impl TurnNestedTools {
                             &resolved,
                             &ctx,
                             run_in,
-                            res.as_ref(),
+                            Some(&ef),
                             &self.shell_jobs,
                             &exec,
                             slot,
@@ -174,13 +330,12 @@ impl TurnNestedTools {
                 })
                 .await
             {
-                break (r, cap, res);
+                break (r, cap);
             }
-            drop(res);
             (ctx.permission, gen_id) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
         };
-        exec.take_secondary(&mut reservation, &mut capture).await;
+        exec.take_secondary(&mut capture).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
@@ -247,15 +402,7 @@ impl TurnNestedTools {
                 staged: Vec::new(),
             };
             self.engine
-                .emit_tool_result_with_staged(
-                    self.claim(),
-                    self.session,
-                    batch,
-                    staged,
-                    None,
-                    reservation,
-                    comp,
-                )
+                .emit_tool_result_with_staged(self.claim(), self.session, batch, staged, None, comp)
                 .await
                 .map_err(core_err)?;
         } else {
@@ -501,5 +648,136 @@ impl NestedTools for TurnNestedTools {
         req: NestedAgentRunRequest,
     ) -> BoxFuture<'a, Result<NestedAgentRunOutcome, ToolError>> {
         Box::pin(self.run_agent_inner(req))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+    use std::path::Path;
+
+    fn edit(path: &'static str) -> ResolveEffects {
+        Box::new(move || {
+            ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent).with_path(
+                Path::new("."),
+                Some(path),
+                true,
+                true,
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn nested_edits_wait_for_overlapping_paths_only() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let first = calls.enqueue(ToolCallId::new());
+        let overlapping = calls.enqueue(ToolCallId::new());
+        let disjoint = calls.enqueue(ToolCallId::new());
+
+        first.admit(edit("a.txt"), &cancel).await.unwrap();
+        let waiting = overlapping.admit(edit("a.txt"), &cancel);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        disjoint
+            .admit(edit("b.txt"), &cancel)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+
+        drop(first);
+        waiting.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_mutation_refreshes_paths_without_losing_started_footprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        std::fs::write(wd.join("a.txt"), "").unwrap();
+        std::fs::write(wd.join("b.txt"), "").unwrap();
+        std::os::unix::fs::symlink("b.txt", wd.join("alias.txt")).unwrap();
+
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let reader = calls.enqueue(ToolCallId::new());
+        let shell = calls.enqueue(ToolCallId::new());
+        let new_target = calls.enqueue(ToolCallId::new());
+        let old_target = calls.enqueue(ToolCallId::new());
+
+        let root = wd.to_path_buf();
+        reader
+            .admit(
+                Box::new(move || {
+                    ToolCallEffects::read_only().with_path(&root, Some("alias.txt"), true, false)
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        shell
+            .admit(
+                Box::new(|| {
+                    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Concurrent)
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink("a.txt", wd.join("new-alias")).unwrap();
+        std::fs::rename(wd.join("new-alias"), wd.join("alias.txt")).unwrap();
+        drop(shell);
+
+        let write = |name: &'static str| -> ResolveEffects {
+            let root = wd.to_path_buf();
+            Box::new(move || {
+                ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+                    .with_path(&root, Some(name), false, true)
+            })
+        };
+        let write_new = new_target.admit(write("a.txt"), &cancel);
+        let write_old = old_target.admit(write("b.txt"), &cancel);
+        tokio::pin!(write_new, write_old);
+        assert!(write_new.as_mut().now_or_never().is_none());
+        assert!(write_old.as_mut().now_or_never().is_none());
+        drop(reader);
+        write_new.now_or_never().unwrap().unwrap();
+        write_old.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_serial_call_orders_waiting_calls_and_cancellation_releases_it() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let first = calls.enqueue(ToolCallId::new());
+        let serial = calls.enqueue(ToolCallId::new());
+        let later = calls.enqueue(ToolCallId::new());
+        first.admit(edit("a.txt"), &cancel).await.unwrap();
+
+        let serial_cancel = CancellationToken::new();
+        let later_effects = later.admit(edit("b.txt"), &cancel);
+        tokio::pin!(later_effects);
+        assert!(
+            later_effects.as_mut().now_or_never().is_none(),
+            "earlier unresolved call"
+        );
+        {
+            let serial_effects = serial.admit(
+                Box::new(|| ToolCallEffects::for_permission(ToolPermission::Mcp)),
+                &serial_cancel,
+            );
+            tokio::pin!(serial_effects);
+            assert!(serial_effects.as_mut().now_or_never().is_none());
+            assert!(
+                later_effects.as_mut().now_or_never().is_none(),
+                "earlier queued barrier"
+            );
+
+            serial_cancel.cancel();
+            assert!(matches!(serial_effects.await, Err(ToolError::Cancelled)));
+        }
+        drop(serial);
+        later_effects.now_or_never().unwrap().unwrap();
     }
 }

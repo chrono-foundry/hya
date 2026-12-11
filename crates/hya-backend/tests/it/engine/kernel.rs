@@ -4494,7 +4494,7 @@ fn init_git(dir: &Path) {
 }
 
 async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
-    // 1. Inside git: write, edit, bash, identical write record prior blobs and stamps.
+    // 1. In a Git worktree, only structured edits have prior blobs.
     let fx = fixture(
         "file-mutations",
         FakeProvider::scripted_turns(vec![
@@ -4531,35 +4531,31 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
             Event::FilesObserved {
                 external, files, ..
             } => {
-                assert!(!external);
                 let [file] = files.as_slice() else {
                     panic!("expected one stamp: {files:?}");
                 };
                 assert!(file.mtime_ns.is_some());
-                sizes.push(file.size.unwrap());
+                sizes.push((*external, file.size.unwrap()));
             }
             _ => {}
         }
     }
-    assert_eq!(sizes, [6, 4, 10, 10]);
-    assert_eq!(changes.len(), 3);
+    assert_eq!(sizes, [(false, 6), (false, 4), (true, 10), (false, 10)]);
+    assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].before, FileState::Absent);
-    for (file, bytes) in [(changes[1], b"hello\n".as_slice()), (changes[2], b"bye\n")] {
-        let FileState::Stored { hash, .. } = &file.before else {
-            panic!("missing prior content: {file:?}");
-        };
-        assert_eq!(
-            fx.store
-                .file_blob(fx.session, hash)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(bytes)
-        );
-    }
-    assert!(changes[2].observed);
+    let FileState::Stored { hash, .. } = &changes[1].before else {
+        panic!("missing prior content: {:?}", changes[1]);
+    };
+    assert_eq!(
+        fx.store
+            .file_blob(fx.session, hash)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"hello\n".as_slice())
+    );
 
-    // 2. Outside git: shell edits are recorded as the command's own observation, never external.
+    // 2. Outside Git, the next round observes the change to the known file.
     let nogit = fixture(
         "file-shell-no-git",
         FakeProvider::scripted_turns(vec![
@@ -4576,11 +4572,10 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
         .unwrap();
     let a = nogit.dir.join("a.txt");
     let log2 = nogit.log().await;
-    assert!(
-        !log2
-            .iter()
-            .any(|e| matches!(e, Event::FilesObserved { external: true, .. }))
-    );
+    assert!(log2.iter().any(|e| matches!(
+        e, Event::FilesObserved { external: true, files, .. }
+            if files.iter().any(|f| Path::new(&f.path) == a && f.size == Some(12))
+    )));
     let own: Vec<&Path> = log2
         .iter()
         .filter_map(|e| match e {
@@ -4593,7 +4588,7 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
         })
         .flatten()
         .collect();
-    assert_eq!(own, [a.as_path(), a.as_path(), a.as_path()]);
+    assert_eq!(own, [a.as_path(), a.as_path()]);
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "hello\nshell\n");
 }
 
@@ -4683,7 +4678,7 @@ async fn outside_edits_between_rounds_and_during_shell() {
         matches!(&next.event, Event::StepStarted { step: 1, view: Some(v), .. } if v.cut == *seq)
     );
 
-    // 2. Outside edits during a git-tracked shell call are recorded as its changes.
+    // 2. Watches observe known files changed during a shell call.
     let mut fx2 = fixture(
         "file-sleep",
         FakeProvider::scripted_turns(vec![
@@ -4699,7 +4694,7 @@ async fn outside_edits_between_rounds_and_during_shell() {
     let bash = fx2.tools.iter_mut().find(|t| t.name() == "bash").unwrap();
     *bash = Arc::new(ShellWithConcurrentEdit(Arc::clone(bash)));
     fx2.turn("work", &CancellationToken::new()).await.unwrap();
-    let (a2, b2) = (fx2.dir.join("a.txt"), fx2.dir.join("b.txt"));
+    let a2 = fx2.dir.join("a.txt");
     let log2 = fx2.log().await;
     let changed: Vec<Vec<&Path>> = log2
         .iter()
@@ -4710,18 +4705,24 @@ async fn outside_edits_between_rounds_and_during_shell() {
             _ => None,
         })
         .collect();
+    assert_eq!(changed, [vec![a2.as_path()]]);
+    let outside_sizes: Vec<_> = log2
+        .iter()
+        .filter_map(|e| match e {
+            Event::FilesObserved {
+                external: true,
+                files,
+                ..
+            } => Some(files),
+            _ => None,
+        })
+        .flatten()
+        .filter(|f| Path::new(&f.path) == a2)
+        .map(|f| (Path::new(&f.path), f.size))
+        .collect();
     assert_eq!(
-        changed,
-        [
-            vec![a2.as_path()],
-            vec![a2.as_path()],
-            vec![a2.as_path(), b2.as_path()]
-        ]
-    );
-    assert!(
-        !log2
-            .iter()
-            .any(|e| matches!(e, Event::FilesObserved { external: true, .. }))
+        outside_sizes,
+        [(a2.as_path(), Some(12)), (a2.as_path(), Some(7))]
     );
 }
 

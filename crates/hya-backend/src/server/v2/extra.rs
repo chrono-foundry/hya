@@ -832,11 +832,12 @@ pub(super) async fn open_mcp_session(
             .await
             .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
         let exports = prep
-            .tools()
-            .into_iter()
-            .map(|t| {
-                let n = t.name().to_owned();
-                RuntimeSourceExport::tool(&n, &n, Vec::new(), t, ToolPermission::Mcp)
+            .tools_with_effects()
+            .iter()
+            .map(|(tool, effects)| {
+                let name = tool.name();
+                RuntimeSourceExport::tool(name, name, Vec::new(), tool.clone(), ToolPermission::Mcp)
+                    .with_effect_selector(effects.clone())
             })
             .collect();
         sources.push(

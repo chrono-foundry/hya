@@ -25,28 +25,19 @@ use tokio_util::task::TaskTracker;
 
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
-use super::super::stream_governor::StreamGovernor;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
-use super::super::tool_reservation::{
-    self, Footprint, Reservation, ToolReservation, WorkspaceEpoch, collect_effects_paths,
-    normalize_epoch_path,
-};
-use super::super::turn_gate::TurnHold;
 use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
-use crate::core_kernel::kernel::file_snapshot::{
-    BatchBlobBudget, CapturedFiles, FileCapture, observation,
-};
-use crate::core_kernel::kernel::tools::blocking_mutation::with_reservation;
-use crate::core_kernel::kernel::tools::process_group::{track_capture_job, with_shell_job_context};
+use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
+use crate::core_kernel::kernel::tools::blocking_mutation::track;
+use crate::core_kernel::kernel::tools::process_group::with_shell_job_context;
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
 use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
 use crate::engine::TurnBinding;
 use crate::engine::hooks::{
     HookChain, HookPoint, ToolVisibilityOutcome, TurnHookGrants, activation_hook_for,
-    scope_optional_activation_hooks,
 };
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
@@ -313,150 +304,6 @@ fn remove_artifact(a: &OwnedArtifact) -> io::Result<()> {
         let _ = std::fs::remove_dir(p);
     }
     Ok(())
-}
-
-struct PendingBashCapture {
-    tc: Arc<TurnContext>,
-    call: ToolCallId,
-    activation: Option<Arc<HookChain>>,
-    files: FileCapture,
-    _res: Option<Arc<ToolReservation>>,
-    _turn: Option<TurnHold>,
-}
-
-impl PendingBashCapture {
-    async fn commit(self) -> Result<(), CoreError> {
-        let cancel = CancellationToken::new();
-        let comp = self
-            .tc
-            .engine
-            .lock_tool_completion(self.tc.session, &cancel)
-            .await?;
-        let watch = (&self.tc.engine.workspace_watches, self.tc.wd());
-        let (blobs, changed, stamps) = self
-            .files
-            .clone()
-            .finish_span(
-                &self.tc.engine.store,
-                self.tc.session,
-                self.tc.message,
-                Some(self.call),
-                None,
-                watch,
-                &mut BatchBlobBudget::default(),
-            )
-            .await?;
-        let events: Vec<_> = changed
-            .into_iter()
-            .chain(observation(self.tc.session, false, stamps))
-            .collect();
-        if !events.is_empty() {
-            let batch = ToolResultBatch {
-                blobs,
-                events,
-                staged: Vec::new(),
-            };
-            scope_optional_activation_hooks(
-                self.tc.session,
-                self.activation,
-                self.tc.engine.publish_tool_results(
-                    self.tc.claim(),
-                    self.tc.session,
-                    vec![batch],
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    comp,
-                ),
-            )
-            .await?;
-        }
-        drop((self._res, self._turn));
-        Ok(())
-    }
-}
-
-struct BashCapture {
-    pending: Option<PendingBashCapture>,
-    jobs: TaskTracker,
-    cancel: CancellationToken,
-    rt: tokio::runtime::Handle,
-}
-
-impl BashCapture {
-    fn new(
-        tc: Arc<TurnContext>,
-        call: ToolCallId,
-        files: FileCapture,
-        res: Option<Arc<ToolReservation>>,
-        cancel: CancellationToken,
-    ) -> Self {
-        let (_turn, activation) = (
-            tc.engine.turn_gate.hold(tc.session, tc.message),
-            activation_hook_for(tc.session),
-        );
-        Self {
-            jobs: TaskTracker::new(),
-            cancel,
-            rt: tokio::runtime::Handle::current(),
-            pending: Some(PendingBashCapture {
-                tc,
-                call,
-                activation,
-                files,
-                _res: res,
-                _turn,
-            }),
-        }
-    }
-
-    fn armed(&self) -> &PendingBashCapture {
-        self.pending
-            .as_ref()
-            .unwrap_or_else(|| unreachable!("armed capture"))
-    }
-
-    fn disarm(mut self) {
-        self.pending.take();
-    }
-
-    async fn snapshot(
-        &self,
-        call: Option<ToolCallId>,
-        budget: &mut BatchBlobBudget,
-    ) -> Result<CapturedFiles, CoreError> {
-        let p = self.armed();
-        p.files
-            .clone()
-            .finish_span(
-                &p.tc.engine.store,
-                p.tc.session,
-                p.tc.message,
-                call,
-                None,
-                (&p.tc.engine.workspace_watches, p.tc.wd()),
-                budget,
-            )
-            .await
-    }
-}
-
-impl Drop for BashCapture {
-    fn drop(&mut self) {
-        let Some(p) = self.pending.take() else {
-            return;
-        };
-        self.cancel.cancel();
-        self.jobs.close();
-        let jobs = self.jobs.clone();
-        self.rt.spawn(async move {
-            jobs.wait().await;
-            let call = p.call;
-            if let Err(error) = p.commit().await {
-                tracing::warn!(%call, %error, "abandoned Bash file capture failed");
-            }
-        });
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -745,54 +592,11 @@ struct Slot {
     call: ToolCall,
     prepared: Result<PreparedCall, String>,
     consent: Option<Result<CallConsent, PermissionError>>,
-    epoch: Option<WorkspaceEpoch>,
-}
-
-fn base_watch_paths(ctx: &TurnContext) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(1 + ctx.workspace.roots.len());
-    let wd = normalize_epoch_path(ctx.wd());
-    paths.push(wd);
-    for r in &ctx.workspace.roots {
-        let p = normalize_epoch_path(r);
-        if !paths.iter().any(|existing| existing == &p) {
-            paths.push(p);
-        }
-    }
-    paths
-}
-
-fn step_watch_paths(ctx: &TurnContext, slots: &[Option<Slot>]) -> Vec<PathBuf> {
-    let mut paths = base_watch_paths(ctx);
-    for slot in slots.iter().flatten() {
-        if let Ok(p) = &slot.prepared {
-            if let Some(ef) = &p.effects {
-                collect_effects_paths(ef, &mut paths);
-            }
-            if let Some(cwd) = p.input["cwd"].as_str() {
-                let resolved = normalize_epoch_path(&tpath::resolve_file(ctx.wd(), cwd));
-                if !paths.iter().any(|existing| existing == &resolved) {
-                    paths.push(resolved);
-                }
-            }
-        }
-    }
-    paths
 }
 
 impl Slot {
     fn effects(&self) -> Option<&ToolCallEffects> {
         self.prepared.as_ref().ok()?.effects.as_ref()
-    }
-
-    fn shell_cwd(&self, wd: &Path) -> Option<PathBuf> {
-        let p = self.prepared.as_ref().ok()?;
-        let (r, _) = p.tool.as_ref().ok()?;
-        self.consent.as_ref()?.as_ref().ok()?;
-        (r.tool.name() == "bash"
-            && p.input["command"].is_string()
-            && self.effects()?.exclusivity == Exclusivity::Exclusive)
-            .then(|| shell_cwd(wd, &p.input))
-            .flatten()
     }
 }
 
@@ -804,19 +608,12 @@ struct RunningFootprint {
 
 enum Progress<'a> {
     Done(DoneCall<'a>),
-    Parked(ToolCall, PreparedCall, DeferredApproval),
-    Retry(Slot),
+    Parked(Box<(ToolCall, PreparedCall, DeferredApproval)>),
 }
 
 enum DoneCall<'a> {
     Blocked(ToolCall, String),
     Ran(Box<RanCall<'a>>),
-}
-
-#[allow(clippy::large_enum_variant)]
-enum CaptureKind {
-    Before(FileCapture, Option<ToolCallId>),
-    Bash(BashCapture, Option<ToolCallId>),
 }
 
 struct RanCall<'a> {
@@ -831,31 +628,12 @@ struct RanCall<'a> {
     input_for_after: Option<Value>,
     effect: Option<EffectClass>,
     par_rep: Option<Result<Value, ToolError>>,
-    capture: CaptureKind,
-    shell_cwd: Option<PathBuf>,
-    shared_shell: bool,
+    capture: FileCapture,
     artifact: BashArtifactGuard,
     staged: StagedEventsGuard<'a>,
     stamps: BTreeMap<String, FileStamp>,
     time_ms: u64,
-    res: Option<Arc<ToolReservation>>,
     actual: Option<AuditDecision>,
-}
-
-struct ShellSpan {
-    capture: FileCapture,
-    cwd: PathBuf,
-    next: usize,
-    res: Arc<ToolReservation>,
-}
-
-impl ShellSpan {
-    fn accepts(&self, slot: Option<&Slot>, wd: &Path) -> bool {
-        slot.and_then(|s| s.shell_cwd(wd)).is_some_and(|cwd| {
-            (cwd.starts_with(&self.cwd) || cwd.starts_with(wd))
-                && self.capture.covers_shell_cwd(&cwd)
-        })
-    }
 }
 
 struct AuthGrant {
@@ -991,7 +769,6 @@ struct CommitAcc {
     results: Vec<ToolResultBatch>,
     artifacts: Vec<Box<dyn FnOnce() + Send>>,
     callbacks: Vec<Box<dyn FnOnce() + Send>>,
-    reservations: Vec<Arc<ToolReservation>>,
     has_staged: bool,
     budget: BatchBlobBudget,
     cp_file: Option<ToolFileCheckpoint>,
@@ -1005,7 +782,6 @@ impl CommitAcc {
             results: Vec::with_capacity(cap),
             artifacts: Vec::new(),
             callbacks: Vec::new(),
-            reservations: Vec::new(),
             has_staged: false,
             budget: BatchBlobBudget::default(),
             cp_file: None,
@@ -1026,7 +802,6 @@ impl CommitAcc {
                 std::mem::take(&mut self.results),
                 std::mem::take(&mut self.artifacts),
                 std::mem::take(&mut self.callbacks),
-                std::mem::take(&mut self.reservations),
                 comp,
             )
             .await?;
@@ -1089,7 +864,7 @@ impl TurnToolGate<'_> {
                     || wave
                         .iter()
                         .any(|(_, p): &(&ToolCall, Option<ToolCallEffects>)| {
-                            schedule_conflict(p.as_ref(), ef.as_ref())
+                            ToolCallEffects::waits_for_earlier(p.as_ref(), ef.as_ref())
                         })
                 {
                     out.extend(self.intercept_wave(hooks, &act_hooks, &wave).await?);
@@ -1278,9 +1053,6 @@ impl TurnToolGate<'_> {
         last_batch: bool,
     ) -> Result<(), CoreError> {
         let ctx = self.ctx;
-        let base_paths = base_watch_paths(&ctx);
-        let prepare_seq = tool_reservation::WORKSPACE.latest_write_seq();
-        let mut epoch = tool_reservation::WORKSPACE.epoch_for_paths(&base_paths);
         let (env, mut prepared) = match self.prepare(&calls, &mut before).await {
             Ok(v) => v,
             Err(e) => {
@@ -1304,20 +1076,9 @@ impl TurnToolGate<'_> {
                         .unwrap_or_else(|| unreachable!("prepared call")),
                     call,
                     consent: Some(Ok(CallConsent::default())),
-                    epoch: (!ctx.own_call).then_some(epoch),
                 })
             })
             .collect();
-        let mut watch_paths = step_watch_paths(&ctx, &slots);
-        let after_prepare = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
-        let mut prepared_dirty =
-            after_prepare.global != epoch.global || after_prepare.scoped > prepare_seq;
-        if !prepared_dirty && after_prepare != epoch {
-            epoch = after_prepare;
-            for slot in slots.iter_mut().flatten() {
-                slot.epoch = (!ctx.own_call).then_some(epoch);
-            }
-        }
         let finished = ctx.cancel.child_token();
         let _finish = finished.clone().drop_guard();
         let (mut parked, mut asks, mut groups) = (FuturesUnordered::new(), Vec::new(), Vec::new());
@@ -1403,13 +1164,11 @@ impl TurnToolGate<'_> {
         let subs = Arc::new(th::Batch::default());
         let mut r_ef = BTreeMap::<usize, RunningFootprint>::new();
         let mut ready = Vec::with_capacity(cap);
-        let (mut failure, mut dirty, mut span): (Option<CoreError>, bool, Option<ShellSpan>) =
-            (None, prepared_dirty, None);
-        prepared_dirty = false;
-        let _ = prepared_dirty;
+        let (mut failure, mut seen_gen) = (None, 0);
         while !pending.is_empty() {
-            let cur = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
-            if !ctx.own_call && (cur != epoch || dirty) {
+            let generation = env.fs_gen.load(Ordering::Relaxed);
+            if generation != seen_gen {
+                // Earlier mutations can change the resolution of a queued path.
                 for slot in slots.iter_mut().flatten() {
                     if let Ok(p) = &mut slot.prepared
                         && let Ok((r, _)) = &p.tool
@@ -1421,30 +1180,18 @@ impl TurnToolGate<'_> {
                         p.effects = Some(ef);
                     }
                 }
-                watch_paths = step_watch_paths(&ctx, &slots);
-                let refreshed = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
-                for slot in slots.iter_mut().flatten() {
-                    slot.epoch = Some(refreshed);
-                }
                 for fp in r_ef.values_mut() {
                     if let Some((r, i, rep)) = &fp.input {
                         let c = ctx.effects(r, i, rep.as_deref());
                         fp.current = (fp.original.as_ref() != Some(&c)).then_some(c);
                     }
                 }
-                (epoch, dirty) = (refreshed, false);
+                seen_gen = generation;
             }
-            span.take_if(|s| {
-                !r_ef.contains_key(&s.next)
-                    && (failure.is_some()
-                        || cancel.is_cancelled()
-                        || self.state.done
-                        || !s.accepts(slots[s.next].as_ref(), ctx.wd()))
-            });
             if failure.is_none() && !cancel.is_cancelled() && !self.state.done {
                 let mut earlier = Vec::new();
                 for &idx in &pending {
-                    if r_ef.len() == cap || span.as_ref().is_some_and(|s| idx > s.next) {
+                    if r_ef.len() == cap {
                         break;
                     }
                     let Some(slot) = &slots[idx] else {
@@ -1458,7 +1205,9 @@ impl TurnToolGate<'_> {
                     let ef = slot.effects();
                     let blocked = slot.consent.is_none()
                         || (slot.consent.as_ref().is_some_and(Result::is_ok)
-                            && earlier.iter().any(|p| schedule_conflict(p.as_ref(), ef)));
+                            && earlier
+                                .iter()
+                                .any(|p| ToolCallEffects::waits_for_earlier(p.as_ref(), ef)));
                     if blocked {
                         earlier.push(ef.cloned());
                         continue;
@@ -1482,15 +1231,11 @@ impl TurnToolGate<'_> {
                     );
                     let defer = self.state.defer_notices || self.state.done;
                     let grants = self.state.hook_grants.clone();
-                    let sp = span
-                        .as_ref()
-                        .filter(|s| idx == s.next)
-                        .map(|s| (s.res.clone(), s.capture.clone()));
                     let (env_ref, jobs_ref) = (&env, &jobs);
                     running.push(Box::pin(async move {
                         (
                             idx,
-                            Self::call_body(ctx, defer, grants, slot, env_ref, jobs_ref, sp).await,
+                            Self::call_body(ctx, defer, grants, slot, env_ref, jobs_ref).await,
                         )
                     }) as BoxFuture<'_, _>);
                 }
@@ -1522,68 +1267,19 @@ impl TurnToolGate<'_> {
             for (idx, res) in ready.drain(..) {
                 r_ef.remove(&idx);
                 match res {
-                    Ok(Progress::Done(mut call)) => {
+                    Ok(Progress::Done(call)) => {
                         pending.remove(&idx);
-                        let prior = span.take_if(|s| s.next == idx);
-                        if let DoneCall::Ran(ran) = &mut call
-                            && let CaptureKind::Bash(cap, attr) = &mut ran.capture
-                        {
-                            let ok = ran
-                                .result
-                                .as_ref()
-                                .is_ok_and(|o| o["exit_code"].as_i64() == Some(0));
-                            if ok && ran.shared_shell {
-                                *attr = None;
-                            }
-                            let next = idx + 1;
-                            if ok
-                                && !ran.ends_turn
-                                && !cancel.is_cancelled()
-                                && ran.after_hooks.is_none()
-                                && r_ef.is_empty()
-                                && pending.first() == Some(&next)
-                                && let Some(cwd) =
-                                    prior.map(|s| s.cwd).or_else(|| ran.shell_cwd.take())
-                                && let Some(res) = &ran.res
-                            {
-                                let sp = ShellSpan {
-                                    capture: cap.armed().files.clone(),
-                                    cwd,
-                                    next,
-                                    res: res.clone(),
-                                };
-                                if sp.accepts(slots[next].as_ref(), ctx.wd())
-                                    && sp
-                                        .capture
-                                        .shell_unchanged(&ctx.engine.workspace_watches)
-                                        .await
-                                {
-                                    if let CaptureKind::Bash(c, _) = std::mem::replace(
-                                        &mut ran.capture,
-                                        CaptureKind::Before(FileCapture::default(), None),
-                                    ) {
-                                        c.disarm();
-                                    }
-                                    span = Some(sp);
-                                }
-                            }
-                        }
                         done_calls.push(call);
                     }
-                    Ok(Progress::Parked(call, prep, appr)) => {
+                    Ok(Progress::Parked(parked_call)) => {
+                        let (call, prep, appr) = *parked_call;
                         approvals.push((call.call, appr.generation, appr.asks));
-                        dirty = true;
                         parked.push(wait_for_approval(idx, appr.wait, appr.consent));
                         slots[idx] = Some(Slot {
                             call,
                             prepared: Ok(prep),
                             consent: None,
-                            epoch: Some(epoch),
                         });
-                    }
-                    Ok(Progress::Retry(slot)) => {
-                        slots[idx] = Some(slot);
-                        dirty = true;
                     }
                     Err(e) => {
                         pending.remove(&idx);
@@ -1591,7 +1287,6 @@ impl TurnToolGate<'_> {
                         cancel.cancel();
                     }
                 }
-                span.take_if(|s| s.next == idx);
             }
             if !done_calls.is_empty() {
                 let aud = (!ctx.own_call).then_some(&mut audit);
@@ -1704,11 +1399,9 @@ impl TurnToolGate<'_> {
             mut call,
             prepared,
             consent,
-            epoch,
         }: Slot,
         env: &StepEnv,
         jobs: &TaskTracker,
-        span: Option<(Arc<ToolReservation>, FileCapture)>,
     ) -> Result<Progress<'a>, CoreError> {
         let consent = consent.unwrap_or_else(|| unreachable!("ready call has consent"));
         ctx.validate().await?;
@@ -1759,10 +1452,9 @@ impl TurnToolGate<'_> {
         };
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let nested_overload = Arc::new(AtomicBool::new(false));
-        let (mut fcap, mut ran_shell, mut bcap, mut shared_shell) =
-            (FileCapture::default(), None, None, false);
+        let mut fcap = FileCapture::default();
         let (mut ends_turn, mut notices, mut ran_mutating) = (false, Notices::Allowed, false);
-        let (mut res, mut deferred, mut retry_consent, mut actual) = (None, None, None, None);
+        let (mut deferred, mut actual) = (None, None);
         let (mut result, mut policy) = (Err(ToolError::Cancelled), ToolResultPolicy::Default);
         if let Ok((resolved, inv)) = &tool {
             policy = resolved.tool.result_policy();
@@ -1822,10 +1514,10 @@ impl TurnToolGate<'_> {
                             .await
                     };
                     let leaf = Arc::new(std::sync::Mutex::new(None));
-                    let parent_res = Arc::new(std::sync::Mutex::new(std::sync::Weak::new()));
                     tctx.nested = NestedToolPlane::new(Arc::new(
                         super::super::nested_tools::TurnNestedTools {
                             tc: Arc::clone(ctx.tc),
+                            calls: Default::default(),
                             overloaded: nested_overload.clone(),
                             leaf: Arc::downgrade(&leaf),
                             activation_hooks: act_hooks.clone(),
@@ -1833,7 +1525,6 @@ impl TurnToolGate<'_> {
                             after_hooks: tool_hooks.clone(),
                             hook_grants: hook_grants.clone(),
                             shell_jobs: jobs.clone(),
-                            parent_reservation: Arc::clone(&parent_res),
                             caller: resolved.tool.name().to_string(),
                             stamps: Arc::clone(&nested_stamps),
                             base: tctx.clone(),
@@ -1876,37 +1567,27 @@ impl TurnToolGate<'_> {
                                 }
                             }
                         }
-                        let (slot, held, cap, excl_shell, clean_span) = match reserve_and_capture(
-                            &ctx,
+                        let (slot, cap) = match prepare_capture(
                             resolved,
                             &call.input,
                             &tctx,
-                            effects.as_ref(),
                             reported.as_deref(),
-                            None,
-                            epoch,
-                            span.as_ref(),
                         )
                         .await
                         {
-                            Ok(Some(v)) => v,
-                            Ok(None) => {
-                                retry_consent = Some(consent);
-                                break Err(ToolError::Cancelled);
-                            }
+                            Ok(v) => v,
                             Err(e) => break Err(e),
                         };
-                        res = held;
                         let fs_g = env.fs_gen.load(Ordering::Relaxed);
                         if auth
                             .paths
                             .as_ref()
                             .is_some_and(|p| !p.current(&ctx.engine.workspace_watches, fs_g))
                         {
-                            (res, stale) = (None, true);
+                            stale = true;
                             continue;
                         }
-                        let (run_in, tname) = (call.input.clone(), resolved.tool.name());
+                        let run_in = call.input.clone();
                         let disp = perm
                             .dispatch_granted(
                                 &ctx.engine,
@@ -1923,48 +1604,25 @@ impl TurnToolGate<'_> {
                                         .stream_governor
                                         .acquire_leaf(resolved, ctx.session, ctx.depth, &ctx.cancel)
                                         .await?;
-                                    let read_only_bash = tname == "bash"
-                                        && run_in["command"].as_str().is_some_and(
-                                            crate::tool::effects::is_read_only_shell_command,
-                                        );
-                                    if excl_shell && tname == "bash" && !read_only_bash {
-                                        ran_shell = shell_cwd(ctx.wd(), &call.input);
-                                        shared_shell = clean_span;
-                                        bcap = Some(BashCapture::new(
-                                            Arc::clone(ctx.tc),
-                                            call.call,
-                                            cap,
-                                            res.clone(),
-                                            tctx.cancel.clone(),
-                                        ));
-                                    } else {
-                                        fcap = cap;
-                                    }
-                                    ran_mutating = !read_only_bash
-                                        && (resolved.permission
-                                            != crate::tool::ToolPermission::ReadOnly
-                                            || effects.as_ref().is_some_and(|e| {
-                                                e.effect_class != EffectClass::ReadOnly
-                                                    || e.exclusivity == Exclusivity::Exclusive
-                                            }));
-                                    if let Some(h) = &res {
-                                        *lock(&parent_res) = Arc::downgrade(h);
-                                    }
+                                    fcap = cap;
+                                    // Opaque and session-control calls can change path resolution too.
+                                    ran_mutating = effects.as_ref().is_some_and(|e| {
+                                        e.effect_class != EffectClass::ReadOnly
+                                            || e.exclusivity == Exclusivity::Exclusive
+                                            || !e.write_set.is_empty()
+                                    });
                                     let body = staged.scope(execute_body(
                                         &ctx,
                                         perm,
                                         resolved,
                                         &tctx,
                                         run_in,
-                                        res.as_ref(),
+                                        effects.as_ref(),
                                         jobs,
                                         &execution,
                                         slot,
                                     ));
-                                    let r = match &bcap {
-                                        Some(c) => track_capture_job(c.jobs.clone(), body).await,
-                                        None => body.await,
-                                    };
+                                    let r = body.await;
                                     lock(&leaf).take();
                                     r
                                 },
@@ -1973,7 +1631,7 @@ impl TurnToolGate<'_> {
                         if let Some(r) = disp {
                             break r;
                         }
-                        (res, approval, stale) = (None, None, true);
+                        (approval, stale) = (None, true);
                     };
                     ends_turn = r.is_ok() && resolved.tool.ends_turn();
                     if let Ok(o) = &r {
@@ -1987,21 +1645,6 @@ impl TurnToolGate<'_> {
                 }
             };
         }
-        if let Some(consent) = retry_consent {
-            let prep = PreparedCall {
-                input: call.input.clone(),
-                tool,
-                effects,
-                reported,
-                approval,
-            };
-            return Ok(Progress::Retry(Slot {
-                prepared: Ok(prep),
-                call,
-                consent: Some(Ok(consent)),
-                epoch,
-            }));
-        }
         if let Some(def) = deferred {
             let prep = PreparedCall {
                 input: call.input.clone(),
@@ -2010,13 +1653,13 @@ impl TurnToolGate<'_> {
                 reported,
                 approval: None,
             };
-            return Ok(Progress::Parked(call, prep, def));
+            return Ok(Progress::Parked(Box::new((call, prep, def))));
         }
         let result = match tool {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
-        execution.take_secondary(&mut res, &mut fcap).await;
+        execution.take_secondary(&mut fcap).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -2039,10 +1682,6 @@ impl TurnToolGate<'_> {
             )
             .await;
         let after_hooks = after_hooks.and_then(|_| tool_hooks.clone());
-        let capture = match bcap {
-            Some(c) => CaptureKind::Bash(c, Some(call.call)),
-            None => CaptureKind::Before(fcap, Some(call.call)),
-        };
         let stamps = std::mem::take(&mut *nested_stamps.lock().await);
         Ok(Progress::Done(DoneCall::Ran(Box::new(RanCall {
             call,
@@ -2056,14 +1695,11 @@ impl TurnToolGate<'_> {
             input_for_after,
             effect,
             par_rep,
-            capture,
-            shell_cwd: ran_shell,
-            shared_shell,
+            capture: fcap,
             artifact,
             staged,
             stamps,
             time_ms,
-            res,
             actual,
         }))))
     }
@@ -2176,31 +1812,20 @@ impl TurnToolGate<'_> {
             _ => r.par_rep,
         };
         let staged_ok = r.result.is_ok();
-        let mut bcap = None;
-        let (blobs, changed, stamps) = match r.capture {
-            CaptureKind::Bash(cap, call) => {
-                acc.cp_file = None;
-                let c = cap.snapshot(call, &mut acc.budget).await?;
-                bcap = Some(cap);
-                c
-            }
-            CaptureKind::Before(before, call) => {
-                if r.after_hooks.is_some() {
-                    acc.cp_file = None;
-                }
-                Box::pin(before.finish_in_wave(
-                    &ctx.engine.store,
-                    ctx.session,
-                    ctx.message,
-                    call,
-                    r.result.as_ref().ok(),
-                    (&ctx.engine.workspace_watches, ctx.wd()),
-                    &mut acc.budget,
-                    &mut acc.cp_file,
-                ))
-                .await?
-            }
-        };
+        if r.after_hooks.is_some() {
+            acc.cp_file = None;
+        }
+        let (blobs, changed, stamps) = Box::pin(r.capture.finish_in_wave(
+            &ctx.engine.store,
+            ctx.session,
+            ctx.message,
+            Some(r.call.call),
+            r.result.as_ref().ok(),
+            (&ctx.engine.workspace_watches, ctx.wd()),
+            &mut acc.budget,
+            &mut acc.cp_file,
+        ))
+        .await?;
         let mut events: Vec<_> = changed.into_iter().chain(own_audit).collect();
         let replaced = rep.is_some();
         let mut result = rep.unwrap_or(r.result);
@@ -2210,10 +1835,6 @@ impl TurnToolGate<'_> {
                 events,
                 staged: Vec::new(),
             });
-            if let Some(cap) = bcap {
-                acc.callbacks.push(Box::new(move || cap.disarm()));
-            }
-            acc.reservations.extend(r.res);
             acc.outcome = (false, None);
             acc.failure.get_or_insert(CoreError::Cancelled);
             return Ok(());
@@ -2330,13 +1951,9 @@ impl TurnToolGate<'_> {
             batch.staged.push(s.event);
             acc.callbacks.extend(s.on_commit);
         }
-        if let Some(cap) = bcap {
-            acc.callbacks.push(Box::new(move || cap.disarm()));
-        }
         if retains {
             acc.artifacts.push(Box::new(move || r.artifact.disarm()));
         }
-        acc.reservations.extend(r.res);
         acc.results.push(batch);
         acc.outcome = (ok, err_text);
         if acc.failure.is_none() {
@@ -2385,101 +2002,18 @@ async fn drive_while<T, O>(
     }
 }
 
-fn shell_cwd(wd: &Path, input: &Value) -> Option<PathBuf> {
-    let cwd = input["cwd"].as_str().map(|p| tpath::resolve_file(wd, p));
-    cwd.as_deref().unwrap_or(wd).canonicalize().ok()
-}
-
-fn schedule_conflict(left: Option<&ToolCallEffects>, right: Option<&ToolCallEffects>) -> bool {
-    match (left, right) {
-        (Some(l), Some(r)) => l.conflicts_with(r),
-        (None, e) | (e, None) => {
-            e.is_some_and(|e| e.barrier || e.exclusivity == Exclusivity::Exclusive)
-        }
-    }
-}
-
-pub(crate) type ReservedCapture = (
-    Option<OwnedSemaphorePermit>,
-    Option<Arc<ToolReservation>>,
-    FileCapture,
-    bool,
-    bool,
-);
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn reserve_and_capture(
-    tc: &TurnContext,
+pub(crate) async fn prepare_capture(
     resolved: &ResolvedTool,
     input: &Value,
-    tctx: &ToolCtx,
-    effects: Option<&ToolCallEffects>,
+    ctx: &ToolCtx,
     reported: Option<&ReportedEffects>,
-    parent: Option<Arc<ToolReservation>>,
-    epoch: Option<WorkspaceEpoch>,
-    span: Option<&(Arc<ToolReservation>, FileCapture)>,
-) -> Result<Option<ReservedCapture>, ToolError> {
-    let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &tctx.cancel).await?;
-    let res = if let Some((h, _)) = span {
-        Some(h.clone())
-    } else if StreamGovernor::orchestrates(resolved) {
-        None
-    } else {
-        let classify = || {
-            Footprint::new(
-                tc.effects(resolved, input, reported),
-                resolved.tool.name(),
-                input,
-                tc.wd(),
-                &tc.workspace.roots,
-            )
-        };
-        let watch_paths = epoch.map(|_| base_watch_paths(tc));
-        match tool_reservation::WORKSPACE
-            .reserve(
-                &tctx.cancel,
-                classify,
-                parent,
-                epoch.zip(watch_paths.as_deref()).map(|(e, p)| (p, e)),
-            )
-            .await?
-        {
-            Reservation::Held(h) => h,
-            Reservation::Stale => return Ok(None),
-        }
-    };
-    let tname = resolved.tool.name();
-    let read_only_bash = tname == "bash"
-        && input["command"]
-            .as_str()
-            .is_some_and(crate::tool::effects::is_read_only_shell_command);
-    let excl_shell = matches!(tname, "bash" | "shell")
-        && !read_only_bash
-        && effects.map_or_else(
-            || tc.effects(resolved, input, reported).exclusivity == Exclusivity::Exclusive,
-            |e| e.exclusivity == Exclusivity::Exclusive,
-        );
-    let clean_span = match span {
-        Some((_, p)) => p.shell_unchanged(&tc.engine.workspace_watches).await,
-        None => false,
-    };
-    let mut cap = if clean_span {
-        span.map(|(_, p)| p.clone()).unwrap_or_default()
-    } else if matches!(tname, "bash" | "shell") && !excl_shell {
-        FileCapture::default()
-    } else {
-        Box::pin(FileCapture::full_watched(
-            tname,
-            input,
-            tc.wd(),
-            &tc.engine.workspace_watches,
-        ))
-        .await
-    };
+) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
+    let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
+    let mut cap = FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await;
     if let Some(rep) = reported {
-        capture_reported_writes(&mut cap, tctx, &rep.writes).await;
+        capture_reported_writes(&mut cap, ctx, &rep.writes).await;
     }
-    Ok(Some((slot, res, cap, excl_shell, clean_span)))
+    Ok((slot, cap))
 }
 
 pub(crate) fn call_effects(
@@ -2508,7 +2042,7 @@ pub(crate) fn call_effects(
         }
     };
     if r.tool.ends_turn() {
-        ef.exclusivity = Exclusivity::Exclusive;
+        (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
     }
     ef
 }
@@ -2517,20 +2051,12 @@ pub(crate) fn call_effects(
 pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
-    secondary: Arc<Mutex<(Option<Arc<ToolReservation>>, FileCapture)>>,
+    secondary: Arc<Mutex<FileCapture>>,
 }
 
 impl ExecutionContext {
-    pub(crate) async fn take_secondary(
-        &self,
-        held: &mut Option<Arc<ToolReservation>>,
-        cap: &mut FileCapture,
-    ) {
-        let mut s = self.secondary.lock().await;
-        if let Some(last) = s.0.take() {
-            *held = Some(last);
-        }
-        cap.merge_writes(std::mem::take(&mut s.1));
+    pub(crate) async fn take_secondary(&self, cap: &mut FileCapture) {
+        cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
     }
 }
 
@@ -2560,49 +2086,6 @@ async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, targets: 
     }
 }
 
-async fn extend_reservation(
-    cancel: CancellationToken,
-    wd: PathBuf,
-    primary: Option<Arc<ToolReservation>>,
-    sec: Arc<Mutex<(Option<Arc<ToolReservation>>, FileCapture)>>,
-    targets: Vec<String>,
-    write: bool,
-) -> Result<(), ToolError> {
-    let mut s = sec.lock().await;
-    let parent = s.0.clone().or(primary);
-    let classify = || {
-        let cls = if write {
-            EffectClass::WorkspaceWrite
-        } else {
-            EffectClass::ReadOnly
-        };
-        let mut ef = ToolCallEffects::new(cls, Exclusivity::Concurrent);
-        for k in targets.iter().map(|t| ResourceKey::for_target(&wd, t)) {
-            match k {
-                Some(k) if write => {
-                    ef.write_set.insert(k);
-                }
-                Some(k) => {
-                    ef.read_set.insert(k);
-                }
-                None => ef.exclusivity = Exclusivity::Exclusive,
-            }
-        }
-        Footprint::from(ef)
-    };
-    let Reservation::Held(h) = tool_reservation::WORKSPACE
-        .reserve(&cancel, classify, parent, None)
-        .await?
-    else {
-        unreachable!()
-    };
-    s.0 = h;
-    if write {
-        s.1.add_paths(resolved_writes(&wd, &targets)).await;
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_body(
     tc: &TurnContext,
@@ -2610,38 +2093,35 @@ pub(crate) async fn execute_body(
     resolved: &ResolvedTool,
     ctx: &ToolCtx,
     input: Value,
-    res: Option<&Arc<ToolReservation>>,
+    effects: Option<&ToolCallEffects>,
     jobs: &TaskTracker,
     exec: &ExecutionContext,
     slot: Option<OwnedSemaphorePermit>,
 ) -> Result<Value, ToolError> {
     let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
-        let held = res.cloned().map(|h| h as Arc<dyn Send + Sync>);
-        return with_shell_job_context(jobs.clone(), held, body).await;
+        return with_shell_job_context(jobs.clone(), body).await;
     }
     let mutations = TaskTracker::new();
     let stager = ctx
         .session
         .and_then(|s| tc.engine.capture_event_stager(s))
         .map(|st| Arc::new(move |ev, c| st(ev, c).map_err(|e| e.to_string())) as Arc<th::Stage>);
-    let (held, wd) = (res.map(Arc::downgrade), ctx.workdir.clone());
+    let (wd, writes) = (ctx.workdir.clone(), effects.map(|e| e.write_set.clone()));
     let extend: Arc<th::Extend> = {
-        let (c, w, p, s) = (
-            ctx.cancel.clone(),
-            wd.clone(),
-            res.cloned(),
-            exec.secondary.clone(),
-        );
+        let (wd, secondary) = (wd.clone(), exec.secondary.clone());
         Arc::new(move |targets, write| {
-            Box::pin(extend_reservation(
-                c.clone(),
-                w.clone(),
-                p.clone(),
-                s.clone(),
-                targets,
-                write,
-            ))
+            let (wd, secondary) = (wd.clone(), secondary.clone());
+            Box::pin(async move {
+                if write {
+                    secondary
+                        .lock()
+                        .await
+                        .add_paths(resolved_writes(&wd, &targets))
+                        .await;
+                }
+                Ok(())
+            })
         })
     };
     let meta = th::Metadata {
@@ -2654,19 +2134,15 @@ pub(crate) async fn execute_body(
         stager,
         tasks: mutations.clone(),
         reserve: Arc::new(move |p| {
-            let h = held.as_ref()?.upgrade()?;
-            h.covers_file(&wd, p).then_some(h as Arc<dyn Send + Sync>)
+            let target = ResourceKey::for_path(&wd, p.to_str()?)?;
+            writes
+                .as_ref()?
+                .iter()
+                .any(|key| key.covers_file(&target))
+                .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
         }),
     };
-    let body = th::CONTEXT.scope(meta, body);
-    let run = async {
-        match res {
-            Some(h) => {
-                with_reservation(mutations.clone(), h.clone() as Arc<dyn Send + Sync>, body).await
-            }
-            None => body.await,
-        }
-    };
+    let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
     let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
     mutations.close();
     mutations.wait().await;

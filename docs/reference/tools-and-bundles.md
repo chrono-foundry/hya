@@ -29,6 +29,16 @@ metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` o
 `.hya/tool-output` directory disables `artifact://` handles. Large tool results
 still show a shortened excerpt, with no full-output handle.
 
+Within one assistant message, shell calls can run together. A shell call waits for earlier
+writes, and later reads and writes wait for the shell call. Calls with disjoint known
+file targets can run in parallel. An unresolved effect or a session-control call runs
+alone within its batch. Other sessions schedule their own calls independently. Nested calls
+from one Code Mode program or native tool call follow the same dependency rules.
+
+`/undo` records structured file edits. Files changed only by foreground or background
+shell commands stay as they are when you undo a turn. Workspace watches can report
+shell changes before the next model round.
+
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
@@ -110,8 +120,6 @@ The environment variable `HYA_JOB_ID` holds the job id.
   session's next turn. A job's exit `status` is `exited`, `stopped`, `timed_out`, `budget`,
   `shutdown`, or `lost`. `BackgroundJob.tty` and `BackgroundJob.notify` record how the job
   was started.
-- **Undo.** File changes a background job makes after its call returns are not part of any
-  `/undo` checkpoint.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging terminal jobs and `notify` patterns.
 

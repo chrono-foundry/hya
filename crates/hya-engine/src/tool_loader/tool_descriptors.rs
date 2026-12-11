@@ -485,7 +485,10 @@ mod tests {
         ] {
             let other = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
                 .with_path(std::path::Path::new("."), Some(p), true, true);
-            assert_eq!(peff.conflicts_with(&other), p != "unrelated.txt");
+            assert_eq!(
+                ToolCallEffects::waits_for_earlier(Some(&peff), Some(&other)),
+                p != "unrelated.txt"
+            );
         }
         for bad in [
             json!({}),

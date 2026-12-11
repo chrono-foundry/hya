@@ -18,7 +18,6 @@ tokio::task_local! { static HELD_TURNS: Vec<SessionId>; }
 
 pub(super) struct ActiveTurn {
     pub(super) id: u64,
-    holders: usize,
     grant_lifetime: GrantLifetime,
     pub(super) cancel: CancellationToken,
     pub(super) cause: Option<FinishCause>,
@@ -172,7 +171,6 @@ impl TurnGate {
             s,
             ActiveTurn {
                 id,
-                holders: 1,
                 grant_lifetime: self.grants.lifetime(s),
                 cancel: CancellationToken::new(),
                 cause: None,
@@ -290,25 +288,10 @@ impl TurnGate {
         }
     }
 
-    pub(super) fn hold(self: &Arc<Self>, s: SessionId, m: MessageId) -> Option<TurnHold> {
-        let mut st = lock(&self.state);
-        let t = st.active.get_mut(&s).filter(|t| t.message == Some(m))?;
-        t.holders += 1;
-        Some(TurnHold {
-            gate: self.clone(),
-            session: s,
-            id: t.id,
-        })
-    }
-
     fn release(&self, s: SessionId, id: u64) {
         {
             let mut st = lock(&self.state);
-            let Some(t) = st.active.get_mut(&s).filter(|t| t.id == id) else {
-                return;
-            };
-            t.holders -= 1;
-            if t.holders != 0 {
+            if st.active.get(&s).is_none_or(|t| t.id != id) {
                 return;
             }
             st.active.remove(&s);
