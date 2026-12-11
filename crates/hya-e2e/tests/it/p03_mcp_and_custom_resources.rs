@@ -904,6 +904,84 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_session_system_prompts() {
+    let env = E2eEnvBuilder::new()
+        .scripts(vec![text_step("ACP_OK"); 5])
+        .build()
+        .await
+        .unwrap();
+    std::fs::write(
+        env.project_path("AGENTS.md"),
+        "ACP fixture initial context.",
+    )
+    .unwrap();
+    let output = tokio::process::Command::from(test_command("python3"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/acp_editor.py"
+        ))
+        .arg("--system-prompts")
+        .arg(&env.backend.spec.binary)
+        .arg(env.backend.db())
+        .arg(&env.backend.url)
+        .current_dir(env.backend.project())
+        .env_remove("HYA_HOME")
+        .env_remove("HYA_MODEL")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
+        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = env.fake.requests().unwrap();
+    assert_eq!(requests.len(), 5);
+    let original = "ACP fixture first instruction.\n\nACP fixture second instruction.";
+    let replacement = "ACP fixture replacement instruction.";
+    for (index, request) in requests.iter().enumerate() {
+        let (expected, absent) = if index < 2 {
+            (original, replacement)
+        } else {
+            (replacement, original)
+        };
+        let messages = request["messages"].as_array().unwrap();
+        let system: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| serde_json::from_value::<String>(message["content"].clone()).unwrap())
+            .collect();
+        let system = system.join("\n");
+        assert!(
+            system
+                .find(expected)
+                .unwrap_or_else(|| panic!("request {index}: {system}"))
+                < system
+                    .find("ACP fixture initial context.")
+                    .unwrap_or_else(|| panic!("request {index}: {system}")),
+            "request {index}: {system}"
+        );
+        assert!(!system.contains(absent), "request {index}: {system}");
+        assert!(
+            messages
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .all(|message| {
+                    !message["content"]
+                        .to_string()
+                        .contains("ACP fixture first instruction.")
+                        && !message["content"].to_string().contains(replacement)
+                }),
+            "instructions leaked into user messages on request {index}"
+        );
+    }
+}
+
 /// T2.55 — ACP stdio, session MCP and workspace roots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
@@ -949,12 +1027,35 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             text_step("READ_ROOTS"),
             tool_step("mcp__peer__alpha", json!({})),
             text_step("SURVIVED"),
+            hya_e2e::ScriptStep::Refusal(vec!["I can’t ".into(), "answer that.".into()]),
             http_error_step(401),
             tool_step("read", json!({"path": file})),
             text_step("OUTSIDE_ROOTS"),
             tool_step("mcp__web__gamma", json!({})),
             text_step("LOADED"),
             text_step("TITLE"),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+            ),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+            ),
+            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+            text_step("PLAN_DONE"),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "add", "content": "Check plans"}]}),
+            ),
+            tool_step(
+                "todo",
+                json!({"ops": [{"op": "status", "id": "#1", "status": "completed"}]}),
+            ),
+            tool_step("todo", json!({"ops": [{"op": "remove", "id": "#1"}]})),
+            text_step("PLAN_DONE"),
+            tool_step("mcp__peer__stale", json!({})),
+            text_step("STALE_DECISION"),
         ])
         .unwrap();
     let output = tokio::process::Command::from(test_command("python3"))
@@ -965,6 +1066,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .arg(&env.backend.spec.binary)
         .arg(env.backend.db())
         .arg(&env.fake.base_url)
+        .env("HYA_ACP_FIXTURE_BACKEND", &env.backend.url)
         .current_dir(env.backend.project())
         .env_remove("HYA_HOME")
         .env_remove("HYA_MODEL")

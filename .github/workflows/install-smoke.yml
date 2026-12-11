@@ -1,8 +1,9 @@
 name: install-smoke
 
 # Runs the public one-line installer, exactly as users do, against a published
-# release on every supported target. release.yml calls it after publishing: a
-# release published with GITHUB_TOKEN fires no `release` event.
+# release on every supported target. Kept standalone (`workflow_dispatch` /
+# `workflow_call`, no `release` trigger) so post-publish smoke checks never
+# block `.github/workflows/release.yml`.
 on:
   workflow_call:
     inputs:
@@ -33,7 +34,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: ${{ vars.CI_MAC_RUNNER || 'macos-26' }}
+            runner: macos-26
     env:
       TAG: ${{ inputs.version }}
       INSTALL_URL: https://hya.ed-aisys.com/install.sh

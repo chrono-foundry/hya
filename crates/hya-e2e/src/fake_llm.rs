@@ -16,6 +16,8 @@ const TITLE_MARKER: &str = "You are a title generator.";
 pub enum ScriptStep {
     /// Stream assistant text then finish `stop`.
     Text(String),
+    /// Stream refusal text fragments then finish `content_filter`.
+    Refusal(Vec<String>),
     /// Stream `(name, arguments)` tool calls then finish `tool_calls`.
     ToolCalls(Vec<(String, Value)>),
     /// Return a non-success HTTP status before opening a stream.
@@ -123,6 +125,11 @@ async fn chat(State(shared): State<Arc<Mutex<FakeState>>>, Json(body): Json<Valu
             "stop",
             usage,
         ),
+        Some(ScriptStep::Refusal(fragments)) => {
+            let mut deltas = vec![json!({"role":"assistant"})];
+            deltas.extend(fragments.into_iter().map(|text| json!({"refusal":text})));
+            sse(&deltas, "content_filter", usage)
+        }
         Some(ScriptStep::ToolCalls(calls)) => {
             let mut deltas = Vec::with_capacity(calls.len() * 2);
             for (i, (n, a)) in calls.iter().enumerate() {

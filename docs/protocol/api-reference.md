@@ -783,7 +783,6 @@ every turn, message, and projection read hangs off a session id.
 | `DeleteSession` | `DELETE /v2/sessions/{session}` | `hya.v2.Session.DeleteSession` | `DeleteSessionRequest` | `DeleteSessionResponse` |
 | `ForkSession` | `POST /v2/sessions/{session}/fork` | `hya.v2.Session.ForkSession` | `ForkSessionRequest` | `ForkSessionResponse` |
 | `CompactSession` | `POST /v2/sessions/{session}/compact` | `hya.v2.Session.CompactSession` | `CompactSessionRequest` | `CompactSessionResponse` |
-| `SummarizeSession` | `POST /v2/sessions/{session}/summarize` | `hya.v2.Session.SummarizeSession` | `SummarizeSessionRequest` | `SummarizeSessionResponse` |
 | `RefreshSessionContext` | `POST /v2/sessions/{session}/refresh-context` | `hya.v2.Session.RefreshSessionContext` | `RefreshSessionContextRequest` | `RefreshSessionContextResponse` |
 | `RevertSession` | `POST /v2/sessions/{session}/revert` | `hya.v2.Session.RevertSession` | `RevertSessionRequest` | `RevertSessionResponse` |
 
@@ -828,11 +827,6 @@ visible messages (never those hidden by a pending revert): all of them
 ### `Session.CompactSession`
 
 Compact a session's context using the configured method ladder.
-
-
-### `Session.SummarizeSession`
-
-Produce a summary message for a session (titles, handoffs).
 
 
 ### `Session.RefreshSessionContext`
@@ -1691,7 +1685,7 @@ Pagination outcome attached to every paginated response.
 |---|---|---|
 | `session` (1) | `string` | Session identifier to stream. |
 | `since_seq` (2) | `uint64` | Skip durable events with `seq` at or below this watermark. Live-only frames (`seq = 0`) are always delivered. No history is replayed. |
-| `include_descendants` (3) | `bool` | Also deliver the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every descendant session (subagents at any depth). Such a frame's `session` names the descendant that asked, not the streamed session. Durable events stay per session. |
+| `include_descendants` (3) | `bool` | Also deliver live interaction and compaction progress frames of every descendant session (subagents at any depth). Such a frame's `session` names the originating descendant. Durable events stay per session. |
 
 ### `StreamGlobalEventsRequest`
 
@@ -1721,7 +1715,7 @@ Typed lag signal replacing the legacy SSE `resync` event name.
 
 ### `StreamEvent`
 
-One curated projected event from the event log.
+One curated projected event or live-only notification.
 
 | Field | Type | Description |
 |---|---|---|
@@ -1754,6 +1748,7 @@ One curated projected event from the event log.
 | `part_deleted` (27) | `oneof `payload`: PartDeleted` | A part was removed from a message (durable): a part deleted through `DeleteMessagePart`, or a part of a failed bare round attempt that is retried. Drop the part with this id from the message. |
 | `session_grant_changed` (28) | `oneof `payload`: SessionGrantChanged` | A process-local session grant changed (live-only). |
 | `job_updated` (29) | `oneof `payload`: JobUpdated` | A background job started, ended, or had its completion notice delivered (durable). Merge it into the job with the same id in `SessionInfo.jobs`, or append it when the id is new. |
+| `compaction_progress` (30) | `oneof `payload`: CompactionProgress` | A compaction started or ended (live-only). |
 
 ### `JobUpdated`
 
@@ -1987,6 +1982,19 @@ session, which carry no `message`.
 | `usage` (2) | `TokenUsage` | Usage of this one call (not a message sum). |
 | `model` (3) | `string` | Model that served the call (`provider/model`). |
 
+### `CompactionProgress`
+
+Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
+Delivered on the session stream and on ancestor streams with
+`include_descendants`. Pair frames in order within each session: every
+`active = true` is followed by exactly one `active = false`, also when the
+compaction fails or its caller goes away.
+
+| Field | Type | Description |
+|---|---|---|
+| `active` (1) | `bool` | True when compaction starts, false when it ends. |
+| `manual` (2) | `bool` | True for a manually requested compaction. |
+
 ### `CompactionApplied`
 
 A compaction folded part of the context behind a summary. Emitted by the
@@ -1995,7 +2003,7 @@ automatic mid-turn strategies and by a manual `CompactSession`.
 | Field | Type | Description |
 |---|---|---|
 | `until_seq` (1) | `uint64` | Sequence of this compaction record. |
-| `strategy` (2) | `string` | Strategy that fired: `native`, `local_summarizer`, `snap_compact`, `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`). |
+| `strategy` (2) | `string` | Strategy recorded by the host: `rewrite` for a host fold, or `native` when a bundle rewriter folded the context. Older records may carry other strategy names. |
 | `message` (3) | `string` | System message carrying the summary (the transcript divider). |
 | `folded_count` (4) | `uint32` | Number of messages folded behind the summary. |
 | `manual` (5) | `bool` | Whether a client asked for it (`CompactSession`) rather than the context crossing its threshold. |
@@ -3161,7 +3169,8 @@ Projection summary of one session.
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
 | `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 | `jobs` (26) | `repeated BackgroundJob` | Background jobs the core `bash` tool started in this session with `background: true`, oldest first, running and finished. |
-| `additional_roots` (28) | `repeated string` | Additional workspace roots recorded on this session, excluding its workdir and Project roots. |
+| `instructions` (28) | `optional string` | Client instructions appended to the agent's system prompt. Unset when none. |
+| `additional_roots` (29) | `repeated string` | Additional workspace roots recorded on this session, excluding its workdir and Project roots. |
 
 ### `ForkSource`
 
@@ -3217,7 +3226,8 @@ components.
 | `project_id` (8) | `string` | Project of the new root session. |
 | `kind` (9) | `SessionKind` | Kind of the new root session; unset means `SESSION_KIND_PROJECT`. |
 | `temp_chat` (10) | `bool` | Create a temp chat: a root session the server deletes, used or not, once no client has a `StreamSessionEvents` stream open on it (after the same short grace as an ephemeral session), for throwaway work such as an orchestrator's title generation. It never registers a Project: with `workdir` and no `project_id`, it joins the Project whose roots contain `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in `workdir`; no scratch directory). Ignored with `parent`; `title` and `ephemeral` do not keep it. A fork of a temp chat is an ordinary session. |
-| `additional_roots` (12) | `repeated string` | Additional workspace roots. Each must be an existing absolute directory without `..` components. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. |
+| `instructions` (12) | `optional string` | Append client instructions to the system prompt. If set, must be nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents. |
+| `additional_roots` (13) | `repeated string` | Additional workspace roots. Each must be an existing absolute directory without `..` components. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. |
 
 ### `CreateSessionResponse`
 
@@ -3273,7 +3283,15 @@ clears the existing roots. The same validation as for creation applies.
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
-| `additional_roots` (9) | `AdditionalRoots` | Replace the session's additional workspace roots when present; leave them unchanged when unset. |
+| `additional_roots` (10) | `AdditionalRoots` | Replace the session's additional workspace roots when present; leave them unchanged when unset. |
+| `instructions` (9) | `SessionInstructionsPatch` | Replace client instructions starting with the next turn. Unset leaves them unchanged. |
+
+### `SessionInstructionsPatch`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `text` (1) | `string` | New instructions (at most 64 KiB in UTF-8 bytes); empty clears them. |
 
 ### `DeleteSessionRequest`
 
@@ -3313,21 +3331,7 @@ clears the existing roots. The same validation as for creation applies.
 | Field | Type | Description |
 |---|---|---|
 | `compacted_until_seq` (1) | `uint64` | Watermark the context was compacted up to. |
-| `strategy` (2) | `string` | Compaction strategy that ran, the same name the recorded `CompactionApplied.strategy` carries. A manual compaction is always `local_summarizer`. |
-
-### `SummarizeSessionRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `session` (1) | `string` | Session identifier to summarize. |
-
-### `SummarizeSessionResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `summary_message` (1) | `string` | Id of the generated summary message. |
+| `strategy` (2) | `string` | Compaction strategy that ran, the same name the recorded `CompactionApplied.strategy` carries: `rewrite` for a host fold, or `native` when a bundle rewriter folded the context. |
 
 ### `RefreshSessionContextRequest`
 
@@ -3599,6 +3603,7 @@ Terminal reason of an assistant message.
 | `FINISH_REASON_LENGTH` | 3 | Hit an output length limit. |
 | `FINISH_REASON_CANCELLED` | 4 | Cancel token, sidecar loss, or client abort. |
 | `FINISH_REASON_ERROR` | 5 | Hard provider/tool failure after the assistant message started. |
+| `FINISH_REASON_REFUSAL` | 6 | The model refused to answer. The turn finished normally, not with an error. |
 
 ### `FinishCause`
 

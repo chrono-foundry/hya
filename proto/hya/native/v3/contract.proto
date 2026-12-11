@@ -239,6 +239,7 @@ enum FinishReason {
   FINISH_REASON_TOOL_CALLS = 3;
   FINISH_REASON_CANCELLED = 4;
   FINISH_REASON_ERROR = 5;
+  FINISH_REASON_REFUSAL = 6;
 }
 
 enum FinishCause {

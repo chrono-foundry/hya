@@ -4,10 +4,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import sys
 import tempfile
 import threading
+import time
+import urllib.request
+from urllib.request import Request, urlopen
 
 
 def mcp_result(req, name):
@@ -21,6 +25,12 @@ def mcp_result(req, name):
                            "inputSchema": {"type": "object", "properties": {}}}]}
     if method == "tools/call":
         assert req["params"]["name"] == name
+        if name == "stale":
+            # Keep this turn live until the editor sees withdrawal and sends its late decision.
+            deadline = time.monotonic() + 10
+            while not Path("stale.release").exists():
+                assert time.monotonic() < deadline, "stale interaction was not withdrawn"
+                time.sleep(0.01)
         Path(name + ".called").touch()
         return {"content": [{"type": "text", "text": name}]}
     if method == "resources/list":
@@ -75,6 +85,8 @@ class Editor:
         self.proc = proc
         self.seq = 0
         self.auth_updates = []
+        self.initialize_result = {}
+        self.capabilities = {}
 
     def send(self, **frame):
         self.proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
@@ -175,8 +187,8 @@ class Editor:
                     statuses[update["toolCallId"]] = update.get("status")
             else:
                 assert frame.get("id") == req, frame
-                reason = "cancelled" if action == "cancel" else "end_turn"
-                assert frame.get("result", {}).get("stopReason") == reason, frame
+                reason = {"cancel": "cancelled", "refuse": "refusal"}.get(action, "end_turn")
+                assert "error" not in frame and frame.get("result", {}).get("stopReason") == reason, frame
                 assert asked == (action in ("allow", "deny", "cancel", "outside roots")), (action, statuses)
                 if expected:
                     assert "".join(chunks) == expected, chunks
@@ -203,16 +215,24 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db, version=1, *flags, env=None, model=None):
+async def launch(binary, db, version=1, *flags, env=None, model=None, compaction=False,
+                 client_capabilities=None):
     model_flags = ("--model", model) if model else ()
     proc = await asyncio.create_subprocess_exec(binary, "--db", db, *model_flags, "acp", *flags,
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                env=env)
+                                                env=env, limit=1024 * 1024)
     editor = Editor(proc)
-    req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
+    client = dict(client_capabilities or {})
+    if compaction:
+        client["session"] = {**client.get("session", {}), "compaction": {}}
+    req = editor.request("initialize", protocolVersion=version, clientCapabilities=client)
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
-    capabilities = result["agentCapabilities"]
+    editor.initialize_result = result
+    capabilities = editor.capabilities = result["agentCapabilities"]
+    assert "logout" not in capabilities.get("auth", {}), result
+    if not (client_capabilities or {}).get("auth", {}).get("terminal"):
+        assert result["authMethods"] == [], result
     assert capabilities["loadSession"] is True, result
     assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
@@ -461,6 +481,38 @@ async def exited(pidfile):
     raise AssertionError(f"MCP peer {pid} survived its session")
 
 
+async def plan_updates(binary, db):
+    for supported in (True, False):
+        editor = await launch(binary, db, client_capabilities={"plan": {}} if supported else {})
+        try:
+            session = (await editor.new(Path.cwd(), []))["result"]["sessionId"]
+            updates = []
+            frame = await editor.response(editor.prompt(session, "write, update, and clear todos"), updates)
+            assert frame["result"]["stopReason"] == "end_turn", frame
+            assert "".join(u["content"]["text"] for u in updates
+                           if u["sessionUpdate"] == "agent_message_chunk") == "PLAN_DONE", updates
+            plans = [u for u in updates if u["sessionUpdate"].startswith("plan")]
+            pending = {"content": "Check plans", "priority": "medium", "status": "pending"}
+            completed = dict(pending, status="completed")
+            if supported:
+                assert [p["sessionUpdate"] for p in plans] == [
+                    "plan_update", "plan_update", "plan_removed"], plans
+                first, second, removed = plans
+                plan_id = first["plan"]["planId"]
+                assert plan_id and plan_id == second["plan"]["planId"] == removed["planId"], plans
+                assert first["plan"]["type"] == second["plan"]["type"] == "items", plans
+                assert [first["plan"]["entries"], second["plan"]["entries"]] == [
+                    [pending], [completed]], plans
+            else:
+                assert plans == [{"sessionUpdate": "plan", "entries": entries}
+                                 for entries in ([pending], [completed], [])], plans
+            await editor.result("session/delete", sessionId=session)
+        finally:
+            assert editor.proc.stdin is not None
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+
+
 async def auth_status(binary, base_url):
     """Use fresh XDG roots so no user's credentials can satisfy the probe."""
     cwd = Path.cwd()
@@ -475,23 +527,48 @@ async def auth_status(binary, base_url):
         (cfg / "permissions.toml").write_text(
             f'schema_version = 1\n[projects.{json.dumps(str(cwd))}]\ntrust = "all"\n')
 
-        async def hya(db, *args, data=None):
+        async def hya(db, *args, data=None, succeeds=True):
             proc = await asyncio.create_subprocess_exec(
                 binary, "--db", db, *args, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await asyncio.wait_for(proc.communicate(data), 15)
-            assert proc.returncode == 0, (args, out, err)
+            assert (proc.returncode == 0) == succeeds, (args, out, err)
+            return out, err
 
-        (cfg / "models.toml").write_text(
-            f'schema_version = 1\n[providers.acp_fixture]\nkind = "openai-compatible"\n'
-            f'base_url = {json.dumps(base_url)}\n[[providers.acp_fixture.models]]\nid = "model"\n')
+        providers = ("acp_fixture", "other_fixture")
+        (cfg / "models.toml").write_text('schema_version = 1\n' + ''.join(
+            f'[providers.{provider}]\nkind = "openai-compatible"\n'
+            f'base_url = {json.dumps(base_url)}\n[[providers.{provider}.models]]\nid = "model"\n'
+            for provider in providers))
         db = root / "login.db"
-        editor = await launch(binary, db, env=env)
+        terminal = {"auth": {"terminal": True}}
+        editor = await launch(binary, db, env=env, client_capabilities=terminal)
         try:
+            methods = editor.initialize_result["authMethods"]
+            assert len(methods) == len(providers), methods
+            by_id = {method["id"]: method for method in methods}
+            for provider in providers:
+                method = by_id[f"login:{provider}"]
+                assert method["type"] == "terminal", method
+                assert method["name"] == f"Sign in to {provider}", method
+                assert method["args"] == ["--login", provider], method
+            for method_id in ("login:acp_fixture", "not-advertised"):
+                rejected = await editor.response(editor.request("authenticate", methodId=method_id))
+                assert rejected["error"]["code"] == -32602, rejected
+
             status = await editor.result("auth/status")
             assert status["state"] == "unauthenticated" and not status.get("accounts"), status
+            args = by_id["login:acp_fixture"]["args"]
+            out, err = await hya(db, "acp", *args, data=b"", succeeds=False)
+            assert not out and b"no API key on stdin" in err, (out, err)
+            # The flag that message names is accepted by `hya acp --login`.
+            assert b"`--api-key-stdin`" in err, err
+            out, err = await hya(db, "acp", *args, "--api-key-stdin", data=b"", succeeds=False)
+            assert not out and b"empty API key on stdin" in err, (out, err)
             key = "acp-fixture-secret"
-            await hya(db, "auth", "login", "acp_fixture", "--api-key-stdin", data=(key + "\n").encode())
+            out, _ = await hya(db, "--model", "acp_fixture/model", "acp", "--temp", *args,
+                               data=(key + "\n").encode())
+            assert b"Saved auth token for provider 'acp_fixture'" in out, out
             opened = (await editor.new(cwd, []))["result"]
             changed = await editor.result("auth/status")
             assert changed["state"] == "authenticated", changed
@@ -499,6 +576,14 @@ async def auth_status(binary, base_url):
             assert key not in json.dumps(changed["accounts"]), changed
             assert editor.auth_updates == [changed], editor.auth_updates
             await editor.result("session/close", sessionId=opened["sessionId"])
+            # The running daemon has the new credential: only the other provider is offered.
+            second = await launch(binary, db, env=env, client_capabilities=terminal)
+            try:
+                methods = second.initialize_result["authMethods"]
+                assert [method["id"] for method in methods] == ["login:other_fixture"], methods
+            finally:
+                second.proc.stdin.close()
+                assert await asyncio.wait_for(second.proc.wait(), 6) == 0
         finally:
             editor.proc.stdin.close()
             assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
@@ -506,8 +591,11 @@ async def auth_status(binary, base_url):
 
         # Explicit offline selection needs no auth even with a saved account.
         offline_db = root / "offline.db"
-        editor = await launch(binary, offline_db, env=env, model="hya/offline")
+        editor = await launch(binary, offline_db, env=env, model="hya/offline",
+                              client_capabilities=terminal)
         try:
+            methods = editor.initialize_result["authMethods"]
+            assert [method["id"] for method in methods] == ["login:other_fixture"], methods
             status = await editor.result("auth/status")
             assert status["state"] == "not_required", status
             assert status["accounts"] == changed["accounts"], status
@@ -517,7 +605,252 @@ async def auth_status(binary, base_url):
             await hya(offline_db, "server", "stop")
 
 
+def progress_frames(url, session, ready):
+    """The `active` values of one compaction, as a second stream client of `session` sees them."""
+    frames = []
+    with urllib.request.urlopen(f"{url}/v2/sessions/{session}/events/stream", timeout=8) as stream:
+        ready.set()
+        for line in stream:
+            if line.startswith(b"data: ") and b"compactionProgress" in line:
+                frames.append(json.loads(line[6:])["event"]["compactionProgress"].get("active", False))
+                if len(frames) == 2:
+                    break
+    return frames
+
+
+async def compaction_updates(binary):
+    """Observe a real manual and automatic rewrite through ACP stdio."""
+    started, release = threading.Event(), threading.Event()
+    block = threading.Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            summarizing = "Return only the requested handoff" in json.dumps(req["messages"])
+            if summarizing and block.is_set():
+                started.set()
+                assert release.wait(12), "fixture did not unblock the model"
+            text = "FIXTURE_HANDOFF" if summarizing else "FIXTURE_REPLY"
+            chunk = json.dumps({"choices": [{"delta": {"role": "assistant", "content": text},
+                                               "finish_reason": None}]})
+            body = (f"data: {chunk}\n\n"
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass  # The cancelled rewrite closes its provider connection.
+
+        def log_message(self, format, *args):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="acp-compaction-") as tmp, \
+         ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        root = Path(tmp)
+        env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
+                   XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+                   XDG_CACHE_HOME=str(root / "cache"))
+        cfg = root / "config" / "hya"
+        cfg.mkdir(parents=True)
+        cwd = Path.cwd()
+        (cfg / "config.toml").write_text('schema_version = 3\ndefault_model = "fake/model"\n')
+        (cfg / "permissions.toml").write_text(
+            f'schema_version = 1\n[projects.{json.dumps(str(cwd))}]\ntrust = "all"\n')
+        (cfg / "models.toml").write_text(
+            'schema_version = 1\n[providers.fake]\nkind = "openai-compatible"\n'
+            f'base_url = "http://127.0.0.1:{model.server_address[1]}/v1"\n'
+            'api_key = "fixture"\n[[providers.fake.models]]\nid = "model"\n'
+            'limit = { context = 32768 }\n')
+        db = root / "compaction.db"
+        editors = []
+        long_prompt = "context pressure: " + "enough distinct words for the context " * 4300
+
+        def updates_only(updates):
+            return [u for u in updates if u["sessionUpdate"] == "compaction_update"]
+
+        def prompt(editor, session, text):
+            return editor.request("session/prompt", sessionId=session, prompt=[{"type": "text", "text": text}])
+
+        async def turn(editor, session, text):
+            updates = []
+            result = await editor.response(prompt(editor, session, text), updates)
+            assert result.get("result", {}).get("stopReason") == "end_turn", result
+            return updates_only(updates)
+
+        def lifecycle(updates, final):
+            assert [u["status"] for u in updates] == ["in_progress", final], updates
+            assert updates[0]["compactionId"] == updates[1]["compactionId"], updates
+            if final == "completed":
+                assert "FIXTURE_HANDOFF" in json.dumps(updates[1]["summary"]), updates
+
+        async def seeded(editor):
+            session = (await editor.new(cwd, []))["result"]["sessionId"]
+            for text in ("first seed", "second seed"):
+                assert not await turn(editor, session, text)
+            return session
+
+        async def cancel_mid_summarizer(editor, session, text):
+            """Cancel `text` while its summarizer call runs; returns its compaction updates."""
+            started.clear()
+            release.clear()
+            block.set()
+            req = prompt(editor, session, text)
+            updates = []
+            while not updates:
+                frame = await editor.read()
+                assert frame.get("method") == "session/update", frame
+                updates = updates_only([frame["params"]["update"]])
+            assert updates[0]["status"] == "in_progress", updates
+            assert await asyncio.to_thread(started.wait, 6), "summarizer never began"
+            editor.send(method="session/cancel", params={"sessionId": session})
+            cancelled = await editor.response(req, updates)
+            assert cancelled.get("result", {}).get("stopReason") == "cancelled", cancelled
+            release.set()
+            block.clear()
+            return updates_only(updates)
+
+        try:
+            a = await launch(binary, db, env=env, compaction=True)
+            editors.append(a)
+            manual = await seeded(a)
+            live_manual = await turn(a, manual, "/compact")
+            lifecycle(live_manual, "completed")
+            await a.result("session/close", sessionId=manual)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=manual, cwd=str(cwd), mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(manual)
+            replay = updates_only(updates)
+            assert [u["status"] for u in replay] == ["completed"], replay
+            assert replay[0]["compactionId"].startswith("msg_"), replay
+            assert replay[0]["summary"] == live_manual[1]["summary"], (replay, live_manual)
+
+            auto = await seeded(a)
+            lifecycle(await turn(a, auto, long_prompt), "completed")
+            fresh = (await a.new(cwd, []))["result"]["sessionId"]
+            lifecycle(await turn(a, fresh, long_prompt), "cancelled")
+            await a.result("session/close", sessionId=fresh)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=fresh, cwd=str(cwd), mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(fresh)
+            assert not updates_only(updates), updates
+
+            interrupted = await seeded(a)
+            lifecycle(await cancel_mid_summarizer(a, interrupted, long_prompt), "cancelled")
+            await a.result("session/close", sessionId=interrupted)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=interrupted, cwd=str(cwd),
+                                                mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(interrupted)
+            assert not updates_only(updates), updates
+
+            # A manual compaction whose caller goes away still ends for other stream clients.
+            aborted = await seeded(a)
+            status = await asyncio.create_subprocess_exec(binary, "--db", db, "server", "status", env=env,
+                                                          stdout=asyncio.subprocess.PIPE)
+            url = re.search(r"http://[0-9.:]+", (await status.communicate())[0].decode()).group(0)
+            ready = threading.Event()
+            watcher = asyncio.create_task(asyncio.to_thread(progress_frames, url, aborted, ready))
+            assert await asyncio.to_thread(ready.wait, 6), "second stream client never connected"
+            lifecycle(await cancel_mid_summarizer(a, aborted, "/compact"), "cancelled")
+            assert await asyncio.wait_for(watcher, 8) == [True, False]
+            await a.result("session/close", sessionId=manual)
+
+            b = await launch(binary, db, env=env)
+            editors.append(b)
+            silent = await seeded(b)
+            assert not await turn(b, silent, "/compact")
+            silent_auto = await seeded(b)
+            assert not await turn(b, silent_auto, long_prompt)
+            updates = []
+            loaded = await b.response(b.request("session/load", sessionId=manual, cwd=str(cwd),
+                                                mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await b.commands(manual)
+            assert not updates_only(updates), updates
+        finally:
+            release.set()
+            for editor in editors:
+                if editor.proc.returncode is None:
+                    editor.proc.stdin.close()
+                    assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+            stop = await asyncio.create_subprocess_exec(binary, "--db", db, "server", "stop", env=env)
+            await asyncio.wait_for(stop.wait(), 6)
+            model.shutdown()
+
+
+
+
+async def stale_decision(binary, db, session):
+    """Resolve a live editor request through the TUI's interaction API instead."""
+    def tui(path, body=None):
+        request = Request(os.environ["HYA_ACP_FIXTURE_BACKEND"] + path,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    editor = await launch(binary, db)
+    cwd = Path.cwd()
+    try:
+        await editor.result("session/resume", sessionId=session, cwd=str(cwd), mcpServers=[peer("stale")])
+        await editor.commands(session)
+        prompt_id = editor.prompt(session, "stale permission")
+        asked = None
+        reject = None
+        withdrawn = False
+        statuses = {}
+        chunks = []
+        while True:
+            frame = await editor.read()
+            method = frame.get("method")
+            if method == "session/request_permission":
+                assert asked is None and frame["params"]["sessionId"] == session, frame
+                asked = frame["id"]
+                calls = await asyncio.to_thread(tui, f"/v2/interactions?session={session}")
+                interaction, = calls["interactions"]
+                assert interaction["session"] == session, interaction
+                if interaction.get("group"):
+                    response = {"permissionGroup": {"decision": "PERMISSION_GROUP_DECISION_ALLOW",
+                                                    "scope": "APPROVAL_SCOPE_STEP"}}
+                else:
+                    response = {"permission": {"allowed": True, "persist": False}}
+                result = await asyncio.to_thread(tui, f"/v2/interactions/{interaction['id']}/respond", response)
+                assert result["applied"] is True, result
+                reject = next(o["optionId"] for o in frame["params"]["options"] if o["kind"] == "reject_once")
+            elif method == "$/cancel_request":
+                assert asked is not None and not withdrawn and frame["params"]["requestId"] == asked, frame
+                withdrawn = True
+                editor.send(id=asked, result={"outcome": {"outcome": "selected", "optionId": reject}})
+                await editor.proc.stdin.drain()
+                (cwd / "stale.release").touch()
+            elif method == "session/update":
+                update = frame["params"]["update"]
+                if update["sessionUpdate"] in ("tool_call", "tool_call_update") and "status" in update:
+                    statuses[update["toolCallId"]] = update["status"]
+                elif update["sessionUpdate"] == "agent_message_chunk":
+                    chunks.append(update["content"]["text"])
+            else:
+                assert frame.get("id") == prompt_id and frame["result"]["stopReason"] == "end_turn", frame
+                assert withdrawn and (cwd / "stale.called").exists(), frame
+                assert set(statuses.values()) == {"completed"}, statuses
+                assert "".join(chunks) == "STALE_DECISION", chunks
+                break
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+
+
 async def editor_main(binary, db, base_url):
+    await auth_status(binary, base_url)
     a = await launch(binary, db)
     b = await launch(binary, db)
     try:
@@ -556,6 +889,7 @@ async def editor_main(binary, db, base_url):
         await a.turn(first, "eof", None)
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")
+        await b.turn(survivor, "refuse", "I can’t answer that.")
         req = b.prompt(survivor, "credential error")
         while True:
             frame = await b.read()
@@ -570,7 +904,9 @@ async def editor_main(binary, db, base_url):
             await exited(pidfile)
         await reopen(binary, db, first)
         await temp_chat(binary, db)
-        await auth_status(binary, base_url)
+        await plan_updates(binary, db)
+        await stale_decision(binary, db, first)
+        await compaction_updates(binary)
     finally:
         for editor in (a, b):
             if editor.proc.returncode is None:
@@ -578,8 +914,92 @@ async def editor_main(binary, db, base_url):
                 await editor.proc.wait()
 
 
+def stored_sessions(daemon):
+    """IDs of the daemon's sessions, including the unused ones that `session/list` hides."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{daemon}/v2/sessions?page.limit=500&includeArchived=true") as response:
+        return {s["id"] for s in json.load(response).get("sessions", [])}
+
+
+async def system_prompts(binary, db, daemon):
+    """Drive the ACP lifecycle; Rust checks what the fake model actually received."""
+    cwd = Path.cwd()
+
+    def append(*texts):
+        return {"mode": "append", "content": [{"type": "text", "text": text} for text in texts]}
+
+    original = append("ACP fixture first instruction.", "ACP fixture second instruction.")
+    replacement = append("ACP fixture replacement instruction.")
+    invalid = [dict(original, mode="override"), append(),
+               {"mode": "append", "content": [{"type": "image", "mimeType": "image/png", "data": "AA=="}]},
+               append("x" * (64 * 1024 + 1))]
+    editor = await launch(binary, db)
+    try:
+        assert editor.capabilities["sessionCapabilities"]["systemPrompt"] == {}
+        before = stored_sessions(daemon)
+        for prompt in invalid:
+            failed = await editor.new(cwd, [], systemPrompt=prompt)
+            assert failed["error"]["code"] == -32602, failed
+            assert stored_sessions(daemon) == before, failed
+        opened = await editor.new(cwd, [], systemPrompt=original)
+        session = opened["result"]["sessionId"]
+        # The same query sees a session that `session/new` creates.
+        assert stored_sessions(daemon) == before | {session}
+        await editor.turn(session, "new instructions", "ACP_OK")
+        await editor.result("session/close", sessionId=session)
+
+        params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
+        unstartable = dict(params, mcpServers=[dict(peer("unused"), command="/missing/acp-fixture")])
+        accept = {"configId": "mode", "type": "select", "value": "accept_edits"}
+
+        async def mode():
+            options = await editor.result("session/options", cwd=str(cwd), sessionId=session)
+            return option(options, "mode")["currentValue"]
+
+        stored = await mode()
+        assert stored != accept["value"]
+        for method in ("session/load", "session/resume"):
+            # A request with one invalid part applies neither its prompt nor its `configOptions`.
+            rejected = [dict(systemPrompt=prompt, configOptions=[accept]) for prompt in invalid]
+            rejected.append(dict(systemPrompt=replacement, configOptions=[accept, accept]))
+            for parts in rejected:
+                failed = await editor.response(editor.request(method, **params, **parts))
+                assert failed["error"]["code"] == -32602, failed
+                assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+                assert await mode() == stored, failed
+            # A setup that fails keeps the stored mode and instructions: the next turn still gets the original.
+            parts = dict(systemPrompt=replacement, configOptions=[accept])
+            failed = await editor.response(editor.request(method, **unstartable, **parts))
+            assert failed["error"]["code"] == -32012, failed
+            assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+            assert await mode() == stored, failed
+        await editor.result("session/load", **params)
+        await editor.commands(session)
+        await editor.turn(session, "load retained instructions", "ACP_OK")
+        loaded = await editor.result("session/load", **params, systemPrompt=replacement, configOptions=[accept])
+        assert option(loaded, "mode")["currentValue"] == accept["value"], loaded
+        await editor.commands(session)
+        await editor.turn(session, "load replacement instructions", "ACP_OK")
+        await editor.result("session/resume", **params, systemPrompt=replacement)
+        await editor.commands(session)
+        await editor.turn(session, "resume same instructions", "ACP_OK")
+        fork = (await editor.result("session/fork", **params))["sessionId"]
+        await editor.commands(fork)
+        await editor.turn(fork, "fork inherited instructions", "ACP_OK")
+        editor.proc.stdin.close()
+        assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+            await editor.proc.wait()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--compaction":
+        asyncio.run(compaction_updates(sys.argv[2]))
+    elif sys.argv[1] == "--system-prompts":
+        asyncio.run(system_prompts(*sys.argv[2:]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

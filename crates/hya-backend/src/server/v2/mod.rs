@@ -158,7 +158,6 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/sessions/{id}" => get(core::get_session).patch(core::update_session).delete(core::delete_session);
         "/v2/sessions/{id}/fork" => post(core::fork_session);
         "/v2/sessions/{id}/compact" => post(core::compact_session);
-        "/v2/sessions/{id}/summarize" => post(core::summarize_session);
         "/v2/sessions/{id}/refresh-context" => post(core::refresh_session_context);
         "/v2/sessions/{id}/revert" => post(core::revert_session);
         "/v2/sessions/{id}/turns" => post(core::create_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES));

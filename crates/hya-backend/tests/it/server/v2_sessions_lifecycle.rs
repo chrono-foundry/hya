@@ -89,6 +89,88 @@ async fn duplicate_session_created_keeps_child_in_parent_listing() {
     );
 }
 
+#[tokio::test]
+async fn session_instructions_create_update_and_clear_over_v2() {
+    let state = state_with_provider(TextProvider).await.build();
+    let app = router(state.clone());
+    let dir = std::env::temp_dir();
+    let mut grpc = pb::session_client::SessionClient::new(grpc_channel(state).await);
+
+    let invalid = pb::CreateSessionRequest {
+        workdir: Some(dir.to_string_lossy().into_owned()),
+        instructions: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        grpc.create_session(invalid.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert!(
+        grpc.list_sessions(pb::ListSessionsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty()
+    );
+    let created = grpc
+        .create_session(pb::CreateSessionRequest {
+            instructions: Some("Use short answers.".into()),
+            ..invalid
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session
+        .unwrap();
+    assert_eq!(created.instructions.as_deref(), Some("Use short answers."));
+    let uri = format!("/v2/sessions/{}", created.id);
+
+    let unchanged = ok_patch(&app, &uri, json!({"title": "Editor session"})).await;
+    assert_eq!(unchanged["instructions"], "Use short answers.");
+    let same = ok_patch(
+        &app,
+        &uri,
+        json!({"instructions": {"text": "Use short answers."}}),
+    )
+    .await;
+    assert_eq!(same["lastSeq"], unchanged["lastSeq"]);
+    assert_err(
+        patch(
+            &app,
+            &uri,
+            json!({"title": "Must not apply", "instructions": {"text": "é".repeat(32 * 1024 + 1)}}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert_eq!(ok_get(&app, &uri).await["title"], "Editor session");
+    let replaced = ok_patch(
+        &app,
+        &uri,
+        json!({"instructions": {"text": "Use examples."}}),
+    )
+    .await;
+    assert_eq!(replaced["instructions"], "Use examples.");
+    assert_eq!(
+        grpc.update_session(pb::UpdateSessionRequest {
+            session: created.id,
+            instructions: Some(pb::SessionInstructionsPatch::default()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .instructions,
+        None
+    );
+    assert!(ok_get(&app, &uri).await.get("instructions").is_none());
+}
+
 // ---- Archive ----
 
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {

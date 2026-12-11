@@ -869,6 +869,7 @@ pub enum FinishReason {
     ToolCalls = 3,
     Cancelled = 4,
     Error = 5,
+    Refusal = 6,
 }
 impl FinishReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -883,6 +884,7 @@ impl FinishReason {
             Self::ToolCalls => "FINISH_REASON_TOOL_CALLS",
             Self::Cancelled => "FINISH_REASON_CANCELLED",
             Self::Error => "FINISH_REASON_ERROR",
+            Self::Refusal => "FINISH_REASON_REFUSAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -894,6 +896,7 @@ impl FinishReason {
             "FINISH_REASON_TOOL_CALLS" => Some(Self::ToolCalls),
             "FINISH_REASON_CANCELLED" => Some(Self::Cancelled),
             "FINISH_REASON_ERROR" => Some(Self::Error),
+            "FINISH_REASON_REFUSAL" => Some(Self::Refusal),
             _ => None,
         }
     }

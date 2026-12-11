@@ -1,7 +1,7 @@
 use super::{
     request::{
         RenderedTranscriptCache, collect_text, compacted_messages, head_marker, is_marker,
-        map_parts, sent_parts, usage_in_current_context,
+        map_parts, refused_turns, sent_parts, usage_in_current_context,
     },
     round::system_message_events,
 };
@@ -10,12 +10,16 @@ use crate::{
     tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, ToolError},
 };
 use hya_native_v3_wire::domain::{
-    AgentName, CompactionStrategy, Event, Message, MessageId, MessageProjection, PartProjection,
-    Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
+    AgentName, CompactionStrategy, Event, FinishReason, Message, MessageId, MessageProjection,
+    PartProjection, Projection, Role, SessionId, StepCut, ToolPartState, UsagePurpose,
     context::{COMPACT_CONTEXT_MARKER, marker_criteria, without_marker_criteria},
     context_tokens::{TokenAccounting, TokenAccountingMode},
 };
-use std::{collections::BTreeSet, fmt::Write as _, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt::Write as _,
+    sync::Arc,
+};
 const MARKER_USER_CHARS: usize = 48_000;
 const MARKER_USER_MSG_CHARS: usize = 8_000;
 pub(super) const CRITERIA_CHECKPOINT: &str = "[hya] Goal checkpoint:";
@@ -33,6 +37,8 @@ pub(super) enum Initiator {
 type Tracked = [(Vec<String>, usize); 2];
 struct Plan<'a> {
     proj: &'a Projection,
+    /// Refused turns are out of model context, so the summary and marker skip them too.
+    refused: HashSet<MessageId>,
     earlier_msgs: &'a [MessageProjection],
     earlier_parts: &'a [PartProjection],
     kept_msgs: &'a [MessageProjection],
@@ -73,9 +79,10 @@ async fn run_rewrite(
         pressure = pressure.map(|p| Pressure { threshold: 0, ..p });
     }
     let fired = force || pressure.is_some_and(Pressure::over);
+    let mut end = None;
     if fired && let Some(h) = cx.hooks {
         let used = pressure.map_or(0, |p| usize::try_from(p.used).unwrap_or(usize::MAX));
-        h.before(cx.session, used).await;
+        end = Some(h.before(cx.session, used, force).await);
     }
     let mut reread: Option<Arc<Projection>> = None;
     let mut ext_changed = false;
@@ -120,6 +127,7 @@ async fn run_rewrite(
                 .as_deref()
                 .map_or(0, |a| new_marker_tokens(cx.projection, a))
         };
+        drop(end);
         h.after(cx.session, tokens.unwrap_or_else(marker)).await;
     }
     if tokens.is_some() || ext_changed {
@@ -197,6 +205,7 @@ fn last_round(proj: &Projection) -> Option<u64> {
         .iter()
         .rev()
         .filter(|m| m.role == Role::Assistant && usage_in_current_context(m, marker))
+        .filter(|m| m.finish != Some(FinishReason::Refusal))
         .find_map(|m| m.usage.as_ref())?
         .last_round;
     Some(l.prompt().saturating_add(l.output))
@@ -241,6 +250,7 @@ fn plan_rewrite<'a>(
     });
     Ok(Some(Plan {
         proj,
+        refused: refused_turns(proj),
         earlier_msgs: &vis[..head],
         earlier_parts,
         kept_msgs: &vis[head..],
@@ -322,7 +332,11 @@ fn est_post(cx: &RewriteCtx<'_>, plan: &Plan<'_>, body: String, w: ModelWindow) 
         id: MessageId::new(),
         content: body,
     }];
-    for r in plan.kept_msgs {
+    for r in plan
+        .kept_msgs
+        .iter()
+        .filter(|r| !plan.refused.contains(&r.id))
+    {
         match r.role {
             Role::User => msgs.push(Message::User {
                 id: r.id,
@@ -443,7 +457,7 @@ fn render_marker(
         .messages
         .iter()
         .take_while(|r| r.id != plan.kept_head)
-        .filter(|r| r.role == Role::User)
+        .filter(|r| r.role == Role::User && !plan.refused.contains(&r.id))
         .collect::<Vec<_>>();
     if !msgs.is_empty() {
         let heading = "\n\nUser messages from the compacted part (may be shortened):";
@@ -586,6 +600,7 @@ fn format_summarizer_prompt(plan: &Plan<'_>) -> String {
         .earlier_msgs
         .iter()
         .filter(|r| !is_marker(r) && !is_criteria_checkpoint(r))
+        .filter(|r| !plan.refused.contains(&r.id))
         .map(|r| (r.role, sent_parts(r)))
         .chain(std::iter::once((Role::Assistant, plan.earlier_parts)))
     {
@@ -645,6 +660,7 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
     for parts in plan
         .earlier_msgs
         .iter()
+        .filter(|r| !plan.refused.contains(&r.id))
         .map(sent_parts)
         .chain(std::iter::once(plan.earlier_parts))
     {
@@ -673,7 +689,9 @@ fn collect_tracked(plan: &Plan<'_>) -> Tracked {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::rewrite::{CompactionHooks, ModelHost, SessionLog, Summary, Transcript};
+    use crate::tool::rewrite::{
+        CompactionEnd, CompactionHooks, ModelHost, SessionLog, Summary, Transcript,
+    };
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
     use hya_native_v3_wire::domain::{
@@ -778,9 +796,15 @@ mod tests {
     #[derive(Default)]
     struct HookLog(Mutex<Vec<&'static str>>);
     impl CompactionHooks for HookLog {
-        fn before<'a>(&'a self, _: SessionId, _: usize) -> BoxFuture<'a, ()> {
+        fn before<'a>(
+            &'a self,
+            _: SessionId,
+            _: usize,
+            _: bool,
+        ) -> BoxFuture<'a, CompactionEnd<'a>> {
             Box::pin(async move {
                 self.0.lock().unwrap().push("before");
+                Box::new(()) as CompactionEnd<'a>
             })
         }
         fn after<'a>(&'a self, _: SessionId, _: usize) -> BoxFuture<'a, ()> {
@@ -791,34 +815,41 @@ mod tests {
     }
 
     fn seed_two_turns(session: SessionId, log: &MemLog) -> (MessageId, MessageId) {
+        seed_two_turns_with(session, |event| log.push(event))
+    }
+
+    fn seed_two_turns_with(
+        session: SessionId,
+        mut push: impl FnMut(Event),
+    ) -> (MessageId, MessageId) {
         let (u1, p1) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: u1,
             role: Role::User,
             agent: None,
             model: None,
         });
-        log.push(Event::TextStart {
+        push(Event::TextStart {
             session,
             message: u1,
             part: p1,
         });
-        log.push(Event::TextDelta {
+        push(Event::TextDelta {
             session,
             message: u1,
             part: p1,
             delta: "first request ".repeat(80),
         });
         let (a1, rp) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: a1,
             role: Role::Assistant,
             agent: None,
             model: None,
         });
-        log.push(Event::ToolCallRequested {
+        push(Event::ToolCallRequested {
             session,
             message: a1,
             part: rp,
@@ -827,7 +858,7 @@ mod tests {
             input: json!({"path": "src/a.rs"}),
             provider_data: None,
         });
-        log.push(Event::ToolResult {
+        push(Event::ToolResult {
             session,
             message: a1,
             part: rp,
@@ -837,33 +868,33 @@ mod tests {
             authorization: None,
         });
         let (u2, p2) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: u2,
             role: Role::User,
             agent: None,
             model: None,
         });
-        log.push(Event::TextStart {
+        push(Event::TextStart {
             session,
             message: u2,
             part: p2,
         });
-        log.push(Event::TextDelta {
+        push(Event::TextDelta {
             session,
             message: u2,
             part: p2,
             delta: "second request".into(),
         });
         let a2 = MessageId::new();
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: a2,
             role: Role::Assistant,
             agent: None,
             model: None,
         });
-        log.push(Event::TodosUpdated {
+        push(Event::TodosUpdated {
             session,
             todos: vec![TodoItem {
                 id: "1".into(),
@@ -872,6 +903,312 @@ mod tests {
             }],
         });
         (u1, a2)
+    }
+
+    struct StoredLog<'a>(&'a crate::engine::SessionEngine);
+    impl SessionLog for StoredLog<'_> {
+        fn projection<'a>(
+            &'a self,
+            session: SessionId,
+        ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+            Box::pin(async move { Ok(self.0.read_projection_shared(session).await.unwrap()) })
+        }
+
+        fn append<'a>(
+            &'a self,
+            session: SessionId,
+            events: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            Box::pin(async move {
+                let rows = self.0.store().append_events(session, events).await.unwrap();
+                self.0.publish_envelopes(rows);
+                Ok(())
+            })
+        }
+    }
+
+    struct NativeRewriter;
+    impl Rewriter for NativeRewriter {
+        fn before_round<'a>(
+            &'a self,
+            cx: RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            self.rewrite_now(cx)
+        }
+
+        fn rewrite_now<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async move {
+                assert!(cx.hooks.is_none());
+                let messages = cx.transcript.messages(cx.projection).await?;
+                let summary = cx
+                    .models
+                    .unwrap()
+                    .compact_window(cx.model, &messages)
+                    .await?;
+                let plan = plan_rewrite(cx.projection, cx.message, Initiator::Harness, true)
+                    .unwrap()
+                    .unwrap();
+                let (mut events, _, _) = build_events(
+                    cx.session,
+                    Initiator::Harness,
+                    cx.pressure,
+                    &plan,
+                    summary.as_deref().map(|text| (false, text)),
+                    None,
+                );
+                for event in &mut events {
+                    if let Event::ContextCompacted { strategy, .. } = event {
+                        *strategy = CompactionStrategy::Native;
+                    }
+                }
+                cx.log.append(cx.session, events).await?;
+                Ok(true)
+            })
+        }
+    }
+
+    struct StalledSummarizer;
+    impl ModelHost for StalledSummarizer {
+        fn compact_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            Box::pin(std::future::pending())
+        }
+        fn summarize_window<'a>(
+            &'a self,
+            _: &'a ModelRef,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Summary, ToolError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct FailingLog<'a>(StoredLog<'a>);
+    impl SessionLog for FailingLog<'_> {
+        fn projection<'a>(
+            &'a self,
+            session: SessionId,
+        ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+            self.0.projection(session)
+        }
+
+        fn append<'a>(
+            &'a self,
+            _: SessionId,
+            _: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            Box::pin(async { Err(ToolError::Other("append failed".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_or_failed_manual_compaction_still_ends_progress_for_stream_clients() {
+        use crate::engine::bus::BusFrame;
+        use crate::engine::engine::read_in_code_tests::engine;
+
+        let engine = engine().await;
+        let model = ModelRef::new("p/m");
+        let transcript = MemTranscript(model.clone());
+        for aborted in [true, false] {
+            let session = SessionId::new();
+            let mut events = vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new("main"),
+                model: model.clone(),
+                workdir: "/w".into(),
+                project: None,
+                kind: Default::default(),
+            }];
+            let message = seed_two_turns_with(session, |e| events.push(e)).1;
+            let seeded = StoredLog(&engine);
+            seeded.append(session, events).await.unwrap();
+            let proj = seeded.projection(session).await.unwrap();
+            let failing = FailingLog(StoredLog(&engine));
+            let (stalled, summarizer) = (StalledSummarizer, FakeSummarizer(None));
+            let models: &dyn ModelHost = if aborted { &stalled } else { &summarizer };
+            let cx = RewriteCtx {
+                session,
+                message,
+                model: &model,
+                projection: &proj,
+                window: Some(ModelWindow {
+                    max_context: 100,
+                    usage_reporting: false,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                pressure: None,
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Estimate,
+                log: &failing,
+                transcript: &transcript,
+                models: Some(models),
+                hooks: Some(&engine),
+                todo_offered: false,
+                workdir: Path::new("/w"),
+            };
+            // A stream client other than the caller of the compaction.
+            let mut stream = engine.bus().subscribe_session_arc(session);
+            let run = rewrite_now(cx, &[]);
+            if aborted {
+                // The caller went away while the summarizer was running.
+                let timeout = std::time::Duration::from_millis(50);
+                assert!(tokio::time::timeout(timeout, run).await.is_err());
+            } else {
+                assert!(run.await.is_err());
+            }
+
+            let mut seen = Vec::new();
+            while let Ok(row) = stream.try_recv() {
+                if let BusFrame::Compaction(progress) = &row.frame {
+                    assert_eq!((progress.session, progress.manual), (session, true));
+                    seen.push(progress.active);
+                }
+            }
+            assert_eq!(seen, [true, false], "aborted: {aborted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_progress_is_live_and_brackets_automatic_manual_and_native_rewrites() {
+        use crate::engine::bus::BusFrame;
+        use crate::engine::engine::read_in_code_tests::engine;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let engine = engine().await;
+        let log = StoredLog(&engine);
+        let model = ModelRef::new("p/m");
+        let transcript = MemTranscript(model.clone());
+        let summarizer = FakeSummarizer(Some("fake summary".into()));
+        for (manual, native, empty) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let session = SessionId::new();
+            let mut events = vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new("main"),
+                model: model.clone(),
+                workdir: "/w".into(),
+                project: None,
+                kind: Default::default(),
+            }];
+            let message = if empty {
+                let message = MessageId::new();
+                events.push(Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                });
+                message
+            } else {
+                seed_two_turns_with(session, |e| events.push(e)).1
+            };
+            let seed_count = events.len();
+            log.append(session, events).await.unwrap();
+            let proj = log.projection(session).await.unwrap();
+            let cx = RewriteCtx {
+                session,
+                message,
+                model: &model,
+                projection: &proj,
+                window: Some(ModelWindow {
+                    max_context: 100,
+                    usage_reporting: false,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                pressure: None,
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Estimate,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&summarizer),
+                hooks: Some(&engine),
+                todo_offered: false,
+                workdir: Path::new("/w"),
+            };
+            let mut stream = engine.bus().subscribe_session_arc(session);
+            let mut durable = engine.bus().subscribe();
+            let bundle: Vec<Arc<dyn Rewriter>> = if native {
+                vec![Arc::new(NativeRewriter)]
+            } else {
+                Vec::new()
+            };
+            let changed = if manual {
+                rewrite_now(cx, &bundle).await
+            } else {
+                before_round(cx, &bundle).await
+            };
+            assert_eq!(changed.unwrap(), !empty);
+
+            let mut seen = Vec::new();
+            while let Ok(row) = stream.try_recv() {
+                match &row.frame {
+                    BusFrame::Compaction(progress) => {
+                        assert_eq!(progress.session, session);
+                        assert_eq!(progress.manual, manual);
+                        seen.push(if progress.active { "start" } else { "end" });
+                    }
+                    BusFrame::Event(env) => {
+                        if let Event::ContextCompacted { strategy, .. } = &env.event {
+                            assert_eq!(
+                                *strategy,
+                                if native {
+                                    CompactionStrategy::Native
+                                } else {
+                                    CompactionStrategy::Rewrite
+                                }
+                            );
+                            assert_ne!(env.seq, EventSeq(0));
+                            seen.push("applied");
+                        }
+                    }
+                }
+            }
+            let expected: &[_] = if empty {
+                &["start", "end"]
+            } else {
+                &["start", "applied", "end"]
+            };
+            assert_eq!(seen, expected);
+            let mut durable_count = 0;
+            loop {
+                match durable.try_recv() {
+                    Ok(row) => {
+                        assert_ne!(row.seq, EventSeq(0));
+                        durable_count += 1;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(err) => panic!("reading durable bus: {err}"),
+                }
+            }
+            let rows = engine.replay(session).await.unwrap();
+            assert_eq!(rows.len(), seed_count + durable_count);
+            let after = log.projection(session).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&*after).unwrap(),
+                serde_json::to_value(Projection::from_events(&rows)).unwrap()
+            );
+            if empty {
+                assert_eq!(after.last_seq, proj.last_seq);
+            } else {
+                let marker = compacted_messages(&after).first().unwrap();
+                assert_eq!(
+                    extract_prior_summary(marker).as_deref(),
+                    Some("fake summary")
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -942,6 +1279,112 @@ mod tests {
             extract_prior_summary(marker).as_deref(),
             Some("kept </summary> safely")
         );
+    }
+
+    #[test]
+    fn compaction_leaves_refused_turns_out_of_the_summary_marker_and_pressure() {
+        let (session, model) = (SessionId::new(), ModelRef::new("p/m"));
+        let log = MemLog(Mutex::new(Projection::default()));
+        let answer = |text: &str, read: Option<&str>, input: u64, finish: FinishReason| {
+            let (message, part) = (MessageId::new(), PartId::new());
+            log.push(Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            });
+            if let Some(path) = read {
+                let (part, call) = (PartId::new(), ToolCallId::new());
+                log.push(Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: ToolName::new("read"),
+                    input: json!({"path": path}),
+                    provider_data: None,
+                });
+                log.push(Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: json!("ok"),
+                    time_ms: 1,
+                    authorization: None,
+                });
+            }
+            log.push(Event::TextStart {
+                session,
+                message,
+                part,
+            });
+            log.push(Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text.into(),
+            });
+            log.push(Event::UsageRecorded {
+                session,
+                message: Some(message),
+                step: None,
+                model: model.clone(),
+                purpose: UsagePurpose::Turn,
+                tokens: TokenUsage {
+                    input,
+                    ..TokenUsage::default()
+                },
+            });
+            log.push(Event::MessageFinished {
+                session,
+                message,
+                role: Role::Assistant,
+                finish,
+                tokens: None,
+                cause: None,
+            });
+        };
+        log.push_user(session, "NORMAL-PROMPT".into());
+        answer(
+            "NORMAL-REPLY",
+            Some("src/normal.rs"),
+            100,
+            FinishReason::Stop,
+        );
+        log.push_user(session, "REFUSED-PROMPT".into());
+        answer(
+            "REFUSAL-TEXT",
+            Some("src/refused.rs"),
+            9_000,
+            FinishReason::Refusal,
+        );
+        log.push_user(session, "CURRENT-PROMPT".into());
+        let current = MessageId::new();
+        log.push(Event::MessageStarted {
+            session,
+            message: current,
+            role: Role::Assistant,
+            agent: None,
+            model: None,
+        });
+
+        let proj = log.snap();
+        assert_eq!(recorded_pressure(&proj, Some(1_000)).unwrap().used, 100);
+        let plan = plan_rewrite(&proj, current, Initiator::Harness, true)
+            .unwrap()
+            .unwrap();
+        let prompt = format_summarizer_prompt(&plan);
+        let tracked = collect_tracked(&plan);
+        let marker = render_marker(Initiator::Harness, &plan, None, Some(&tracked));
+        for text in [&prompt, &marker] {
+            assert!(text.contains("NORMAL-PROMPT") && text.contains("src/normal.rs"));
+            for refused in ["REFUSED-PROMPT", "REFUSAL-TEXT", "src/refused.rs"] {
+                assert!(!text.contains(refused), "{refused} in {text}");
+            }
+        }
+        assert!(prompt.contains("NORMAL-REPLY"));
     }
 
     #[tokio::test]

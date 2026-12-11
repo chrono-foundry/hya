@@ -95,7 +95,11 @@ cli_structs! {
         #[arg(short = 'c', long = "continue", conflicts_with = "resume")] continue_session: bool,
         #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1, default_missing_value = "")] resume: Option<String>,
     }
-    AcpArgs [Args, Clone, Debug, PartialEq, Eq] { #[arg(long)] temp: bool }
+    AcpArgs [Args, Clone, Debug, PartialEq, Eq] {
+        #[arg(long)] temp: bool,
+        #[arg(long, value_name = "PROVIDER", help = "Sign in on the terminal instead of serving ACP")] login: Option<String>,
+        #[arg(long = "api-key-stdin", requires = "login", help = "With --login, read the API key from stdin without prompting")] api_key_stdin: bool,
+    }
     ExecArgs [Args, Clone, Debug, PartialEq, Eq] {
         prompt: String, #[arg(long)] json: bool, #[arg(long, requires = "json")] include_subagents: bool,
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))] time_budget: Option<u64>,

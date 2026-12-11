@@ -289,6 +289,7 @@ pub(super) mod messages {
     pub(super) fn system_prompt(
         agent: &AgentSpec,
         wd: &Path,
+        instructions: Option<&str>,
         init: Option<&str>,
         tools: &[ToolSchema],
         reg: &ToolRegistrySnapshot,
@@ -312,6 +313,7 @@ pub(super) mod messages {
         [
             Some(kernel.as_str()),
             Some(agent.system_prompt.trim_end()),
+            instructions,
             init,
         ]
         .into_iter()
@@ -488,6 +490,7 @@ pub(super) mod rewrite_host {
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
     use crate::core_kernel::{CoreError, kernel::request::projection_to_messages};
+    use crate::engine::bus::CompactionProgress;
     use crate::engine::hooks::{
         NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
     };
@@ -495,8 +498,8 @@ pub(super) mod rewrite_host {
         CompletionRequest, ProviderError, ProviderRouter, router::ResolvedRoute,
     };
     use crate::tool::rewrite::{
-        CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError, Transcript,
-        effective_compact_window,
+        CompactionEnd, CompactionHooks, ModelHost, ModelWindow, SessionLog, Summary, ToolError,
+        Transcript, effective_compact_window,
     };
 
     const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -538,6 +541,7 @@ pub(super) mod rewrite_host {
     pub(in crate::engine::engine) struct TurnLog<'a> {
         pub(in crate::engine::engine) engine: &'a SessionEngine,
         pub(in crate::engine::engine) actor_claim: Option<&'a ActorClaim>,
+        pub(in crate::engine::engine) cancel: Option<&'a CancellationToken>,
         pub(in crate::engine::engine) errors: &'a HostErrors,
     }
     impl SessionLog for TurnLog<'_> {
@@ -559,6 +563,11 @@ pub(super) mod rewrite_host {
             evs: Vec<Event>,
         ) -> BoxFuture<'a, Result<(), ToolError>> {
             Box::pin(async move {
+                // A cancelled summarizer can return no summary; do not persist the
+                // fallback compaction (or a bundle's staged rewrite) for that turn.
+                if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(self.errors.record(CoreError::Cancelled));
+                }
                 self.engine
                     .emit_batch_for_actor(self.actor_claim, s, evs)
                     .await
@@ -567,9 +576,33 @@ pub(super) mod rewrite_host {
         }
     }
 
+    /// Publishes the end frame of a compaction when dropped, so every start
+    /// frame is paired even if the rewrite fails or its future is dropped.
+    struct ProgressEnd<'a>(&'a SessionEngine, CompactionProgress);
+    impl Drop for ProgressEnd<'_> {
+        fn drop(&mut self) {
+            self.0.bus.publish_compaction(CompactionProgress {
+                active: false,
+                ..self.1
+            });
+        }
+    }
+
     impl CompactionHooks for SessionEngine {
-        fn before<'a>(&'a self, session: SessionId, tokens: usize) -> BoxFuture<'a, ()> {
+        fn before<'a>(
+            &'a self,
+            session: SessionId,
+            tokens: usize,
+            manual: bool,
+        ) -> BoxFuture<'a, CompactionEnd<'a>> {
             Box::pin(async move {
+                let progress = CompactionProgress {
+                    session,
+                    active: true,
+                    manual,
+                };
+                self.bus.publish_compaction(progress);
+                let end: CompactionEnd<'a> = Box::new(ProgressEnd(self, progress));
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_before(NativeCompactionBeforeInput {
                         session,
@@ -578,6 +611,7 @@ pub(super) mod rewrite_host {
                     })
                     .await;
                 }
+                end
             })
         }
         fn after<'a>(&'a self, session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()> {
@@ -2078,6 +2112,10 @@ impl SessionEngine {
                     &tc.agent,
                 );
                 let projected_model = proj.session.model.clone();
+                let prompt_context = PromptContext {
+                    initial: Some(init_ctx),
+                    instructions: proj.session.instructions.clone(),
+                };
                 drop(proj);
                 let tools = self
                     .offered_tools(session, Some(&tc.agent.name), &tc.resources, depth, &model)
@@ -2085,7 +2123,8 @@ impl SessionEngine {
                 let system = messages::system_prompt(
                     &tc.agent,
                     &workdir,
-                    Some(&init_ctx),
+                    prompt_context.instructions.as_deref(),
+                    prompt_context.initial.as_deref(),
                     &tools,
                     tc.binding.tools(),
                 );
@@ -2093,7 +2132,7 @@ impl SessionEngine {
                     tc.binding.generation(),
                     model.clone(),
                     workdir,
-                    Some(init_ctx),
+                    prompt_context,
                     system,
                     tools,
                     &self.token_accounting,
@@ -2178,7 +2217,10 @@ impl SessionEngine {
             post_ack.await
         };
         if let Some(mut h) = sc_handle.take() {
-            if matches!(&outcome, Ok(FinishReason::Stop | FinishReason::Length)) {
+            if matches!(
+                &outcome,
+                Ok(FinishReason::Stop | FinishReason::Length | FinishReason::Refusal)
+            ) {
                 // The answer is already finished, so a teardown failure cannot change the outcome.
                 if let Err(e) = h.shutdown().await {
                     tracing::warn!(%session, %e, "sidecar did not shut down cleanly; terminating it");
@@ -2426,11 +2468,17 @@ fn cached_bound_agent_resources(
     Ok((eff, roster, res))
 }
 
+struct PromptContext {
+    initial: Option<String>,
+    // Client instruction changes apply on the next turn, even if this turn rebinds.
+    instructions: Option<String>,
+}
+
 struct RoundPrompt {
     generation: ConfigGeneration,
     model: ModelRef,
     workdir: PathBuf,
-    initial_context: Option<String>,
+    context: PromptContext,
     system: String,
     tools: Option<Vec<ToolSchema>>,
     digests: (String, String),
@@ -2473,7 +2521,7 @@ impl RoundPrompt {
         generation: ConfigGeneration,
         model: ModelRef,
         workdir: PathBuf,
-        initial_context: Option<String>,
+        context: PromptContext,
         system: String,
         tools: Vec<ToolSchema>,
         acc: &TokenAccounting,
@@ -2521,7 +2569,7 @@ impl RoundPrompt {
             generation,
             model,
             workdir,
-            initial_context,
+            context,
             system,
             tools: Some(tools),
             digests,
@@ -2926,7 +2974,7 @@ impl EngineHarness<'_> {
         let key_ok = self.prompt.generation == gen_id
             && self.prompt.model == self.model
             && self.prompt.workdir == wd
-            && self.prompt.initial_context.as_deref() == init;
+            && self.prompt.context.initial.as_deref() == init;
         if key_ok
             && !self
                 .tc
@@ -2952,14 +3000,24 @@ impl EngineHarness<'_> {
         if key_ok && tools == self.prompt.tools.as_deref().unwrap_or(&self.s.offered) {
             return Ok(());
         }
-        let sys =
-            messages::system_prompt(&self.tc.agent, wd, init, &tools, self.tc.binding.tools());
+        let context = PromptContext {
+            initial: init.map(str::to_owned),
+            instructions: self.prompt.context.instructions.clone(),
+        };
+        let sys = messages::system_prompt(
+            &self.tc.agent,
+            wd,
+            context.instructions.as_deref(),
+            init,
+            &tools,
+            self.tc.binding.tools(),
+        );
         self.s.prompt_rev += 1;
         self.prompt = RoundPrompt::new(
             gen_id,
             self.model.clone(),
             wd.to_owned(),
-            init.map(str::to_owned),
+            context,
             sys,
             tools,
             &self.tc.engine.token_accounting,
@@ -3267,6 +3325,7 @@ impl Harness for EngineHarness<'_> {
             let log = rewrite_host::TurnLog {
                 engine: &self.engine,
                 actor_claim: self.claim(),
+                cancel: Some(&self.cancel),
                 errors: &errors,
             };
             let transcript = rewrite_host::TurnTranscript {

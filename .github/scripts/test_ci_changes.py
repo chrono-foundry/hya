@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
-"""Unit tests for `.github/scripts/ci_changes.py`."""
+"""Unit tests for `.github/scripts/ci_changes.py`, `release_ci.py`, and workflow invariants."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import tomllib
 import unittest
+import urllib.error
+import urllib.parse
+import zipfile
+from typing import Any
 from unittest import mock
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
 
 from check_repo_text import package_ring_violations
 from check_web import collect_ids, iter_html_refs
@@ -26,6 +39,7 @@ from ci_changes import (
     main as ci_changes_main,
     resolve_head_sha,
 )
+import release_ci
 
 
 class ClassifyPathsTests(unittest.TestCase):
@@ -117,6 +131,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-store/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-release-matrix.py",
+            ".github/scripts/release_ci.py",
             ".github/workflows/release.yml",
             ".github/actions/setup-rust/action.yml",
             "crates/xtask/src/package_abi_v3_sdk.rs",
@@ -125,6 +140,12 @@ class ClassifyPathsTests(unittest.TestCase):
         ]:
             with self.subTest(abi_path=abi_path):
                 self.assertTrue(classify_paths([abi_path]).abi_v3)
+
+        self.assertEqual(
+            classify_paths([".github/scripts/release_ci.py"]),
+            classify_paths([".github/workflows/release.yml"]),
+        )
+        self.assertEqual(classify_paths([".github/scripts/release_ci.py"]), ScopeResult(abi_v3=True))
 
 
 class HeadShaFallbackTests(unittest.TestCase):
@@ -206,46 +227,31 @@ class RustInputsHashTests(unittest.TestCase):
                 os.chdir(repo)
                 h_base = compute_rust_inputs_hash(base_env)
                 self.assertEqual(len(h_base), 32)
+                self.assertNotEqual(compute_rust_inputs_hash({**base_env, "RUSTFLAGS": "-D warnings -C target-cpu=native"}), h_base)
+                self.assertNotEqual(compute_rust_inputs_hash({**base_env, "CARGO_PROFILE_DEV_DEBUG": "1"}), h_base)
 
-                # Changing RUSTFLAGS env changes hash even before file edits.
-                h_env = compute_rust_inputs_hash({**base_env, "RUSTFLAGS": "-D warnings -C target-cpu=native"})
-                self.assertNotEqual(h_env, h_base)
-
-                # Changing CARGO_PROFILE_DEV_DEBUG env changes hash.
-                h_dbg = compute_rust_inputs_hash({**base_env, "CARGO_PROFILE_DEV_DEBUG": "1"})
-                self.assertNotEqual(h_dbg, h_base)
-
-                # Changing .cargo/config.toml changes hash.
-                (repo / ".cargo/config.toml").write_text(
-                    '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zlib"]\n',
-                    encoding="utf-8",
-                )
+                (repo / ".cargo/config.toml").write_text('[target.x86_64-unknown-linux-gnu]\nrustflags = []\n', encoding="utf-8")
                 git("add", ".cargo/config.toml")
                 git("commit", "-m", "build: update cargo config")
                 h_cargo = compute_rust_inputs_hash(base_env)
                 self.assertNotEqual(h_cargo, h_base)
 
-                # Changing .github/workflows/ci.yml build recipe changes hash.
                 (repo / ".github/workflows/ci.yml").write_text("env:\n  RUSTFLAGS: '-D warnings -C opt-level=1'\n", encoding="utf-8")
                 git("add", ".github/workflows/ci.yml")
                 git("commit", "-m", "ci: tweak rustflags")
                 h_workflow = compute_rust_inputs_hash(base_env)
                 self.assertNotEqual(h_workflow, h_cargo)
 
-                # Changing .github/actions/setup-rust/action.yml changes hash.
                 (repo / ".github/actions/setup-rust/action.yml").write_text("name: setup-rust\n# v2\n", encoding="utf-8")
                 git("add", ".github/actions/setup-rust/action.yml")
                 git("commit", "-m", "ci: update setup-rust")
                 h_action = compute_rust_inputs_hash(base_env)
                 self.assertNotEqual(h_action, h_workflow)
 
-                # Subsequent frontend-only PR preserves the post-recipe hash (never restores pre-recipe key).
                 (repo / "packages/hya-tui/src/app.tsx").write_text("export const v = 2;\n", encoding="utf-8")
                 git("add", "packages/hya-tui/src/app.tsx")
                 git("commit", "-m", "feat(tui): edit app")
-                h_frontend = compute_rust_inputs_hash(base_env)
-                self.assertEqual(h_frontend, h_action)
-                self.assertNotEqual(h_frontend, h_base)
+                self.assertEqual(compute_rust_inputs_hash(base_env), h_action)
             finally:
                 os.chdir(orig_cwd)
 
@@ -256,17 +262,22 @@ class CiGateScriptTests(unittest.TestCase):
         ci_yml = (pathlib.Path(__file__).resolve().parents[1] / "workflows/ci.yml").read_text(encoding="utf-8")
         match = re.search(r"python3 - <<'PY'\n(.*?)\n[ \t]+PY\b", ci_yml, re.S)
         assert match is not None, "could not locate inline ci-gate Python script in .github/workflows/ci.yml"
-        cls.gate_script = textwrap.dedent(match.group(1))
+        cls.gate_code = compile(textwrap.dedent(match.group(1)), "ci.yml:ci-gate", "exec")
 
-    def run_gate(self, needs: dict[str, object]) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, "NEEDS_JSON": json.dumps(needs)}
-        return subprocess.run(
-            [sys.executable, "-c", self.gate_script],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def run_gate(self, needs: dict[str, object]) -> tuple[int, str]:
+        stderr_buf = io.StringIO()
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"NEEDS_JSON": json.dumps(needs)}, clear=False),
+            mock.patch.object(sys, "stderr", stderr_buf),
+            mock.patch.object(sys, "stdout", stdout_buf),
+        ):
+            try:
+                exec(self.gate_code, {"__name__": "__main__"})
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                return code, stderr_buf.getvalue()
+        return 0, stderr_buf.getvalue()
 
     @staticmethod
     def make_needs(
@@ -281,14 +292,7 @@ class CiGateScriptTests(unittest.TestCase):
         build_bin_outputs: dict[str, str] | None = None,
         drop_outputs: tuple[str, ...] = (),
     ) -> dict[str, object]:
-        outputs = {
-            "rust": rust,
-            "frontend": frontend,
-            "build_bin": build_bin,
-            "tui": tui,
-            "docs": docs,
-            "abi_v3": abi_v3,
-        }
+        outputs = {"rust": rust, "frontend": frontend, "build_bin": build_bin, "tui": tui, "docs": docs, "abi_v3": abi_v3}
         for key in drop_outputs:
             outputs.pop(key, None)
         res = {
@@ -300,110 +304,54 @@ class CiGateScriptTests(unittest.TestCase):
             "docs": "skipped",
             **(results or {}),
         }
-        payload: dict[str, object] = {
-            name: {"result": result, "outputs": {}} for name, result in res.items()
-        }
+        payload: dict[str, object] = {name: {"result": result, "outputs": {}} for name, result in res.items()}
         payload["changes"] = {"result": res["changes"], "outputs": outputs}
         if build_bin_outputs is not None:
             payload["build-bin"] = {"result": res["build-bin"], "outputs": build_bin_outputs}
         return payload
 
     def test_accepts_valid_rust_frontend_docs_and_metadocs_paths(self) -> None:
-        # Rust-only path: darwin-lint + build-bin (single-pass lint + tests + co-located PTY success), standalone tui skipped.
-        rust_needs = self.make_needs(
-            rust="true",
-            build_bin="true",
-            tui="true",
-            results={"darwin-lint": "success", "build-bin": "success"},
-            build_bin_outputs={"pty_outcome": "success"},
-        )
-        res = self.run_gate(rust_needs)
-        self.assertEqual(res.returncode, 0, res.stderr)
-
-        # Frontend-only path: frontend + build-bin + standalone tui succeed.
-        fe_needs = self.make_needs(
-            frontend="true",
-            build_bin="true",
-            tui="true",
-            results={"frontend": "success", "build-bin": "success", "tui": "success"},
-            build_bin_outputs={"pty_outcome": "skipped"},
-        )
-        res = self.run_gate(fe_needs)
-        self.assertEqual(res.returncode, 0, res.stderr)
-
-        # Docs-only path: docs succeeds, code jobs skipped.
-        docs_needs = self.make_needs(docs="true", results={"docs": "success"})
-        res = self.run_gate(docs_needs)
-        self.assertEqual(res.returncode, 0, res.stderr)
-
-        # Meta-docs path: all downstream jobs skipped.
-        meta_needs = self.make_needs()
-        res = self.run_gate(meta_needs)
-        self.assertEqual(res.returncode, 0, res.stderr)
+        for needs in (
+            self.make_needs(rust="true", build_bin="true", tui="true", results={"darwin-lint": "success", "build-bin": "success"}, build_bin_outputs={"pty_outcome": "success"}),
+            self.make_needs(frontend="true", build_bin="true", tui="true", results={"frontend": "success", "build-bin": "success", "tui": "success"}, build_bin_outputs={"pty_outcome": "skipped"}),
+            self.make_needs(docs="true", results={"docs": "success"}),
+            self.make_needs(),
+        ):
+            rc, err = self.run_gate(needs)
+            self.assertEqual(rc, 0, err)
 
     def test_rejects_missing_or_invalid_changes_outputs(self) -> None:
-        missing = self.make_needs(drop_outputs=("rust",))
-        res = self.run_gate(missing)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("missing or non-boolean", res.stderr)
+        rc, err = self.run_gate(self.make_needs(drop_outputs=("rust",)))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("missing or non-boolean", err)
 
-        empty = self.make_needs(tui="")
-        res = self.run_gate(empty)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("missing or non-boolean", res.stderr)
+        rc, err = self.run_gate(self.make_needs(tui=""))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("missing or non-boolean", err)
 
     def test_rejects_inconsistent_scope_outputs(self) -> None:
-        bad_scope = self.make_needs(
-            rust="true",
-            build_bin="true",
-            tui="false",
-            results={"darwin-lint": "success", "build-bin": "success"},
-        )
-        res = self.run_gate(bad_scope)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("inconsistent", res.stderr)
+        rc, err = self.run_gate(self.make_needs(rust="true", build_bin="true", tui="false", results={"darwin-lint": "success", "build-bin": "success"}))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("inconsistent", err)
 
     def test_rejects_skipped_required_jobs_and_skipped_colocated_pty(self) -> None:
-        # Rust path with build-bin unexpectedly skipped.
-        skipped_build = self.make_needs(
-            rust="true",
-            build_bin="true",
-            tui="true",
-            results={"darwin-lint": "success", "build-bin": "skipped"},
-        )
-        res = self.run_gate(skipped_build)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("build-bin", res.stderr)
+        rc, err = self.run_gate(self.make_needs(rust="true", build_bin="true", tui="true", results={"darwin-lint": "success", "build-bin": "skipped"}))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("build-bin", err)
 
-        # Rust path where build-bin succeeded but co-located PTY step was skipped.
-        skipped_pty = self.make_needs(
-            rust="true",
-            build_bin="true",
-            tui="true",
-            results={"darwin-lint": "success", "build-bin": "success"},
-            build_bin_outputs={"pty_outcome": "skipped"},
-        )
-        res = self.run_gate(skipped_pty)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("co-located PTY", res.stderr)
+        rc, err = self.run_gate(self.make_needs(rust="true", build_bin="true", tui="true", results={"darwin-lint": "success", "build-bin": "success"}, build_bin_outputs={"pty_outcome": "skipped"}))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("co-located PTY", err)
 
-        # Frontend-only path where standalone tui was skipped.
-        skipped_tui = self.make_needs(
-            frontend="true",
-            build_bin="true",
-            tui="true",
-            results={"frontend": "success", "build-bin": "success", "tui": "skipped"},
-        )
-        res = self.run_gate(skipped_tui)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("tui", res.stderr)
+        rc, err = self.run_gate(self.make_needs(frontend="true", build_bin="true", tui="true", results={"frontend": "success", "build-bin": "success", "tui": "skipped"}))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("tui", err)
 
-        # Unexpected extra skipped job in needs is rejected.
-        extra_skipped = self.make_needs()
-        extra_skipped["mystery-job"] = {"result": "skipped", "outputs": {}}
-        res = self.run_gate(extra_skipped)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("mystery-job", res.stderr)
+        extra = self.make_needs()
+        extra["mystery-job"] = {"result": "skipped", "outputs": {}}
+        rc, err = self.run_gate(extra)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("mystery-job", err)
 
 
 class PackageRingCheckTests(unittest.TestCase):
@@ -415,11 +363,8 @@ class PackageRingCheckTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             (root / "crates/xtask").mkdir(parents=True)
             (root / "crates/xtask/boundary.toml").write_text(
-                '[rings]\n'
-                'r0 = []\nr1 = []\nr2 = []\n'
-                'entry = ["crates/hya-backend"]\n'
-                'clients = ["packages/hya-tui"]\n'
-                'bundle_sdk = []\nrepo_tooling = []\n',
+                '[rings]\nr0 = []\nr1 = []\nr2 = []\nentry = ["crates/hya-backend"]\n'
+                'clients = ["packages/hya-tui"]\nbundle_sdk = []\nrepo_tooling = []\n',
                 encoding="utf-8",
             )
             (root / "crates/hya-backend").mkdir(parents=True)
@@ -439,22 +384,15 @@ class CheckWebHelpersTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             page = pathlib.Path(tmp) / "index.html"
             page.write_text(
-                '<section id="live"></section>'
-                '<!-- <div id="commented"></div> -->'
+                '<section id="live"></section><!-- <div id="commented"></div> -->'
                 '<template class="section-media"><div id="inside-tpl"></div></template>',
                 encoding="utf-8",
             )
             self.assertEqual(collect_ids(page), {"live"})
 
     def test_iter_html_refs_includes_template_assets_and_srcset(self) -> None:
-        html = (
-            '<a href="#live"></a>'
-            '<template><img src="assets/a.webp" srcset="assets/a-1x.webp 1x, assets/a-2x.webp 2x"></template>'
-        )
-        self.assertEqual(
-            iter_html_refs(html),
-            ["#live", "assets/a.webp", "assets/a-1x.webp", "assets/a-2x.webp"],
-        )
+        html = '<a href="#live"></a><template><img src="assets/a.webp" srcset="assets/a-1x.webp 1x, assets/a-2x.webp 2x"></template>'
+        self.assertEqual(iter_html_refs(html), ["#live", "assets/a.webp", "assets/a-1x.webp", "assets/a-2x.webp"])
 
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -470,25 +408,232 @@ def job_block(workflow: str, job: str) -> str:
     return match.group(1)
 
 
+class MockGitHubClient:
+    """Fast in-process GitHubClient double recording every REST call."""
+
+    def __init__(
+        self,
+        *,
+        repo: str = "chrono-foundry/hya",
+        api_url: str = "https://api.mock.test",
+        routes: dict[str, Any] | None = None,
+        request_handler: Any = None,
+    ) -> None:
+        self.repo = repo
+        self.api_url = api_url
+        self.api_base = f"{api_url}/repos/{repo}"
+        self.token = "mock-token"
+        self.routes: dict[str, Any] = routes or {}
+        self.request_handler = request_handler
+        self.gets: list[str] = []
+        self.mutations: list[tuple[str, str, Any]] = []
+
+    def get(
+        self,
+        path: str,
+        *,
+        mode: str = "json",
+        allow_404: bool = False,
+        optional: bool = False,
+        full_url: str | None = None,
+        accept: str | None = None,
+        timeout: int = 30,
+    ) -> Any:
+        key = full_url if full_url is not None else path
+        self.gets.append(key)
+        val = self.routes.get(key)
+        if callable(val):
+            val = val(key, mode)
+        if isinstance(val, Exception):
+            if isinstance(val, release_ci.GitHubAPIError):
+                if optional or (allow_404 and val.status_code == 404):
+                    return None
+            elif optional:
+                return None
+            raise val
+        if val is None:
+            if optional or allow_404:
+                return None
+            raise release_ci.GitHubAPIError(f"GET {key} -> 404", status_code=404)
+        if mode == "bytes":
+            return val if isinstance(val, bytes) else (val.encode("utf-8") if isinstance(val, str) else json.dumps(val).encode("utf-8"))
+        if mode == "text":
+            return val.decode("utf-8") if isinstance(val, bytes) else (val if isinstance(val, str) else json.dumps(val))
+        return json.loads(val.decode("utf-8")) if isinstance(val, bytes) else val
+
+    def request(
+        self,
+        method: str,
+        path: str | None,
+        *,
+        payload: Any = None,
+        full_url: str | None = None,
+        raw_bytes: bytes | None = None,
+        content_type: str | None = None,
+        allow_404: bool = False,
+        timeout: int = 60,
+    ) -> Any:
+        key = full_url if full_url is not None else (path or "")
+        self.mutations.append((method, key, payload if raw_bytes is None else len(raw_bytes)))
+        if self.request_handler is None:
+            raise AssertionError(f"Unexpected {method} {key}")
+        try:
+            return self.request_handler(method, key, payload=payload, raw_bytes=raw_bytes)
+        except release_ci.GitHubAPIError as exc:
+            if allow_404 and exc.status_code == 404:
+                return None
+            raise
+
+
 class WorkflowTests(unittest.TestCase):
     def test_release_calls_install_smoke_after_publishing(self) -> None:
-        # A release published with GITHUB_TOKEN fires no `release` event, so
-        # release.yml calls the smoke itself.
         smoke = repo_text(".github/workflows/install-smoke.yml")
         self.assertRegex(smoke, r"(?m)^  workflow_call:$")
+        self.assertRegex(smoke, r"(?m)^  workflow_dispatch:$")
         self.assertNotRegex(smoke, r"(?m)^  release:")
-        # Release archives ship no bundles; the profile lands in the registry.
         self.assertIn('test ! -d "$prefix/bundles"', smoke)
-        job = job_block(repo_text(".github/workflows/release.yml"), "install-smoke")
-        self.assertIn("needs: release\n", job)
-        self.assertIn("uses: ./.github/workflows/install-smoke.yml\n", job)
+        self.assertIn("runner: macos-26\n", smoke)
+        self.assertNotIn("CI_MAC_RUNNER", smoke)
+        release = repo_text(".github/workflows/release.yml")
+        self.assertNotRegex(release, r"(?m)^  install-smoke:$")
+        self.assertNotIn("uses: ./.github/workflows/install-smoke.yml", release)
 
     def test_release_build_requires_tag_on_main_with_green_ci_gate(self) -> None:
-        build = job_block(repo_text(".github/workflows/release.yml"), "build")
-        self.assertIn("      checks: read\n", build)
-        validate = build.split("- name: Validate release tag and metadata\n", 1)[1].split("\n      - ", 1)[0]
-        self.assertIn('compare/$GITHUB_SHA...main', validate)
-        self.assertIn("check_name=ci-gate", validate)
+        release = repo_text(".github/workflows/release.yml")
+        fast_release = job_block(release, "fast-release")
+        self.assertIn("      checks: read\n", fast_release)
+        self.assertIn("      contents: write\n", fast_release)
+        self.assertIn("      actions: read\n", fast_release)
+        self.assertIn("      id-token: write\n", fast_release)
+        self.assertIn("    runs-on: ubuntu-22.04\n", fast_release)
+        self.assertIn("    environment: release\n", fast_release)
+
+        gate_step = fast_release.split("- id: gate\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertNotIn("release_ci.py", gate_step)
+        self.assertIn("compare/{sha}...main", gate_step)
+        self.assertIn("actions/workflows/ci.yml/runs", gate_step)
+        self.assertIn("check_name=ci-gate", gate_step)
+        # Zero hardcoded prose step names from ci.yml!
+        self.assertNotIn("workspace unit and integration tests", gate_step)
+        self.assertNotIn("TUI real-PTY parity suite", gate_step)
+        self.assertLess(
+            fast_release.index("- id: gate"),
+            fast_release.index("contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA"),
+        )
+        # Cross-check the 6 required workflow_dispatch job names against `.github/workflows/ci.yml` `jobs:`.
+        if yaml is not None:
+            ci_jobs = set((yaml.safe_load(repo_text(".github/workflows/ci.yml")).get("jobs") or {}).keys())
+            m = re.search(r"req_jobs\s*=\s*\(([^)]+)\)", gate_step)
+            self.assertIsNotNone(m, "req_jobs tuple must exist in fast-release Step 1 gate")
+            req_jobs = tuple(re.findall(r'"([^"]+)"', m.group(1)))
+            self.assertEqual(req_jobs, ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate"))
+            for jname in req_jobs:
+                self.assertIn(jname, ci_jobs, f"req_jobs entry {jname!r} drifted from ci.yml jobs {sorted(ci_jobs)}")
+
+        # No duplicate Step 1 in fallback-release or duplicate ci-gate in release_ci.py.
+        fallback = job_block(release, "fallback-release")
+        self.assertNotIn("Validate release tag and main ci-gate", fallback)
+        self.assertIn("VERSION: ${{ needs.fast-release.outputs.version }}", fallback)
+        release_script = repo_text(".github/scripts/release_ci.py")
+        self.assertNotIn("validate_tag_on_main_and_ci_gate", release_script)
+        self.assertNotIn("reconstruct_expected_abi_manifest", release_script)
+        self.assertNotIn("INCOMPLETE_ADDITIVE", release_script)
+
+    def test_all_workflow_run_steps_under_10000_chars(self) -> None:
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        checked = 0
+        for wf_path in sorted(REPO.glob(".github/workflows/*.yml")):
+            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            for job_name, job in (doc.get("jobs") or {}).items():
+                for idx, step in enumerate(job.get("steps") or []):
+                    run_block = step.get("run")
+                    if run_block is None:
+                        continue
+                    checked += 1
+                    self.assertLess(len(run_block), 10000, f"{wf_path.name}:{job_name}:step[{idx}] too long")
+        self.assertGreater(checked, 10)
+
+    def test_release_and_install_smoke_yaml_and_architecture(self) -> None:
+        if yaml is None:
+            self.skipTest("PyYAML not installed")
+        release_text = repo_text(".github/workflows/release.yml")
+        smoke_doc = yaml.safe_load(repo_text(".github/workflows/install-smoke.yml"))
+        release_doc = yaml.safe_load(release_text)
+        release_script_src = repo_text(".github/scripts/release_ci.py")
+        self.assertNotIn("import tomllib", release_script_src)
+        compile(release_script_src, ".github/scripts/release_ci.py", "exec")
+
+        # Zero asset DELETEs; ONLY `releases/{my_draft_id}` DELETE allowed (on HTTP 422 race).
+        self.assertNotRegex(release_script_src, r'request\(\s*"DELETE",\s*f?"releases/assets/')
+        delete_calls = re.findall(r'request\(\s*"DELETE"\s*,\s*([^,\)]+)', release_script_src)
+        self.assertEqual(delete_calls, ['f"releases/{my_draft_id}"'])
+
+        jobs = release_doc["jobs"]
+        self.assertEqual(list(jobs.keys()), ["fast-release", "await-donor", "plan", "build", "fallback-release"])
+        expected_pub_conc = {"group": "release-publish", "cancel-in-progress": False, "queue": "max"}
+        fast = jobs["fast-release"]
+        self.assertEqual(fast["concurrency"], expected_pub_conc)
+        self.assertEqual(set(fast["outputs"].keys()), {"published", "active_donor", "version"})
+        self.assertLess(len(fast["steps"][0]["run"]), 4500)
+
+        await_job = jobs["await-donor"]
+        self.assertNotIn("concurrency", await_job)
+        self.assertEqual(await_job["timeout-minutes"], 35)
+        self.assertIn("--max-wait-seconds 1800", await_job["steps"][0]["run"])
+
+        build = jobs["build"]
+        fallback = jobs["fallback-release"]
+        self.assertEqual(fallback["concurrency"], expected_pub_conc)
+        self.assertEqual(fallback["needs"], ["fast-release", "await-donor", "build"])
+
+        def eval_expr(expr: str, ctx: dict[str, Any]) -> bool:
+            py = expr.replace("&&", " and ").replace("||", " or ")
+            py = re.sub(r"!(?!=)", " not ", py)
+            py = re.sub(r"needs\.([a-z-]+)\.outputs\.([a-z_]+)", lambda m: f"ctx['needs']['{m.group(1)}']['outputs'].get('{m.group(2)}', '')", py)
+            py = re.sub(r"needs\.([a-z-]+)\.result", lambda m: f"ctx['needs']['{m.group(1)}']['result']", py)
+            py = py.replace("github.ref_type", "ctx['ref_type']")
+            return bool(eval(py, {"__builtins__": {}, "always": lambda: True, "cancelled": lambda: ctx["cancelled"]}, {"ctx": ctx}))
+
+        base_ctx = {
+            "ref_type": "tag",
+            "cancelled": False,
+            "needs": {
+                "fast-release": {"result": "success", "outputs": {"published": "true", "active_donor": "false"}},
+                "await-donor": {"result": "skipped", "outputs": {}},
+                "plan": {"result": "skipped", "outputs": {}},
+                "build": {"result": "skipped", "outputs": {}},
+            },
+        }
+        self.assertFalse(eval_expr(await_job["if"], base_ctx))
+        self.assertFalse(eval_expr(build["if"], base_ctx))
+        self.assertFalse(eval_expr(fallback["if"], base_ctx))
+
+        ctx_miss = {**base_ctx, "needs": {**base_ctx["needs"], "fast-release": {"result": "success", "outputs": {"published": "false", "active_donor": "false"}}}}
+        self.assertFalse(eval_expr(await_job["if"], ctx_miss))
+        self.assertTrue(eval_expr(build["if"], ctx_miss))
+        self.assertFalse(eval_expr(fallback["if"], ctx_miss))
+        self.assertTrue(eval_expr(fallback["if"], {**ctx_miss, "needs": {**ctx_miss["needs"], "build": {"result": "success", "outputs": {}}}}))
+
+        ctx_active_hit = {
+            **base_ctx,
+            "needs": {
+                **base_ctx["needs"],
+                "fast-release": {"result": "success", "outputs": {"published": "false", "active_donor": "true"}},
+                "await-donor": {"result": "success", "outputs": {"donor_ready": "true"}},
+            },
+        }
+        self.assertTrue(eval_expr(await_job["if"], ctx_active_hit))
+        self.assertFalse(eval_expr(build["if"], ctx_active_hit))
+        self.assertTrue(eval_expr(fallback["if"], ctx_active_hit))
+
+        ctx_active_miss = {**ctx_active_hit, "needs": {**ctx_active_hit["needs"], "await-donor": {"result": "success", "outputs": {"donor_ready": "false"}}}}
+        self.assertTrue(eval_expr(build["if"], ctx_active_miss))
+        self.assertFalse(eval_expr(fallback["if"], ctx_active_miss))
+        self.assertFalse(eval_expr(fallback["if"], {**ctx_active_hit, "cancelled": True}))
+
+        mac_entry = next(m for m in smoke_doc["jobs"]["install"]["strategy"]["matrix"]["include"] if m["target"] == "aarch64-apple-darwin")
+        self.assertEqual(mac_entry["runner"], "macos-26")
 
     def test_ci_bun_is_checksum_pinned_like_the_release_installer(self) -> None:
         for path in [*REPO.glob(".github/workflows/*.yml"), *REPO.glob(".github/actions/*/action.yml")]:
@@ -500,8 +645,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
         guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
-        frontend = job_block(repo_text(".github/workflows/ci.yml"), "frontend")
-        self.assertIn(guards, frontend)
+        self.assertIn(guards, job_block(repo_text(".github/workflows/ci.yml"), "frontend"))
         spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
         check_changed = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(check_changed)
@@ -519,11 +663,841 @@ class WorkflowTests(unittest.TestCase):
         manifests = [m for pattern in workspace["members"] for m in REPO.glob(f"{pattern}/Cargo.toml")]
         packages = {tomllib.loads(m.read_text(encoding="utf-8"))["package"]["name"] for m in manifests}
         for path in REPO.glob(".github/workflows/*.yml"):
-            text = path.read_text(encoding="utf-8").replace("\\\n", " ")
-            for line in text.splitlines():
+            for line in path.read_text(encoding="utf-8").replace("\\\n", " ").splitlines():
                 if "cargo " in line:
                     for package in re.findall(r"\s-p\s+([\w-]+)", line):
                         self.assertIn(package, packages, f"{path.name}: {line.strip()}")
+
+
+class ReleaseCiTests(unittest.TestCase):
+    """Fast in-process unit tests for release.yml Step 1 gate and release_ci.py."""
+
+    _tmp: tempfile.TemporaryDirectory[str]
+    ca_pem: pathlib.Path
+    leaf_key: pathlib.Path
+    leaf_der: bytes
+    gate_code: Any
+    script_sha256: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        d = pathlib.Path(cls._tmp.name)
+        ca_key, cls.ca_pem = d / "ca.key", d / "ca.pem"
+        cls.leaf_key, csr, der, ext = d / "leaf.key", d / "leaf.csr", d / "leaf.der", d / "ext.cnf"
+        for cmd in (
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)],
+            ["openssl", "req", "-x509", "-new", "-key", str(ca_key), "-subj", "/O=test/CN=ca", "-days", "2", "-out", str(cls.ca_pem)],
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(cls.leaf_key)],
+            ["openssl", "req", "-new", "-key", str(cls.leaf_key), "-subj", "/CN=leaf", "-out", str(csr)],
+        ):
+            subprocess.run(cmd, check=True, capture_output=True)
+        ext.write_text(
+            "\n".join(
+                [
+                    "basicConstraints = CA:FALSE",
+                    "keyUsage = critical, digitalSignature",
+                    "extendedKeyUsage = codeSigning",
+                    "1.3.6.1.4.1.57264.1.8 = ASN1:UTF8String:https://token.actions.githubusercontent.com",
+                    "1.3.6.1.4.1.57264.1.9 = ASN1:UTF8String:https://github.com/chrono-foundry/hya/.github/workflows/release.yml@refs/tags/v0.64.0",
+                    "1.3.6.1.4.1.57264.1.11 = ASN1:UTF8String:github-hosted",
+                    "1.3.6.1.4.1.57264.1.12 = ASN1:UTF8String:https://github.com/chrono-foundry/hya",
+                    f"1.3.6.1.4.1.57264.1.13 = ASN1:UTF8String:{'a' * 40}",
+                    "1.3.6.1.4.1.57264.1.14 = ASN1:UTF8String:refs/tags/v0.64.0",
+                    "1.3.6.1.4.1.57264.1.17 = ASN1:UTF8String:338064108",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(cls.ca_pem), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-outform", "DER", "-out", str(der)],
+            check=True,
+            capture_output=True,
+        )
+        cls.leaf_der = der.read_bytes()
+
+        release_yml = repo_text(".github/workflows/release.yml")
+        fast_block = job_block(release_yml, "fast-release")
+        m = re.search(r"python3 - <<'PY'\n(.*?)\n[ \t]+PY\b", fast_block, re.S)
+        assert m is not None, "could not locate Step 1 inline gate in release.yml"
+        cls.gate_code = compile(textwrap.dedent(m.group(1)), "release.yml:gate", "exec")
+        cls.script_sha256 = release_ci.sha256_file(release_ci.__file__)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    @classmethod
+    def _sign_bundle(cls, blob: bytes) -> bytes:
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(blob)
+            p = tf.name
+        try:
+            sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", str(cls.leaf_key), p])
+        finally:
+            os.unlink(p)
+        bundle = {
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {
+                "certificate": {"rawBytes": base64.b64encode(cls.leaf_der).decode("ascii")},
+                "tlogEntries": [{"logIndex": "42", "inclusionProof": {"logIndex": "42", "treeSize": "43"}}],
+            },
+            "messageSignature": {
+                "messageDigest": {"algorithm": "SHA2_256", "digest": base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii")},
+                "signature": base64.b64encode(sig).decode("ascii"),
+            },
+        }
+        return (json.dumps(bundle) + "\n").encode("utf-8")
+
+    @staticmethod
+    def _make_sdk_targz(target: str, abi_major: Any = 3) -> bytes:
+        buf = io.BytesIO()
+        payload = json.dumps({"target": target, "abi_major": abi_major, "sdk_version": "0.1.0"}).encode("utf-8")
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("abi-manifest.json")
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        return buf.getvalue()
+
+    @staticmethod
+    def _make_standalone_manifest(target: str, abi_version: str = "3.2.0", **overrides: Any) -> bytes:
+        doc: dict[str, Any] = {
+            "target": target,
+            "abi_major": 3,
+            "abi_semver": abi_version,
+            "interfaces": {"hya.native.v3.host.SessionStore": 1},
+            "revisions": {"hya.native.v3.host.SessionStore": 2},
+            "interface_table": [{"name": "hya.native.v3.host.SessionStore", "id": 1, "revision": 2, "status": "active", "methods": []}],
+        }
+        doc.update(overrides)
+        return (json.dumps(doc) + "\n").encode("utf-8")
+
+    def _make_donor_zips(
+        self,
+        *,
+        version: str,
+        abi_version: str,
+        sdk_version: str,
+        tree_sha: str,
+        wf_sha256: str,
+        script_sha256: str,
+        event_name: str,
+        pr_base_sha: str = "",
+    ) -> dict[str, bytes]:
+        zips: dict[str, bytes] = {}
+        for t in release_ci.TARGETS:
+            arch_name = f"hya-{version}-{t}.tar.xz"
+            kit_name = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
+            sdk_name = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
+            man_name = f"abi-manifest-{t}.json"
+            arch_b = f"arch-{version}-{t}".encode()
+            kit_b = f"kit-{abi_version}-{t}".encode()
+            sdk_b = self._make_sdk_targz(t)
+            man_b = self._make_standalone_manifest(t, abi_version)
+            sha_txt = f"{hashlib.sha256(arch_b).hexdigest()}  ./{arch_name}\n{hashlib.sha256(kit_b).hexdigest()}  ./{kit_name}\n"
+            abi_txt = (
+                f"{hashlib.sha256(sdk_b).hexdigest()}  ./{sdk_name}\n"
+                f"{hashlib.sha256(kit_b).hexdigest()}  ./{kit_name}\n"
+                f"{hashlib.sha256(man_b).hexdigest()}  ./{man_name}\n"
+            )
+            prov = {
+                "target": t,
+                "source_tree_sha": tree_sha,
+                "release_workflow_sha256": wf_sha256,
+                "release_script_sha256": script_sha256,
+                "event_name": event_name,
+                "pr_base_sha": pr_base_sha,
+            }
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(arch_name, arch_b)
+                zf.writestr(kit_name, kit_b)
+                zf.writestr(sdk_name, sdk_b)
+                zf.writestr(man_name, man_b)
+                zf.writestr(f"SHA256SUMS-{t}", sha_txt)
+                zf.writestr(f"ABI-SDK-SHA256SUMS-{t}", abi_txt)
+                zf.writestr(f"build-provenance-{t}.json", json.dumps(prov))
+            zips[f"release-assets-{t}"] = buf.getvalue()
+        return zips
+
+    def _run_inline_gate(self, routes: dict[str, Any], *, tag: str = "v0.64.0", sha: str = "a" * 40) -> tuple[int, str, list[str], dict[str, str], dict[str, str]]:
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResp:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            path = url.split("/repos/chrono-foundry/hya/", 1)[1]
+            seen_urls.append(path)
+            if path not in routes:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+            return _FakeResp(json.dumps(routes[path]).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = pathlib.Path(tmp) / "env"
+            gh_out = pathlib.Path(tmp) / "out"
+            gh_env.write_text("", encoding="utf-8")
+            gh_out.write_text("", encoding="utf-8")
+            env = {
+                "GITHUB_REF_NAME": tag,
+                "GITHUB_REPOSITORY": "chrono-foundry/hya",
+                "GITHUB_SHA": sha,
+                "GITHUB_API_URL": "https://api.mock.test",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GH_TOKEN": "tok",
+                "GITHUB_ENV": str(gh_env),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            out_buf = io.StringIO()
+            rc, msg = 0, ""
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch.object(sys, "stdout", out_buf),
+            ):
+                try:
+                    exec(self.gate_code, {"__name__": "__main__"})
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
+                    msg = str(exc)
+            env_kv = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+            out_kv = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+            return rc, msg or out_buf.getvalue(), seen_urls, env_kv, out_kv
+
+    def test_inline_step1_gate_push_fast_path_and_dispatch_fallback(self) -> None:
+        sha = "a" * 40
+        base_routes = {
+            f"compare/{sha}...main?per_page=1": {"status": "identical"},
+            f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1": {
+                "workflow_runs": [
+                    {
+                        "id": 1001,
+                        "event": "push",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": sha,
+                        "head_repository": {"full_name": "chrono-foundry/hya"},
+                        "updated_at": "2026-12-11T10:00:00Z",
+                        "run_attempt": 1,
+                    }
+                ]
+            },
+            f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1": {
+                "workflow_runs": []
+            },
+            f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1": {
+                "check_runs": [
+                    {
+                        "name": "ci-gate",
+                        "app": {"slug": "github-actions"},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "details_url": "https://github.com/chrono-foundry/hya/actions/runs/1001/job/555",
+                    }
+                ]
+            },
+        }
+        # 1. Green push fast path: 0 `/jobs` calls, exports VERSION + version!
+        rc, msg, urls, env_kv, out_kv = self._run_inline_gate(base_routes)
+        self.assertEqual(rc, 0, msg)
+        self.assertEqual(env_kv["VERSION"], "0.64.0")
+        self.assertEqual(out_kv["version"], "0.64.0")
+        self.assertFalse(any("/jobs" in u for u in urls), f"push fast-path must make 0 /jobs calls: {urls}")
+
+        # 2. Non-main commit rejected.
+        rc, msg, *_ = self._run_inline_gate({**base_routes, f"compare/{sha}...main?per_page=1": {"status": "diverged"}})
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not on main", msg)
+
+        # 3. Partial workflow_dispatch (scope=docs) rejected when push failed; full scope=all accepted!
+        disp_base = {
+            **base_routes,
+            f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1": {
+                "workflow_runs": [{**base_routes[f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1"]["workflow_runs"][0], "conclusion": "failure"}]
+            },
+            f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1": {
+                "workflow_runs": [
+                    {
+                        "id": 2002,
+                        "event": "workflow_dispatch",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": sha,
+                        "head_repository": {"full_name": "chrono-foundry/hya"},
+                        "updated_at": "2026-12-11T10:10:00Z",
+                        "run_attempt": 1,
+                    }
+                ]
+            },
+            f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1": {
+                "check_runs": [
+                    {
+                        "name": "ci-gate",
+                        "app": {"slug": "github-actions"},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "details_url": "https://github.com/chrono-foundry/hya/actions/runs/2002/job/777",
+                    }
+                ]
+            },
+        }
+        partial_jobs = {"jobs": [{"name": "changes", "conclusion": "success"}, {"name": "docs", "conclusion": "success"}, {"name": "ci-gate", "conclusion": "success"}]}
+        rc, _, _, _, _ = self._run_inline_gate({**disp_base, "actions/runs/2002/jobs?per_page=100&page=1": partial_jobs})
+        self.assertNotEqual(rc, 0, "partial workflow_dispatch must be rejected")
+
+        full_jobs = {"jobs": [{"name": n, "conclusion": "success"} for n in ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate")] + [{"name": "tui", "conclusion": "skipped"}]}
+        rc, msg, urls, _, _ = self._run_inline_gate({**disp_base, "actions/runs/2002/jobs?per_page=100&page=1": full_jobs})
+        self.assertEqual(rc, 0, msg)
+        self.assertTrue(any("actions/runs/2002/jobs" in u for u in urls))
+
+    def test_deterministic_tar_across_order_and_mtimes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            tars: list[bytes] = []
+            for idx, order in enumerate((("b.txt", "a.txt", "nested/z.bin"), ("nested/z.bin", "a.txt", "b.txt"))):
+                root = t / f"run-{idx}"
+                pkg = root / "hya-0.64.0-x86_64-unknown-linux-gnu"
+                (pkg / "bin").mkdir(parents=True)
+                (pkg / "nested").mkdir(parents=True)
+                for rel in order:
+                    (pkg / rel).write_bytes(f"payload-{rel}".encode("utf-8"))
+                exe = pkg / "bin/hya"
+                exe.write_bytes(b"#!/bin/sh\necho hya\n")
+                os.chmod(exe, 0o755)
+                os.symlink("hya", pkg / "bin/hya-link")
+                ts = 1700000000 + idx * 86400
+                for item in pkg.rglob("*"):
+                    if not item.is_symlink():
+                        os.utime(item, (ts, ts))
+                buf = io.BytesIO()
+                release_ci.write_deterministic_tar(str(root), "hya-0.64.0-x86_64-unknown-linux-gnu", buf)
+                tars.append(buf.getvalue())
+
+            self.assertEqual(hashlib.sha256(tars[0]).hexdigest(), hashlib.sha256(tars[1]).hexdigest())
+            with tarfile.open(fileobj=io.BytesIO(tars[0]), mode="r:") as tf:
+                by_name = {m.name: m for m in tf.getmembers()}
+                self.assertEqual(tf.extractfile(by_name["hya-0.64.0-x86_64-unknown-linux-gnu/a.txt"]).read(), b"payload-a.txt")
+                self.assertTrue(by_name["hya-0.64.0-x86_64-unknown-linux-gnu/bin/hya"].mode & 0o111)
+                self.assertEqual(by_name["hya-0.64.0-x86_64-unknown-linux-gnu/bin/hya-link"].linkname, "hya")
+
+    def test_verify_target_abi_manifests(self) -> None:
+        target = "x86_64-unknown-linux-gnu"
+        sdk = self._make_sdk_targz(target)
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=self._make_standalone_manifest(target),
+            sdk_tar_gz_bytes=sdk,
+            abi_version="3.2.0",
+            sdk_version="0.1.0",
+        )
+        self.assertTrue(ok, reason)
+
+        # Catches transposed target, leaked hya_version, bool/wrong abi_major, empty interfaces, mismatched SDK target.
+        for bad_standalone, bad_sdk, desc in (
+            (self._make_standalone_manifest("aarch64-apple-darwin"), sdk, "transposed standalone target"),
+            (self._make_standalone_manifest(target, hya_version="0.64.0"), sdk, "leaked hya_version"),
+            (self._make_standalone_manifest(target, abi_major=True), sdk, "bool abi_major"),
+            (self._make_standalone_manifest(target, abi_semver="3.1.0"), sdk, "wrong abi_semver"),
+            (self._make_standalone_manifest(target, interfaces={}), sdk, "empty interfaces"),
+            (self._make_standalone_manifest(target, interface_table=[]), sdk, "empty interface_table"),
+            (self._make_standalone_manifest(target), self._make_sdk_targz("aarch64-apple-darwin"), "transposed SDK target"),
+        ):
+            with self.subTest(desc=desc):
+                ok, _ = release_ci.verify_target_abi_manifests(
+                    target=target, standalone_bytes=bad_standalone, sdk_tar_gz_bytes=bad_sdk, abi_version="3.2.0", sdk_version="0.1.0"
+                )
+                self.assertFalse(ok, desc)
+
+    def test_sigstore_bundle_crypto_verification(self) -> None:
+        real_bundle = (REPO / "crates/hya-backend/tests/fixtures/release-v0.61.1-abi-sdk.sigstore.json").read_bytes()
+        real_digest = "5a5da68b54e93bcbeebc023858a25f41740bc95a03ea387d64a542cfc32fc41c"
+        real_sha = "84e802b11e86e394c58d843a478026b7963771e2"
+        ok, reason = release_ci.verify_sigstore_bundle(
+            real_bundle, repo="chrono-foundry/hya", tag="v0.61.1", expected_sha=real_sha.upper(),
+            expected_digest_hex=real_digest, use_cosign=False,
+        )
+        self.assertTrue(ok, reason)
+        for kwargs, desc in (
+            ({"tag": "v0.61.0", "expected_sha": real_sha, "expected_digest_hex": real_digest}, "wrong tag"),
+            ({"tag": "v0.61.1", "expected_sha": "0" * 40, "expected_digest_hex": real_digest}, "wrong sha (.1.13)"),
+            ({"tag": "v0.61.1", "expected_sha": real_sha, "expected_digest_hex": "0" * 64}, "wrong digest"),
+            ({"tag": "v0.61.1", "expected_sha": real_sha, "expected_digest_hex": real_digest, "expected_owner_id": "999"}, "wrong owner (.1.17)"),
+        ):
+            ok, _ = release_ci.verify_sigstore_bundle(real_bundle, repo="chrono-foundry/hya", use_cosign=False, **kwargs)
+            self.assertFalse(ok, desc)
+
+        blob = b"synthetic-release-blob"
+        syn_bundle = self._sign_bundle(blob)
+        ok, reason = release_ci.verify_sigstore_bundle(
+            syn_bundle, repo="chrono-foundry/hya", tag="v0.64.0", expected_sha="a" * 40,
+            blob_bytes=blob, ca_bundle_path=str(self.ca_pem), use_cosign=False,
+        )
+        self.assertTrue(ok, reason)
+        ok, _ = release_ci.verify_sigstore_bundle(
+            syn_bundle, repo="chrono-foundry/hya", tag="v0.64.0", expected_sha="a" * 40,
+            blob_bytes=b"tampered", ca_bundle_path=str(self.ca_pem), use_cosign=False,
+        )
+        self.assertFalse(ok, "tampered blob must be rejected")
+
+    def test_cmd_validate_uses_local_script_hash_and_checks_alignment(self) -> None:
+        sha, tree = "a" * 40, "b" * 40
+        wf_bytes = b"name: release\n"
+        routes = {
+            f"commits/{sha}": {"commit": {"tree": {"sha": tree}}},
+            f"contents/versions.toml?ref={sha}": 'version = "0.64.0"\nabi_version = "3.2.0"\nminimum_backend_version = "0.60.0"\n',
+            f"contents/Cargo.toml?ref={sha}": '[workspace.package]\nversion = "0.64.0"\n',
+            f"contents/crates/hya-backend/Cargo.toml?ref={sha}": "[package]\nversion.workspace = true\n",
+            f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}": '[package]\nversion = "0.1.0"\n',
+            f"contents/packages/hya-tui/frontend-version.ts?ref={sha}": 'export const frontendVersion = "0.64.0";\nexport const minimumBackendVersion = "0.60.0";\n',
+            f"contents/CHANGELOG.md?ref={sha}": "# 0.64.0\n\n- Changes.\n",
+            f"contents/.github/workflows/release.yml?ref={sha}": wf_bytes,
+        }
+        client = MockGitHubClient(routes=routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = os.getcwd()
+            os.chdir(tmp)
+            try:
+                gh_env = pathlib.Path(tmp) / "gh.env"
+                gh_env.write_text("", encoding="utf-8")
+                env = {"GITHUB_REF_NAME": "v0.64.0", "GITHUB_SHA": sha, "GITHUB_ENV": str(gh_env)}
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=client):
+                    self.assertEqual(release_ci.main(["validate"]), 0)
+                kv = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                self.assertEqual(kv["VERSION"], "0.64.0")
+                self.assertEqual(kv["ABI_VERSION"], "3.2.0")
+                self.assertEqual(kv["SDK_VERSION"], "0.1.0")
+                self.assertEqual(kv["TAG_TREE_SHA"], tree)
+                self.assertEqual(kv["TAG_WORKFLOW_SHA256"], hashlib.sha256(wf_bytes).hexdigest())
+                self.assertEqual(kv["TAG_SCRIPT_SHA256"], self.script_sha256)
+                self.assertIn("--version 0.64.0", pathlib.Path("RELEASE_NOTES.md").read_text())
+                # Confirm cmd_validate makes 0 release_ci.py downloads and 0 ci-gate calls!
+                self.assertFalse(any("release_ci.py" in g or "ci.yml" in g or "check-runs" in g for g in client.gets))
+            finally:
+                os.chdir(orig)
+
+        # cmd_plan: chooses `prebuild` when no donor exists, `skip` when merged-PR donor exists, `warm-cache` on Cargo.lock push.
+        def run_plan(plan_routes: dict[str, Any], *, event_name: str = "push", push_before: str = "") -> dict[str, str]:
+            c = MockGitHubClient(routes=plan_routes)
+            with tempfile.TemporaryDirectory() as tmp:
+                gh_out = pathlib.Path(tmp) / "plan.out"
+                gh_out.write_text("", encoding="utf-8")
+                env = {"CHECK_SHA": sha, "EVENT_NAME": event_name, "PUSH_BEFORE": push_before, "GITHUB_RUN_ID": "99999", "GITHUB_OUTPUT": str(gh_out)}
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c):
+                    self.assertEqual(release_ci.main(["plan"]), 0)
+                return dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+
+        plan_base = {
+            **routes,
+            "git/ref/tags/v0.64.0": None,
+            f"actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100": {"workflow_runs": []},
+            "actions/workflows/release.yml/runs?status=completed&per_page=100&page=1": {"workflow_runs": []},
+        }
+        self.assertEqual(run_plan(plan_base), {"mode": "prebuild", "version": "0.64.0"})
+
+        tagged_base = {
+            **plan_base,
+            "git/ref/tags/v0.64.0": {"ref": "refs/tags/v0.64.0", "object": {"type": "commit", "sha": sha}},
+            f"compare/{'0'*39}1...{sha}": {"files": [{"filename": "Cargo.lock"}]},
+        }
+        self.assertEqual(run_plan(tagged_base, push_before="0" * 39 + "1")["mode"], "warm-cache")
+        self.assertEqual(
+            run_plan({**tagged_base, f"compare/{'0'*39}1...{sha}": {"files": [{"filename": "README.md"}]}}, push_before="0" * 39 + "1")["mode"],
+            "skip",
+        )
+
+    def test_donor_acquire_merged_pr_batch_lookup_and_fallbacks(self) -> None:
+        tag_sha, pr_head, pr_base_built, pr_base_live = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        tree_sha = "t" * 40
+        wf_bytes = b"name: release\n"
+        wf_sha256 = hashlib.sha256(wf_bytes).hexdigest()
+        zips = self._make_donor_zips(
+            version="0.64.0", abi_version="3.2.0", sdk_version="0.1.0",
+            tree_sha=tree_sha, wf_sha256=wf_sha256, script_sha256=self.script_sha256,
+            event_name="pull_request", pr_base_sha=pr_base_built,
+        )
+
+        # Build 90 completed runs; run #2 (index 1) is the merged PR (pull_requests: [])!
+        runs_90 = []
+        routes: dict[str, Any] = {
+            f"actions/workflows/release.yml/runs?head_sha={tag_sha}&status=completed&per_page=100": {"workflow_runs": []},
+            f"commits/{pr_head}": {"commit": {"tree": {"sha": tree_sha}}},
+            f"commits/{pr_head}/pulls": [
+                {
+                    "number": 407,
+                    "state": "closed",
+                    "merged_at": "2026-12-11T08:40:24Z",
+                    "head": {"sha": pr_head},
+                    "base": {"ref": "main", "sha": pr_base_live, "repo": {"full_name": "chrono-foundry/hya"}},
+                }
+            ],
+            f"compare/{pr_base_built}...main?per_page=1": {"status": "ahead"},
+            f"contents/.github/workflows/release.yml?ref={pr_base_built}": wf_bytes,
+            f"contents/.github/scripts/release_ci.py?ref={pr_base_built}": pathlib.Path(release_ci.__file__).read_bytes(),
+        }
+        for i in range(90):
+            rid = 9000 - i
+            if i == 1:
+                run = {
+                    "id": rid,
+                    "event": "pull_request",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_branch": "release/v0.64.0",
+                    "head_sha": pr_head,
+                    "head_repository": {"full_name": "chrono-foundry/hya"},
+                    "pull_requests": [],  # Real GitHub REST behavior once PR is merged!
+                }
+                routes[f"actions/runs/{rid}/artifacts?per_page=30"] = {
+                    "artifacts": [
+                        {"name": name, "archive_download_url": f"https://dl.mock/{rid}/{name}", "expired": False}
+                        for name in release_ci.REQUIRED_ARTIFACTS
+                    ]
+                }
+                for name, raw in zips.items():
+                    routes[f"https://dl.mock/{rid}/{name}"] = raw
+            else:
+                run = {
+                    "id": rid,
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_branch": "main",
+                    "head_sha": f"{i:040x}",
+                    "head_repository": {"full_name": "chrono-foundry/hya"},
+                }
+                routes[f"actions/runs/{rid}/artifacts?per_page=30"] = {"artifacts": []}
+            runs_90.append(run)
+        routes["actions/workflows/release.yml/runs?status=completed&per_page=100&page=1"] = {"workflow_runs": runs_90}
+
+        # Direct unit check: is_allowed_donor_run accepts merged PR with empty pull_requests!
+        self.assertTrue(release_ci.is_allowed_donor_run(runs_90[1], "chrono-foundry/hya", 99999))
+
+        client = MockGitHubClient(routes=routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = os.getcwd()
+            os.chdir(tmp)
+            try:
+                out_json = pathlib.Path(tmp) / "donor.json"
+                gh_out = pathlib.Path(tmp) / "gh.out"
+                gh_out.write_text("", encoding="utf-8")
+                env = {
+                    "GITHUB_SHA": tag_sha,
+                    "GITHUB_RUN_ID": "99999",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "VERSION": "0.64.0",
+                    "ABI_VERSION": "3.2.0",
+                    "SDK_VERSION": "0.1.0",
+                    "TAG_TREE_SHA": tree_sha,
+                    "TAG_WORKFLOW_SHA256": wf_sha256,
+                    "TAG_SCRIPT_SHA256": self.script_sha256,
+                }
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=client):
+                    self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
+                self.assertTrue(out_json.is_file())
+                self.assertEqual(json.loads(out_json.read_text())["run_id"], 8999)
+                # Confirm batched Phase 2 lookup stops immediately (<= 15 total REST calls, NOT >105!).
+                self.assertLessEqual(len(client.gets), 15, f"expected <= 15 REST calls, got {len(client.gets)}: {client.gets}")
+            finally:
+                os.chdir(orig)
+
+        # HTTP 410 expired artifact falls back cleanly (donor_ready=false, active_donor=false).
+        err_routes = {
+            **routes,
+            f"https://dl.mock/8999/{release_ci.REQUIRED_ARTIFACTS[0]}": release_ci.GitHubAPIError("Gone", status_code=410),
+            f"actions/workflows/release.yml/runs?head_sha={tag_sha}&per_page=30": {"workflow_runs": []},
+            "actions/workflows/release.yml/runs?per_page=100": {"workflow_runs": []},
+        }
+        client_410 = MockGitHubClient(routes=err_routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = os.getcwd()
+            os.chdir(tmp)
+            try:
+                out_json = pathlib.Path(tmp) / "donor.json"
+                gh_out = pathlib.Path(tmp) / "gh.out"
+                gh_out.write_text("", encoding="utf-8")
+                env = {
+                    "GITHUB_SHA": tag_sha,
+                    "GITHUB_RUN_ID": "99999",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "VERSION": "0.64.0",
+                    "ABI_VERSION": "3.2.0",
+                    "SDK_VERSION": "0.1.0",
+                    "TAG_TREE_SHA": tree_sha,
+                    "TAG_WORKFLOW_SHA256": wf_sha256,
+                    "TAG_SCRIPT_SHA256": self.script_sha256,
+                }
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=client_410):
+                    self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
+                self.assertFalse(out_json.exists())
+                kv = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+                self.assertEqual(kv, {"donor_ready": "false", "active_donor": "false"})
+            finally:
+                os.chdir(orig)
+
+        # Merged PR targeting non-main branch OR mismatched pr_base_sha workflow MUST be rejected!
+        for desc, bad_routes in (
+            ("non-main merged PR", {**routes, f"commits/{pr_head}/pulls": [{"number": 408, "merged_at": "2026-12-11T08:40:24Z", "head": {"sha": pr_head}, "base": {"ref": "dev", "repo": {"full_name": "chrono-foundry/hya"}}}]}),
+            ("mismatched pr_base_sha workflow", {**routes, f"contents/.github/workflows/release.yml?ref={pr_base_built}": b"tampered"}),
+        ):
+            c_bad = MockGitHubClient(
+                routes={
+                    **bad_routes,
+                    f"actions/workflows/release.yml/runs?head_sha={tag_sha}&per_page=30": {"workflow_runs": []},
+                    "actions/workflows/release.yml/runs?per_page=100": {"workflow_runs": []},
+                }
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                orig = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    out_json = pathlib.Path(tmp) / "donor.json"
+                    env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "SDK_VERSION": "0.1.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
+                    with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c_bad):
+                        self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
+                    self.assertFalse(out_json.exists(), desc)
+                finally:
+                    os.chdir(orig)
+
+        # Active in-flight matching producer run with --max-wait-seconds 0 emits active_donor=true!
+        active_routes = {
+            f"actions/workflows/release.yml/runs?head_sha={tag_sha}&status=completed&per_page=100": {"workflow_runs": []},
+            "actions/workflows/release.yml/runs?status=completed&per_page=100&page=1": {"workflow_runs": []},
+            f"actions/workflows/release.yml/runs?head_sha={tag_sha}&per_page=30": {
+                "workflow_runs": [{"id": 7777, "event": "push", "status": "in_progress", "head_branch": "main", "head_sha": tag_sha, "head_repository": {"full_name": "chrono-foundry/hya"}}]
+            },
+            "actions/workflows/release.yml/runs?per_page=100": {"workflow_runs": []},
+            "actions/runs/7777/jobs?per_page=100": {"jobs": [{"name": "build x86_64-unknown-linux-gnu", "status": "in_progress", "steps": [{"name": "Mode prebuild", "status": "completed", "conclusion": "success"}]}]},
+        }
+        c_act = MockGitHubClient(routes=active_routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = os.getcwd()
+            os.chdir(tmp)
+            try:
+                out_json, gh_out = pathlib.Path(tmp) / "donor.json", pathlib.Path(tmp) / "gh.out"
+                gh_out.write_text("", encoding="utf-8")
+                env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "GITHUB_OUTPUT": str(gh_out), "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "SDK_VERSION": "0.1.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c_act):
+                    self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
+                kv = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+                self.assertEqual(kv, {"donor_ready": "false", "active_donor": "true"})
+            finally:
+                os.chdir(orig)
+
+    def test_publish_fresh_atomic_noop_promotion_immutability_and_422_race(self) -> None:
+        sha = "a" * 40
+        version, abi_v, sdk_v = "0.64.0", "3.2.0", "0.1.0"
+        data_files, sig_pairs = release_ci.expected_asset_groups(version, abi_v, sdk_v)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            dist = t / "dist"
+            dist.mkdir()
+            notes = t / "RELEASE_NOTES.md"
+            notes.write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
+
+            file_bytes: dict[str, bytes] = {}
+            sha_lines, abi_lines = [], []
+            for target in release_ci.TARGETS:
+                arch = f"hya-{version}-{target}.tar.xz"
+                kit = f"hya-abi-v3-kit-{abi_v}-{target}.tar.gz"
+                sdk = f"hya-abi-v3-sdk-{sdk_v}-{target}.tar.gz"
+                man = f"abi-manifest-{target}.json"
+                file_bytes[arch] = f"arch-{target}".encode()
+                file_bytes[kit] = f"kit-{target}".encode()
+                file_bytes[sdk] = self._make_sdk_targz(target)
+                file_bytes[man] = self._make_standalone_manifest(target, abi_v)
+                sha_lines.extend([f"{hashlib.sha256(file_bytes[arch]).hexdigest()}  ./{arch}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}"])
+                abi_lines.extend([f"{hashlib.sha256(file_bytes[sdk]).hexdigest()}  ./{sdk}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}", f"{hashlib.sha256(file_bytes[man]).hexdigest()}  ./{man}"])
+            file_bytes["SHA256SUMS"] = ("\n".join(sha_lines) + "\n").encode()
+            file_bytes["ABI-SDK-SHA256SUMS"] = ("\n".join(abi_lines) + "\n").encode()
+            for sig_name, target_name in sig_pairs:
+                file_bytes[sig_name] = self._sign_bundle(file_bytes[target_name])
+            for name, raw in file_bytes.items():
+                (dist / name).write_bytes(raw)
+
+            # In-memory GitHub release store.
+            store: dict[str, Any] = {
+                "releases": {},
+                "next_id": 100,
+                "latest_id": None,
+                "force_422_race": False,
+                "tag_obj_sha": "f" * 40,
+            }
+
+            def make_asset_record(aid: int, name: str, raw: bytes) -> dict[str, Any]:
+                return {
+                    "id": aid,
+                    "name": name,
+                    "state": "uploaded",
+                    "size": len(raw),
+                    "digest": f"sha256:{hashlib.sha256(raw).hexdigest()}",
+                    "url": f"https://api.mock.test/assets/{aid}",
+                }
+
+            def get_route(key: str, mode: str) -> Any:
+                if key == "git/ref/tags/v0.64.0":
+                    return {"ref": "refs/tags/v0.64.0", "object": {"type": "tag", "sha": store["tag_obj_sha"]}}
+                if key == f"git/tags/{store['tag_obj_sha']}":
+                    return {"object": {"type": "commit", "sha": sha}}
+                if key == "releases/tags/v0.64.0":
+                    for r in store["releases"].values():
+                        if r["tag_name"] == "v0.64.0" and not r["draft"]:
+                            return r
+                    return None
+                if key == "releases/latest":
+                    lid = store["latest_id"]
+                    return store["releases"].get(lid) if lid in store["releases"] else None
+                if key.startswith("releases?per_page=100&page="):
+                    pg = int(key.rsplit("page=", 1)[1])
+                    all_r = list(store["releases"].values())
+                    return all_r[(pg - 1) * 100 : pg * 100]
+                if key.startswith("releases/"):
+                    rid = int(key.split("/", 1)[1])
+                    return store["releases"].get(rid)
+                if key.startswith("https://api.mock.test/assets/"):
+                    aid = int(key.rsplit("/", 1)[1])
+                    return store["asset_blobs"][aid]
+                return None
+
+            store["asset_blobs"] = {}
+
+            def req_handler(method: str, key: str, *, payload: Any = None, raw_bytes: bytes | None = None) -> Any:
+                if method == "POST" and key == "releases":
+                    rid = store["next_id"]
+                    store["next_id"] += 1
+                    rel = {
+                        "id": rid,
+                        "tag_name": payload["tag_name"],
+                        "name": payload["name"],
+                        "body": payload["body"],
+                        "draft": payload["draft"],
+                        "prerelease": payload["prerelease"],
+                        "upload_url": f"https://uploads.mock.test/releases/{rid}/assets{{?name,label}}",
+                        "assets": [],
+                    }
+                    store["releases"][rid] = rel
+                    return rel
+                if method == "POST" and key.startswith("https://uploads.mock.test/releases/"):
+                    rid = int(key.split("/releases/", 1)[1].split("/", 1)[0])
+                    name = urllib.parse.parse_qs(urllib.parse.urlsplit(key).query)["name"][0]
+                    aid = len(store["asset_blobs"]) + 1
+                    store["asset_blobs"][aid] = raw_bytes
+                    rec = make_asset_record(aid, name, raw_bytes)
+                    store["releases"][rid]["assets"].append(rec)
+                    return rec
+                if method == "PATCH" and key.startswith("releases/"):
+                    rid = int(key.split("/", 1)[1])
+                    if store["force_422_race"]:
+                        store["force_422_race"] = False
+                        raise release_ci.GitHubAPIError("already_exists", status_code=422)
+                    rel = store["releases"][rid]
+                    for k in ("tag_name", "name", "body", "draft", "prerelease"):
+                        if k in payload:
+                            rel[k] = payload[k]
+                    if payload.get("make_latest") == "true":
+                        store["latest_id"] = rid
+                    return rel
+                if method == "DELETE" and key.startswith("releases/"):
+                    rid = int(key.split("/", 1)[1])
+                    store["releases"].pop(rid, None)
+                    return None
+                raise AssertionError(f"Unhandled {method} {key}")
+
+            env = {
+                "GITHUB_REF_NAME": "v0.64.0",
+                "GITHUB_SHA": sha,
+                "VERSION": version,
+                "ABI_VERSION": abi_v,
+                "SDK_VERSION": sdk_v,
+                "HYA_SIGSTORE_CA_BUNDLE": str(self.ca_pem),
+                "RELEASE_CI_SKIP_COSIGN_VERIFY": "1",
+            }
+
+            def make_client() -> MockGitHubClient:
+                c = MockGitHubClient(request_handler=req_handler)
+                c.routes = mock.MagicMock()
+                c.routes.get = lambda k: get_route(k, "json")
+                return c
+
+            # 1. Fresh publish: 1 POST draft, 21 uploads, 1 atomic PATCH with draft=False & make_latest="true"!
+            c1 = make_client()
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c1):
+                self.assertEqual(release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)]), 0)
+            patches = [m for m in c1.mutations if m[0] == "PATCH"]
+            self.assertEqual(len(patches), 1, f"expected single atomic PATCH, got {patches}")
+            self.assertEqual(patches[0][2]["draft"], False)
+            self.assertEqual(patches[0][2]["make_latest"], "true")
+            self.assertEqual(store["latest_id"], 100)
+
+            # 2. Existing HEALTHY release when latest was missing: check-existing issues ONE PATCH & writes marker!
+            store["latest_id"] = None
+            marker = t / "noop.txt"
+            c2 = make_client()
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c2):
+                self.assertEqual(release_ci.main(["check-existing", "--marker", str(marker)]), 0)
+            self.assertTrue(marker.is_file())
+            self.assertEqual([m for m in c2.mutations if m[0] == "PATCH"], [("PATCH", "releases/100", {"make_latest": "true"})])
+            self.assertEqual(store["latest_id"], 100)
+
+            # 3. Existing unhealthy/partial public release (19/21 assets): fails closed with 0 mutations!
+            saved_assets = list(store["releases"][100]["assets"])
+            store["releases"][100]["assets"] = saved_assets[:19]
+            c3 = make_client()
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c3):
+                with self.assertRaises(SystemExit):
+                    release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)])
+            self.assertEqual(c3.mutations, [], "unhealthy public release must fail closed with 0 mutations")
+            store["releases"][100]["assets"] = saved_assets
+
+            # 4. Higher stable release behind >100 prereleases prevents make_latest="true" on fresh publish!
+            store["releases"] = {
+                **{6000 + i: {"id": 6000 + i, "tag_name": f"v2.0.1-rc.{i}", "draft": False, "prerelease": True, "assets": []} for i in range(105)},
+                7000: {"id": 7000, "tag_name": "v2.0.0", "draft": False, "prerelease": False, "assets": []},
+            }
+            store["latest_id"] = 7000
+            c4 = make_client()
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c4):
+                self.assertEqual(release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)]), 0)
+            patches4 = [m for m in c4.mutations if m[0] == "PATCH"]
+            self.assertEqual(len(patches4), 1)
+            self.assertEqual(patches4[0][2]["make_latest"], "false")
+            self.assertEqual(store["latest_id"], 7000)
+
+            # 5. HTTP 422 race: cleans up ONLY my_draft_id and verifies winning public release is HEALTHY!
+            winning = store["releases"][101]
+            store["releases"] = {101: winning}
+            store["force_422_race"] = True
+            # Temporarily hide winning on initial lookup, then expose it on 422 recovery.
+            lookups = {"n": 0}
+            orig_get_route = get_route
+
+            def race_get_route(key: str, mode: str) -> Any:
+                if key == "releases/tags/v0.64.0":
+                    lookups["n"] += 1
+                    return None if lookups["n"] == 1 else winning
+                return orig_get_route(key, mode)
+
+            c5 = MockGitHubClient(request_handler=req_handler)
+            c5.routes = mock.MagicMock()
+            c5.routes.get = lambda k: race_get_route(k, "json")
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c5):
+                self.assertEqual(release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)]), 0)
+            self.assertTrue(any(m[0] == "DELETE" and m[1] == "releases/102" for m in c5.mutations))
+            self.assertNotIn(102, store["releases"])
+            self.assertIn(101, store["releases"])
 
 
 if __name__ == "__main__":

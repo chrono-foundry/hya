@@ -90,7 +90,6 @@ routes! {
     "/hya.v2.Session/DeleteSession" DELETE "/v2/sessions/{session}" DeleteSessionRequest DeleteSessionResponse;
     "/hya.v2.Session/ForkSession" POST "/v2/sessions/{session}/fork" ForkSessionRequest ForkSessionResponse;
     "/hya.v2.Session/CompactSession" POST "/v2/sessions/{session}/compact" CompactSessionRequest CompactSessionResponse;
-    "/hya.v2.Session/SummarizeSession" POST "/v2/sessions/{session}/summarize" SummarizeSessionRequest SummarizeSessionResponse;
     "/hya.v2.Session/RefreshSessionContext" POST "/v2/sessions/{session}/refresh-context" RefreshSessionContextRequest RefreshSessionContextResponse;
     "/hya.v2.Session/RevertSession" POST "/v2/sessions/{session}/revert" RevertSessionRequest RevertSessionResponse;
     "/hya.v2.Turn/CreateTurn" POST "/v2/sessions/{session}/turns" CreateTurnRequest CreateTurnResponse;

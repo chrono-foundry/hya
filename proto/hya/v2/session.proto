@@ -56,11 +56,6 @@ service Session {
   // hya.http: POST /v2/sessions/{session}/compact
   rpc CompactSession(CompactSessionRequest) returns (CompactSessionResponse);
 
-  // Produce a summary message for a session (titles, handoffs).
-  //
-  // hya.http: POST /v2/sessions/{session}/summarize
-  rpc SummarizeSession(SummarizeSessionRequest) returns (SummarizeSessionResponse);
-
   // Re-record a session's initial context at its next turn: the
   // environment, the `AGENTS.md` files, and the directory skill index it
   // recorded at its first turn (`InitialContextRecorded`) are discarded
@@ -160,9 +155,11 @@ message SessionInfo {
   // Background jobs the core `bash` tool started in this session with
   // `background: true`, oldest first, running and finished.
   repeated BackgroundJob jobs = 26;
+  // Client instructions appended to the agent's system prompt. Unset when none.
+  optional string instructions = 28;
   // Additional workspace roots recorded on this session, excluding its
   // workdir and Project roots.
-  repeated string additional_roots = 28;
+  repeated string additional_roots = 29;
 }
 
 // Source of a session's effective reasoning effort.
@@ -266,10 +263,13 @@ message CreateSessionRequest {
   // `workdir`; no scratch directory). Ignored with `parent`; `title` and
   // `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
   bool temp_chat = 10;
+  // Append client instructions to the system prompt. If set, must be
+  // nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents.
+  optional string instructions = 12;
   // Additional workspace roots. Each must be an existing absolute
   // directory without `..` components. Invalid roots fail with
   // `invalid_argument`; untrusted roots fail with `project_untrusted`.
-  repeated string additional_roots = 12;
+  repeated string additional_roots = 13;
 }
 
 message CreateSessionResponse {
@@ -338,7 +338,15 @@ message UpdateSessionRequest {
   optional bool archived = 7;
   // Replace the session's additional workspace roots when present;
   // leave them unchanged when unset.
-  AdditionalRoots additional_roots = 9;
+  AdditionalRoots additional_roots = 10;
+  // Replace client instructions starting with the next turn.
+  // Unset leaves them unchanged.
+  SessionInstructionsPatch instructions = 9;
+}
+
+message SessionInstructionsPatch {
+  // New instructions (at most 64 KiB in UTF-8 bytes); empty clears them.
+  string text = 1;
 }
 
 message DeleteSessionRequest {
@@ -382,19 +390,9 @@ message CompactSessionResponse {
   // Watermark the context was compacted up to.
   uint64 compacted_until_seq = 1;
   // Compaction strategy that ran, the same name the recorded
-  // `CompactionApplied.strategy` carries. A manual compaction is always
-  // `local_summarizer`.
+  // `CompactionApplied.strategy` carries: `rewrite` for a host fold, or
+  // `native` when a bundle rewriter folded the context.
   string strategy = 2;
-}
-
-message SummarizeSessionRequest {
-  // Session identifier to summarize.
-  string session = 1;
-}
-
-message SummarizeSessionResponse {
-  // Id of the generated summary message.
-  string summary_message = 1;
 }
 
 message RefreshSessionContextRequest {
