@@ -517,6 +517,14 @@ async def auth_status(binary, base_url):
             assert key not in json.dumps(changed["accounts"]), changed
             assert editor.auth_updates == [changed], editor.auth_updates
             await editor.result("session/close", sessionId=opened["sessionId"])
+            # The running daemon has the new credential: only the other provider is offered.
+            second = await launch(binary, db, env=env, client_capabilities=terminal)
+            try:
+                methods = second.initialize_result["authMethods"]
+                assert [method["id"] for method in methods] == ["login:other_fixture"], methods
+            finally:
+                second.proc.stdin.close()
+                assert await asyncio.wait_for(second.proc.wait(), 6) == 0
         finally:
             editor.proc.stdin.close()
             assert await asyncio.wait_for(editor.proc.wait(), 6) == 0

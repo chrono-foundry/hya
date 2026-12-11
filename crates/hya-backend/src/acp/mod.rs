@@ -1,4 +1,5 @@
 //! ACP v1 stdio frontend to the local database's backend.
+use crate::app::config;
 use crate::daemon;
 use crate::server::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse, QuestionInfo,
@@ -160,6 +161,31 @@ async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
         )
     });
     Ok(models)
+}
+
+/// Terminal sign-in methods for the providers declared in `models.toml` that lack a
+/// usable credential. A declared provider is `Unauthenticated` when it has no credential
+/// source. Local runtimes, declared or found by local discovery, need no credential.
+fn sign_in_methods(
+    declared: &HashSet<String>,
+    providers: Vec<pb::ProviderSummary>,
+) -> impl Iterator<Item = AuthMethod> + '_ {
+    providers.into_iter().filter_map(move |p| {
+        (declared.contains(&p.id)
+            && !config::is_local_provider(&p.id)
+            && matches!(
+                AuthStatus::try_from(p.auth),
+                Ok(AuthStatus::Unauthenticated
+                    | AuthStatus::AuthRequired
+                    | AuthStatus::AuthRejected)
+            ))
+        .then(|| {
+            AuthMethod::Terminal(
+                AuthMethodTerminal::new(format!("login:{}", p.id), format!("Sign in to {}", p.id))
+                    .args(vec!["--login".into(), p.id]),
+            )
+        })
+    })
 }
 
 fn auth_snapshot(models: &[pb::ModelSummary], saved: Vec<String>) -> AuthStatusResponse {
@@ -635,6 +661,11 @@ impl Agent {
         Err(unk(&id.0))
     }
     async fn terminal_auth_methods(&self) -> Result<Vec<AuthMethod>> {
+        let declared: HashSet<String> = config::provider_declarations()
+            .map_err(|e| Error::internal_error().data(format!("{e:#}")))?
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
         let url = self.backend.live(true).await?;
         let transport = tonic::transport::Endpoint::from_shared(url)
             .map_err(Error::into_internal_error)?
@@ -652,23 +683,7 @@ impl Agent {
                 .await
                 .map_err(Error::into_internal_error)?
                 .into_inner();
-            methods.extend(r.providers.into_iter().filter_map(|p| {
-                matches!(
-                    AuthStatus::try_from(p.auth),
-                    Ok(AuthStatus::Unauthenticated
-                        | AuthStatus::AuthRequired
-                        | AuthStatus::AuthRejected)
-                )
-                .then(|| {
-                    AuthMethod::Terminal(
-                        AuthMethodTerminal::new(
-                            format!("login:{}", p.id),
-                            format!("Sign in to {}", p.id),
-                        )
-                        .args(vec!["--login".into(), p.id]),
-                    )
-                })
-            }));
+            methods.extend(sign_in_methods(&declared, r.providers));
             let Some(next) = r.page.filter(|p| p.has_more) else {
                 return Ok(methods);
             };
@@ -2630,6 +2645,40 @@ mod tests {
             ))
             .unwrap(),
             json!({"state": "authenticated", "accounts": [{"label": "openai"}, {"label": "other"}]})
+        );
+    }
+
+    #[test]
+    fn sign_in_is_offered_only_for_declared_providers_that_lack_a_credential() {
+        let row = |id: &str, auth: AuthStatus| pb::ProviderSummary {
+            id: id.into(),
+            auth: auth as i32,
+            ..Default::default()
+        };
+        let declared = [
+            "no_key", "expired", "rejected", "saved", "process", "ollama",
+        ]
+        .map(String::from)
+        .into();
+        let rows = vec![
+            row("no_key", AuthStatus::Unauthenticated),
+            row("expired", AuthStatus::AuthRequired),
+            row("rejected", AuthStatus::AuthRejected),
+            row("saved", AuthStatus::Credentialed),
+            row("process", AuthStatus::NotApplicable),
+            // A declared local runtime, then two providers that are not declared.
+            row("ollama", AuthStatus::Unauthenticated),
+            row("lmstudio", AuthStatus::Unauthenticated),
+            row("discovered", AuthStatus::AuthRequired),
+        ];
+        let wire = serde_json::to_value(sign_in_methods(&declared, rows).collect::<Vec<_>>());
+        assert_eq!(
+            wire.unwrap(),
+            json!([
+                {"type": "terminal", "id": "login:no_key", "name": "Sign in to no_key", "args": ["--login", "no_key"]},
+                {"type": "terminal", "id": "login:expired", "name": "Sign in to expired", "args": ["--login", "expired"]},
+                {"type": "terminal", "id": "login:rejected", "name": "Sign in to rejected", "args": ["--login", "rejected"]},
+            ])
         );
     }
 
