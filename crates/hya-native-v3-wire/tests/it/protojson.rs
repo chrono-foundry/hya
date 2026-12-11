@@ -70,6 +70,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
         TokenUsage,
         ToolResult,
         Message,
+        PermissionOutcome,
         ToolPartState,
         SessionFence,
         PreparedEventCapability,

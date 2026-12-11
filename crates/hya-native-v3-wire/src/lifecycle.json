@@ -196,6 +196,16 @@
       ]
     },
     {
+      "name": "hya.native.v3.host.Interactions",
+      "id": 15,
+      "revision": 1,
+      "introduced_in": "0.63.0",
+      "methods": [
+        {"name": "ListInteractions", "id": 1, "revision": 1, "introduced_in": "0.63.0"},
+        {"name": "RespondInteraction", "id": 2, "revision": 1, "introduced_in": "0.63.0"}
+      ]
+    },
+    {
       "name": "hya.native.v3.handshake.Handshake",
       "id": 100,
       "revision": 1,
@@ -221,7 +231,7 @@
     {
       "name": "hya.native.v3.bundle.Hook",
       "id": 102,
-      "revision": 2,
+      "revision": 3,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Intercept", "id": 1, "revision": 1, "introduced_in": "0.55.0"},

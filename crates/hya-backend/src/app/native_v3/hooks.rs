@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{Action, Decision, Resource, glob_match};
+use crate::tool::{Action, AskOutcome, Decision, Resource, glob_match};
 use crate::tool_loader::{
     Attachment, EventStager, LoadedV3, v3_event_kind, wire_finish_cause, wire_model_ref,
 };
@@ -380,6 +380,7 @@ struct Decisions {
 
 struct Hook {
     id: String,
+    bundle: String,
     handle: u64,
     peer: Peer,
     host: Arc<AppHostRuntime>,
@@ -421,6 +422,7 @@ impl Hook {
             .transpose()?;
         let mut hook = Self {
             id: format!("{bundle}/hook/{handle}"),
+            bundle: bundle.to_owned(),
             handle,
             peer: src.peer(),
             host: host.clone(),
@@ -460,6 +462,8 @@ impl Hook {
                     | "session.error"
                     | "compaction.after"
                     | "provider.attempt"
+                    | "interaction.requested"
+                    | "interaction.resolved"
             );
             if builtin.is_none() && !obs_only && !custom {
                 return Err(bad(format!("unknown hook point {pt:?}")));
@@ -493,9 +497,12 @@ impl Hook {
                             | "turn.admit"
                             | "chat.params"
                             | "model.fallback"
+                            | "permission.ask"
                             | "permission.approve"
                             | "provider.select_account"
                             | "provider.attempt"
+                            | "interaction.requested"
+                            | "interaction.resolved"
                     ))
                 || (!row.tools.is_empty() && !row.tool_matcher.is_empty());
             if bad_match {
@@ -882,11 +889,18 @@ impl NativeHook for Hook {
 
     hook_fn! { self;
         permission_ask(session: Option<SessionId>, action: Action, resource: &'a Resource) -> Option<Decision> {
+            self.permission_ask_with_expiry(session, None, action, resource).await.map(|out| out.0)
+        }
+        permission_ask_with_expiry(session: Option<SessionId>, agent: Option<&'a str>, action: Action, resource: &'a Resource) -> AskOutcome {
             let input = perm_input(&action, resource);
-            if !self.selected(HookPoint::PermissionAsk, session, None, &input) { return Ok(None); }
+            if !self.selected(HookPoint::PermissionAsk, session, agent, &input) { return Ok((None, None)); }
             match self.decision(HookPoint::PermissionAsk, session, Input::PermissionAsk(input)).await? {
-                Some(Outcome::PermissionAsk(v)) => perm_decision(&v),
-                None => Ok(None),
+                Some(Outcome::PermissionAsk(v)) => {
+                    let decision = perm_decision(&v)?;
+                    let expiry = v.expires_after.filter(|d| *d != 0 && decision.is_none()).map(std::time::Duration::from_millis);
+                    Ok((decision, expiry))
+                }
+                None => Ok((None, None)),
                 _ => Err(bad("unexpected permission.ask outcome")),
             }
         }
@@ -1082,6 +1096,28 @@ impl NativeHook for Hook {
 }
 
 impl ScopedHook for Hook {
+    fn observe_interaction<'a>(
+        &'a self,
+        session: SessionId,
+        point: &'a str,
+        payload: &'a Value,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let rows = self.rows(point);
+            if rows.is_empty() {
+                return;
+            }
+            let Some(agent) = self.host.interaction_scope(&self.bundle, session).await else {
+                return;
+            };
+            for row in rows
+                .iter()
+                .filter(|r| r.matches(agent.as_ref().map(|a| a.as_str()), None))
+            {
+                row.observe(self.handle, point, Some(session), payload);
+            }
+        })
+    }
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool {
         ["event", "session.idle", "session.error"]
             .into_iter()

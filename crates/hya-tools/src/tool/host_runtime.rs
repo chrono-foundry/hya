@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::provider::ProviderAccountCandidate;
-use crate::tool::{Action, Decision, Resource};
+use crate::tool::{Action, AskOutcome, Decision, Resource};
 
 pub const SIDECAR_LOST: &str = "sidecar lost";
 pub const SHELL_COMMAND: &str = "!";
@@ -413,9 +413,31 @@ pub trait HostRuntime: Send + Sync {
         fn invoke_bundle_api(_c: BundleApiInvocation) -> BundleApiResult => unavailable("extension registry unavailable");
         fn has_hook(_s: Option<SessionId>, _p: &'a str) -> bool => Ok(false);
         fn invoke_hook(_s: Option<SessionId>, _p: &'a str, _i: Value) -> Option<Value> => Ok(None);
+        fn list_interactions(_bundle: &'a str, _session: Option<SessionId>) -> Vec<hya_native_v3_wire::wire::host::PendingInteraction> => Ok(Vec::new());
+        fn respond_interaction(_bundle: &'a str, _request: hya_native_v3_wire::wire::host::RespondInteractionRequest) -> () => unavailable("pending interactions unavailable");
         fn list_provider_accounts(_p: Option<&'a str>) -> Vec<(String, Vec<ProviderAccountCandidate>)> => unavailable("provider accounts unavailable");
         fn set_active_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountCandidate => unavailable("provider accounts unavailable");
         fn probe_provider_account(_p: &'a str, _a: &'a str) -> ProviderAccountProbeResult => unavailable("provider accounts unavailable");
+    }
+    fn run_bundle_turn<'a>(
+        &'a self,
+        _bundle: &'a str,
+        req: TurnStartRequest,
+        adm: Option<Arc<dyn TurnAdmission>>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        match adm {
+            Some(adm) => self.run_turn_with_admission(req, adm, cancel),
+            None => self.run_turn(req, cancel),
+        }
+    }
+    fn spawn_bundle_session_and_run<'a>(
+        &'a self,
+        _bundle: &'a str,
+        req: TurnSpawnRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        self.spawn_session_and_run(req, cancel)
     }
     fn run_turn_with_admission<'a>(
         &'a self,
@@ -450,6 +472,16 @@ pub struct NoHost;
 impl HostRuntime for NoHost {}
 
 pub trait NativeHook: Send + Sync {
+    /// Consult the ask hook with the active agent and a possible deferred expiry.
+    fn permission_ask_with_expiry<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        _agent: Option<&'a str>,
+        action: Action,
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Result<AskOutcome, HostError>> {
+        Box::pin(async move { Ok((self.permission_ask(session, action, resource).await?, None)) })
+    }
     fn id(&self) -> &str;
     fn hook_points(&self) -> &[HookPoint];
     fn declared_points(&self) -> &[String] {

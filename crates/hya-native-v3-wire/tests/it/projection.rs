@@ -928,3 +928,52 @@ fn projection_extensions_and_snapshots() {
         p
     );
 }
+
+#[test]
+fn replay_preserves_only_host_recorded_interaction_starters() {
+    let session = SessionId::new();
+    let log = [
+        env(
+            1,
+            Event::SessionMetadataSet {
+                session,
+                metadata: json!({"hya.interaction_starters": ["legacy/user-data"]}),
+            },
+        ),
+        env(
+            2,
+            Event::InteractionStarterRecorded {
+                session,
+                bundle: "hya/first".into(),
+            },
+        ),
+        env(
+            3,
+            Event::SessionMetadataSet {
+                session,
+                metadata: json!([1, 2]),
+            },
+        ),
+        env(
+            4,
+            Event::InteractionStarterRecorded {
+                session,
+                bundle: "hya/second".into(),
+            },
+        ),
+        env(
+            5,
+            Event::InteractionStarterRecorded {
+                session,
+                bundle: "hya/first".into(),
+            },
+        ),
+    ];
+    assert_eq!(
+        Projection::from_events(&log).session.metadata,
+        Some(json!({
+            "hya.interaction_metadata": [1, 2],
+            "hya.interaction_starters": ["hya/first", "hya/second"],
+        }))
+    );
+}

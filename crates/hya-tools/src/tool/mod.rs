@@ -59,10 +59,10 @@ pub use namespace::{
 };
 pub use nested::{NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools};
 pub use permission::{
-    Action, AskRequest, Decision, GrantScope, Invocation, InvocationDecision, Mode, ParsedRule,
-    PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy,
-    PermissionRuleError, PermissionRuleSpec, ProjectTrust, ProjectTrustStatus, RememberScope,
-    Resource, external_directory_grant_matches, format_rule_for_grant, glob_match,
+    Action, AskOutcome, AskRequest, Decision, GrantScope, Invocation, InvocationDecision, Mode,
+    ParsedRule, PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane,
+    PermissionPolicy, PermissionRuleError, PermissionRuleSpec, ProjectTrust, ProjectTrustStatus,
+    RememberScope, Resource, external_directory_grant_matches, format_rule_for_grant, glob_match,
 };
 pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
 pub use project_scope::ProjectScope;

@@ -234,7 +234,7 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 
 | Host Service (`hya.native.v3.host.*`) | ID | Capabilities |
 | --- | ---: | --- |
-| `SessionStore` | `1` | Read/append events and batches, paged `ReadProjection` / `ReadExtensionState`, stage tool-bound extension events, query `ProjectChanges` and `AllowedWorkspaceRoots`. Bundles may append `SessionCreated` for a new target session. A creation for an existing session or a repeated creation for the same session in one request fails with `PERMISSION_DENIED`. The check is not atomic with the append: concurrent requests creating the same session can both succeed, and the session keeps the first creation's fields. Appending the kernel-owned `SessionPermissionModeSet`, `SessionArchived`, `SessionUnarchived` or `TurnBindingRecorded` also fails with `PERMISSION_DENIED`. `AttachedEvent` is rejected with `INVALID_ARGUMENT`. |
+| `SessionStore` | `1` | Read/append events and batches, paged `ReadProjection` / `ReadExtensionState`, stage tool-bound extension events, query `ProjectChanges` and `AllowedWorkspaceRoots`. Bundles may append `SessionCreated` for a new target session. A creation for an existing session or a repeated creation for the same session in one request fails with `PERMISSION_DENIED`. The check is not atomic with the append: concurrent requests creating the same session can both succeed, and the session keeps the first creation's fields. Appending the kernel-owned `SessionPermissionModeSet`, `SessionArchived`, `SessionUnarchived`, `TurnBindingRecorded` or `AgentSwitched` also fails with `PERMISSION_DENIED`. `AttachedEvent` is rejected with `INVALID_ARGUMENT`. |
 | `BundleStorage` | `2` | Per-bundle durable CAS key-value state (`GetState`/`PutState`), fenced distributed leases (`AcquireClaim`/`RenewClaim`/`ReleaseClaim`), and conflated transient state watches. |
 | `TurnRunner` | `3` | `RunTurn`, `RunTurnWithAdmission` (paired with `bundle.Admission`), `SpawnSessionAndRun`, `StopFencedSidecar`, `CancelTurn`, and `TurnStatus`. |
 | `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
@@ -242,6 +242,7 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, the executing host context (`GetRuntimeContext`, revision 2), and check agent/permission authorization. |
 | `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
+| `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
 
 Use `ctx.host().runtime_context().await?` from a driver, BundleApi endpoint, or other native
 bundle call to query `CatalogReader.GetRuntimeContext(Empty)` (method `9`). Declare
@@ -264,6 +265,41 @@ Conversely, bundles can export:
 - **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`. Drivers can query `GetRuntimeContext` to use the selected profile and config path.
 - **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
 - **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.
+
+### Pending interactions
+
+Declare `interaction.requested` and `interaction.resolved` under `resources.hooks`, then register
+them with `HookPoint::Unspecified`, the corresponding `hook_point_id`, and `HookMode::Observe`.
+The Rust SDK's `interaction_requested_interest` and `interaction_resolved_interest` helpers
+accept the name of a declared `HookObservation` conduit. Set `HookInterest.agents` to filter by
+active agent ID. The host emits one observation per published approval or question, including
+new heads promoted from merged approvals. Both hooks carry `id`, `session`, `type` and
+`follower_count` in `payload_json`. Permissions also carry `action`, `resource`, `always`, and,
+when available, `tool`, `input` and `group`. Questions carry `questions`.
+
+`host.Interactions` and the observation hooks are scoped to sessions the bundle started with
+`TurnRunner.SpawnSessionAndRun` or drove with `TurnRunner.RunTurn` or `RunTurnWithAdmission`, sessions whose active agent
+is declared by the bundle, and their descendants. A user-created fork does not inherit
+starter ownership from its source. The host reserves the `hya.interaction_starters` metadata key
+and preserves starter records across metadata updates. Approval access survives restarts, while individual
+pending prompts belong to the current daemon run.
+
+`ListInteractions` (method 1) lists in-scope pending items. Pass `session` to limit the list to
+that session. `RespondInteraction` (method 2) takes a pending ID and a single reply. For
+permissions, send `ALLOW_ONCE`, `ALLOW_ALWAYS` or `REJECT` with optional rejection feedback.
+For questions, send one list of selected labels or free-text answers per question, in prompt
+order, or set `rejected` with no answers. Unknown and out-of-scope IDs return `NOT_FOUND`.
+The Rust SDK exposes both calls through `HostRuntime`. In headless runs the list is empty
+and responses return `UNAVAILABLE`.
+
+`permission.ask` intercepts also accept the `agents` matcher. To defer with an explicit
+deadline, return `PermissionOutcome` with `PERMISSION_DECISION_UNSPECIFIED` and optional
+`expires_after` in milliseconds. Zero leaves the explicit deadline unset. The shortest
+non-zero deadline wins across deferring intercepts and outstanding members of a merged
+approval. An approval also expires after 30 minutes without a session stream for that
+session or an ancestor stream with `include_descendants` enabled. Opening a matching
+stream suppresses this fallback, and closing the last matching stream restarts it. Expiry
+rejects the approval with feedback so the agent can continue its turn.
 
 ### 5. Custom Model Providers, OAuth & Context Rewrites
 

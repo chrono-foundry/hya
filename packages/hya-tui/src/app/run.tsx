@@ -34,7 +34,8 @@ export function App() {
     const perms = extensionManager.activePermissions()
     // Subscribe only to coarse signals relevant to active extensions, deferring context assembly into the 200ms timer.
     void size(); void store.state.ready; void store.state.selected; void store.state.running; void store.state.connected; void store.state.backendStopped
-    if (perms.has("tui.sessions.read") || perms.has("tui.status.read")) { void store.state.sessions; void store.state.interactions; void store.state.activeProjectId }
+    if (perms.has("tui.sessions.read") || perms.has("tui.status.read")) { void store.state.sessions; void store.state.activeProjectId }
+    if (perms.has("tui.sessions.read") || perms.has("tui.status.read") || perms.has("tui.interactions.read")) void store.state.interactions
     if (perms.has("tui.projects.read") || perms.has("tui.workspace.read")) { void store.state.projects; void store.state.projectsError; void store.state.activeProjectId }
     if (perms.has("tui.todos.read") || perms.has("tui.status.read")) void store.state.todos
     if (perms.has("workspace.git.read") || perms.has("tui.status.read")) { void store.state.vcs; void store.state.gitBranch }

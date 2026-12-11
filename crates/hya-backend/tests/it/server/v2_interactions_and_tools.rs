@@ -52,6 +52,7 @@ fn bash_ask(
     let (reply, rx) = oneshot::channel();
     (
         AskRequest {
+            expires_after: None,
             id,
             session: Some(session),
             message_id: msg,
@@ -1786,4 +1787,112 @@ async fn v2_interactions_and_tools_suite_3() {
     tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay().await;
     permission_interactions_name_tool_and_correlate_call_id().await;
     member_updates_reports_and_archival_revival_match_across_sse_grpc_and_replay().await;
+}
+
+#[tokio::test]
+async fn only_session_streams_renew_unattended_approvals() {
+    let (sender, asks) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_permission_requests(asks).build());
+    let root = create_session(&app, &std::env::temp_dir()).await;
+    let child = create_session_id(&app, json!({"parent": root})).await;
+    let child_id = child.parse().unwrap();
+    let _global = open_sse(&app, "/v2/events/stream?interactionsOnly=true").await;
+    let foreground = open_sse(
+        &app,
+        &format!("/v2/sessions/{root}/events/stream?includeDescendants=true"),
+    )
+    .await;
+
+    let (ask, mut answer) = bash_ask(
+        PermissionRequestId::new(),
+        child_id,
+        "echo background",
+        None,
+        None,
+    );
+    let id = ask.id.to_string();
+    let requested = collect_sse(&app, "/v2/events/stream", move |f| {
+        f["event"]["permissionRequested"]["interaction"]["id"] == id
+    })
+    .await;
+    sender.send(ask).unwrap();
+    requested.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30 * 60 + 1)).await;
+    assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+    // The last matching stream closes, then a brief reattachment resets the fallback.
+    drop(foreground);
+    tokio::time::advance(Duration::from_secs(29 * 60)).await;
+    tokio::time::resume();
+    let reopened = open_sse(&app, &format!("/v2/sessions/{child}/events/stream")).await;
+    tokio::time::pause();
+    drop(reopened);
+    tokio::time::advance(Duration::from_secs(29 * 60)).await;
+    assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let decision = tokio::time::timeout(Duration::from_secs(1), answer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(decision, Decision::Reject { feedback: Some(f) } if f.contains("expired")));
+}
+
+#[tokio::test]
+async fn shortest_explicit_deadline_survives_follower_rotation_and_attendance() {
+    let (sender, asks) = mpsc::unbounded_channel();
+    let app = router(base_state().await.with_permission_requests(asks).build());
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let session_id = session.parse().unwrap();
+    let mut stream = open_sse(&app, &format!("/v2/sessions/{session}/events/stream")).await;
+    let cmd = "echo grouped";
+    let (head, once) = bash_ask(PermissionRequestId::new(), session_id, cmd, None, None);
+    let head_id = head.id.to_string();
+    sender.send(head).unwrap();
+    let (mut next, next_answer) = bash_ask(PermissionRequestId::new(), session_id, cmd, None, None);
+    next.expires_after = Some(Duration::ZERO);
+    sender.send(next).unwrap();
+    let (mut shortest, shortest_answer) =
+        bash_ask(PermissionRequestId::new(), session_id, cmd, None, None);
+    shortest.expires_after = Some(Duration::from_secs(5));
+    sender.send(shortest).unwrap();
+    let (barrier, _barrier_answer) = bash_ask(
+        PermissionRequestId::new(),
+        session_id,
+        "echo barrier",
+        None,
+        None,
+    );
+    let barrier_id = barrier.id.to_string();
+    sender.send(barrier).unwrap();
+
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains(&barrier_id) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(observed);
+    ok_post(
+        &app,
+        &format!("/v2/interactions/{head_id}/respond"),
+        json!({"permission": {"allowed": true}}),
+    )
+    .await;
+    assert_eq!(once.await.unwrap(), Decision::AllowOnce);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for answer in [next_answer, shortest_answer] {
+        let decision = tokio::time::timeout(Duration::from_secs(1), answer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(decision, Decision::Reject { feedback: Some(f) } if f.contains("expired"))
+        );
+    }
 }

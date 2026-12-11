@@ -88,10 +88,14 @@ runtime:
   optional_interfaces:
     - { interface_id: 11, min_revision: 1 }
     - { interface_id: 14, min_revision: 1 }
+    - { interface_id: 15, min_revision: 1 }
   library: native/libhost-peer.so
   capabilities: [apis, hooks, services]
 resources:
-  hooks: [{ id: permission.approve, path: approve.json }]
+  hooks:
+    - { id: permission.approve, path: approve.json }
+    - { id: interaction.requested, path: observe.json }
+    - { id: interaction.resolved, path: observe.json }
 permission_modes:
   - { id: careful, title: Careful, description: Approves reads }
 default_agent: build
@@ -103,6 +107,7 @@ agents:
                 ),
                 SourceFile::new("native/libhost-peer.so", library),
                 SourceFile::new("approve.json", "{}"),
+                SourceFile::new("observe.json", "{}"),
                 SourceFile::new(
                     "agents/build.md",
                     format!("---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools. Fixture revision {revision}.\n"),
@@ -1076,5 +1081,354 @@ base_url = "http://127.0.0.1:{}/v1"
     );
 
     srv.abort();
+    f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
+    use crate::server::AppState;
+    use crate::tool::interaction::{
+        QuestionAnswer, QuestionInfo, QuestionKind, QuestionPrompt, QuestionReply, QuestionRequest,
+    };
+    use crate::tool::permission::{Action, AskRequest, Decision, RememberScope, Resource};
+    use hya_native_v3_wire::dispatch::host::interactions;
+    use hya_native_v3_wire::domain::{
+        MessageId, PartId, PermissionRequestId, QuestionRequestId, ToolCallId,
+    };
+    use tokio::sync::{mpsc, oneshot};
+
+    let f = Fixture::build(
+        vec![
+            vec![FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::Stop,
+            )],
+            vec![FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::Stop,
+            )],
+        ],
+        true,
+    )
+    .await;
+    assert!(
+        f.rpc(
+            interactions::LIST_INTERACTIONS,
+            h::ListInteractionsRequest::default()
+        )
+        .await
+        .message
+        .interactions
+        .is_empty()
+    );
+
+    let agent = Arc::new(AgentSpec {
+        name: "build".into(),
+        model: "fake".into(),
+        workdir: f._dir.path().into(),
+        system_prompt: String::new(),
+        reasoning: None,
+    });
+    let (asks, permissions) = mpsc::unbounded_channel();
+    let (questions, question_requests) = mpsc::unbounded_channel();
+    let state = AppState::builder(f.engine.clone(), agent)
+        .with_permission_requests(permissions)
+        .with_question_requests(question_requests)
+        .build();
+    f.host.attach_interactions(&state);
+    let mut question_events = state.question_requests.subscribe();
+
+    let _: w::Empty = hook_probe(&f, 9, f.session()).await;
+    f.rpc(
+        turn_runner::RUN_TURN,
+        h::TurnStartInput {
+            session: f.session(),
+            prompt: Some("Start this turn".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut spawn = Packet::new(h::SpawnSessionAndRunRequest {
+        parent: Some(f.session()),
+        agent: "worker".into(),
+        prompt: "Start the child".into(),
+        ..Default::default()
+    });
+    spawn.message.metadata = attach_json(&mut spawn, &json!(["caller metadata"])).unwrap();
+    let child: SessionId = f
+        .rpc_packet(turn_runner::SPAWN_SESSION_AND_RUN, spawn)
+        .await
+        .unwrap()
+        .message
+        .session
+        .parse()
+        .unwrap();
+    for session in [f.root, child] {
+        let meta = f
+            .host
+            .session_metadata(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata;
+        assert_eq!(meta["hya.interaction_starters"], json!([ID]));
+        if session == child {
+            assert_eq!(meta["hya.interaction_metadata"], json!(["caller metadata"]));
+        }
+    }
+
+    let outside = f
+        .engine
+        .create(CreateSession {
+            parent: None,
+            agent: "external".into(),
+            model: "fake".into(),
+            workdir: f._dir.path().display().to_string(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let metadata_write = |session: SessionId, value: serde_json::Value| {
+        let mut write = Packet::new(h::AppendEventsRequest {
+            session: session.to_string(),
+            ..Default::default()
+        });
+        let metadata = attach_json(&mut write, &value).unwrap();
+        write.message.events.push(w::Event {
+            payload: Some(w::event::Payload::SessionMetadataSet(
+                w::SessionMetadataSet { metadata },
+            )),
+        });
+        write
+    };
+    assert_eq!(
+        f.rpc_packet(
+            session_store::APPEND_EVENTS,
+            metadata_write(outside, json!({"hya.interaction_starters": [ID]}))
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED,
+    );
+    f.rpc_packet(
+        session_store::APPEND_EVENTS,
+        metadata_write(child, json!({"client": "updated"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.host
+            .session_metadata(child)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata,
+        json!({"client": "updated", "hya.interaction_starters": [ID]})
+    );
+
+    let pending_question = |session| {
+        let id = QuestionRequestId::new();
+        let (tx, rx) = oneshot::channel();
+        let kind = QuestionKind::FreeText { default: None };
+        let info = QuestionInfo::from_prompt_kind("What next?", &kind);
+        questions
+            .send(QuestionRequest {
+                id,
+                session: Some(session),
+                prompt: info.question.clone(),
+                info: info.clone(),
+                kind: kind.clone(),
+                questions: vec![QuestionPrompt::new(info, kind)],
+                reply: QuestionReply::Many(tx),
+            })
+            .unwrap();
+        (id.to_string(), rx)
+    };
+    let (unrelated, _other_answer) = pending_question(outside);
+    let (root_question, _root_answer) = pending_question(f.root);
+    let (question, answer) = pending_question(child);
+    for _ in 0..3 {
+        question_events.recv().await.unwrap();
+    }
+    let listed = f
+        .rpc(
+            interactions::LIST_INTERACTIONS,
+            h::ListInteractionsRequest::default(),
+        )
+        .await
+        .message
+        .interactions;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|p| p.id == root_question));
+    let reject_question = |id| h::RespondInteractionRequest {
+        id,
+        reply: Some(h::respond_interaction_request::Reply::Question(
+            h::InteractionQuestionAnswers {
+                answers: vec![],
+                rejected: true,
+            },
+        )),
+    };
+    assert_eq!(
+        f.rpc_packet(
+            interactions::RESPOND_INTERACTION,
+            Packet::new(reject_question(unrelated))
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_NOT_FOUND
+    );
+    f.rpc(
+        interactions::RESPOND_INTERACTION,
+        reject_question(question.clone()),
+    )
+    .await;
+    assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::Cancelled]));
+    let (second, answer) = pending_question(child);
+    while !matches!(question_events.recv().await.unwrap(), crate::server::pending::PendingEvent::QuestionRequested(v) if v.id == second)
+    {
+    }
+    f.rpc(
+        interactions::RESPOND_INTERACTION,
+        h::RespondInteractionRequest {
+            id: second,
+            reply: Some(h::respond_interaction_request::Reply::Question(
+                h::InteractionQuestionAnswers {
+                    rejected: false,
+                    answers: vec![h::InteractionQuestionAnswer {
+                        labels: vec!["go".into()],
+                    }],
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(answer.await.unwrap(), Ok(a) if a == [QuestionAnswer::FreeText("go".into())]));
+
+    let msg = MessageId::new();
+    let call = ToolCallId::new();
+    let input = json!({"command": "echo test"});
+    f.engine
+        .store()
+        .append_event(
+            child,
+            &Event::MessageStarted {
+                session: child,
+                message: msg,
+                role: hya_native_v3_wire::domain::Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+    f.engine
+        .store()
+        .append_event(
+            child,
+            &Event::ToolCallRequested {
+                session: child,
+                message: msg,
+                part: PartId::new(),
+                call,
+                name: "bash".into(),
+                input: input.clone(),
+                provider_data: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut permission_events = state.permission_requests.subscribe();
+    for (decision, expected) in [
+        (w::PermissionDecision::AllowOnce, Decision::AllowOnce),
+        (w::PermissionDecision::AllowAlways, Decision::AllowOnce),
+        (
+            w::PermissionDecision::Reject,
+            Decision::Reject {
+                feedback: Some("try another command".into()),
+            },
+        ),
+    ] {
+        let id = PermissionRequestId::new();
+        let (reply, answered) = oneshot::channel();
+        asks.send(AskRequest {
+            id,
+            session: Some(child),
+            message_id: Some(msg),
+            call_id: Some(call),
+            action: Action::Bash,
+            resource: Resource::Command("echo test".into()),
+            remember: RememberScope {
+                pattern: "echo test".into(),
+                scope: None,
+            },
+            expires_after: None,
+            reply,
+        })
+        .unwrap();
+        while !matches!(permission_events.recv().await.unwrap(), crate::server::pending::PendingEvent::PermissionRequested(v) if v.id == id.to_string())
+        {
+        }
+        f.rpc(
+            interactions::RESPOND_INTERACTION,
+            h::RespondInteractionRequest {
+                id: id.to_string(),
+                reply: Some(h::respond_interaction_request::Reply::Permission(
+                    w::PermissionOutcome {
+                        decision: decision as i32,
+                        feedback: Some("try another command".into()),
+                        expires_after: None,
+                    },
+                )),
+            },
+        )
+        .await;
+        assert_eq!(answered.await.unwrap(), expected);
+    }
+
+    let observations: w::stream::HookObservation =
+        tokio::time::timeout(Duration::from_secs(5), hook_probe(&f, 22, "10".into()))
+            .await
+            .unwrap();
+    let rows: Vec<w::stream::HookObservation> =
+        serde_json::from_slice(&observations.payload_json).unwrap();
+    let observations: Vec<_> = rows
+        .iter()
+        .filter(|r| r.hook_point_id.starts_with("interaction."))
+        .collect();
+    assert_eq!(observations.len(), 10);
+    for r in observations {
+        assert_eq!(r.session.as_deref(), Some(child.to_string().as_str()));
+        let payload: serde_json::Value = serde_json::from_slice(&r.payload_json).unwrap();
+        if payload["type"] == "permission" {
+            assert_eq!(payload["tool"], "bash");
+            assert_eq!(payload["input"], input);
+            assert_eq!(payload["action"], "bash");
+            assert_eq!(payload["resource"], "echo test");
+            assert_eq!(payload["always"], json!(["echo test"]));
+        } else {
+            assert_eq!(payload["questions"][0]["question"], "What next?");
+        }
+        assert_eq!(payload["follower_count"], 0);
+    }
+    f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
+    use crate::tool::permission::{Action, Resource};
+    let f = Fixture::build(vec![], false).await;
+    let entries =
+        super::hooks::entries(&prepared().bundles()[0], f.loaded(), &f.host, false).unwrap();
+    let hook = entries[0].hook();
+    let resource = Resource::Command("echo defer".into());
+    let ask =
+        |agent| hook.permission_ask_with_expiry(Some(f.root), Some(agent), Action::Bash, &resource);
+    assert_eq!(ask("external").await.unwrap(), (None, None));
+    assert_eq!(
+        ask("worker").await.unwrap(),
+        (None, Some(Duration::from_millis(1500)))
+    );
     f.loaded().shutdown().await;
 }

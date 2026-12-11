@@ -366,7 +366,7 @@ message InterceptResponse {
 // Observers bind to host event conduits. Intercepts run in registered order with the matching typed input. A close error refuses deletion; failed readiness refuses admission.
 service Hook {
   option (hya.native.v3.interface_id) = 102;
-  option (hya.native.v3.interface_revision) = 2;
+  option (hya.native.v3.interface_revision) = 3;
 
   rpc Intercept(InterceptRequest) returns (InterceptResponse) {
     option (hya.native.v3.method_id) = 1;

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_api::error::Code;
@@ -36,6 +38,8 @@ use crate::tool::{
 
 const GLOBAL_PROJECT: &str = "global";
 const MAX_PENDING_GROUPS: usize = 32;
+const UNATTENDED_PERMISSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const EXPIRY_FEEDBACK: &str = "The permission request expired before anyone answered it.";
 const CAP_DENIAL: &str = "Too many different approvals are pending. Narrow or batch the requests, for example by working in one directory.";
 
 #[derive(Clone)]
@@ -46,7 +50,13 @@ pub(crate) enum PendingEvent {
     Resolved {
         session: Option<SessionId>,
         id: String,
+        snapshot: Option<InteractionSnapshot>,
     },
+}
+#[derive(Clone)]
+pub(crate) enum InteractionSnapshot {
+    Permission(Box<PermissionRequestView>),
+    Question(QuestionRequestView),
 }
 #[derive(Clone, Copy)]
 pub(crate) enum PermissionReply {
@@ -71,6 +81,7 @@ pub(crate) struct PermissionRequestView {
     pub(crate) message_id: Option<MessageId>,
     pub(crate) call_id: Option<ToolCallId>,
     pub(crate) tool: Option<ToolCallArgs>,
+    pub(crate) follower_count: u32,
     pub(crate) group: Option<pb::PermissionGroupInfo>,
 }
 #[derive(Clone)]
@@ -78,9 +89,68 @@ pub(crate) struct PermissionRequests {
     inner: Arc<Mutex<BTreeMap<String, PendingPermission>>>,
     sweeps: Arc<std::sync::Mutex<BTreeMap<SessionId, u64>>>,
     saved_lock: Arc<Mutex<()>>,
+    attendance: Arc<std::sync::Mutex<Attendance>>,
+    attendance_changed: Arc<tokio::sync::Notify>,
     plane: Option<PermissionPlane>,
     events: broadcast::Sender<PendingEvent>,
     store: SessionStore,
+}
+#[derive(Default)]
+struct Attendance {
+    clients: HashMap<(SessionId, bool), usize>,
+    pending: HashMap<SessionId, Weak<PendingAttendance>>,
+}
+
+struct PendingAttendance {
+    ancestors: Vec<SessionId>,
+    unattended_since: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Attendance {
+    fn update(&mut self) {
+        let now = Instant::now();
+        self.pending.retain(|id, waiting| {
+            let Some(waiting) = waiting.upgrade() else {
+                return false;
+            };
+            let mut since = lock(&waiting.unattended_since);
+            if Self::attends(&self.clients, *id, &waiting.ancestors) {
+                *since = None;
+            } else {
+                since.get_or_insert(now);
+            }
+            true
+        });
+    }
+
+    fn attends(
+        clients: &HashMap<(SessionId, bool), usize>,
+        id: SessionId,
+        ancestors: &[SessionId],
+    ) -> bool {
+        clients.contains_key(&(id, false))
+            || clients.contains_key(&(id, true))
+            || ancestors
+                .iter()
+                .any(|parent| clients.contains_key(&(*parent, true)))
+    }
+}
+
+pub(crate) struct InteractionClient(PermissionRequests, (SessionId, bool));
+impl Drop for InteractionClient {
+    fn drop(&mut self) {
+        let mut attendance = lock(&self.0.attendance);
+        let count = attendance
+            .clients
+            .get_mut(&self.1)
+            .unwrap_or_else(|| unreachable!("attached client scope"));
+        *count -= 1;
+        if *count == 0 {
+            attendance.clients.remove(&self.1);
+            attendance.update();
+            self.0.attendance_changed.notify_one();
+        }
+    }
 }
 #[derive(Default)]
 struct Group {
@@ -92,6 +162,9 @@ struct Group {
     followers: VecDeque<PendingPermission>,
 }
 struct PendingPermission {
+    explicit_deadline: Option<Instant>,
+    queued_at: Instant,
+    attendance: Option<Arc<PendingAttendance>>,
     session: Option<SessionId>,
     message_id: Option<MessageId>,
     call_id: Option<ToolCallId>,
@@ -107,6 +180,22 @@ type BatchCall = (SessionId, MessageId, ToolCallId);
 type PendingMap = BTreeMap<String, PendingPermission>;
 
 impl PendingPermission {
+    fn group_deadline(&self) -> Option<Instant> {
+        let unattended = self
+            .attendance
+            .as_ref()
+            .map_or(Some(self.queued_at), |a| *lock(&a.unattended_since));
+        std::iter::once(self)
+            .chain(&self.group.followers)
+            .flat_map(|entry| {
+                entry.explicit_deadline.into_iter().chain(
+                    unattended
+                        .map(|since| since.max(entry.queued_at) + UNATTENDED_PERMISSION_TIMEOUT),
+                )
+            })
+            .min()
+    }
+
     fn batch_call(&self) -> Option<BatchCall> {
         self.group.finished.as_ref()?;
         Some((self.session?, self.message_id?, self.call_id?))
@@ -149,6 +238,8 @@ impl PermissionRequests {
             inner: Arc::default(),
             sweeps: Arc::default(),
             saved_lock: Arc::default(),
+            attendance: Arc::default(),
+            attendance_changed: Arc::default(),
             plane: None,
             events: broadcast::channel(4096).0,
             store,
@@ -168,7 +259,16 @@ impl PermissionRequests {
         handlers.spawn(async move {
             let (mut finished, mut rx_open) = (FuturesUnordered::new(), true);
             loop {
+                let pending = b.inner.lock().await;
+                let has_pending = !pending.is_empty();
+                let deadline = pending.values().filter_map(PendingPermission::group_deadline).min();
+                drop(pending);
                 let req = tokio::select! {
+                    () = b.attendance_changed.notified(), if has_pending => continue,
+                    () = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
+                        b.expire().await;
+                        continue;
+                    }
                     Some(()) = finished.next(), if !finished.is_empty() => {
                         b.prune(&mut *b.inner.lock().await);
                         continue;
@@ -209,6 +309,84 @@ impl PermissionRequests {
         reqs
     }
 
+    pub(crate) fn attach_client(&self, session: SessionId, descendants: bool) -> InteractionClient {
+        let scope = (session, descendants);
+        let mut attendance = lock(&self.attendance);
+        let count = attendance.clients.entry(scope).or_default();
+        *count += 1;
+        if *count == 1 {
+            attendance.update();
+            self.attendance_changed.notify_one();
+        }
+        InteractionClient(self.clone(), scope)
+    }
+
+    async fn track_attendance(&self, session: SessionId) -> Arc<PendingAttendance> {
+        if let Some(existing) = lock(&self.attendance)
+            .pending
+            .get(&session)
+            .and_then(Weak::upgrade)
+        {
+            return existing;
+        }
+        let mut ancestors = Vec::new();
+        let mut current = session;
+        loop {
+            let parent = match self.store.cached_parent_fast(current) {
+                Some(parent) => parent,
+                None => self
+                    .store
+                    .read_projection_core(current)
+                    .await
+                    .ok()
+                    .and_then(|p| p.session.parent),
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            if parent == session || ancestors.contains(&parent) {
+                break;
+            }
+            ancestors.push(parent);
+            current = parent;
+        }
+        let mut attendance = lock(&self.attendance);
+        attendance
+            .pending
+            .retain(|_, tracked| tracked.strong_count() > 0);
+        let since =
+            (!Attendance::attends(&attendance.clients, session, &ancestors)).then(Instant::now);
+        let tracked = Arc::new(PendingAttendance {
+            ancestors,
+            unattended_since: std::sync::Mutex::new(since),
+        });
+        attendance.pending.insert(session, Arc::downgrade(&tracked));
+        tracked
+    }
+
+    async fn expire(&self) {
+        let mut pending = self.inner.lock().await;
+        self.prune(&mut pending);
+        let now = Instant::now();
+        let due: Vec<_> = pending
+            .iter()
+            .filter(|(_, e)| e.group_deadline().is_some_and(|at| at <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut rejected = HashSet::new();
+        let feedback = Some(EXPIRY_FEEDBACK.to_owned());
+        for id in due {
+            self.resolve_group(&mut pending, &id, |member| {
+                let decision = Decision::Reject {
+                    feedback: feedback.clone(),
+                };
+                record_reject(&mut rejected, &member, &decision);
+                let _ = member.reply.send(decision);
+            });
+        }
+        self.reject_siblings(&mut pending, &rejected, feedback);
+    }
+
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<PendingEvent> {
         self.events.subscribe()
     }
@@ -220,6 +398,7 @@ impl PermissionRequests {
             action: action_name(e.action.clone()),
             resource: e.resource.pattern(),
             group: group_info(e, always.is_some()),
+            follower_count: u32::try_from(e.group.followers.len()).unwrap_or(u32::MAX),
             always: always.into_iter().collect(),
             message_id: e.message_id,
             call_id: e.call_id,
@@ -232,10 +411,14 @@ impl PermissionRequests {
             .events
             .send(PendingEvent::PermissionRequested(self.view(id, e)));
     }
-    fn publish_resolved(&self, session: Option<SessionId>, id: &str) {
+    fn publish_resolved(&self, id: &str, entry: &PendingPermission) {
         let _ = self.events.send(PendingEvent::Resolved {
-            session,
+            session: entry.session,
             id: id.to_owned(),
+            snapshot: entry
+                .group
+                .published
+                .then(|| InteractionSnapshot::Permission(Box::new(self.view(id, entry)))),
         });
     }
 
@@ -283,7 +466,18 @@ impl PermissionRequests {
             finished,
             ..Group::default()
         };
+        let queued_at = Instant::now();
+        let attendance = match req.session {
+            Some(session) => Some(self.track_attendance(session).await),
+            None => None,
+        };
         PendingPermission {
+            explicit_deadline: req
+                .expires_after
+                .filter(|d| !d.is_zero())
+                .and_then(|d| queued_at.checked_add(d)),
+            queued_at,
+            attendance,
             session: req.session,
             message_id,
             call_id,
@@ -446,8 +640,9 @@ impl PermissionRequests {
         }
         for (id, v) in heads {
             if let Some(mut head) = pending.remove(&id) {
+                self.publish_resolved(&id, &head);
                 let f = std::mem::take(&mut head.group.followers);
-                self.rotate(pending, &id, head.session, f);
+                self.rotate(pending, f);
                 on_drop(head, v);
             }
         }
@@ -478,14 +673,7 @@ impl PermissionRequests {
             },
         );
     }
-    fn rotate(
-        &self,
-        pending: &mut PendingMap,
-        old_id: &str,
-        session: Option<SessionId>,
-        mut followers: VecDeque<PendingPermission>,
-    ) {
-        self.publish_resolved(session, old_id);
+    fn rotate(&self, pending: &mut PendingMap, mut followers: VecDeque<PendingPermission>) {
         followers.retain(|e| !e.closed());
         if let Some(mut next) = followers.pop_front() {
             let id = PermissionRequestId::new().to_string();
@@ -497,15 +685,14 @@ impl PermissionRequests {
     fn resolve_group(
         &self,
         pending: &mut PendingMap,
-        session: SessionId,
         id: &str,
         mut send: impl FnMut(PendingPermission),
     ) -> bool {
         let Some(mut e) = pending.remove(id) else {
             return false;
         };
+        self.publish_resolved(id, &e);
         let f = std::mem::take(&mut e.group.followers);
-        self.publish_resolved(Some(session), id);
         for w in std::iter::once(e).chain(f) {
             send(w);
         }
@@ -658,7 +845,7 @@ impl PermissionRequests {
                     reply
                 };
                 let mut rejected = HashSet::new();
-                if !self.resolve_group(pending, session, id, |w| {
+                if !self.resolve_group(pending, id, |w| {
                     let dec = to_decision(applied, message.clone());
                     if matches!(reply, PermissionReply::RejectGroup) {
                         record_reject(&mut rejected, &w, &dec);
@@ -673,13 +860,14 @@ impl PermissionRequests {
                 let Some(mut entry) = pending.remove(id) else {
                     return Ok(false);
                 };
+                self.publish_resolved(id, &entry);
                 let followers = std::mem::take(&mut entry.group.followers);
                 if matches!(reply, PermissionReply::Reject)
                     && let Some(c) = entry.batch_call()
                 {
                     self.reject_siblings(pending, &HashSet::from([c]), message.clone());
                 }
-                self.rotate(pending, id, Some(session), followers);
+                self.rotate(pending, followers);
                 let _ = entry.reply.send(to_decision(reply, message));
             }
         }
@@ -772,7 +960,7 @@ impl PermissionRequests {
             Some(D::DenyGroup) => PermissionReply::RejectGroup,
             Some(D::SplitIndividual) => {
                 let mut split = Vec::new();
-                if !self.resolve_group(&mut p, session, id, |mut w| {
+                if !self.resolve_group(&mut p, id, |mut w| {
                     w.group.effect = None;
                     split.push(w);
                 }) {
@@ -811,7 +999,7 @@ impl PermissionRequests {
                                     "the requested approval scope is no longer active",
                                 )
                             })?;
-                        return Ok(self.resolve_group(&mut p, session, id, |w| {
+                        return Ok(self.resolve_group(&mut p, id, |w| {
                             let _ = w.reply.send(Decision::AllowAlways);
                         }));
                     }
@@ -1361,10 +1549,12 @@ impl QuestionRequests {
             let answers = build(&o.get().questions)?;
             (o.remove(), answers)
         };
+        let snapshot = q_view(id, &e).map(InteractionSnapshot::Question);
         let ok = e.reply.send_many(answers);
         let _ = self.events.send(PendingEvent::Resolved {
             session: Some(session),
             id: id.to_owned(),
+            snapshot,
         });
         Ok(ok)
     }
@@ -1426,6 +1616,7 @@ fn prune_questions(
             let _ = events.send(PendingEvent::Resolved {
                 session: e.session,
                 id: id.clone(),
+                snapshot: q_view(id, e).map(InteractionSnapshot::Question),
             });
         }
         !closed
@@ -1460,4 +1651,80 @@ fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
         session: e.session?,
         questions,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expiry_rejects_group_members_and_sibling_checks_in_the_same_batch_call() {
+        let requests = PermissionRequests::new(SessionStore::connect_memory().await.unwrap());
+        let session = SessionId::new();
+        let (msg, call, other_call) = (MessageId::new(), ToolCallId::new(), ToolCallId::new());
+        let batch = CancellationToken::new();
+        let mut decisions = Vec::new();
+        let mut pending = PendingMap::new();
+        for (pattern, call_id, expiry) in [
+            ("echo group", call, None),
+            ("echo group", other_call, Some(Duration::from_secs(1))),
+            ("echo sibling", other_call, None),
+        ] {
+            let (reply, answer) = oneshot::channel();
+            let id = PermissionRequestId::new();
+            let resource = Resource::Command(pattern.into());
+            let entry = requests
+                .make_entry(
+                    AskRequest {
+                        id,
+                        session: Some(session),
+                        message_id: Some(msg),
+                        call_id: Some(call_id),
+                        action: Action::Bash,
+                        resource: resource.clone(),
+                        expires_after: expiry,
+                        remember: RememberScope {
+                            pattern: pattern.into(),
+                            scope: None,
+                        },
+                        reply,
+                    },
+                    ApprovalGroupKey::exact(&Action::Bash, &resource),
+                    Some(batch.clone()),
+                )
+                .await;
+            requests.insert(&mut pending, &id.to_string(), entry);
+            decisions.push(answer);
+        }
+        assert_eq!(pending.len(), 2);
+        let mut observed = requests.subscribe();
+        for (id, head) in &mut pending {
+            requests.publish_requested(id, head);
+        }
+        *requests.inner.lock().await = pending;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        requests.expire().await;
+        assert!(requests.inner.lock().await.is_empty());
+        for answer in decisions {
+            assert_eq!(
+                answer.await.unwrap(),
+                Decision::Reject {
+                    feedback: Some(EXPIRY_FEEDBACK.into())
+                }
+            );
+        }
+        let counts: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
+            .filter_map(|event| match event {
+                PendingEvent::PermissionRequested(view) => Some(view.group.unwrap().member_count),
+                PendingEvent::Resolved {
+                    snapshot: Some(InteractionSnapshot::Permission(view)),
+                    ..
+                } => Some(view.group.unwrap().member_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [2, 1, 2, 1]);
+    }
 }

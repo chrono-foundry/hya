@@ -146,7 +146,8 @@ impl SessionEngine {
         Ok((proj.session.project, proj.session.kind))
     }
     pub async fn create(&self, spec: CreateSession) -> Result<SessionId, CoreError> {
-        self.create_with_options(None, spec, None, false).await
+        self.create_with_options(None, spec, None, false, None)
+            .await
     }
     pub async fn create_with_options(
         &self,
@@ -154,6 +155,7 @@ impl SessionEngine {
         spec: CreateSession,
         initial_metadata: Option<serde_json::Value>,
         ephemeral: bool,
+        interaction_starter: Option<&str>,
     ) -> Result<SessionId, CoreError> {
         let id = id.unwrap_or_default();
         if self.store.session_exists(id).await? {
@@ -188,19 +190,23 @@ impl SessionEngine {
             project,
             kind,
         }];
-        if is_root {
-            if let Some(metadata) = initial_metadata {
-                events.push(Event::SessionMetadataSet {
-                    session: id,
-                    metadata,
-                });
-            }
-            if ephemeral {
-                events.push(Event::SessionEphemeralSet {
-                    session: id,
-                    ephemeral: true,
-                });
-            }
+        if let Some(metadata) = initial_metadata {
+            events.push(Event::SessionMetadataSet {
+                session: id,
+                metadata,
+            });
+        }
+        if let Some(bundle) = interaction_starter {
+            events.push(Event::InteractionStarterRecorded {
+                session: id,
+                bundle: bundle.into(),
+            });
+        }
+        if is_root && ephemeral {
+            events.push(Event::SessionEphemeralSet {
+                session: id,
+                ephemeral: true,
+            });
         }
         self.emit_batch_for_actor(None, id, events).await?;
         let root = match spec.parent {

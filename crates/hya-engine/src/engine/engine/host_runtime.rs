@@ -230,7 +230,7 @@ impl StoreHostAdapter {
             title: s.title.clone(),
             project: s.project,
             archived: s.archived.is_some(),
-            metadata: Value::Null,
+            metadata: s.metadata.clone().unwrap_or(Value::Null),
             event_count: proj.last_seq,
         }))
     }

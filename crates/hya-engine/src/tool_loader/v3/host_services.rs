@@ -117,7 +117,8 @@ pub fn decode_v3_event<M>(
             E::SessionPermissionModeSet(_)
             | E::SessionArchived(_)
             | E::SessionUnarchived(_)
-            | E::TurnBindingRecorded(_),
+            | E::TurnBindingRecorded(_)
+            | E::AgentSwitched(_),
         ) => {
             return Err(err(
                 STATUS_PERMISSION_DENIED,
@@ -126,7 +127,24 @@ pub fn decode_v3_event<M>(
         }
         _ => {}
     }
-    shared::decode_event(packet, session, value)
+    let event = shared::decode_event(packet, session, value)?;
+    if let p::Event::SessionMetadataSet { metadata, .. } = &event {
+        check_session_metadata(Some(metadata))?;
+    }
+    Ok(event)
+}
+
+fn check_session_metadata(metadata: Option<&Value>) -> Result<()> {
+    use p::projection::{INTERACTION_METADATA_KEY, INTERACTION_STARTERS_KEY};
+    if metadata.is_some_and(|m| {
+        m.get(INTERACTION_STARTERS_KEY).is_some() || m.get(INTERACTION_METADATA_KEY).is_some()
+    }) {
+        return Err(err(
+            STATUS_PERMISSION_DENIED,
+            "interaction starter metadata is host-managed",
+        ));
+    }
+    Ok(())
 }
 
 struct Services {
@@ -144,7 +162,7 @@ macro_rules! runtime_interfaces {
             SessionStore => session_store, BundleStorage => bundle_storage, TurnRunner => turn_runner,
             ModelCaller => model_caller, EventBus => event_bus, CatalogReader => catalog_reader,
             ExtensionRegistry => extension_registry, ToolHost => tool_host, BusyLeases => busy_leases,
-            ProviderAccounts => provider_accounts,
+            ProviderAccounts => provider_accounts, Interactions => interactions,
         }
     };
 }
@@ -439,7 +457,7 @@ pub fn event_kind(event: &p::Event) -> &'static str {
         SessionCreated => "session_created", InitialContextRecorded => "initial_context_recorded",
         InitialContextInvalidated => "initial_context_invalidated", SessionAgentModelOverrideSet => "session_agent_model_override_set",
         SessionPermissionModeSet => "session_permission_mode_set", SessionTitled => "session_titled",
-        SessionMetadataSet => "session_metadata_set", SessionArchived => "session_archived",
+        SessionMetadataSet => "session_metadata_set", InteractionStarterRecorded => "interaction_starter_recorded", SessionArchived => "session_archived",
         SessionUnarchived => "session_unarchived", SessionEphemeralSet => "session_ephemeral_set",
         AgentSwitched => "agent_switched", ModelSwitched => "model_switched", CommandExecuted => "command_executed",
         MessageStarted => "message_started", TurnBindingRecorded => "turn_binding_recorded",
@@ -1160,7 +1178,7 @@ async fn apply_effect(
                 Err(crate::tool::PermissionError::Denied { feedback, .. }) => (w::PermissionDecision::Reject, feedback),
                 Err(e) => return Err(perm_err(e)),
             };
-            O::Permission(w::PermissionOutcome { decision: dec as i32, feedback })
+            O::Permission(w::PermissionOutcome { decision: dec as i32, feedback, expires_after: None })
         },
         E::ReserveTargets(i) => {
             if scope.extend.is_none() { return Err(STATUS_FAILED_PRECONDITION.into()); }
@@ -1551,14 +1569,14 @@ rpc_impl! { bundle_storage {
 rpc_impl! { turn_runner {
     run_turn(self, c, r: h::TurnStartInput) -> h::TurnOutcome => {
         let req = self.turn_req(&r.message, decode_body(&r, &r.message.metadata)?).await?;
-        turn_outcome(cancellable(c, |cx| self.host.run_turn(req, cx)).await?)
+        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, None, cx)).await?)
     },
     run_turn_with_admission(self, c, r: h::RunTurnWithAdmissionRequest) -> h::TurnOutcome => {
         let handle = r.message.admission_handle; c.peer(admission::ID, handle)?;
         let inp = required(r.message.turn.as_ref(), "turn")?;
         let req = self.turn_req(inp, decode_body(&r, &inp.metadata)?).await?;
         let adm = Arc::new(Admission { call: c.clone(), session: req.session, request: bundle::AdmitRequest { handle, session: inp.session.clone(), fence: inp.actor_claim.clone() } });
-        turn_outcome(cancellable(c, |cx| self.host.run_turn_with_admission(req, adm, cx)).await?)
+        turn_outcome(cancellable(c, |cx| self.host.run_bundle_turn(&self.bundle, req, Some(adm), cx)).await?)
     },
     stop_fenced_sidecar(self, _c, r: w::SessionFence) -> w::Empty => {
         let cl = required(self.fence(Some(&r.message)).await?, "session fence")?;
@@ -1567,8 +1585,10 @@ rpc_impl! { turn_runner {
     },
     spawn_session_and_run(self, c, r: h::SpawnSessionAndRunRequest) -> h::TurnOutcome => {
         let i = &r.message;
-        let req = abi::TurnSpawnRequest { parent: i.parent.as_deref().map(parse).transpose()?, agent: i.agent.clone().into(), model: i.model.as_ref().map(model_ref), workdir: i.workdir.clone().map(path), title: i.title.clone(), prompt: i.prompt.clone(), metadata: decode_body(&r, &i.metadata)? };
-        turn_outcome(cancellable(c, |cx| self.host.spawn_session_and_run(req, cx)).await?)
+        let metadata = decode_body(&r, &i.metadata)?;
+        check_session_metadata(metadata.as_ref())?;
+        let req = abi::TurnSpawnRequest { parent: i.parent.as_deref().map(parse).transpose()?, agent: i.agent.clone().into(), model: i.model.as_ref().map(model_ref), workdir: i.workdir.clone().map(path), title: i.title.clone(), prompt: i.prompt.clone(), metadata };
+        turn_outcome(cancellable(c, |cx| self.host.spawn_bundle_session_and_run(&self.bundle, req, cx)).await?)
     },
     cancel_turn(self, _c, r: h::CancelTurnRequest) -> h::CancelTurnResponse => ok(h::CancelTurnResponse { signalled: self.host.cancel_turn(parse(&r.message.session)?, r.message.reason).await.he()? }),
     turn_status(self, _c, r: w::SessionRef) -> h::TurnStatusResponse => {
@@ -2080,3 +2100,13 @@ mod tests {
         assert_eq!(appended.load(Ordering::SeqCst), 5);
     }
 }
+
+rpc_impl! { interactions {
+    list_interactions(self, _c, r: h::ListInteractionsRequest) -> h::ListInteractionsResponse => {
+        ok(h::ListInteractionsResponse { interactions: self.host.list_interactions(&self.bundle, r.message.session.as_deref().map(parse).transpose()?).await.he()? })
+    },
+    respond_interaction(self, _c, r: h::RespondInteractionRequest) -> w::Empty => {
+        self.host.respond_interaction(&self.bundle, r.message).await.he()?;
+        Ok(Packet::default())
+    },
+}}

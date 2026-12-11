@@ -503,6 +503,14 @@ pub struct PermissionOutcome {
     #[prost(string, optional, tag = "2")]
     #[serde(rename = "feedback", skip_serializing_if = "Option::is_none")]
     pub feedback: ::core::option::Option<::prost::alloc::string::String>,
+    /// For permission.ask defer only: milliseconds until expiry. Zero means no deadline.
+    #[prost(uint64, optional, tag = "3")]
+    #[serde(
+        rename = "expiresAfter",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str"
+    )]
+    pub expires_after: ::core::option::Option<u64>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

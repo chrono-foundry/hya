@@ -12,7 +12,9 @@ pub use crate::tool::host_runtime::{
     ToolVisibilityOutcome,
 };
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
-use crate::tool::{Action, Decision, Resource, effects::EffectClass, project_scope::resolve_path};
+use crate::tool::{
+    Action, AskOutcome, Decision, Resource, effects::EffectClass, project_scope::resolve_path,
+};
 use futures::future::BoxFuture;
 pub use hya_native_v3_wire::domain::hook_matcher::{HookMatcher, HookMode};
 use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
@@ -598,6 +600,14 @@ impl HostToolHook {
 pub trait ScopedHook: Send + Sync {
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool;
     fn observe(&self, envelope: &Envelope, admits: &dyn Fn(&str) -> bool);
+    fn observe_interaction<'a>(
+        &'a self,
+        _session: SessionId,
+        _point: &'a str,
+        _input: &'a Value,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
     fn invoke_declared<'a>(
         &'a self,
         session: Option<SessionId>,
@@ -735,6 +745,19 @@ macro_rules! chain_dispatch {
 }
 
 impl HookChain {
+    pub(crate) async fn observe_pending_interaction(
+        &self,
+        session: SessionId,
+        point: &str,
+        input: &Value,
+    ) {
+        for entry in self.entries.iter().filter(|e| e.admits(point)) {
+            if let Some(hook) = &entry.scoped_hook {
+                hook.observe_interaction(session, point, input).await;
+            }
+        }
+    }
+
     pub fn new(entries: Vec<HookEntry>) -> Self {
         #[cfg(test)]
         publish_counts::CHAIN_BUILDS.with(|n| n.set(n.get() + 1));
@@ -822,6 +845,31 @@ impl HookChain {
             b.extend_from_slice(&e.hook.permission_identity()?);
         }
         Some(Sha256::digest(b).into())
+    }
+    pub(crate) async fn permission_ask_with_expiry(
+        &self,
+        session: Option<SessionId>,
+        agent: Option<&str>,
+        action: Action,
+        resource: &Resource,
+    ) -> AskOutcome {
+        let mut expires_after = None;
+        for hook in self.matching(HookPoint::PermissionAsk) {
+            match hook
+                .permission_ask_with_expiry(session, agent, action.clone(), resource)
+                .await
+            {
+                Ok((Some(decision), _)) => return (Some(decision), None),
+                Ok((None, timeout)) => {
+                    expires_after = expires_after
+                        .into_iter()
+                        .chain(timeout.filter(|d| !d.is_zero()))
+                        .min()
+                }
+                Err(e) => warn_id(hook.id(), "permission.ask", &e),
+            }
+        }
+        (None, expires_after)
     }
     chain_dispatch! { first_some
         pub async fn permission_ask(session: Option<SessionId>, action: Action, resource: &Resource) -> Option<Decision> [PermissionAsk, "permission.ask"] |h| h.permission_ask(session, action.clone(), resource);

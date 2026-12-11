@@ -1,9 +1,10 @@
 //! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
-mod pending;
+pub(crate) mod pending;
 pub(crate) use pending::{QuestionInfo, QuestionOption};
 pub mod relay_host;
 mod runtime;
+pub(crate) use runtime::publish_catalog_updated;
 mod support;
 mod v2;
 

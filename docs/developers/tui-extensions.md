@@ -203,6 +203,7 @@ Declare only the permissions your extension uses (inspect active permissions any
 | `tui.extension_state.read` | `api.extensionState.get()` / `.read()` (confined to your `bundleId`). |
 | `tui.bundle_api` | `api.bundleApi.*` and `{ command: "bundle.api" }` (confined to your `bundleId`). |
 | `tui.session.read` / `tui.sessions.read` | Active `context.session` metadata / `context.sessions` list. |
+| `tui.interactions.read` | Read-only `context.interactions` inbox of pending permissions and questions visible to the TUI. Each item has `id`, `type`, and `title`, with optional `session`, `detail`, `options`, and `followerCount` (for grouped approvals). An empty inbox is `[]`; without the permission the field is omitted. |
 | `tui.workspace.read` / `tui.projects.read` | Active `context.workspace` / `context.projects` list. |
 | `workspace.git.read` | `context.git` (`branch`, `HEAD`, `dirty`, `ahead`, `behind`). |
 | `tui.todos.read` / `tui.status.read` | `context.todos` / `context.status`. |
