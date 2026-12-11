@@ -4,6 +4,8 @@
 //! run on `--db`, in process or through the server that owns it.
 #![allow(clippy::expect_used)]
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -163,6 +165,95 @@ fn installed_native_bundle_commands_route_to_its_driver_and_api() -> TestResult 
     assert_eq!(bare.status.code(), Some(2));
 
     Ok(())
+}
+
+#[test]
+fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult {
+    let scratch = installed_example("installed-cli-context")?;
+    let config_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(config_dir.join("profiles"))?;
+    std::fs::write(
+        config_dir.join("profiles/bot.toml"),
+        "description = \"Bot profile\"\n",
+    )?;
+    let config_file = config_dir.join("config.toml");
+    let alt = Path::new(OsStr::from_bytes(b"alternate/config-\xff.toml"));
+    std::fs::create_dir(scratch.0.join("alternate"))?;
+    std::fs::write(scratch.0.join(alt), "schema_version = 3\n")?;
+    let state_dir = scratch.0.join("state/hya");
+
+    let assert_context =
+        |command: &mut Command, profile: &str, file: &Path, process: &str| -> TestResult {
+            let out = command.arg("--runtime-context").output()?;
+            assert_success("GetRuntimeContext", &out);
+            let context: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            let profile_state_dir = if profile == "default" {
+                state_dir.clone()
+            } else {
+                state_dir.join("profiles").join(profile)
+            };
+            assert_eq!(
+                context,
+                serde_json::json!({
+                    "profile": profile,
+                    "config_file": file.as_os_str().as_bytes(),
+                    "config_dir": file.parent().expect("config directory").as_os_str().as_bytes(),
+                    "state_dir": state_dir.as_os_str().as_bytes(),
+                    "profile_state_dir": profile_state_dir.as_os_str().as_bytes(),
+                    "process_kind": process,
+                })
+            );
+            Ok(())
+        };
+    let cli = "HOST_PROCESS_KIND_CLI";
+    assert_context(
+        with_bare(&scratch, false).args(["example-echo", "--text", "unused"]),
+        "default",
+        &config_file,
+        cli,
+    )?;
+    for args in [
+        &["example-echo", "--text", "unused"][..],
+        &["example-status"][..],
+        &["example-db-status"][..],
+    ] {
+        assert_context(
+            with_bare(&scratch, false)
+                .args(["--profile", "bot"])
+                .args(args),
+            "bot",
+            &config_file,
+            cli,
+        )?;
+    }
+    let alt_file = scratch.0.join(alt);
+    for args in [
+        &["example-echo", "--text", "unused"][..],
+        &["example-status"][..],
+        &["example-db-status"][..],
+    ] {
+        assert_context(
+            with_bare(&scratch, false)
+                .arg("--config")
+                .arg(alt)
+                .args(args),
+            "default",
+            &alt_file,
+            cli,
+        )?;
+    }
+    let _server = start_server(&scratch)?;
+    assert_context(
+        with_bare(&scratch, false)
+            .arg("--config")
+            .arg(alt)
+            .arg("--db")
+            .arg(scratch.db())
+            .arg("example-db-status"),
+        "default",
+        &config_file,
+        "HOST_PROCESS_KIND_SERVER",
+    )
 }
 
 const EXIT_DB_IN_USE: i32 = 75;
@@ -452,10 +543,11 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
 -> TestResult {
     let scratch = Scratch::new("installed-cli-arbitrary-pos")?;
     let example_bytes = stripped_example_bytes()?;
+    let optional_interfaces = "  optional_interfaces: [{ interface_id: 6, min_revision: 2 }]\n";
 
     // 1. Mount `inspect-ext` under the core `session` namespace.
     let ext_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    database: true\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    database: true\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
     );
     install_prepared_native(
         &scratch,
@@ -503,7 +595,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 2. Shadowing a core command (`session list`) is rejected cleanly.
     let shadow_scratch = Scratch::new("installed-cli-shadow-core")?;
     let shadow_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
     );
     install_prepared_native(
         &shadow_scratch,
@@ -540,7 +632,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 3. Mounting under a leaf command (`exec`) is rejected cleanly.
     let leaf_scratch = Scratch::new("installed-cli-leaf-parent")?;
     let leaf_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
     );
     install_prepared_native(
         &leaf_scratch,
@@ -564,7 +656,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
 
     // 4. Declaring a reserved flag (`--model`) is rejected at pack/prepare time.
     let reserved_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
     let Err(err) =
         hya_backend::bundle::prepare::prepare_package(hya_backend::bundle::BundleSource::new(

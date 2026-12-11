@@ -82,7 +82,7 @@
     {
       "name": "hya.native.v3.host.CatalogReader",
       "id": 6,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "GetAgent", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
@@ -92,7 +92,8 @@
         {"name": "ResolveScopeCatalog", "id": 5, "revision": 1, "introduced_in": "0.55.0"},
         {"name": "AgentCallOptions", "id": 6, "revision": 1, "introduced_in": "0.55.0"},
         {"name": "AuthorizeAgentRun", "id": 7, "revision": 1, "introduced_in": "0.55.0"},
-        {"name": "AuthorizePermission", "id": 8, "revision": 1, "introduced_in": "0.55.0"}
+        {"name": "AuthorizePermission", "id": 8, "revision": 1, "introduced_in": "0.55.0"},
+        {"name": "GetRuntimeContext", "id": 9, "revision": 2, "introduced_in": "0.63.0"}
       ]
     },
     {

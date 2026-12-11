@@ -186,6 +186,7 @@ fn rejects_breaking_proto_and_c_edits() {
 #[test]
 fn compatible_additions_and_ledger_validation() {
     let f = Fixture::new();
+    let (interfaces, methods) = check(f.0.path(), BASELINE).unwrap();
     f.replace(
         HOST,
         "  optional uint64 next_after = 2;",
@@ -208,7 +209,7 @@ fn compatible_additions_and_ledger_validation() {
     });
     assert_eq!(
         check_with_descriptor(f.0.path(), BASELINE, &added_desc, true).unwrap(),
-        (30, 125)
+        (interfaces + 1, methods + 2)
     );
 
     // Misspelled ledger keys rejected & reserved field tags enforced
@@ -249,7 +250,13 @@ fn retirement_window_and_id_reservation() {
         let f = Fixture::new();
         f.replace(file, decl, "");
         let desc = f.sync_dispatch();
-        let retire = |rem: &str| {
+        let versions: toml::Table =
+            toml::from_str(&fs::read_to_string(f.path("versions.toml")).unwrap()).unwrap();
+        let current = semver::Version::parse(versions["version"].as_str().unwrap())
+            .unwrap()
+            .minor;
+        let remove_after = current + 3;
+        let retire = |rem| {
             f.ledger(|l| {
                 let iface = l["interfaces"]
                     .as_array_mut()
@@ -262,35 +269,25 @@ fn retirement_window_and_id_reservation() {
                 } else {
                     iface
                 };
-                row["deprecated_in"] = json!("0.57.0");
-                row["remove_after"] = json!(rem);
+                row["deprecated_in"] = json!(format!("0.{current}.0"));
+                row["remove_after"] = json!(format!("0.{rem}.0"));
                 row["retired"] = json!(true);
             })
         };
-        retire("0.59.0");
-        f.host_release(59);
+        retire(remove_after - 1);
+        f.host_release(remove_after - 1);
         f.rejects_with_descriptor(BASELINE, &desc, false, "at least three host minor releases");
-        retire("0.60.0");
-        f.rejects_with_descriptor(
-            BASELINE,
-            &desc,
-            false,
-            "retirement requires a host release after 0.60.0",
-        );
-        f.host_release(60);
-        f.rejects_with_descriptor(
-            BASELINE,
-            &desc,
-            false,
-            "retirement requires a host release after 0.60.0",
-        );
-        f.host_release(61);
+        retire(remove_after);
+        let too_early = format!("retirement requires a host release after 0.{remove_after}.0");
+        f.rejects_with_descriptor(BASELINE, &desc, false, &too_early);
+        f.host_release(remove_after);
+        f.rejects_with_descriptor(BASELINE, &desc, false, &too_early);
+        f.host_release(remove_after + 1);
         check_with_descriptor(f.0.path(), BASELINE, &desc, false).unwrap();
     }
 
     // Retired ID cannot be reused after baseline refresh
     let f = Fixture::new();
-    f.host_release(59);
     f.replace(PROVIDER, INTERFACE, "");
     let refreshed = f.sync_dispatch();
     f.ledger(|l| {

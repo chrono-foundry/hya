@@ -765,6 +765,7 @@ message BundleDescriptor {
 // Config reads are scoped. Large catalog reads use pages and field masks.
 service CatalogReader {
   option (hya.native.v3.interface_id) = 6;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc GetAgent(GetAgentRequest) returns (GetAgentResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -796,6 +797,12 @@ service CatalogReader {
 
   rpc AuthorizePermission(AuthorizePermissionRequest) returns (Empty) {
     option (hya.native.v3.method_id) = 8;
+  }
+
+  // Returns the executing host's context, or an empty message in pure context.
+  rpc GetRuntimeContext(Empty) returns (RuntimeContext) {
+    option (hya.native.v3.method_id) = 9;
+    option (hya.native.v3.introduced_in) = 2;
   }
 }
 

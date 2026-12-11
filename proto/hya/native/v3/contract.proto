@@ -38,6 +38,22 @@ enum Direction {
 
 message Empty {}
 
+enum HostProcessKind {
+  HOST_PROCESS_KIND_UNSPECIFIED = 0;
+  HOST_PROCESS_KIND_SERVER = 1;
+  HOST_PROCESS_KIND_CLI = 2;
+}
+
+// Resolved process context. Paths are absolute Unix OsStr bytes.
+message RuntimeContext {
+  string profile = 1;
+  bytes config_file = 2;
+  bytes config_dir = 3;
+  bytes state_dir = 4;
+  bytes profile_state_dir = 5;
+  HostProcessKind process_kind = 6;
+}
+
 // Zero-based index into the accompanying attachment table. An absent reference and index zero are distinct.
 message AttachmentRef {
   uint32 index = 1;

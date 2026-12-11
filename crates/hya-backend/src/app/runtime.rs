@@ -37,7 +37,7 @@ use crate::plugin::{HostInfo, config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use crate::server::{AppState, AppStateBuilder, McpControl, RuntimeTaskOwner, ShutdownReason};
 use crate::store::SessionStore;
-use crate::tool::host_runtime::{HostRuntime, NativeDriver};
+use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
 use crate::tool::{
     AskRequest, InteractionPlane, PermissionModel, PermissionPlane, PermissionPolicy,
     QuestionRequest, ToolPermission,
@@ -174,6 +174,7 @@ pub struct RuntimeFlags {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct EngineBuild {
+    pub process_kind: HostProcessKind,
     pub pure: bool,
     pub project_plugins: bool,
     pub defer_mcp: bool,
@@ -608,12 +609,36 @@ fn defer_sideplanes() -> bool {
 impl Default for EngineBuild {
     fn default() -> Self {
         Self {
+            process_kind: HostProcessKind::Cli,
             pure: false,
             project_plugins: true,
             defer_mcp: defer_sideplanes(),
             defer_cached_services: false,
         }
     }
+}
+
+pub(super) fn resolve_host_runtime_context(
+    config_file: &Path,
+    profile: String,
+    process_kind: HostProcessKind,
+) -> anyhow::Result<HostRuntimeContext> {
+    let config_file = std::path::absolute(config_file).context("resolve the hya config file")?;
+    let config_dir = config_file
+        .parent()
+        .context("the hya config file must have a parent directory")?
+        .to_path_buf();
+    let state_dir =
+        std::path::absolute(crate::state_dir_path()).context("resolve the hya state directory")?;
+    let profile_state_dir = crate::profile_state_dir(&state_dir, &profile);
+    Ok(HostRuntimeContext {
+        profile,
+        config_file,
+        config_dir,
+        state_dir,
+        profile_state_dir,
+        process_kind,
+    })
 }
 
 fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, Vec<ModelRef>> {
@@ -696,15 +721,24 @@ async fn build_session_engine_inner(
         Arc::new(settings.categories()?),
         Arc::new(router),
     );
-    let app_host_runtime = AppHostRuntime::new(
+    let profile = config::state_profile()?;
+    let config_file = settings.resolved_config_file();
+    let mut app_host_runtime = AppHostRuntime::new(
         store.clone(),
         owner_run_id,
-        settings.resolved_config_file(),
+        config_file.clone(),
         #[cfg(test)]
         Arc::clone(&router),
         agent.clone(),
         Arc::clone(&categories),
     );
+    if !options.pure {
+        app_host_runtime = app_host_runtime.with_runtime_context(resolve_host_runtime_context(
+            &config_file,
+            profile.clone(),
+            options.process_kind,
+        )?);
+    }
     #[cfg(unix)]
     let app_host_runtime =
         app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
@@ -793,7 +827,7 @@ async fn build_session_engine_inner(
             .with_startup_provider_kinds(startup_provider_kinds.clone())
             .with_preloaded_registry(preloaded_bundles)
             .with_defer_cached_services(options.defer_cached_services)
-            .with_profile(crate::app::config::state_profile()?),
+            .with_profile(profile),
     );
     let catalog_refresh = Arc::new(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
@@ -1027,6 +1061,7 @@ impl ServerEngine {
             ..agent_base_with_model(&runtime.model, None)
         });
         let options = EngineBuild {
+            process_kind: HostProcessKind::Server,
             pure: runtime.pure,
             defer_cached_services: defer_sideplanes(),
             ..Default::default()
