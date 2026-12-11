@@ -56,6 +56,34 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
 
+### Adding instructions to a session
+
+ACP clients can pass `systemPrompt` to `session/new`, `session/load`, or
+`session/resume`. Hya supports `append` only, for example:
+
+```json
+{
+  "mode": "append",
+  "content": [{ "type": "text", "text": "Explain the tests you run." }]
+}
+```
+
+Hya joins the text blocks with blank lines and puts the result in its own
+system-level block after the kernel tool rules and the agent's configured
+prompt, before the recorded environment and `AGENTS.md` context. `override`
+is not supported; the kernel rules and agent prompt remain in place.
+
+Loading or resuming without `systemPrompt` keeps the saved instructions.
+Supplying different text replaces that block on the next turn, without changing
+the other blocks. `session/fork` copies the saved instructions unless the
+client supplies a replacement for the fork. Subagents do not inherit them.
+The TUI's `/status` shows the instructions' byte length and a preview of
+their first line, but does not edit them.
+
+Requests with empty content, non-text blocks, an unsupported mode, or joined
+text over 64 KiB (UTF-8, including separators) fail with `-32602` without
+creating, loading, or resuming a session.
+
 ### Answering the agent's questions
 
 When your ACP client advertises `elicitation.form` during initialization, Hya sends
@@ -101,6 +129,7 @@ controls in your editor depends on your ACP client.
 
 | Capability | Methods and behavior |
 | --- | --- |
+| `sessionCapabilities.systemPrompt` | [Append system-level instructions](#adding-instructions-to-a-session) on `session/new`, `session/load`, or `session/resume`. Hya advertises `{}` with no `mode.override`. |
 | `sessionCapabilities.title` | `session/set_title` takes `sessionId` and `title`, and returns the stored `title`. The change is shared with the TUI, appears in `session/list`, and is sent as a `session_info_update` in `session/update`. |
 | `sessionCapabilities.archive` (unstable) | `session/archive` and `session/unarchive` take `sessionId` and toggle whether the session is archived. `session/list` reports each result's `archived` flag. Set `archived` to `"exclude"` (the default), `"include"` (both), or `"only"` (archived sessions only). |
 | `sessionCapabilities.status` (unstable) | `session/status` takes `sessionId` and returns `status: "open"` if the session is attached in this `hya acp` process, or `status: "saved"` if the daemon knows it but it is not attached here. An unknown ID returns `-32002` with the `sessionId`. The lookup does not attach or modify the session. |
@@ -153,6 +182,19 @@ For example, if these values are offered, a `session/new` request can send:
   ]
 }
 ```
+
+If the model refuses to answer, `session/prompt` succeeds with
+`stopReason: "refusal"` rather than a JSON-RPC error. For built-in
+OpenAI-compatible Chat Completions, Hya maps `finish_reason: "content_filter"`
+to a refusal and streams any `delta.refusal` text as assistant reply text.
+The TUI shows `Ready · the model refused to answer` and marks the reply with
+a refusal notice.
+
+As ACP defines `refusal`, the refused prompt and everything after it in that
+turn are not part of the next prompt: Hya leaves the turn out of later model
+requests. An editor may remove that turn from its thread to match, as Zed
+does. The turn stays in Hya's own transcript; see
+[Refused replies leave model context](context-and-memory.md#refused-replies-leave-model-context).
 
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,

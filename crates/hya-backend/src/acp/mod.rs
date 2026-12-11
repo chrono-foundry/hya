@@ -20,6 +20,7 @@ use hya_api::{
     sdk::{Sdk, SdkError, SessionMirror},
     v2 as pb,
 };
+use hya_engine::engine::SessionEngine;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -273,6 +274,23 @@ async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
         .ok_or_else(bad)?;
     crate::admin::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
     Ok(canon)
+}
+
+fn session_instructions(prompt: SystemPrompt) -> Result<String> {
+    if prompt.mode != SystemPromptMode::Append {
+        return Err(inv("systemPrompt only supports append mode"));
+    }
+    let blocks = prompt
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(block) => Ok(block.text.as_str()),
+            _ => Err(inv("systemPrompt content must contain only text blocks")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let text = blocks.join("\n\n");
+    SessionEngine::validate_session_instructions(Some(&text)).map_err(|e| inv(e.to_string()))?;
+    Ok(text)
 }
 
 fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()> {
@@ -818,6 +836,7 @@ impl Agent {
             .archive(SessionArchiveCapabilities::new())
             .status(SessionStatusCapabilities::new())
             .options(self.options.then(SessionOptionsCapabilities::new))
+            .system_prompt(SessionSystemPromptCapabilities::new())
             .fork((!self.temp).then(SessionForkCapabilities::new));
         let p = PromptCapabilities::new().image(true).embedded_context(true);
         let m = McpCapabilities::new().http(true).sse(true);
@@ -891,6 +910,7 @@ impl Agent {
         fork: bool,
         do_replay: bool,
         initial: Vec<InitialSessionConfigOption>,
+        system_prompt: Option<SystemPrompt>,
         rp: Responder<R>,
         c: Editor,
         mk: impl FnOnce(String, SessionModeState, Vec<SessionConfigOption>) -> R,
@@ -898,8 +918,20 @@ impl Agent {
         if let Err(e) = validate_initial_options(&initial) {
             return rp.respond_with_error(e);
         }
+        let instructions = match system_prompt.map(session_instructions).transpose() {
+            Ok(text) => text,
+            Err(e) => return rp.respond_with_error(e),
+        };
         let opened = self
-            .build_session(cwd, servers, existing, fork, do_replay, &initial)
+            .build_session(
+                cwd,
+                servers,
+                existing,
+                fork,
+                do_replay,
+                &initial,
+                instructions,
+            )
             .await;
         if existing.is_none() || opened.as_ref().is_err_and(is_auth_required) {
             self.refresh_auth(&c).await;
@@ -958,7 +990,7 @@ impl Agent {
             .modes(modes)
             .config_options(opts))
     }
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     async fn build_session(
         &self,
         cwd: &Path,
@@ -967,6 +999,7 @@ impl Agent {
         fork: bool,
         do_replay: bool,
         initial: &[InitialSessionConfigOption],
+        mut instructions: Option<String>,
     ) -> Result<(
         Arc<Session>,
         SessionModeState,
@@ -1008,6 +1041,7 @@ impl Agent {
                     model: self.model.clone().unwrap_or_default(),
                     ephemeral: true,
                     temp_chat: self.temp,
+                    instructions: instructions.take(),
                     ..Default::default()
                 };
                 (ok(sdk.create_session(req).await)?.id, true, false)
@@ -1072,6 +1106,19 @@ impl Agent {
                 }
             }
             let (modes, opts) = cfg.views();
+            // The last step that can fail, after the options: the daemon can still reject an
+            // option, but not instructions that passed `session_instructions`.
+            if let Some(text) = instructions
+                && info.instructions.as_deref() != Some(text.as_str())
+            {
+                ok(sdk
+                    .update_session(pb::UpdateSessionRequest {
+                        session: id.clone(),
+                        instructions: Some(pb::SessionInstructionsPatch { text }),
+                        ..Default::default()
+                    })
+                    .await)?;
+            }
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
@@ -1637,11 +1684,10 @@ impl Output<'_> {
                 if info.state == TurnState::Failed as i32 {
                     return Err(failed_turn(info.error_code, info.error_message));
                 }
-                let len = info.finish == FinishReason::Length as i32;
-                return Ok(if len {
-                    StopReason::MaxTokens
-                } else {
-                    StopReason::EndTurn
+                return Ok(match FinishReason::try_from(info.finish) {
+                    Ok(FinishReason::Length) => StopReason::MaxTokens,
+                    Ok(FinishReason::Refusal) => StopReason::Refusal,
+                    _ => StopReason::EndTurn,
                 });
             }
             if reconn {
@@ -2388,7 +2434,18 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     macro_rules! open {
         ($b:expr, $r:ident: $ty:ty, $ex:expr, $fk:expr, $re:expr, $initial:expr, $mk:expr) => {
             on!($b, a, |$r: $ty, rp, c| a
-                .open(&$r.cwd, $r.mcp_servers, $ex, $fk, $re, $initial, rp, c, $mk)
+                .open(
+                    &$r.cwd,
+                    $r.mcp_servers,
+                    $ex,
+                    $fk,
+                    $re,
+                    $initial,
+                    $r.system_prompt,
+                    rp,
+                    c,
+                    $mk
+                )
                 .await)
         };
     }
@@ -2537,6 +2594,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn system_prompt_joins_text_blocks_and_limits_bytes() {
+        use hya_engine::engine::MAX_SESSION_INSTRUCTIONS_BYTES as LIMIT;
+        let prompt = |first: String| {
+            SystemPrompt::new(vec![ContentBlock::from(first), ContentBlock::from("end")])
+        };
+        let text = session_instructions(prompt("first".into())).unwrap();
+        assert_eq!(text, "first\n\nend");
+
+        // Count bytes in the final joined text, including its separator.
+        let first = "é".repeat((LIMIT - 5) / 2);
+        assert_eq!(
+            session_instructions(prompt(format!("{first}x")))
+                .unwrap()
+                .len(),
+            LIMIT
+        );
+        let err = session_instructions(prompt(format!("{first}é"))).unwrap_err();
+        assert_eq!(serde_json::to_value(err).unwrap()["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn invalid_system_prompts_fail_before_session_setup() {
+        let agent = Arc::new(Agent::default());
+        let (mut editor, adapter) = Channel::duplex();
+        let task = tokio::spawn(endpoint(&agent).connect_to(adapter));
+        let mut call = async |id: u64, method: &str, params: Value| {
+            let msg = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+            editor
+                .tx
+                .unbounded_send(TransportFrame::Single(serde_json::from_value(msg).unwrap()))
+                .unwrap();
+            let Some(TransportFrame::Single(m)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            serde_json::to_value(m).unwrap()
+        };
+        let init = call(1, "initialize", json!({"protocolVersion":1})).await;
+        assert_eq!(
+            init["result"]["agentCapabilities"]["sessionCapabilities"]["systemPrompt"],
+            json!({})
+        );
+        for (i, (method, prompt)) in [
+            (
+                "session/new",
+                json!({"mode":"override", "content":[{"type":"text", "text":"hello"}]}),
+            ),
+            ("session/load", json!({"mode":"append", "content":[]})),
+            (
+                "session/resume",
+                json!({"mode":"append", "content":[{"type":"image", "mimeType":"image/png", "data":"AQ=="}]}),
+            ),
+            (
+                "session/fork",
+                json!({"mode":"_future", "content":[{"type":"text", "text":"hello"}]}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // If validation doesn't happen first, this invalid cwd masks the
+            // prompt error (and still also returns -32602).
+            let res = call(
+                i as u64 + 2,
+                method,
+                json!({"cwd":"relative", "mcpServers":[], "sessionId":"s", "systemPrompt":prompt}),
+            )
+            .await;
+            assert_eq!(res["error"]["code"], -32602, "{method}: {res}");
+            let data = res["error"]["data"].as_str().unwrap();
+            assert!(data.contains("systemPrompt") || data.contains("instructions"), "{method}: {res}");
+        }
+        assert!(lock(&agent.sessions).is_empty());
+        drop(editor);
+        let _ = task.await;
     }
 
     #[test]

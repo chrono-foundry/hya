@@ -160,6 +160,8 @@ message SessionInfo {
   // Background jobs the core `bash` tool started in this session with
   // `background: true`, oldest first, running and finished.
   repeated BackgroundJob jobs = 26;
+  // Client instructions appended to the agent's system prompt. Unset when none.
+  optional string instructions = 28;
 }
 
 // Source of a session's effective reasoning effort.
@@ -263,6 +265,9 @@ message CreateSessionRequest {
   // `workdir`; no scratch directory). Ignored with `parent`; `title` and
   // `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
   bool temp_chat = 10;
+  // Append client instructions to the system prompt. If set, must be
+  // nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents.
+  optional string instructions = 12;
 }
 
 message CreateSessionResponse {
@@ -323,6 +328,14 @@ message UpdateSessionRequest {
   // one is a no-op. Archiving does not cancel a running turn. A new prompt,
   // command, or shell turn unarchives the session implicitly.
   optional bool archived = 7;
+  // Replace client instructions starting with the next turn.
+  // Unset leaves them unchanged.
+  SessionInstructionsPatch instructions = 9;
+}
+
+message SessionInstructionsPatch {
+  // New instructions (at most 64 KiB in UTF-8 bytes); empty clears them.
+  string text = 1;
 }
 
 message DeleteSessionRequest {

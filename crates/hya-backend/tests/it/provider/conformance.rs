@@ -1005,6 +1005,31 @@ fn chat_compat_uses_declarative_wire_fields() {
 }
 
 #[test]
+fn openai_chat_decoder_streams_refusal_text() {
+    // An unknown frame field forces the permissive JSON decoder.
+    for extra in ["", r#", "extra":1"#] {
+        let start = format!(
+            r#"{{"choices":[{{"delta":{{"content":null,"refusal":"I can't "}}}}]{extra}}}"#
+        );
+        let end = format!(
+            r#"{{"choices":[{{"delta":{{"refusal":"help with that."}},"finish_reason":"content_filter"}}]{extra}}}"#
+        );
+        let events = decode_with(&OpenAiChatProtocol, &[&start, &end, "[DONE]"]);
+        assert_eq!(
+            summarize(&events),
+            [
+                "text_start",
+                "text_delta:I can't ",
+                "text_delta:help with that.",
+                "text_end",
+                "finish:Refusal"
+            ],
+            "extra field: {extra:?}"
+        );
+    }
+}
+
+#[test]
 fn openai_chat_decoder_permissive_shapes_eof_and_tool_call_routing() {
     use hya_backend::provider::{Decoder as _, OpenAiChatDecoder, ProviderError};
 
@@ -1118,7 +1143,7 @@ fn openai_chat_decoder_permissive_shapes_eof_and_tool_call_routing() {
 
         let aborted_calls = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"missing","function":{"name":"missing"}},{"index":1,"id":"empty","function":{"name":"empty","arguments":""}},{"index":2,"id":"complete","function":{"name":"complete","arguments":"{}"}}]}}]}"#;
         for (reason, expected) in [
-            ("content_filter", FinishReason::Error),
+            ("content_filter", FinishReason::Refusal),
             ("error", FinishReason::Error),
             ("length", FinishReason::Length),
         ] {

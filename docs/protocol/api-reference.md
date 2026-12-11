@@ -3161,6 +3161,7 @@ Projection summary of one session.
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
 | `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 | `jobs` (26) | `repeated BackgroundJob` | Background jobs the core `bash` tool started in this session with `background: true`, oldest first, running and finished. |
+| `instructions` (28) | `optional string` | Client instructions appended to the agent's system prompt. Unset when none. |
 
 ### `ForkSource`
 
@@ -3216,6 +3217,7 @@ components.
 | `project_id` (8) | `string` | Project of the new root session. |
 | `kind` (9) | `SessionKind` | Kind of the new root session; unset means `SESSION_KIND_PROJECT`. |
 | `temp_chat` (10) | `bool` | Create a temp chat: a root session the server deletes, used or not, once no client has a `StreamSessionEvents` stream open on it (after the same short grace as an ephemeral session), for throwaway work such as an orchestrator's title generation. It never registers a Project: with `workdir` and no `project_id`, it joins the Project whose roots contain `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in `workdir`; no scratch directory). Ignored with `parent`; `title` and `ephemeral` do not keep it. A fork of a temp chat is an ordinary session. |
+| `instructions` (12) | `optional string` | Append client instructions to the system prompt. If set, must be nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents. |
 
 ### `CreateSessionResponse`
 
@@ -3262,6 +3264,14 @@ components.
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
+| `instructions` (9) | `SessionInstructionsPatch` | Replace client instructions starting with the next turn. Unset leaves them unchanged. |
+
+### `SessionInstructionsPatch`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `text` (1) | `string` | New instructions (at most 64 KiB in UTF-8 bytes); empty clears them. |
 
 ### `DeleteSessionRequest`
 
@@ -3587,6 +3597,7 @@ Terminal reason of an assistant message.
 | `FINISH_REASON_LENGTH` | 3 | Hit an output length limit. |
 | `FINISH_REASON_CANCELLED` | 4 | Cancel token, sidecar loss, or client abort. |
 | `FINISH_REASON_ERROR` | 5 | Hard provider/tool failure after the assistant message started. |
+| `FINISH_REASON_REFUSAL` | 6 | The model refused to answer. The turn finished normally, not with an error. |
 
 ### `FinishCause`
 

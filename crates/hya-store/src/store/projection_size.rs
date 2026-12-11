@@ -206,6 +206,7 @@ fn binding_bytes(session: &SessionProjection) -> usize {
         + session.model.as_ref().map_or(0, |model| model.0.capacity())
         + optional_string(&session.workdir)
         + optional_string(&session.initial_context)
+        + optional_string(&session.instructions)
         + optional_string(&session.permission_mode)
         + optional_string(&session.title)
 }
@@ -335,6 +336,7 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             Event::SessionCreated { .. }
             | Event::InitialContextRecorded { .. }
             | Event::InitialContextInvalidated { .. }
+            | Event::SessionInstructionsSet { .. }
             | Event::SessionPermissionModeSet { .. }
             | Event::SessionTitled { .. }
             | Event::AgentSwitched { .. }
