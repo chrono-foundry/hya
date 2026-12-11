@@ -192,7 +192,10 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
     );
 
     let requests = provider.take_requests();
-    assert_eq!(requests.len(), 2, "expected two exec model requests");
+    assert_eq!(requests.len(), 4, "expected two model requests per exec");
+    for index in [1, 3] {
+        assert!(system_prompt_text(&requests[index]).contains("No tool has run in this run yet"));
+    }
     let expected_tools: BTreeSet<String> = [
         "bash", "edit", "grep", "job", "read", "rewrite", "skill", "todo", "write",
     ]
@@ -251,23 +254,25 @@ async fn exec_bare_pure_skips_external_context_and_skills_without_builtin_bundle
     assert!(String::from_utf8(output.stdout)?.contains("PURE_BARE_REPLY"));
 
     let requests = provider.take_requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let expected_tools: BTreeSet<String> = [
         "bash", "edit", "grep", "job", "read", "rewrite", "skill", "todo", "write",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
-    assert_eq!(offered_tool_names(&requests[0]), expected_tools);
-    let system = system_prompt_text(&requests[0]);
-    assert!(
-        !system.contains("PURE_MUST_NOT_SEE_AGENTS"),
-        "--bare --pure must skip AGENTS.md: {system}"
-    );
-    assert!(
-        !system.contains("pure-hidden-skill"),
-        "--bare --pure must skip external disk skills: {system}"
-    );
+    for request in &requests {
+        assert_eq!(offered_tool_names(request), expected_tools);
+        let system = system_prompt_text(request);
+        assert!(
+            !system.contains("PURE_MUST_NOT_SEE_AGENTS"),
+            "--bare --pure must skip AGENTS.md: {system}"
+        );
+        assert!(
+            !system.contains("pure-hidden-skill"),
+            "--bare --pure must skip external disk skills: {system}"
+        );
+    }
     Ok(())
 }
 

@@ -262,6 +262,11 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
             && exec_out
                 .contains("No live provider is available. Configure a provider to continue.")
     );
+    assert_eq!(
+        exec_out.matches("No live provider is available.").count(),
+        1,
+        "{exec_out}"
+    );
     assert_eq!(std::fs::read(&cfg1).unwrap(), empty_cfg_bytes);
     assert_eq!(std::fs::read(&models1).unwrap(), empty_models_bytes);
     assert_eq!(

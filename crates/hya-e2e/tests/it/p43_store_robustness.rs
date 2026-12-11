@@ -336,9 +336,12 @@ async fn wait_for_sync_file(ready: &Path, child: &mut tokio::process::Child, lab
 async fn p43_clean_exit_durability_and_strict_open_smoke() {
     // 1. Healthy `exec --json` persists cleanly with empty stderr and exact JSONL/disk parity.
     {
-        let fake = FakeLlm::start(vec![text_step("CLEAN_SMOKE_OK")])
-            .await
-            .expect("start fake llm");
+        let fake = FakeLlm::start(vec![
+            text_step("CLEAN_SMOKE_OK"),
+            text_step("CLEAN_SMOKE_OK"),
+        ])
+        .await
+        .expect("start fake llm");
         let env = IsolatedRunEnv::new("smoke-clean", Some(&fake.base_url));
         let db = env.root.join("hya.db");
         let output = tokio::time::timeout(
@@ -394,9 +397,12 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
     // 2. Strict `hya server` rejects an unopenable DB fast without memory fallback, while
     // headless `hya exec` falls back in memory and prints durability notices on stderr.
     {
-        let fake = FakeLlm::start(vec![text_step("FALLBACK_SMOKE_OK")])
-            .await
-            .expect("start fake llm");
+        let fake = FakeLlm::start(vec![
+            text_step("FALLBACK_SMOKE_OK"),
+            text_step("FALLBACK_SMOKE_OK"),
+        ])
+        .await
+        .expect("start fake llm");
         let env = IsolatedRunEnv::new("smoke-unopenable", Some(&fake.base_url));
         let dir_db = env.root.join("db-as-directory");
         fs::create_dir(&dir_db).expect("create dir blocker");

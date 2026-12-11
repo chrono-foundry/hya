@@ -611,7 +611,10 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
 
     // 2. In-memory `--bare --json` (no `--db`).
     env.fake
-        .push_scripts([text_step("IN_MEMORY_BARE_OK")])
+        .push_scripts([
+            text_step("IN_MEMORY_BARE_OK"),
+            text_step("IN_MEMORY_BARE_OK"),
+        ])
         .unwrap();
     let mem_out = run_bare(&env, None, true, &[], "in memory bare").await;
     let mem_str = std::str::from_utf8(&mem_out.stdout).unwrap();
@@ -620,7 +623,10 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
     // 3. Stdin `-` preserves UTF-8 and whitespace verbatim.
     let reqs_before = env.fake.requests().unwrap().len();
     env.fake
-        .push_scripts([text_step("STDIN_PROMPT_RECEIVED")])
+        .push_scripts([
+            text_step("STDIN_PROMPT_RECEIVED"),
+            text_step("STDIN_PROMPT_RECEIVED"),
+        ])
         .unwrap();
     let prompt = "  Summarize café notes.\nKeep the original spacing.\n";
     let input = env.backend.root.join("prompt.txt");
