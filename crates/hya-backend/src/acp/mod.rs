@@ -1398,8 +1398,8 @@ fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensReco
         *sum.thought_tokens.get_or_insert(0) += usage.reasoning;
         *sum.cached_read_tokens.get_or_insert(0) += usage.cache_read;
         *sum.cached_write_tokens.get_or_insert(0) += usage.cache_write;
-        sum.total_tokens +=
-            usage.input + usage.output + usage.reasoning + usage.cache_read + usage.cache_write;
+        // `output` already includes `reasoning` (hya.v2 `TokenUsage`).
+        sum.total_tokens += usage.input + usage.cache_read + usage.cache_write + usage.output;
     }
 }
 
@@ -2302,8 +2302,8 @@ mod tests {
                     message: message.into(),
                     usage: Some(pb::TokenUsage {
                         input: factor,
-                        output: factor * 2,
-                        reasoning: factor * 3,
+                        output: factor * 3,
+                        reasoning: factor * 2,
                         cache_read: factor * 4,
                         cache_write: factor * 5,
                         ..Default::default()
@@ -2316,8 +2316,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response).unwrap()["usage"],
             json!({
-                "totalTokens": 45, "inputTokens": 3, "outputTokens": 6,
-                "thoughtTokens": 9, "cachedReadTokens": 12, "cachedWriteTokens": 15
+                "totalTokens": 39, "inputTokens": 3, "outputTokens": 9,
+                "thoughtTokens": 6, "cachedReadTokens": 12, "cachedWriteTokens": 15
             })
         );
     }

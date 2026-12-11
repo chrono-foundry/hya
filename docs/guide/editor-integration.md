@@ -124,7 +124,9 @@ returns the resulting `configOptions`. For example, if these values are offered:
 The `session/prompt` response can include `usage` (an unstable ACP field). It
 reports counts for that turn, not the whole conversation: `inputTokens`,
 `outputTokens`, `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens`.
-`totalTokens` sums those counts. Unstable ACP interfaces may change upstream.
+`outputTokens` counts all generated tokens and already includes `thoughtTokens`.
+`totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
+Unstable ACP interfaces may change upstream.
 
 ## Quick troubleshooting
 

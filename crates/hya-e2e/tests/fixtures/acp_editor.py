@@ -183,9 +183,9 @@ class Editor:
                 if action in ("allow", "deny"):
                     assert set(statuses.values()) == {"completed" if action == "allow" else "failed"}, statuses
                 if action in ("allow", "resume"):
-                    # Each model call records 90 input, 20 output, and 5 reasoning
-                    # tokens, plus 8 cache-read and 2 cache-write tokens. Count
-                    # the tool continuation, but exclude other turns.
+                    # Each model call records 90 input and 20 output tokens (5 of
+                    # them reasoning), plus 8 cache-read and 2 cache-write tokens.
+                    # Count the tool continuation, but exclude other turns.
                     calls = 2 if action == "allow" else 1
                     usage = frame["result"]["usage"]
                     assert usage["inputTokens"] == 90 * calls, usage
@@ -193,7 +193,7 @@ class Editor:
                     assert usage["thoughtTokens"] == 5 * calls, usage
                     assert usage["cachedReadTokens"] == 8 * calls, usage
                     assert usage["cachedWriteTokens"] == 2 * calls, usage
-                    assert usage["totalTokens"] == 125 * calls, usage
+                    assert usage["totalTokens"] == 120 * calls, usage
                 return
 
 
