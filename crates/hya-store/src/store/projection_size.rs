@@ -339,7 +339,9 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             | Event::SessionTitled { .. }
             | Event::AgentSwitched { .. }
             | Event::ModelSwitched { .. } => binding_bytes(session),
-            Event::SessionMetadataSet { .. } => optional_json(&session.metadata),
+            Event::SessionMetadataSet { .. } | Event::InteractionStarterRecorded { .. } => {
+                optional_json(&session.metadata)
+            }
             Event::TodosUpdated { .. } => todos_bytes(&session.todos),
             Event::JobStarted { .. } | Event::JobFinished { .. } | Event::JobNotified { .. } => {
                 jobs_bytes(session)
@@ -599,6 +601,39 @@ mod tests {
             );
             assert!(PART_MEASUREMENTS.get() <= 2);
             assert_eq!(bytes, projection_bytes(&projection));
+        }
+    }
+
+    #[test]
+    fn interaction_starters_and_metadata_updates_keep_bytes_exact() {
+        let session = SessionId::new();
+        let mut projection = Projection::default();
+        let mut bytes = projection_bytes(&projection);
+        let starter = |bundle: &str| Event::InteractionStarterRecorded {
+            session,
+            bundle: bundle.into(),
+        };
+        let metadata = |metadata| Event::SessionMetadataSet { session, metadata };
+        for (index, event) in [
+            starter("local/bot"),
+            metadata(serde_json::json!({"client": "updated"})),
+            starter("local/other"),
+            metadata(serde_json::json!(["scalar metadata"])),
+            metadata(serde_json::json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply(
+                &mut projection,
+                &mut bytes,
+                &Envelope {
+                    seq: EventSeq(index as u64 + 1),
+                    ts_millis: 0,
+                    event,
+                },
+            );
+            assert_eq!(bytes, projection_bytes(&projection), "event {index}");
         }
     }
 }
