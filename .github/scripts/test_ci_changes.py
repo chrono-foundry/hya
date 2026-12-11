@@ -613,20 +613,35 @@ class WorkflowTests(unittest.TestCase):
             release_doc["concurrency"]["cancel-in-progress"],
             "${{ github.ref_type != 'tag' }}",
         )
+        self.assertNotIn(
+            "queue",
+            release_doc["concurrency"],
+            "workflow-level concurrency must not set queue: max alongside cancel-in-progress on non-tag runs",
+        )
 
-        # Jobs & fast-release invariants (Finding 4: no release-publish job concurrency;
-        # Finding 5: inline Step 1 gate < 5,000 chars before release_ci.py fetch; parallel Cosign init)
+        # Jobs & fast-release invariants (Round-5 Findings 1-3: job-level release-publish concurrency
+        # with queue: max on fast-release & fallback-release; inline Step 1 gate < 6,000 chars before
+        # release_ci.py fetch; no sibling draft deletion; no third-party recovery PATCH; parallel Cosign init)
         jobs = release_doc["jobs"]
         self.assertEqual(list(jobs.keys()), ["fast-release", "plan", "build", "fallback-release"])
         fast = jobs["fast-release"]
         self.assertEqual(fast["if"], "github.ref_type == 'tag'")
-        self.assertNotIn("concurrency", fast)
+        expected_pub_concurrency = {
+            "group": "release-publish",
+            "cancel-in-progress": False,
+            "queue": "max",
+        }
+        self.assertEqual(fast["concurrency"], expected_pub_concurrency)
         self.assertEqual(fast["steps"][0]["name"], "Validate release tag and main ci-gate")
-        self.assertLess(len(fast["steps"][0]["run"]), 5000)
+        self.assertLess(len(fast["steps"][0]["run"]), 6000)
         self.assertNotIn("release_ci.py", fast["steps"][0]["run"])
-        # Round-4 Finding 2: release_ci.py must never call DELETE on release assets.
+        # Round-4/5 invariants: never call DELETE on assets, never delete sibling drafts, never recovery-PATCH third-party IDs.
         self.assertNotIn("delete_owned_assets", release_script_src)
+        self.assertNotIn("_cleanup_sibling_drafts", release_script_src)
+        self.assertNotIn("_verify_candidate_release_healthy", release_script_src)
         self.assertNotRegex(release_script_src, r'request\(\s*"DELETE",\s*f?"releases/assets/')
+        delete_calls = re.findall(r'request\(\s*"DELETE"\s*,\s*([^,\)]+)', release_script_src)
+        self.assertEqual(delete_calls, ['f"releases/{my_draft_id}"'])
         self.assertEqual(fast["runs-on"], "ubuntu-22.04")
         self.assertEqual(fast["environment"], "release")
         self.assertNotIn("needs", fast)
@@ -681,11 +696,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(upload_step["with"]["retention-days"], 14)
         self.assertIn("dist/build-provenance-*.json", upload_step["with"]["path"])
 
-        # fallback-release has no job concurrency (Finding 4), runs inline Step 1 gate (Finding 5),
-        # signs on ubuntu-22.04, and guards always() with !cancelled().
+        # fallback-release serializes via release-publish concurrency with queue: max (Round-5 Finding 2),
+        # runs inline Step 1 gate (< 6,000 chars), signs on ubuntu-22.04, and guards always() with !cancelled().
         fallback = jobs["fallback-release"]
         self.assertIn("!cancelled()", fallback["if"])
-        self.assertNotIn("concurrency", fallback)
+        self.assertEqual(fallback["concurrency"], expected_pub_concurrency)
         self.assertEqual(fallback["steps"][0]["name"], "Validate release tag and main ci-gate")
         self.assertEqual(fallback["steps"][0]["run"], fast["steps"][0]["run"])
         self.assertEqual(fallback["runs-on"], "ubuntu-22.04")
@@ -1176,7 +1191,7 @@ class WorkflowTests(unittest.TestCase):
         fast_step0 = doc["jobs"]["fast-release"]["steps"][0]["run"]
         fb_step0 = doc["jobs"]["fallback-release"]["steps"][0]["run"]
         self.assertEqual(fast_step0, fb_step0)
-        self.assertLess(len(fast_step0), 5000)
+        self.assertLess(len(fast_step0), 6000)
         self.assertNotIn("release_ci.py", fast_step0)
         m = re.search(r"python3 - <<'PY'\n(.*?)\nPY\b", fast_step0, re.S)
         self.assertIsNotNone(m)
@@ -1210,7 +1225,7 @@ class WorkflowTests(unittest.TestCase):
                 routes.clear()
                 set_json(f"/repos/{repo}/compare/{sha}...main?per_page=1", {"status": "identical"})
                 set_json(
-                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
                     {
                         "workflow_runs": [
                             {
@@ -1227,7 +1242,11 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                    {"workflow_runs": []},
+                )
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                     {
                         "check_runs": [
                             {
@@ -1241,7 +1260,7 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/actions/runs/700/jobs?per_page=100",
+                    f"/repos/{repo}/actions/runs/700/jobs?per_page=100&page=1",
                     {
                         "jobs": [
                             {"name": "changes", "conclusion": "success"},
@@ -1283,7 +1302,7 @@ class WorkflowTests(unittest.TestCase):
             # Spoofed evil-app ci-gate -> rejected.
             seed_ok()
             set_json(
-                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                 {
                     "check_runs": [
                         {
@@ -1298,10 +1317,10 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertNotEqual(run_inline().returncode, 0)
 
-            # Round-4 Finding 4 PoC 1: Failed push (`build-bin` failed) + green workflow_dispatch(scope=docs) -> REJECTED!
+            # Round-5 Finding 6 PoC (a): Failed push (`build-bin` failed) + green workflow_dispatch(scope=docs) -> REJECTED!
             seed_ok()
             set_json(
-                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
                 {
                     "workflow_runs": [
                         {
@@ -1313,7 +1332,14 @@ class WorkflowTests(unittest.TestCase):
                             "event": "push",
                             "status": "completed",
                             "conclusion": "failure",
-                        },
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
                         {
                             "id": 701,
                             "run_number": 51,
@@ -1323,12 +1349,12 @@ class WorkflowTests(unittest.TestCase):
                             "event": "workflow_dispatch",
                             "status": "completed",
                             "conclusion": "success",
-                        },
+                        }
                     ]
                 },
             )
             set_json(
-                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                 {
                     "check_runs": [
                         {
@@ -1342,7 +1368,7 @@ class WorkflowTests(unittest.TestCase):
                 },
             )
             set_json(
-                f"/repos/{repo}/actions/runs/700/jobs?per_page=100",
+                f"/repos/{repo}/actions/runs/700/jobs?per_page=100&page=1",
                 {
                     "jobs": [
                         {"name": "changes", "conclusion": "success"},
@@ -1356,7 +1382,7 @@ class WorkflowTests(unittest.TestCase):
                 },
             )
             set_json(
-                f"/repos/{repo}/actions/runs/701/jobs?per_page=100",
+                f"/repos/{repo}/actions/runs/701/jobs?per_page=100&page=1",
                 {
                     "jobs": [
                         {"name": "changes", "conclusion": "success"},
@@ -1373,9 +1399,131 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, "docs-only dispatch must NEVER supersede failed push build-bin")
             self.assertIn("build-bin", res.stderr)
 
-            # Round-4 Finding 4 PoC 2: Partial workflow_dispatch(scope=docs) with NO push run -> REJECTED!
+            # Round-5 Finding 6 PoC (b): Passing push + failed docs dispatch #1 + passing docs dispatch #2 -> ADMITTED!
+            seed_ok()
             set_json(
-                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 701,
+                            "run_number": 51,
+                            "created_at": "2026-06-01T00:05:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 702,
+                            "run_number": 52,
+                            "created_at": "2026-06-01T00:10:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
+                {
+                    "check_runs": [
+                        {
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                            "details_url": f"https://github.com/{repo}/actions/runs/702/job/13",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/701/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success"},
+                        {"name": "darwin-lint", "conclusion": "skipped"},
+                        {"name": "build-bin", "conclusion": "skipped"},
+                        {"name": "frontend", "conclusion": "skipped"},
+                        {"name": "tui", "conclusion": "skipped"},
+                        {"name": "docs", "conclusion": "failure"},
+                        {"name": "ci-gate", "conclusion": "failure"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/702/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success"},
+                        {"name": "darwin-lint", "conclusion": "skipped"},
+                        {"name": "build-bin", "conclusion": "skipped"},
+                        {"name": "frontend", "conclusion": "skipped"},
+                        {"name": "tui", "conclusion": "skipped"},
+                        {"name": "docs", "conclusion": "success"},
+                        {"name": "ci-gate", "conclusion": "success"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"resolved docs dispatch after green main push must be admitted: {res.stderr}",
+            )
+
+            # Partial workflow_dispatch(scope=docs) with NO push baseline -> REJECTED!
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {"workflow_runs": []},
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 702,
+                            "run_number": 52,
+                            "created_at": "2026-06-01T00:10:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertNotEqual(res.returncode, 0, "partial workflow_dispatch without baseline must be rejected")
+            self.assertIn("baseline", res.stderr)
+
+            # Failed push (`build-bin` failed) + FULL workflow_dispatch(scope=all) -> ADMITTED!
+            seed_ok()
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 700,
+                            "run_number": 50,
+                            "created_at": "2026-06-01T00:00:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
                 {
                     "workflow_runs": [
                         {
@@ -1391,40 +1539,32 @@ class WorkflowTests(unittest.TestCase):
                     ]
                 },
             )
-            res = run_inline()
-            self.assertNotEqual(res.returncode, 0, "partial workflow_dispatch without passing push must be rejected")
-            self.assertIn("partial workflow_dispatch", res.stderr)
-
-            # Round-4 Finding 4 PoC 3: Failed push (`build-bin` failed) + FULL workflow_dispatch(scope=all) -> ADMITTED!
             set_json(
-                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                 {
-                    "workflow_runs": [
+                    "check_runs": [
                         {
-                            "id": 700,
-                            "run_number": 50,
-                            "created_at": "2026-06-01T00:00:00Z",
-                            "head_sha": sha,
-                            "head_repository": {"full_name": repo},
-                            "event": "push",
-                            "status": "completed",
-                            "conclusion": "failure",
-                        },
-                        {
-                            "id": 701,
-                            "run_number": 51,
-                            "created_at": "2026-06-01T00:05:00Z",
-                            "head_sha": sha,
-                            "head_repository": {"full_name": repo},
-                            "event": "workflow_dispatch",
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
                             "status": "completed",
                             "conclusion": "success",
-                        },
+                            "details_url": f"https://github.com/{repo}/actions/runs/701/job/12",
+                        }
                     ]
                 },
             )
             set_json(
-                f"/repos/{repo}/actions/runs/701/jobs?per_page=100",
+                f"/repos/{repo}/actions/runs/700/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success"},
+                        {"name": "build-bin", "conclusion": "failure"},
+                        {"name": "ci-gate", "conclusion": "failure"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/701/jobs?per_page=100&page=1",
                 {
                     "jobs": [
                         {"name": "changes", "conclusion": "success"},
@@ -1439,26 +1579,147 @@ class WorkflowTests(unittest.TestCase):
             )
             res = run_inline()
             self.assertEqual(res.returncode, 0, f"full workflow_dispatch recovering failed push must pass: {res.stderr}")
+
+            # Round-5 Finding 7 PoC: >100 PR runs cannot hide green push run, AND page-2 push/check-runs pagination works!
+            seed_ok()
+            # Unfiltered endpoint intentionally NOT registered (would 404 if called!); server-filtered event=push paginates page 1 + page 2.
+            page1_push = [
+                {
+                    "id": 9000 + i,
+                    "run_number": 100 + i,
+                    "created_at": f"2026-06-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    "head_sha": sha,
+                    "head_repository": {"full_name": repo},
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+                for i in range(100)
+            ]
+            for r in page1_push:
+                set_json(
+                    f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100&page=1",
+                    {
+                        "jobs": [
+                            {"name": "changes", "conclusion": "success"},
+                            {"name": "docs", "conclusion": "success"},
+                            {"name": "ci-gate", "conclusion": "success"},
+                        ]
+                    },
+                )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {"workflow_runs": page1_push},
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=2",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 9500,
+                            "run_number": 250,
+                            "created_at": "2026-06-01T02:00:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/9500/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success"},
+                        {"name": "darwin-lint", "conclusion": "success"},
+                        {"name": "build-bin", "conclusion": "success"},
+                        {"name": "frontend", "conclusion": "success"},
+                        {"name": "tui", "conclusion": "skipped"},
+                        {"name": "docs", "conclusion": "success"},
+                        {"name": "ci-gate", "conclusion": "success"},
+                    ]
+                },
+            )
+            # Put 100 unrelated PR check-runs on page 1 and the real ci-gate for run 9500 on page 2!
+            set_json(
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
+                {
+                    "check_runs": [
+                        {
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                            "details_url": f"https://github.com/{repo}/actions/runs/{1000 + i}/job/1",
+                        }
+                        for i in range(100)
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=2",
+                {
+                    "check_runs": [
+                        {
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                            "details_url": f"https://github.com/{repo}/actions/runs/9500/job/99",
+                        }
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertEqual(res.returncode, 0, f"page-2 push run and page-2 ci-gate check-run must be found: {res.stderr}")
         finally:
             server.shutdown()
             server.server_close()
 
     @staticmethod
+    def _synthetic_lifecycle_ledger() -> dict[str, Any]:
+        return {
+            "reserved_fields": {},
+            "interfaces": [
+                {
+                    "name": "hya.native.v3.host.SessionStore",
+                    "id": 1,
+                    "revision": 1,
+                    "introduced_in": "0.55.0",
+                    "methods": [
+                        {"name": "SessionExists", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+                        {"name": "ReadEvents", "id": 2, "revision": 1, "introduced_in": "0.55.0"},
+                    ],
+                },
+                {
+                    "name": "hya.native.v3.host.CatalogReader",
+                    "id": 6,
+                    "revision": 2,
+                    "introduced_in": "0.55.0",
+                    "methods": [
+                        {"name": "GetAgent", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+                        {"name": "GetRuntimeContext", "id": 9, "revision": 2, "introduced_in": "0.63.0"},
+                    ],
+                },
+            ],
+        }
+
+    @staticmethod
     def _build_abi_manifest_bytes(
         target: str,
         *,
+        version: str = "0.64.0",
         abi_version: str = "3.0.0",
-        salt: str = "",
+        ledger: dict[str, Any] | None = None,
     ) -> bytes:
-        manifest: dict[str, Any] = {
-            "target": target,
-            "abi_major": 3,
-            "abi_semver": abi_version,
-            "interfaces": {"hya.native.v3.host.SessionStore": 1},
-            "revisions": {"hya.native.v3.host.SessionStore": 1},
-        }
-        if salt:
-            manifest["salt"] = salt
+        manifest = release_ci.reconstruct_expected_abi_manifest(
+            ledger if ledger is not None else WorkflowTests._synthetic_lifecycle_ledger(),
+            target=target,
+            version=version,
+            abi_version=abi_version,
+        )
         return (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
 
     @staticmethod
@@ -1467,6 +1728,8 @@ class WorkflowTests(unittest.TestCase):
         *,
         sdk_version: str = "0.1.0",
         salt: str = "",
+        ledger: dict[str, Any] | None = None,
+        include_lifecycle: bool = True,
     ) -> bytes:
         sdk_manifest = {
             "abi_major": 3,
@@ -1474,12 +1737,19 @@ class WorkflowTests(unittest.TestCase):
             "target": target,
         }
         manifest_raw = (json.dumps(sdk_manifest, indent=2) + "\n").encode("utf-8")
+        lc_obj = ledger if ledger is not None else WorkflowTests._synthetic_lifecycle_ledger()
+        lc_raw = (json.dumps(lc_obj, indent=2) + "\n").encode("utf-8")
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             ti = tarfile.TarInfo("abi-manifest.json")
             ti.size = len(manifest_raw)
             ti.mtime = 315532800
             tf.addfile(ti, io.BytesIO(manifest_raw))
+            if include_lifecycle:
+                ti_lc = tarfile.TarInfo("crates/hya-native-v3-wire/src/lifecycle.json")
+                ti_lc.size = len(lc_raw)
+                ti_lc.mtime = 315532800
+                tf.addfile(ti_lc, io.BytesIO(lc_raw))
             if salt:
                 salt_raw = f"sdk:{sdk_version}:{target}:{salt}".encode("utf-8")
                 ti2 = tarfile.TarInfo("SALT")
@@ -1487,6 +1757,142 @@ class WorkflowTests(unittest.TestCase):
                 ti2.mtime = 315532800
                 tf.addfile(ti2, io.BytesIO(salt_raw))
         return buf.getvalue()
+
+    def test_verify_target_abi_manifests_full_lifecycle_reconstruction(self) -> None:
+        """Round-5 Finding 5 PoC: full standalone abi-manifest reconstruction from signed SDK lifecycle.json."""
+        target = "aarch64-apple-darwin"
+        # Use a ledger exercising active, deprecated, removable, and retired interface/method states.
+        ledger = {
+            "reserved_fields": {},
+            "interfaces": [
+                {
+                    "name": "hya.native.v3.host.SessionStore",
+                    "id": 1,
+                    "revision": 1,
+                    "introduced_in": "0.55.0",
+                    "methods": [
+                        {"name": "SessionExists", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+                        {
+                            "name": "LegacyRead",
+                            "id": 2,
+                            "revision": 1,
+                            "introduced_in": "0.55.0",
+                            "deprecated_in": "0.60.0",
+                            "remove_after": "0.64.0",
+                        },
+                        {
+                            "name": "VeryOldRead",
+                            "id": 3,
+                            "revision": 1,
+                            "introduced_in": "0.55.0",
+                            "deprecated_in": "0.58.0",
+                            "remove_after": "0.62.0",
+                        },
+                    ],
+                },
+                {
+                    "name": "hya.native.v3.host.RetiredIface",
+                    "id": 99,
+                    "revision": 1,
+                    "introduced_in": "0.55.0",
+                    "deprecated_in": "0.58.0",
+                    "remove_after": "0.60.0",
+                    "retired": True,
+                    "methods": [
+                        {"name": "OldMethod", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
+                    ],
+                },
+            ],
+        }
+        sdk_bytes = self._build_sdk_tar_gz(target, sdk_version="0.1.0", ledger=ledger)
+        manifest_bytes = self._build_abi_manifest_bytes(target, version="0.64.0", abi_version="3.0.0", ledger=ledger)
+        parsed = json.loads(manifest_bytes.decode("utf-8"))
+        # Retired interface excluded from live interfaces/revisions maps, retained as retired in interface_table.
+        self.assertNotIn("hya.native.v3.host.RetiredIface", parsed["interfaces"])
+        self.assertNotIn("hya.native.v3.host.RetiredIface", parsed["revisions"])
+        statuses = {m["name"]: m["status"] for m in parsed["interface_table"][0]["methods"]}
+        self.assertEqual(statuses, {"SessionExists": "active", "LegacyRead": "deprecated", "VeryOldRead": "removable"})
+        self.assertEqual(parsed["interface_table"][1]["status"], "retired")
+        self.assertEqual(parsed["interface_table"][1]["methods"][0]["status"], "retired")
+
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=manifest_bytes,
+            sdk_tar_gz_bytes=sdk_bytes,
+            version="0.64.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertTrue(ok, reason)
+
+        # Missing interface_table -> REJECTED!
+        no_table = dict(parsed)
+        del no_table["interface_table"]
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=json.dumps(no_table).encode("utf-8"),
+            sdk_tar_gz_bytes=sdk_bytes,
+            version="0.64.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertFalse(ok)
+        self.assertIn("interface_table", reason)
+
+        # Altered method status in interface_table -> REJECTED!
+        corrupt_table = json.loads(manifest_bytes.decode("utf-8"))
+        corrupt_table["interface_table"][0]["methods"][1]["status"] = "active"
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=json.dumps(corrupt_table).encode("utf-8"),
+            sdk_tar_gz_bytes=sdk_bytes,
+            version="0.64.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertFalse(ok)
+        self.assertIn("interface_table", reason)
+
+        # Bool masquerading as int (True == 1 in Python) -> REJECTED!
+        bool_tamper = json.loads(manifest_bytes.decode("utf-8"))
+        bool_tamper["interfaces"]["hya.native.v3.host.SessionStore"] = True
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=json.dumps(bool_tamper).encode("utf-8"),
+            sdk_tar_gz_bytes=sdk_bytes,
+            version="0.64.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertFalse(ok)
+        self.assertIn("interfaces", reason)
+
+        # Missing lifecycle.json in SDK tarball -> REJECTED!
+        no_lc_sdk = self._build_sdk_tar_gz(target, sdk_version="0.1.0", include_lifecycle=False)
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=manifest_bytes,
+            sdk_tar_gz_bytes=no_lc_sdk,
+            version="0.64.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertFalse(ok)
+        self.assertIn("lifecycle.json", reason)
+
+        # Real repo crates/hya-native-v3-wire/src/lifecycle.json reconstructs cleanly!
+        real_ledger = json.loads((REPO / "crates/hya-native-v3-wire/src/lifecycle.json").read_text(encoding="utf-8"))
+        real_sdk = self._build_sdk_tar_gz(target, sdk_version="0.1.0", ledger=real_ledger)
+        real_manifest = self._build_abi_manifest_bytes(target, version="0.63.0", abi_version="3.0.0", ledger=real_ledger)
+        ok, reason = release_ci.verify_target_abi_manifests(
+            target=target,
+            standalone_bytes=real_manifest,
+            sdk_tar_gz_bytes=real_sdk,
+            version="0.63.0",
+            abi_version="3.0.0",
+            sdk_version="0.1.0",
+        )
+        self.assertTrue(ok, reason)
 
     @staticmethod
     def _build_target_zip(
@@ -1516,7 +1922,7 @@ class WorkflowTests(unittest.TestCase):
         kit_bytes = f"kit-{abi_version}-{target}".encode("utf-8")
         sdk_bytes = WorkflowTests._build_sdk_tar_gz(target, sdk_version=sdk_version)
         manifest_bytes = WorkflowTests._build_abi_manifest_bytes(
-            override_manifest_target or target, abi_version=abi_version
+            override_manifest_target or target, version=version, abi_version=abi_version
         )
 
         sha_lines = [
@@ -1609,7 +2015,7 @@ class WorkflowTests(unittest.TestCase):
                 get_log.clear()
                 set_json(f"/repos/{repo}/compare/{sha}...main?per_page=1", {"status": "identical"})
                 set_json(
-                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
                     {
                         "workflow_runs": [
                             {
@@ -1626,7 +2032,11 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                    {"workflow_runs": []},
+                )
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                     {
                         "check_runs": [
                             {
@@ -1640,7 +2050,7 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/actions/runs/{ci_run_id}/jobs?per_page=100",
+                    f"/repos/{repo}/actions/runs/{ci_run_id}/jobs?per_page=100&page=1",
                     {
                         "jobs": [
                             {"name": "changes", "conclusion": "success"},
@@ -1730,19 +2140,9 @@ class WorkflowTests(unittest.TestCase):
 
                 # Failed LATEST canonical ci.yml run + older green ci-gate MUST BE REJECTED.
                 set_json(
-                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
                     {
                         "workflow_runs": [
-                            {
-                                "id": 4242,
-                                "run_number": 100,
-                                "created_at": "2026-05-01T12:00:00Z",
-                                "head_sha": sha,
-                                "head_repository": {"full_name": repo},
-                                "event": "push",
-                                "status": "completed",
-                                "conclusion": "success",
-                            },
                             {
                                 "id": 4243,
                                 "run_number": 101,
@@ -1763,7 +2163,7 @@ class WorkflowTests(unittest.TestCase):
                 # Spoofed non-github-actions ci-gate check-run MUST BE REJECTED.
                 seed_common("0.64.0", ci_run_id=4242)
                 set_json(
-                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                     {
                         "check_runs": [
                             {
@@ -1782,7 +2182,7 @@ class WorkflowTests(unittest.TestCase):
 
                 # Green github-actions ci-gate from a DIFFERENT workflow run ID MUST BE REJECTED.
                 set_json(
-                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                     {
                         "check_runs": [
                             {
@@ -1802,7 +2202,7 @@ class WorkflowTests(unittest.TestCase):
                 # pull_request-only ci.yml run MUST BE REJECTED.
                 seed_common("0.64.0", ci_run_id=4242)
                 set_json(
-                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
                     {
                         "workflow_runs": [
                             {
@@ -1822,11 +2222,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("push/workflow_dispatch", res.stderr)
 
-                # Round-4 Finding 4 PoC in release_ci.py validate:
+                # Round-5 Finding 6 PoC (a) in release_ci.py validate:
                 # Failed push (`build-bin` failed) + green workflow_dispatch(scope=docs) MUST BE REJECTED!
                 seed_common("0.64.0", ci_run_id=4242)
                 set_json(
-                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
                     {
                         "workflow_runs": [
                             {
@@ -1836,6 +2236,85 @@ class WorkflowTests(unittest.TestCase):
                                 "head_sha": sha,
                                 "head_repository": {"full_name": repo},
                                 "event": "push",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4244,
+                                "run_number": 102,
+                                "created_at": "2026-05-01T12:15:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "workflow_dispatch",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
+                    {
+                        "check_runs": [
+                            {
+                                "name": "ci-gate",
+                                "app": {"slug": "github-actions"},
+                                "status": "completed",
+                                "conclusion": "success",
+                                "details_url": f"https://github.com/{repo}/actions/runs/4244/job/9002",
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/runs/4242/jobs?per_page=100&page=1",
+                    {
+                        "jobs": [
+                            {"name": "changes", "conclusion": "success"},
+                            {"name": "build-bin", "conclusion": "failure"},
+                            {"name": "ci-gate", "conclusion": "failure"},
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/runs/4244/jobs?per_page=100&page=1",
+                    {
+                        "jobs": [
+                            {"name": "changes", "conclusion": "success"},
+                            {"name": "darwin-lint", "conclusion": "skipped"},
+                            {"name": "build-bin", "conclusion": "skipped"},
+                            {"name": "frontend", "conclusion": "skipped"},
+                            {"name": "tui", "conclusion": "skipped"},
+                            {"name": "docs", "conclusion": "success"},
+                            {"name": "ci-gate", "conclusion": "success"},
+                        ]
+                    },
+                )
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0, "docs-only dispatch must not bypass failed push build-bin")
+                self.assertIn("build-bin", res.stderr)
+
+                # Round-5 Finding 6 PoC (b) in release_ci.py validate:
+                # Passing push + failed docs dispatch #1 + passing docs dispatch #2 -> ADMITTED!
+                seed_common("0.64.0", ci_run_id=4242)
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4243,
+                                "run_number": 101,
+                                "created_at": "2026-05-01T12:10:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "workflow_dispatch",
                                 "status": "completed",
                                 "conclusion": "failure",
                             },
@@ -1853,7 +2332,7 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
                     {
                         "check_runs": [
                             {
@@ -1867,17 +2346,21 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/actions/runs/4242/jobs?per_page=100",
+                    f"/repos/{repo}/actions/runs/4243/jobs?per_page=100&page=1",
                     {
                         "jobs": [
                             {"name": "changes", "conclusion": "success"},
-                            {"name": "build-bin", "conclusion": "failure"},
+                            {"name": "darwin-lint", "conclusion": "skipped"},
+                            {"name": "build-bin", "conclusion": "skipped"},
+                            {"name": "frontend", "conclusion": "skipped"},
+                            {"name": "tui", "conclusion": "skipped"},
+                            {"name": "docs", "conclusion": "failure"},
                             {"name": "ci-gate", "conclusion": "failure"},
                         ]
                     },
                 )
                 set_json(
-                    f"/repos/{repo}/actions/runs/4244/jobs?per_page=100",
+                    f"/repos/{repo}/actions/runs/4244/jobs?per_page=100&page=1",
                     {
                         "jobs": [
                             {"name": "changes", "conclusion": "success"},
@@ -1891,12 +2374,55 @@ class WorkflowTests(unittest.TestCase):
                     },
                 )
                 res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
-                self.assertNotEqual(res.returncode, 0, "docs-only dispatch must not bypass failed push build-bin")
-                self.assertIn("build-bin", res.stderr)
+                self.assertEqual(res.returncode, 0, f"resolved docs dispatch after green push must pass: {res.stderr}")
 
                 # Full workflow_dispatch (scope=all) recovering failed push `build-bin` -> ADMITTED!
                 set_json(
-                    f"/repos/{repo}/actions/runs/4244/jobs?per_page=100",
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4242,
+                                "run_number": 100,
+                                "created_at": "2026-05-01T12:00:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/runs/4242/jobs?per_page=100&page=1",
+                    {
+                        "jobs": [
+                            {"name": "changes", "conclusion": "success"},
+                            {"name": "build-bin", "conclusion": "failure"},
+                            {"name": "ci-gate", "conclusion": "failure"},
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4244,
+                                "run_number": 102,
+                                "created_at": "2026-05-01T12:15:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "workflow_dispatch",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                set_json(
+                    f"/repos/{repo}/actions/runs/4244/jobs?per_page=100&page=1",
                     {
                         "jobs": [
                             {"name": "changes", "conclusion": "success"},
@@ -2540,6 +3066,7 @@ class WorkflowTests(unittest.TestCase):
             "upload_order": [],
             "fail_upload_name": None,
             "fail_asset_download_status": None,
+            "fail_promote_status": None,
             "force_patch_draft": None,
             "latest_release_id": None,
             "tags": {},
@@ -2738,6 +3265,9 @@ class WorkflowTests(unittest.TestCase):
                         cb = state["on_before_patch"]
                         if cb is not None:
                             cb(rid, req)
+                        if req == {"make_latest": "true"} and state["fail_promote_status"] is not None:
+                            self._send_json(state["fail_promote_status"], {"message": "Service Unavailable"})
+                            return
                         rel = next((r for r in state["releases"] if r["id"] == rid), None)
                         if rel is None:
                             self._send_json(404, {"message": "Not Found"})
@@ -2859,7 +3389,7 @@ class WorkflowTests(unittest.TestCase):
                         a_bytes = f"archive:{version}:{t}:{salt}".encode("utf-8")
                         k_bytes = f"kit:{abi_version}:{t}:{salt}".encode("utf-8")
                         s_bytes = self._build_sdk_tar_gz(t, sdk_version=sdk_version, salt=salt)
-                        m_bytes = self._build_abi_manifest_bytes(t, abi_version=abi_version, salt=salt)
+                        m_bytes = self._build_abi_manifest_bytes(t, version=version, abi_version=abi_version)
                         (dist_dir / archive).write_bytes(a_bytes)
                         (dist_dir / kit).write_bytes(k_bytes)
                         (dist_dir / sdk).write_bytes(s_bytes)
@@ -2936,13 +3466,18 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(state["get_paths"], [f"/repos/{repo}/releases/tags/v0.64.0"])
 
                 # 2. Fresh stable publish: annotated tag peels to commit_sha, creates draft first,
-                #    uploads 14 data BEFORE 7 sigstore, does NOT paginate page 2 of /releases (Finding 7),
-                #    and atomically PATCHes draft=false with make_latest="true".
+                #    uploads in 3 strict phases (7 .sigstore.json -> 12 payloads -> 2 SHA256SUMS),
+                #    does NOT paginate page 2 of /releases, publishes draft=false make_latest="false",
+                #    then promotes self_release_id to latest.
+                #    Also test Round-5 Finding 1: HTTP 503 on promote_latest_release exits non-zero,
+                #    and check-existing / publish retry completes latest promotion!
                 state["get_paths"].clear()
                 state["mutations"].clear()
                 state["upload_order"].clear()
+                state["fail_promote_status"] = 503
                 res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["publish"], ca_pem=ca_064)
-                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotEqual(res.returncode, 0, "HTTP 503 during promote_latest_release must exit non-zero")
+                self.assertEqual(state["latest_release_id"], 10, "latest must remain v0.63.0 while promote fails with 503")
                 self.assertFalse(
                     any("page=2" in p for p in state["get_paths"]),
                     f"fresh-tag publish must not paginate page 2+: {state['get_paths']}",
@@ -2952,18 +3487,61 @@ class WorkflowTests(unittest.TestCase):
                 post_call = next(m for m in state["mutations"] if m[0] == "POST")
                 self.assertTrue(post_call[2]["draft"], "new release must be created as draft=true first")
                 self.assertEqual(len(state["upload_order"]), 21)
-                first_sig_idx = min(i for i, n in enumerate(state["upload_order"]) if n.endswith(".sigstore.json"))
-                last_data_idx = max(i for i, n in enumerate(state["upload_order"]) if not n.endswith(".sigstore.json"))
-                self.assertLess(last_data_idx, first_sig_idx, "data files must finish uploading before .sigstore.json files")
+                sig_indices = [i for i, n in enumerate(state["upload_order"]) if n.endswith(".sigstore.json")]
+                checksum_indices = [
+                    i for i, n in enumerate(state["upload_order"]) if n in ("SHA256SUMS", "ABI-SDK-SHA256SUMS")
+                ]
+                payload_indices = [
+                    i for i in range(len(state["upload_order"])) if i not in sig_indices and i not in checksum_indices
+                ]
+                self.assertEqual(len(sig_indices), 7)
+                self.assertEqual(len(payload_indices), 12)
+                self.assertEqual(len(checksum_indices), 2)
+                self.assertLess(
+                    max(sig_indices),
+                    min(payload_indices),
+                    f"Phase 1 (7 .sigstore.json) must finish before Phase 2 (12 payloads): {state['upload_order']}",
+                )
+                self.assertLess(
+                    max(payload_indices),
+                    min(checksum_indices),
+                    f"Phase 2 (12 payloads) must finish before Phase 3 (SHA256SUMS): {state['upload_order']}",
+                )
                 patch_calls = [m for m in state["mutations"] if m[0] == "PATCH"]
-                self.assertEqual(len(patch_calls), 2, f"expected draft->public (make_latest=false) + promote PATCH: {patch_calls}")
+                self.assertEqual(len(patch_calls), 1, f"only draft->public PATCH succeeded before 503: {patch_calls}")
                 self.assertFalse(patch_calls[0][2]["draft"])
                 self.assertFalse(patch_calls[0][2]["prerelease"])
                 self.assertEqual(patch_calls[0][2]["make_latest"], "false")
-                self.assertEqual(patch_calls[1][2], {"make_latest": "true"})
                 pub_064 = next(r for r in state["releases"] if r["tag_name"] == "v0.64.0")
-                self.assertEqual(state["latest_release_id"], pub_064["id"])
                 self.assertFalse(any(m[0] == "DELETE_ASSET" for m in state["mutations"]))
+
+                # Retry check-existing while HTTP 503 persists -> MUST exit non-zero and NOT write noop marker!
+                res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
+                self.assertNotEqual(res.returncode, 0, "check-existing must exit non-zero when promote hits 503")
+                self.assertFalse(noop_marker.exists(), "noop marker must NOT be written when promote fails")
+
+                # Clear transient 503: check-existing retry sees HEALTHY v0.64.0, promotes it to latest, writes marker!
+                state["fail_promote_status"] = None
+                state["mutations"].clear()
+                res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(noop_marker.exists(), "check-existing must write noop marker after completing promotion")
+                self.assertEqual(state["latest_release_id"], pub_064["id"], "check-existing retry must promote v0.64.0 to latest")
+                self.assertEqual(
+                    state["mutations"],
+                    [("PATCH", f"/repos/{repo}/releases/{pub_064['id']}", {"make_latest": "true"})],
+                )
+
+                # Also verify `publish` directly on an already-published HEALTHY v0.64.0 whose latest is stale promotes it!
+                state["latest_release_id"] = 10
+                state["mutations"].clear()
+                res = run_cmd(tmp_path, version="0.64.0", subcmd_args=["publish"], ca_pem=ca_064)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(state["latest_release_id"], pub_064["id"])
+                self.assertEqual(
+                    state["mutations"],
+                    [("PATCH", f"/repos/{repo}/releases/{pub_064['id']}", {"make_latest": "true"})],
+                )
 
                 # 3. Finding 2 & 4 PoC: Healthy public release NO-OP even when a later rebuild has a DIFFERENT .tar.xz digest!
                 rebuild_dir = tmp_path / "v064_rebuild"
@@ -3091,6 +3669,38 @@ class WorkflowTests(unittest.TestCase):
                 abi_sums_asset["size"] = len(orig_abi_sums)
                 abi_sums_asset["digest"] = f"sha256:{hashlib.sha256(orig_abi_sums).hexdigest()}"
 
+                # 4e. Round-5 Finding 5 PoC: Tampered `interface_table` on a published release
+                #     (even with matching ABI-SDK-SHA256SUMS and valid target/interfaces/revisions!)
+                #     MUST be caught via signed SDK `lifecycle.json` reconstruction!
+                tampered_obj = json.loads(orig_darwin_m.decode("utf-8"))
+                tampered_obj["interface_table"] = []
+                tampered_darwin_m = (json.dumps(tampered_obj, indent=2) + "\n").encode("utf-8")
+                state["asset_bytes"][darwin_m["id"]] = tampered_darwin_m
+                darwin_m["size"] = len(tampered_darwin_m)
+                darwin_m["digest"] = f"sha256:{hashlib.sha256(tampered_darwin_m).hexdigest()}"
+                rebuilt_abi_lines = [
+                    f"{hashlib.sha256(tampered_darwin_m).hexdigest()}  ./abi-manifest-aarch64-apple-darwin.json"
+                    if line.endswith("  ./abi-manifest-aarch64-apple-darwin.json")
+                    else line
+                    for line in orig_abi_sums.decode("utf-8").splitlines()
+                ]
+                tampered_abi_sums = ("\n".join(rebuilt_abi_lines) + "\n").encode("utf-8")
+                state["asset_bytes"][abi_sums_asset["id"]] = tampered_abi_sums
+                abi_sums_asset["size"] = len(tampered_abi_sums)
+                abi_sums_asset["digest"] = f"sha256:{hashlib.sha256(tampered_abi_sums).hexdigest()}"
+                state["mutations"].clear()
+                res = run_cmd(rebuild_dir, version="0.64.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_064)
+                self.assertNotEqual(res.returncode, 0, "tampered interface_table must fail check-existing")
+                self.assertIn("interface_table", res.stderr)
+                self.assertEqual(state["mutations"], [])
+                # Restore healthy darwin manifest and ABI-SDK-SHA256SUMS.
+                state["asset_bytes"][darwin_m["id"]] = orig_darwin_m
+                darwin_m["size"] = len(orig_darwin_m)
+                darwin_m["digest"] = f"sha256:{hashlib.sha256(orig_darwin_m).hexdigest()}"
+                state["asset_bytes"][abi_sums_asset["id"]] = orig_abi_sums
+                abi_sums_asset["size"] = len(orig_abi_sums)
+                abi_sums_asset["digest"] = f"sha256:{hashlib.sha256(orig_abi_sums).hexdigest()}"
+
                 # 5. Finding 6 PoC 1: Retracted tag (404) before POST /releases fails closed with 0 POST calls!
                 retract_dir = tmp_path / "v069"
                 retract_dir.mkdir()
@@ -3137,7 +3747,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, "retracted tag must fail check-existing closed")
                 register_tag("0.64.0", annotated=True)
 
-                # 8A. Round-4 Finding 1 PoC: Interleaved v0.75.0 appearing BETWEEN v0.71.0's list_all_releases()
+                # 8A. Round-4/5 Finding 2 PoC: Interleaved v0.75.0 appearing BETWEEN v0.71.0's list_all_releases()
                 #     and pre-PATCH GET /releases/latest MUST NOT cause v0.71.0 to move `latest` backward!
                 race_dir = tmp_path / "v071"
                 race_dir.mkdir()
@@ -3149,8 +3759,8 @@ class WorkflowTests(unittest.TestCase):
 
                 def inject_v075_after_list_releases(_page: int) -> None:
                     list_calls["n"] += 1
-                    # Call #1 is _cleanup_sibling_drafts; Call #2 is promote_latest_release's list_all_releases().
-                    if list_calls["n"] == 2 and not any(r["tag_name"] == "v0.75.0" for r in state["releases"]):
+                    # Call #1 is promote_latest_release's list_all_releases() (no sibling cleanup exists!).
+                    if list_calls["n"] == 1 and not any(r["tag_name"] == "v0.75.0" for r in state["releases"]):
                         state["releases"].insert(
                             0,
                             {"id": 9999, "tag_name": "v0.75.0", "draft": False, "prerelease": False, "assets": []},
@@ -3170,8 +3780,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(patch_calls[0][2]["make_latest"], "false")
                 self.assertEqual(state["latest_release_id"], 9999, "v0.71.0 must never overwrite latest backward from v0.75.0")
 
-                # 8B. Round-4 Finding 3 PoC: Incomplete/empty v0.75.0 (`assets: []`) MUST neither let v0.72.0 steal
-                #     `latest` over v0.75.0 NOR be promoted to `latest`!
+                # 8B. Round-5 Finding 2 PoC: Incomplete/empty v0.75.0 (`assets: []`) prevents v0.72.0 from
+                #     promoting itself AND is NEVER patched by v0.72.0!
                 state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.71.0", "v0.75.0")]
                 state["releases"].insert(
                     0,
@@ -3191,12 +3801,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(patch_calls[0][2]["make_latest"], "false")
                 self.assertEqual(state["latest_release_id"], pub_064["id"], "broken empty v0.75.0 must NEVER be promoted to latest")
 
-                # 8C. Round-4 Findings 1 & 3 narrow-window post-promotion PoC:
-                #     - If an EMPTY v0.75.0 (`assets: []`) appears right before v0.73.0's `PATCH make_latest=true`,
-                #       post-promotion verification rejects empty v0.75.0 (NEVER promotes it!).
-                #     - If a CRYPTOGRAPHICALLY VERIFIED v0.75.0 appears right before v0.74.0's `PATCH make_latest=true`,
-                #       post-promotion verification passes `classify_existing_release` and restores `latest` to v0.75.0!
-                state["releases"] = [r for r in state["releases"] if r["tag_name"] != "v0.75.0"]
+                # 8C. Round-5 Finding 2 PoC: `promote_latest_release` ONLY EVER patches `self_release_id`
+                #     and NEVER issues a third-party recovery PATCH (so it can never clobber a 3rd publisher's newer latest!).
+                state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.72.0", "v0.75.0")]
                 state["latest_release_id"] = pub_064["id"]
                 race3_dir = tmp_path / "v073"
                 race3_dir.mkdir()
@@ -3205,78 +3812,91 @@ class WorkflowTests(unittest.TestCase):
                 register_tag("0.73.0")
                 state["mutations"].clear()
 
-                def inject_empty_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
+                def inject_other_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
                     if req == {"make_latest": "true"} and not any(r["tag_name"] == "v0.75.0" for r in state["releases"]):
                         state["releases"].insert(
                             0,
                             {"id": 9997, "tag_name": "v0.75.0", "draft": False, "prerelease": False, "assets": []},
                         )
 
-                state["on_before_patch"] = inject_empty_v075_on_promote
+                state["on_before_patch"] = inject_other_v075_on_promote
                 res = run_cmd(race3_dir, version="0.73.0", subcmd_args=["publish"], ca_pem=ca_073)
                 state["on_before_patch"] = None
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(
-                    any(m[0] == "PATCH" and m[1] == f"/repos/{repo}/releases/9997" for m in state["mutations"]),
-                    f"empty v0.75.0 must NEVER be promoted in post-promotion recovery: {state['mutations']}",
+                pub_073 = next(r for r in state["releases"] if r["tag_name"] == "v0.73.0")
+                patch_targets = {m[1] for m in state["mutations"] if m[0] == "PATCH"}
+                self.assertEqual(
+                    patch_targets,
+                    {f"/repos/{repo}/releases/{pub_073['id']}"},
+                    f"promote_latest_release must ONLY EVER PATCH self_release_id: {state['mutations']}",
                 )
-                self.assertNotEqual(state["latest_release_id"], 9997)
-
-                # Now publish a REAL cryptographically healthy v0.75.0, then hide it until v0.74.0's promote PATCH!
                 state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.73.0", "v0.75.0")]
                 state["latest_release_id"] = pub_064["id"]
-                v075_dir = tmp_path / "v075"
-                v075_dir.mkdir()
-                (v075_dir / "RELEASE_NOTES.md").write_text("# 0.75.0\n\nNotes.\n", encoding="utf-8")
-                ca_075 = seed_dist(v075_dir / "dist", "0.75.0")
-                register_tag("0.75.0")
-                state["contents"][f"/repos/{repo}/contents/versions.toml?ref={commit_sha}"] = (
-                    b'version = "0.75.0"\nminimum_backend_version = "0.56.0"\nabi_version = "3.0.0"\n'
-                )
-                state["contents"][f"/repos/{repo}/contents/Cargo.toml?ref={commit_sha}"] = (
-                    b'[workspace.package]\nversion = "0.75.0"\n'
-                )
-                state["contents"][f"/repos/{repo}/contents/crates/hya-bundle-sdk/Cargo.toml?ref={commit_sha}"] = (
-                    b'[package]\nname = "hya-bundle-sdk"\nversion = "0.1.0"\n'
-                )
-                res = run_cmd(v075_dir, version="0.75.0", subcmd_args=["publish"], ca_pem=ca_075)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                healthy_v075 = next(r for r in state["releases"] if r["tag_name"] == "v0.75.0")
-                # Temporarily pull healthy_v075 out of state["releases"], and inject it right when v0.74.0 promotes!
-                state["releases"] = [r for r in state["releases"] if r["id"] != healthy_v075["id"]]
+
+                # 8D. Round-5 Finding 4 PoC: Signatures-first 3-phase upload with inter-phase `draft == True` barriers!
+                #     - Published right after Phase 1 (signatures) -> aborts BEFORE uploading any archive or SHA256SUMS!
+                #     - Published right after Phase 2 (12 payloads) -> aborts BEFORE uploading SHA256SUMS!
+                #     - Published right after Phase 3 (all 21 assets including signatures) -> verifies HEALTHY & promotes!
+                for barrier_phase, ver in ((1, "0.76.0"), (2, "0.77.0"), (3, "0.78.0")):
+                    b_dir = tmp_path / f"barrier_{barrier_phase}"
+                    b_dir.mkdir()
+                    (b_dir / "RELEASE_NOTES.md").write_text(f"# {ver}\n\nNotes.\n", encoding="utf-8")
+                    ca_b = seed_dist(b_dir / "dist", ver)
+                    register_tag(ver)
+                    state["mutations"].clear()
+                    state["upload_order"].clear()
+                    barrier_hits = {"n": 0}
+
+                    def flip_draft_at_barrier(rid: int, target_hit: int = barrier_phase) -> None:
+                        barrier_hits["n"] += 1
+                        if barrier_hits["n"] == target_hit:
+                            rel_obj = next((r for r in state["releases"] if r["id"] == rid), None)
+                            if rel_obj is not None:
+                                rel_obj["draft"] = False
+
+                    state["on_get_release_id"] = flip_draft_at_barrier
+                    res = run_cmd(b_dir, version=ver, subcmd_args=["publish"], ca_pem=ca_b)
+                    state["on_get_release_id"] = None
+                    if barrier_phase == 1:
+                        self.assertNotEqual(res.returncode, 0, "Phase 1 barrier must fail closed when draft becomes public")
+                        self.assertEqual(len(state["upload_order"]), 7)
+                        self.assertTrue(all(n.endswith(".sigstore.json") for n in state["upload_order"]))
+                        self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]))
+                    elif barrier_phase == 2:
+                        self.assertNotEqual(res.returncode, 0, "Phase 2 barrier must fail closed when draft becomes public")
+                        self.assertEqual(len(state["upload_order"]), 19)
+                        self.assertNotIn("SHA256SUMS", state["upload_order"])
+                        self.assertNotIn("ABI-SDK-SHA256SUMS", state["upload_order"])
+                        self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]))
+                    else:
+                        self.assertEqual(res.returncode, 0, f"Phase 3 externally published HEALTHY release must succeed: {res.stderr}")
+                        self.assertEqual(len(state["upload_order"]), 21)
+                        pub_b = next(r for r in state["releases"] if r["tag_name"] == f"v{ver}")
+                        self.assertEqual(state["latest_release_id"], pub_b["id"])
+                    state["releases"] = [r for r in state["releases"] if r["tag_name"] != f"v{ver}"]
                 state["latest_release_id"] = pub_064["id"]
-                v074_dir = tmp_path / "v074"
-                v074_dir.mkdir()
-                (v074_dir / "RELEASE_NOTES.md").write_text("# 0.74.0\n\nNotes.\n", encoding="utf-8")
-                ca_074 = seed_dist(v074_dir / "dist", "0.74.0")
-                register_tag("0.74.0")
-                # Combined CA bundle so verify_sigstore_bundle can verify v0.75.0's synthetic cert during v0.74.0's run.
-                combined_ca = tmp_path / "combined_ca.pem"
-                combined_ca.write_bytes(ca_074.read_bytes() + b"\n" + ca_075.read_bytes())
-                state["mutations"].clear()
 
-                def inject_healthy_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
-                    if req == {"make_latest": "true"} and not any(r["id"] == healthy_v075["id"] for r in state["releases"]):
-                        state["releases"].insert(0, healthy_v075)
-                        state["latest_release_id"] = healthy_v075["id"]
-
-                state["on_before_patch"] = inject_healthy_v075_on_promote
-                res = run_cmd(v074_dir, version="0.74.0", subcmd_args=["publish"], ca_pem=combined_ca)
-                state["on_before_patch"] = None
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(
-                    state["latest_release_id"],
-                    healthy_v075["id"],
-                    "cryptographically verified v0.75.0 must be restored as latest after narrow-window race",
-                )
-
-                # 9. Round-4 Finding 2 PoC: ZERO DELETE /releases/assets/<id> calls, fresh-draft staging,
-                #    safe sibling-draft cleanup ONLY after public slot is occupied, and HTTP 422 race safety!
+                # 9. Round-5 Finding 3 PoC: ZERO DELETE /releases/assets/<id> calls, fresh-draft staging,
+                #    NEVER delete pre-existing maintainer/sibling drafts D1, and HTTP 422 race deletes ONLY my_draft_id!
                 fail_dir = tmp_path / "v066"
                 fail_dir.mkdir()
                 (fail_dir / "RELEASE_NOTES.md").write_text("# 0.66.0\n\nNotes.\n", encoding="utf-8")
                 ca_066 = seed_dist(fail_dir / "dist", "0.66.0")
                 register_tag("0.66.0")
+                # Pre-seed a maintainer's draft D1 with custom notes and attachment!
+                maintainer_draft_id = 44444
+                state["releases"].insert(
+                    0,
+                    {
+                        "id": maintainer_draft_id,
+                        "tag_name": "v0.66.0",
+                        "name": "Maintainer curated notes",
+                        "body": "Hand-written release notes",
+                        "draft": True,
+                        "prerelease": False,
+                        "assets": [{"id": 99001, "name": "maintainer-notes.txt", "state": "uploaded", "size": 12}],
+                    },
+                )
                 state["mutations"].clear()
                 state["fail_upload_name"] = "SHA256SUMS.sigstore.json"
                 res = run_cmd(fail_dir, version="0.66.0", subcmd_args=["publish"], ca_pem=ca_066)
@@ -3286,12 +3906,9 @@ class WorkflowTests(unittest.TestCase):
                     any(m[0] in ("DELETE_RELEASE", "DELETE_ASSET") for m in state["mutations"]),
                     f"upload failure before public release must call ZERO DELETEs: {state['mutations']}",
                 )
-                old_draft = next(r for r in state["releases"] if r["tag_name"] == "v0.66.0")
-                self.assertTrue(old_draft["draft"])
-                old_draft_id = old_draft["id"]
 
-                # Retry creates a FRESH draft D2, uploads all 21 assets without ANY DELETE_ASSET, publishes D2,
-                # and ONLY AFTER D2 is draft==False safely deletes the abandoned sibling draft D1!
+                # Retry creates a FRESH draft D2, uploads all 21 assets without ANY DELETE_ASSET or DELETE_RELEASE,
+                # publishes D2, and preserves maintainer draft D1 untouched!
                 state["fail_upload_name"] = None
                 state["mutations"].clear()
                 state["upload_order"].clear()
@@ -3299,33 +3916,37 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertTrue(any(m[0] == "POST" for m in state["mutations"]), "retry must create a fresh draft")
                 self.assertFalse(
-                    any(m[0] == "DELETE_ASSET" for m in state["mutations"]),
-                    f"must NEVER call DELETE /releases/assets/<id>: {state['mutations']}",
+                    any(m[0] in ("DELETE_ASSET", "DELETE_RELEASE") for m in state["mutations"]),
+                    f"normal publish must NEVER call DELETE on assets or sibling/maintainer drafts: {state['mutations']}",
                 )
                 self.assertEqual(len(state["upload_order"]), 21)
                 pub_066 = next(r for r in state["releases"] if r["tag_name"] == "v0.66.0" and r["draft"] is False)
-                self.assertNotEqual(pub_066["id"], old_draft_id)
-                # Orphan sibling draft D1 was deleted AFTER D2 was patched public!
-                patch_idx = next(i for i, m in enumerate(state["mutations"]) if m[0] == "PATCH")
-                del_idx = next(
-                    i for i, m in enumerate(state["mutations"]) if m[0] == "DELETE_RELEASE" and m[2] == old_draft_id
-                )
-                self.assertLess(patch_idx, del_idx, "sibling draft cleanup must happen ONLY AFTER public PATCH succeeds")
-                self.assertFalse(any(r["id"] == old_draft_id for r in state["releases"]))
+                self.assertNotEqual(pub_066["id"], maintainer_draft_id)
+                preserved_d1 = next((r for r in state["releases"] if r["id"] == maintainer_draft_id), None)
+                self.assertIsNotNone(preserved_d1, "maintainer draft D1 must NEVER be deleted")
+                self.assertEqual(preserved_d1["body"], "Hand-written release notes")
+                self.assertEqual(preserved_d1["assets"][0]["name"], "maintainer-notes.txt")
 
-                # 9a. Round-4 Finding 2 PoC (draft published mid-flight -> HTTP 422 on PATCH draft: false):
-                #     - If concurrent publisher published a HEALTHY v0.66.1 -> clean up our draft, exit 0!
-                #     - If concurrent publisher published a BROKEN/EMPTY v0.66.2 -> clean up our draft, exit 1 (0 mutations to public)!
+                # 9a. Round-5 Findings 1 & 3 PoC (HTTP 422 on PATCH draft: false):
+                #     - Deletes ONLY `my_draft_id` (NEVER touches maintainer draft D1!), verifies HEALTHY raced_pub,
+                #       AND promotes raced_pub to `latest` if stale!
+                #     - If concurrent publisher published a BROKEN/EMPTY v0.66.2 -> deletes ONLY my_draft_id, exits 1!
                 v0661_dir = tmp_path / "v0661"
                 v0661_dir.mkdir()
                 (v0661_dir / "RELEASE_NOTES.md").write_text("# 0.66.1\n\nNotes.\n", encoding="utf-8")
                 ca_0661 = seed_dist(v0661_dir / "dist", "0.66.1")
                 register_tag("0.66.1")
-                # Pre-publish healthy v0.66.1, then stash it to inject right before our PATCH!
                 res = run_cmd(v0661_dir, version="0.66.1", subcmd_args=["publish"], ca_pem=ca_0661)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 healthy_0661 = next(r for r in state["releases"] if r["tag_name"] == "v0.66.1")
                 state["releases"] = [r for r in state["releases"] if r["id"] != healthy_0661["id"]]
+                state["latest_release_id"] = pub_066["id"]  # v0.66.0 is latest; v0.66.1 needs promotion!
+                # Seed a maintainer draft for v0.66.1 to verify it survives the 422 race!
+                d1_0661_id = 44445
+                state["releases"].insert(
+                    0,
+                    {"id": d1_0661_id, "tag_name": "v0.66.1", "body": "Maintainer D1", "draft": True, "prerelease": False, "assets": []},
+                )
                 state["mutations"].clear()
 
                 def inject_raced_healthy_0661(_rid: int, req: dict[str, Any]) -> None:
@@ -3336,12 +3957,14 @@ class WorkflowTests(unittest.TestCase):
                 res = run_cmd(v0661_dir, version="0.66.1", subcmd_args=["publish"], ca_pem=ca_0661)
                 state["on_before_patch"] = None
                 self.assertEqual(res.returncode, 0, f"422 race against healthy public release must exit 0: {res.stderr}")
-                self.assertTrue(any(m[0] == "DELETE_RELEASE" for m in state["mutations"]), "superseded draft must be cleaned up")
+                del_rels = [m[2] for m in state["mutations"] if m[0] == "DELETE_RELEASE"]
+                self.assertEqual(len(del_rels), 1, f"must delete ONLY my_draft_id: {del_rels}")
+                self.assertNotIn(d1_0661_id, del_rels, "maintainer draft D1 must survive HTTP 422 race")
+                self.assertTrue(any(r["id"] == d1_0661_id for r in state["releases"]))
                 self.assertFalse(any(m[0] == "DELETE_ASSET" for m in state["mutations"]))
-                self.assertTrue(any(r["id"] == healthy_0661["id"] and r["draft"] is False for r in state["releases"]))
-                self.assertEqual(len([r for r in state["releases"] if r["tag_name"] == "v0.66.1"]), 1)
+                self.assertEqual(state["latest_release_id"], healthy_0661["id"], "422 HEALTHY path must promote latest")
 
-                # Now 422 race against a BROKEN/EMPTY public v0.66.2 -> deletes our draft, exits 1, NEVER mutates public!
+                # Now 422 race against a BROKEN/EMPTY public v0.66.2 -> deletes ONLY my_draft_id, exits 1, NEVER mutates public!
                 v0662_dir = tmp_path / "v0662"
                 v0662_dir.mkdir()
                 (v0662_dir / "RELEASE_NOTES.md").write_text("# 0.66.2\n\nNotes.\n", encoding="utf-8")

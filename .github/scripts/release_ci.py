@@ -323,15 +323,139 @@ def assets_by_name(release: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return grouped
 
 
+def _lifecycle_release_minor(release: Any) -> int | None:
+    if not isinstance(release, str) or not release.startswith("0.") or not release.endswith(".0"):
+        return None
+    digits = release[2:-2]
+    if not digits or not digits.isdigit():
+        return None
+    minor = int(digits)
+    return minor if digits == str(minor) else None
+
+
+def _lifecycle_status(entry: dict[str, Any], host_minor: int, *, force_retired: bool = False) -> str:
+    if force_retired or bool(entry.get("retired", False)):
+        return "retired"
+    rem = _lifecycle_release_minor(entry.get("remove_after"))
+    if rem is not None:
+        return "removable" if host_minor > rem else "deprecated"
+    return "active"
+
+
+def _json_strict_equal(a: Any, b: Any) -> bool:
+    """Deep JSON equality that rejects Python's bool/int conflation (True == 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_json_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_json_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def reconstruct_expected_abi_manifest(
+    ledger: dict[str, Any],
+    *,
+    target: str,
+    version: str,
+    abi_version: str,
+) -> dict[str, Any]:
+    """Reconstruct exact expected standalone `abi-manifest-<target>.json` from `lifecycle.json`.
+
+    Mirrors `print_abi_info` in `crates/hya-backend/src/lib.rs` (minus `hya_version`)
+    and `Lifecycle::status` in `crates/hya-native-v3-wire/src/lifecycle.rs`.
+    """
+    if not isinstance(ledger, dict):
+        raise ValueError("lifecycle.json is not a JSON object")
+    raw_ifaces = ledger.get("interfaces")
+    if not isinstance(raw_ifaces, list) or not raw_ifaces:
+        raise ValueError("lifecycle.json missing non-empty interfaces list")
+
+    core_parts = version.split("-", 1)[0].split("+", 1)[0].split(".")
+    if len(core_parts) != 3 or not all(p.isdigit() for p in core_parts):
+        raise ValueError(f"invalid host semver {version!r}")
+    host_minor = int(core_parts[1])
+
+    interfaces: dict[str, int] = {}
+    revisions: dict[str, int] = {}
+    interface_table: list[dict[str, Any]] = []
+
+    def mk_row(entry: dict[str, Any], *, force_retired: bool) -> dict[str, Any]:
+        if not isinstance(entry, dict):
+            raise ValueError("lifecycle.json entry is not a JSON object")
+        name = entry.get("name")
+        eid = entry.get("id")
+        rev = entry.get("revision")
+        intro = entry.get("introduced_in")
+        retired = entry.get("retired", False)
+        if (
+            not isinstance(name, str)
+            or not name
+            or isinstance(eid, bool)
+            or not isinstance(eid, int)
+            or isinstance(rev, bool)
+            or not isinstance(rev, int)
+            or not isinstance(intro, str)
+            or not isinstance(retired, bool)
+        ):
+            raise ValueError(f"malformed lifecycle.json entry: {entry!r}")
+        dep = entry.get("deprecated_in", None)
+        rem = entry.get("remove_after", None)
+        if dep is not None and not isinstance(dep, str):
+            raise ValueError(f"malformed lifecycle.json deprecated_in: {dep!r}")
+        if rem is not None and not isinstance(rem, str):
+            raise ValueError(f"malformed lifecycle.json remove_after: {rem!r}")
+        return {
+            "name": name,
+            "id": eid,
+            "revision": rev,
+            "introduced_in": intro,
+            "deprecated_in": dep,
+            "remove_after": rem,
+            "status": _lifecycle_status(entry, host_minor, force_retired=force_retired),
+        }
+
+    for iface in raw_ifaces:
+        if not isinstance(iface, dict):
+            raise ValueError("lifecycle.json interface entry is not a JSON object")
+        iface_retired = bool(iface.get("retired", False))
+        row = mk_row(iface, force_retired=False)
+        methods = iface.get("methods")
+        if not isinstance(methods, list):
+            raise ValueError(f"lifecycle.json interface {row['name']!r} missing methods list")
+        row["methods"] = [mk_row(m, force_retired=iface_retired) for m in methods]
+        interface_table.append(row)
+        if not iface_retired:
+            interfaces[row["name"]] = row["id"]
+            revisions[row["name"]] = row["revision"]
+
+    return {
+        "target": target,
+        "abi_major": 3,
+        "abi_semver": abi_version,
+        "interfaces": interfaces,
+        "revisions": revisions,
+        "interface_table": interface_table,
+    }
+
+
 def verify_target_abi_manifests(
     *,
     target: str,
     standalone_bytes: bytes,
     sdk_tar_gz_bytes: bytes,
+    version: str,
     abi_version: str,
     sdk_version: str,
 ) -> tuple[bool, str]:
-    """Verify standalone `abi-manifest-<target>.json` contents and correspondence with SDK `abi-manifest.json`."""
+    """Cryptographically reconstruct and verify full standalone `abi-manifest-<target>.json`
+    against the Sigstore-verified SDK tarball's `abi-manifest.json` and
+    `crates/hya-native-v3-wire/src/lifecycle.json`.
+    """
     try:
         standalone = json.loads(standalone_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -340,61 +464,96 @@ def verify_target_abi_manifests(
         return False, f"abi-manifest-{target}.json is not a JSON object"
     if "hya_version" in standalone:
         return False, f"abi-manifest-{target}.json must not contain 'hya_version'"
-    if standalone.get("target") != target:
-        return False, f"abi-manifest-{target}.json target {standalone.get('target')!r} != {target!r}"
-    abi_major = standalone.get("abi_major")
-    if isinstance(abi_major, bool) or abi_major != 3:
-        return False, f"abi-manifest-{target}.json abi_major {abi_major!r} != 3"
-    standalone_abi_ver = standalone.get("abi_semver")
-    if standalone_abi_ver is None:
-        standalone_abi_ver = standalone.get("abi_version")
-    if standalone_abi_ver != abi_version:
-        return False, f"abi-manifest-{target}.json abi_semver {standalone_abi_ver!r} != {abi_version!r}"
-    interfaces = standalone.get("interfaces")
-    revisions = standalone.get("revisions")
-    if not isinstance(interfaces, dict) or not isinstance(revisions, dict) or not interfaces:
-        return False, f"abi-manifest-{target}.json missing interfaces/revisions maps"
-    if set(interfaces.keys()) != set(revisions.keys()):
-        return False, f"abi-manifest-{target}.json interfaces/revisions key mismatch"
-    ss_id = interfaces.get("hya.native.v3.host.SessionStore")
-    ss_rev = revisions.get("hya.native.v3.host.SessionStore")
-    if isinstance(ss_id, bool) or ss_id != 1:
-        return False, f"abi-manifest-{target}.json SessionStore interface id {ss_id!r} != 1"
-    if isinstance(ss_rev, bool) or not isinstance(ss_rev, int) or ss_rev < 1:
-        return False, f"abi-manifest-{target}.json SessionStore revision {ss_rev!r} < 1"
 
     sdk_label = f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
     try:
         with tarfile.open(fileobj=io.BytesIO(sdk_tar_gz_bytes), mode="r:gz") as tf:
-            matches = [m for m in tf.getmembers() if m.name in ("abi-manifest.json", "./abi-manifest.json")]
-            if len(matches) != 1 or not matches[0].isfile():
-                return False, f"{sdk_label}: expected single regular abi-manifest.json, found {len(matches)}"
-            extracted = tf.extractfile(matches[0])
-            if extracted is None:
+            members = tf.getmembers()
+            sdk_matches = [m for m in members if m.name in ("abi-manifest.json", "./abi-manifest.json")]
+            if len(sdk_matches) != 1 or not sdk_matches[0].isfile():
+                return False, f"{sdk_label}: expected single regular abi-manifest.json, found {len(sdk_matches)}"
+            extracted_sdk = tf.extractfile(sdk_matches[0])
+            if extracted_sdk is None:
                 return False, f"{sdk_label}: failed to extract abi-manifest.json"
-            sdk_manifest = json.loads(extracted.read().decode("utf-8"))
+            sdk_manifest = json.loads(extracted_sdk.read().decode("utf-8"))
+
+            lc_matches = [
+                m
+                for m in members
+                if m.name
+                in (
+                    "crates/hya-native-v3-wire/src/lifecycle.json",
+                    "./crates/hya-native-v3-wire/src/lifecycle.json",
+                )
+            ]
+            if len(lc_matches) != 1 or not lc_matches[0].isfile():
+                return (
+                    False,
+                    f"{sdk_label}: expected single regular crates/hya-native-v3-wire/src/lifecycle.json, "
+                    f"found {len(lc_matches)}",
+                )
+            extracted_lc = tf.extractfile(lc_matches[0])
+            if extracted_lc is None:
+                return False, f"{sdk_label}: failed to extract crates/hya-native-v3-wire/src/lifecycle.json"
+            ledger = json.loads(extracted_lc.read().decode("utf-8"))
     except (tarfile.TarError, OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, f"{sdk_label}: failed to read abi-manifest.json: {exc}"
+        return False, f"{sdk_label}: failed to read abi-manifest.json or lifecycle.json: {exc}"
 
     if not isinstance(sdk_manifest, dict):
         return False, f"{sdk_label}: abi-manifest.json is not a JSON object"
     if sdk_manifest.get("target") != target:
         return False, f"{sdk_label}: abi-manifest.json target {sdk_manifest.get('target')!r} != {target!r}"
     sdk_major = sdk_manifest.get("abi_major")
-    if isinstance(sdk_major, bool) or sdk_major != standalone["abi_major"]:
-        return False, f"{sdk_label}: abi-manifest.json abi_major {sdk_major!r} != {standalone['abi_major']!r}"
+    if isinstance(sdk_major, bool) or sdk_major != 3:
+        return False, f"{sdk_label}: abi-manifest.json abi_major {sdk_major!r} != 3"
     if sdk_manifest.get("sdk_version") != sdk_version:
         return False, f"{sdk_label}: abi-manifest.json sdk_version {sdk_manifest.get('sdk_version')!r} != {sdk_version!r}"
+
+    try:
+        expected_manifest = reconstruct_expected_abi_manifest(
+            ledger, target=target, version=version, abi_version=abi_version
+        )
+    except ValueError as exc:
+        return False, f"{sdk_label}: invalid lifecycle.json: {exc}"
+
+    if not expected_manifest["interfaces"]:
+        return False, f"{sdk_label}: lifecycle.json produced empty active interfaces map"
+    if expected_manifest["interfaces"].get("hya.native.v3.host.SessionStore") != 1:
+        return False, f"{sdk_label}: lifecycle.json SessionStore interface id != 1"
+    if (expected_manifest["revisions"].get("hya.native.v3.host.SessionStore") or 0) < 1:
+        return False, f"{sdk_label}: lifecycle.json SessionStore revision < 1"
+
     for shared_key in ("abi_major", "abi_semver", "abi_version", "target", "interfaces", "revisions"):
-        if shared_key in sdk_manifest and sdk_manifest[shared_key] != standalone.get(shared_key):
+        if shared_key in sdk_manifest and not _json_strict_equal(
+            sdk_manifest[shared_key], expected_manifest.get(shared_key)
+        ):
             return (
                 False,
-                f"{sdk_label}: abi-manifest.json key {shared_key!r} mismatch with standalone abi-manifest-{target}.json",
+                f"{sdk_label}: abi-manifest.json key {shared_key!r} mismatch with expected manifest",
             )
+
+    if not _json_strict_equal(standalone, expected_manifest):
+        standalone_keys = set(standalone.keys())
+        expected_keys = set(expected_manifest.keys())
+        if standalone_keys != expected_keys:
+            return (
+                False,
+                f"abi-manifest-{target}.json keys mismatch: got {sorted(standalone_keys)}, "
+                f"expected {sorted(expected_keys)}",
+            )
+        for key in ("target", "abi_major", "abi_semver", "interfaces", "revisions", "interface_table"):
+            if not _json_strict_equal(standalone[key], expected_manifest[key]):
+                return (
+                    False,
+                    f"abi-manifest-{target}.json field {key!r} does not match manifest reconstructed "
+                    f"from {sdk_label} lifecycle.json",
+                )
+        return False, f"abi-manifest-{target}.json does not match manifest reconstructed from {sdk_label}"
+
     return True, "ok"
 
 
-def verify_dist_manifests(dist_dir: str, *, abi_version: str, sdk_version: str) -> None:
+def verify_dist_manifests(dist_dir: str, *, version: str, abi_version: str, sdk_version: str) -> None:
     """Verify all 3 standalone `abi-manifest-<target>.json` files against their SDK archives in `dist_dir`."""
     for target in TARGETS:
         manifest_path = os.path.join(dist_dir, f"abi-manifest-{target}.json")
@@ -411,6 +570,7 @@ def verify_dist_manifests(dist_dir: str, *, abi_version: str, sdk_version: str) 
             target=target,
             standalone_bytes=standalone_bytes,
             sdk_tar_gz_bytes=sdk_bytes,
+            version=version,
             abi_version=abi_version,
             sdk_version=sdk_version,
         )
@@ -488,7 +648,7 @@ def assemble_dist_from_artifacts(
         actual_hex = sha256_file(os.path.join(dist_dir, fname))
         if actual_hex != expected_hex:
             raise ValueError(f"dist/{fname} post-copy digest mismatch")
-    verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+    verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1129,8 @@ def verify_existing_public_release(
     """
     if not release or release.get("draft") is not False:
         return False, "no public release exists"
+    if release.get("tag_name") != tag:
+        return False, f"public release tag_name {release.get('tag_name')!r} != {tag!r}"
 
     # (0) Resolve expected GitHub repository owner ID (.1.17) before verifying bundles.
     try:
@@ -1115,6 +1277,7 @@ def verify_existing_public_release(
             target=t,
             standalone_bytes=downloaded[manifest_name],
             sdk_tar_gz_bytes=downloaded[sdk_name],
+            version=version,
             abi_version=abi_version,
             sdk_version=sdk_version,
         )
@@ -1334,6 +1497,20 @@ def safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def paginate_github_list(client: GitHubClient, path_base: str, key: str) -> list[dict[str, Any]]:
+    """Paginate a GitHub REST collection endpoint (`per_page=100&page=1..N`) until exhausted."""
+    items: list[dict[str, Any]] = []
+    page = 1
+    sep = "&" if "?" in path_base else "?"
+    while True:
+        data = client.get(f"{path_base}{sep}per_page=100&page={page}")
+        batch = (data or {}).get(key, []) if isinstance(data, dict) else []
+        items.extend(batch)
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
 def validate_tag_on_main_and_ci_gate(
     client: GitHubClient,
     *,
@@ -1341,27 +1518,71 @@ def validate_tag_on_main_and_ci_gate(
     sha: str,
     server_url: str = "https://github.com",
     compare_data: dict[str, Any] | None = None,
-    ci_runs_data: dict[str, Any] | None = None,
-    checks_data: dict[str, Any] | None = None,
+    push_runs_list: list[dict[str, Any]] | None = None,
+    dispatch_runs_list: list[dict[str, Any]] | None = None,
+    check_runs_list: list[dict[str, Any]] | None = None,
 ) -> int:
     """Verify `tag` commit `sha` is on `main` and admitted by canonical `ci.yml` + `ci-gate`.
 
-    Prevents a partial/docs-only `workflow_dispatch` run from superseding a failed `push` build
-    (or running without full CI coverage when no passing `push` run exists).
+    Uses server-side `event=push` and `event=workflow_dispatch` filtering with full pagination
+    (plus paginated `check-runs` and `jobs`) and enforces per-job latest-non-skipped convergence
+    plus baseline scope coverage (`push` or full-scope `workflow_dispatch`).
     """
-    if compare_data is None or ci_runs_data is None or checks_data is None:
-        fetch_map: dict[str, str] = {}
-        if compare_data is None:
-            fetch_map["compare"] = f"compare/{sha}...main?per_page=1"
-        if ci_runs_data is None:
-            fetch_map["ci_runs"] = f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100"
-        if checks_data is None:
-            fetch_map["checks"] = f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_map)) as pool:
-            fetched = {k: fut.result() for k, fut in {k: pool.submit(client.get, p) for k, p in fetch_map.items()}.items()}
-        compare_data = compare_data if compare_data is not None else fetched["compare"]
-        ci_runs_data = ci_runs_data if ci_runs_data is not None else fetched["ci_runs"]
-        checks_data = checks_data if checks_data is not None else fetched["checks"]
+    if (
+        compare_data is None
+        or push_runs_list is None
+        or dispatch_runs_list is None
+        or check_runs_list is None
+    ):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_cmp = (
+                pool.submit(client.get, f"compare/{sha}...main?per_page=1")
+                if compare_data is None
+                else None
+            )
+            f_push = (
+                pool.submit(
+                    paginate_github_list,
+                    client,
+                    f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed",
+                    "workflow_runs",
+                )
+                if push_runs_list is None
+                else None
+            )
+            f_disp = (
+                pool.submit(
+                    paginate_github_list,
+                    client,
+                    f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed",
+                    "workflow_runs",
+                )
+                if dispatch_runs_list is None
+                else None
+            )
+            f_chk = (
+                pool.submit(
+                    paginate_github_list,
+                    client,
+                    f"commits/{sha}/check-runs?check_name=ci-gate&status=completed",
+                    "check_runs",
+                )
+                if check_runs_list is None
+                else None
+            )
+            if f_cmp is not None:
+                compare_data = f_cmp.result()
+            if f_push is not None:
+                push_runs_list = f_push.result()
+            if f_disp is not None:
+                dispatch_runs_list = f_disp.result()
+            if f_chk is not None:
+                check_runs_list = f_chk.result()
+
+    assert compare_data is not None
+    assert push_runs_list is not None
+    assert dispatch_runs_list is not None
+    assert check_runs_list is not None
 
     status = compare_data.get("status")
     if status not in ("identical", "ahead"):
@@ -1369,123 +1590,128 @@ def validate_tag_on_main_and_ci_gate(
             f"release tag '{tag}' points at {sha}, which is not on main (compare status: {status})"
         )
 
-    ci_runs = [
-        r
-        for r in ci_runs_data.get("workflow_runs", [])
-        if (r.get("head_repository") or {}).get("full_name") == client.repo
-        and r.get("head_sha") == sha
-        and r.get("status") == "completed"
-        and r.get("event") in ("push", "workflow_dispatch")
-    ]
+    seen_runs: dict[int, dict[str, Any]] = {}
+    for r in push_runs_list + dispatch_runs_list:
+        rid = r.get("id")
+        if (
+            isinstance(rid, int)
+            and (r.get("head_repository") or {}).get("full_name") == client.repo
+            and r.get("head_sha") == sha
+            and r.get("status") == "completed"
+            and r.get("event") in ("push", "workflow_dispatch")
+        ):
+            seen_runs[rid] = r
+
+    run_order_key = lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0)
+    ci_runs = sorted(seen_runs.values(), key=run_order_key)
     if not ci_runs:
         raise SystemExit(
             f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run found on {sha}"
         )
 
-    run_order_key = lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0)
-    latest_ci_run = max(ci_runs, key=run_order_key)
-    latest_ci_run_id = latest_ci_run.get("id")
-    if not isinstance(latest_ci_run_id, int) or latest_ci_run.get("conclusion") != "success":
+    latest_ci_run = ci_runs[-1]
+    latest_ci_run_id = latest_ci_run["id"]
+    if latest_ci_run.get("conclusion") != "success":
         raise SystemExit(
             f"release tag '{tag}': latest canonical ci.yml run {latest_ci_run_id} on {sha} "
             f"concluded with '{latest_ci_run.get('conclusion')}' (expected 'success')"
         )
 
-    check_runs = checks_data.get("check_runs", [])
-
-    def has_green_ci_gate(run_id: int) -> bool:
-        expected_prefix = f"{server_url.rstrip('/')}/{client.repo}/actions/runs/{run_id}/"
-        return any(
-            r.get("name") == "ci-gate"
-            and (r.get("app") or {}).get("slug") == "github-actions"
-            and r.get("status") == "completed"
-            and r.get("conclusion") == "success"
-            and (r.get("details_url") or "").startswith(expected_prefix)
-            for r in check_runs
-        )
-
-    if not has_green_ci_gate(latest_ci_run_id):
+    expected_prefix = f"{server_url.rstrip('/')}/{client.repo}/actions/runs/{latest_ci_run_id}/"
+    if not any(
+        r.get("name") == "ci-gate"
+        and (r.get("app") or {}).get("slug") == "github-actions"
+        and r.get("status") == "completed"
+        and r.get("conclusion") == "success"
+        and (r.get("details_url") or "").startswith(expected_prefix)
+        for r in check_runs_list
+    ):
         raise SystemExit(
             f"release tag '{tag}': no green github-actions ci-gate check-run bound to "
             f"latest canonical ci.yml run {latest_ci_run_id} on {sha}"
         )
 
-    run_ids = [r["id"] for r in ci_runs if isinstance(r.get("id"), int)]
+    run_ids = [r["id"] for r in ci_runs]
     jobs_by_run: dict[int, list[dict[str, Any]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(run_ids)))) as pool:
-        futs = {rid: pool.submit(client.get, f"actions/runs/{rid}/jobs?per_page=100") for rid in run_ids}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(run_ids))) as pool:
+        futs = {
+            rid: pool.submit(paginate_github_list, client, f"actions/runs/{rid}/jobs", "jobs")
+            for rid in run_ids
+        }
         for rid, fut in futs.items():
-            jobs_by_run[rid] = (fut.result() or {}).get("jobs", [])
+            jobs_by_run[rid] = fut.result()
 
-    latest_jobs_list = jobs_by_run.get(latest_ci_run_id, [])
-    if not latest_jobs_list:
+    if not jobs_by_run.get(latest_ci_run_id):
         raise SystemExit(f"release tag '{tag}': canonical ci.yml run {latest_ci_run_id} has no job records")
 
-    latest_job_conclusions: dict[str, str] = {}
-    for j in latest_jobs_list:
-        jname = j.get("name")
-        jconc = j.get("conclusion")
-        if not jname:
-            continue
-        if jconc not in ("success", "skipped"):
-            raise SystemExit(
-                f"release tag '{tag}': job '{jname}' in admitting ci.yml run {latest_ci_run_id} "
-                f"concluded '{jconc}'"
-            )
-        prev = latest_job_conclusions.get(jname)
-        if prev is None or prev == "success":
-            latest_job_conclusions[jname] = str(jconc)
+    run_job_conclusions: dict[int, dict[str, Any]] = {}
+    for r in ci_runs:
+        rid = r["id"]
+        jm: dict[str, Any] = {}
+        for j in jobs_by_run.get(rid, []):
+            jname = j.get("name")
+            jconc = j.get("conclusion")
+            if not jname:
+                continue
+            if rid == latest_ci_run_id and jconc not in ("success", "skipped"):
+                raise SystemExit(
+                    f"release tag '{tag}': job '{jname}' in admitting ci.yml run {latest_ci_run_id} "
+                    f"concluded '{jconc}'"
+                )
+            prev = jm.get(jname)
+            if (
+                prev is None
+                or (prev == "skipped" and jconc != "skipped")
+                or (prev == "success" and jconc not in ("success", "skipped"))
+            ):
+                jm[jname] = jconc
+        run_job_conclusions[rid] = jm
 
-    if latest_job_conclusions.get("ci-gate") != "success":
+    if run_job_conclusions[latest_ci_run_id].get("ci-gate") != "success":
         raise SystemExit(
             f"release tag '{tag}': admitting ci.yml run {latest_ci_run_id} missing passing ci-gate job"
         )
 
-    failed_jobs: set[str] = set()
-    for rid, jlist in jobs_by_run.items():
-        for j in jlist:
-            jname = j.get("name")
-            if jname and j.get("conclusion") not in ("success", "skipped"):
-                failed_jobs.add(jname)
+    has_baseline = any(
+        (
+            r.get("event") == "push"
+            and run_job_conclusions[r["id"]].get("changes") == "success"
+            and run_job_conclusions[r["id"]].get("ci-gate") in ("success", "failure")
+        )
+        or (
+            r.get("event") == "workflow_dispatch"
+            and run_job_conclusions[r["id"]].get("ci-gate") in ("success", "failure")
+            and all(run_job_conclusions[r["id"]].get(n) not in (None, "skipped") for n in REQUIRED_FULL_DISPATCH_JOBS)
+        )
+        for r in ci_runs
+    )
+    if not has_baseline:
+        raise SystemExit(
+            f"release tag '{tag}': no push or full-scope workflow_dispatch ci.yml baseline run on {sha}"
+        )
 
-    for jname in sorted(failed_jobs):
-        if latest_job_conclusions.get(jname) == "success":
+    latest_non_skipped: dict[str, tuple[int, int, Any]] = {}
+    for idx, r in enumerate(ci_runs):
+        rid = r["id"]
+        for jname, jconc in run_job_conclusions[rid].items():
+            if jconc != "skipped":
+                latest_non_skipped[jname] = (idx, rid, jconc)
+
+    for jname, (idx, rid, jconc) in sorted(latest_non_skipped.items()):
+        if jconc == "success":
             continue
-        # Standalone `tui` runs only when `rust=false`; full runs execute identical PTY tests inside `build-bin`.
-        if (
-            jname == "tui"
-            and latest_job_conclusions.get("tui") == "skipped"
-            and latest_job_conclusions.get("darwin-lint") == "success"
-            and latest_job_conclusions.get("build-bin") == "success"
+        # Standalone `tui` runs only when `rust=false`; a newer run where `build-bin` and
+        # `darwin-lint` both succeeded runs identical co-located PTY tests inside `build-bin`.
+        if jname == "tui" and any(
+            run_job_conclusions[ci_runs[k]["id"]].get("build-bin") == "success"
+            and run_job_conclusions[ci_runs[k]["id"]].get("darwin-lint") == "success"
+            for k in range(idx + 1, len(ci_runs))
         ):
             continue
         raise SystemExit(
-            f"release tag '{tag}': previously failed job '{jname}' on {sha} did not succeed "
-            f"in admitting ci.yml run {latest_ci_run_id} (got '{latest_job_conclusions.get(jname)}')"
+            f"release tag '{tag}': job '{jname}' last non-skipped run {rid} on {sha} "
+            f"concluded '{jconc}' (expected 'success')"
         )
-
-    if latest_ci_run.get("event") == "workflow_dispatch":
-        full_dispatch_ok = all(
-            latest_job_conclusions.get(name) == "success" for name in REQUIRED_FULL_DISPATCH_JOBS
-        )
-        if not full_dispatch_ok:
-            push_runs = [r for r in ci_runs if r.get("event") == "push"]
-            latest_push = max(push_runs, key=run_order_key) if push_runs else None
-            push_ok = (
-                latest_push is not None
-                and isinstance(latest_push.get("id"), int)
-                and latest_push.get("conclusion") == "success"
-                and has_green_ci_gate(latest_push["id"])
-                and all(r.get("conclusion") == "success" for r in ci_runs)
-            )
-            if not push_ok:
-                missing = [
-                    name for name in REQUIRED_FULL_DISPATCH_JOBS if latest_job_conclusions.get(name) != "success"
-                ]
-                raise SystemExit(
-                    f"release tag '{tag}': partial workflow_dispatch ci.yml run {latest_ci_run_id} "
-                    f"skipped/missed required jobs {missing} without a clean passing push run on {sha}"
-                )
 
     return latest_ci_run_id
 
@@ -1502,13 +1728,12 @@ def cmd_validate(_args: argparse.Namespace) -> int:
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
 
     compare_path = f"compare/{sha}...main?per_page=1"
-    ci_runs_path = f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100"
-    checks_path = f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"
+    push_runs_base = f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed"
+    dispatch_runs_base = f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed"
+    checks_base = f"commits/{sha}/check-runs?check_name=ci-gate&status=completed"
 
     requests_map = {
         "compare": (compare_path, "json"),
-        "ci_runs": (ci_runs_path, "json"),
-        "checks": (checks_path, "json"),
         "commit": (f"commits/{sha}", "json"),
         "versions": (f"contents/versions.toml?ref={sha}", "text"),
         "root_cargo": (f"contents/Cargo.toml?ref={sha}", "text"),
@@ -1520,8 +1745,13 @@ def cmd_validate(_args: argparse.Namespace) -> int:
         "script": (f"contents/.github/scripts/release_ci.py?ref={sha}", "bytes"),
     }
     results: dict[str, Any] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        futs = {k: pool.submit(client.get, p, mode=mode) for k, (p, mode) in requests_map.items()}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=13) as pool:
+        futs: dict[str, concurrent.futures.Future[Any]] = {
+            k: pool.submit(client.get, p, mode=mode) for k, (p, mode) in requests_map.items()
+        }
+        futs["push_runs"] = pool.submit(paginate_github_list, client, push_runs_base, "workflow_runs")
+        futs["dispatch_runs"] = pool.submit(paginate_github_list, client, dispatch_runs_base, "workflow_runs")
+        futs["checks"] = pool.submit(paginate_github_list, client, checks_base, "check_runs")
         for k, fut in futs.items():
             try:
                 results[k] = fut.result()
@@ -1534,8 +1764,9 @@ def cmd_validate(_args: argparse.Namespace) -> int:
         sha=sha,
         server_url=server_url,
         compare_data=results["compare"],
-        ci_runs_data=results["ci_runs"],
-        checks_data=results["checks"],
+        push_runs_list=results["push_runs"],
+        dispatch_runs_list=results["dispatch_runs"],
+        check_runs_list=results["checks"],
     )
 
     cargo_version = resolve_crate_version(results["root_cargo"], results["backend_cargo"])
@@ -1674,12 +1905,25 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
     if state == "NOT_FOUND":
         return 0
     if state == "HEALTHY":
+        assert isinstance(existing, dict) and isinstance(existing.get("id"), int)
+        promoted = None
+        if "-" not in version:
+            try:
+                promoted = promote_latest_release(
+                    client,
+                    self_release_id=existing["id"],
+                    tag=tag,
+                    version=version,
+                )
+            except (RuntimeError, urllib.error.URLError) as exc:
+                raise SystemExit(f"Failed to promote existing healthy release {tag} to latest: {exc}")
         if args.marker:
             with open(args.marker, "w", encoding="utf-8") as fh:
                 fh.write("noop=true\n")
         print(
             f"Release {tag} is already published and cryptographically verified "
-            "(all 21 assets and 7 Sigstore bundles valid); skipping signing and upload (idempotent no-op)."
+            f"(all 21 assets and 7 Sigstore bundles valid; promoted_latest={promoted is not None}); "
+            "skipping signing and upload (idempotent no-op)."
         )
         return 0
 
@@ -1935,12 +2179,13 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
 def cmd_sign(args: argparse.Namespace) -> int:
     dist_dir = args.dist_dir
     signing_config = args.signing_config
+    version = os.environ["VERSION"]
     abi_version = os.environ["ABI_VERSION"]
     sdk_version = os.environ["SDK_VERSION"]
     retry_sleep = float(os.environ.get("SIGN_RETRY_SLEEP_SECONDS", "15"))
 
     try:
-        verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
     except ValueError as exc:
         raise SystemExit(f"Pre-sign ABI manifest verification failed: {exc}")
 
@@ -2033,70 +2278,11 @@ def _has_higher_stable_in_list(releases: list[dict[str, Any]], tag: str, cur_ver
     return False
 
 
-def _cleanup_sibling_drafts(client: GitHubClient, tag: str, *, public_id: int) -> None:
-    """Safely delete leftover unpublished drafts for `tag` AFTER `public_id` holds `(repo, tag)`."""
-    page = 1
-    while True:
-        try:
-            batch = client.get(f"releases?per_page=100&page={page}") or []
-        except (RuntimeError, urllib.error.URLError) as exc:
-            print(f"Warning: failed to list sibling drafts for {tag}: {exc}", file=sys.stderr)
-            return
-        for rel in batch:
-            rid = rel.get("id")
-            if rel.get("tag_name") == tag and rel.get("draft") is True and rid not in (None, public_id):
-                try:
-                    client.request("DELETE", f"releases/{rid}", allow_404=True)
-                except (RuntimeError, urllib.error.URLError) as exc:
-                    print(f"Warning: failed to delete orphan draft {rid} for {tag}: {exc}", file=sys.stderr)
-        if len(batch) < 100 or not any(r.get("draft") for r in batch):
-            break
-        page += 1
-
-
 def _current_latest_stable_ver(client: GitHubClient) -> tuple[dict[str, Any] | None, tuple[int, int, int] | None]:
     latest = client.get("releases/latest", allow_404=True)
     if isinstance(latest, dict) and not latest.get("draft") and not latest.get("prerelease"):
         return latest, parse_stable_semver(latest.get("tag_name"))
     return None, None
-
-
-def _verify_candidate_release_healthy(
-    client: GitHubClient,
-    release: dict[str, Any],
-    *,
-    server_url: str,
-) -> tuple[bool, str]:
-    """Cryptographically verify a higher published release before promoting it to `latest`."""
-    cand_tag = release.get("tag_name") or ""
-    if not STABLE_TAG_RE.match(cand_tag):
-        return False, f"non-stable tag {cand_tag!r}"
-    cand_version = cand_tag[1:]
-    try:
-        cand_sha = resolve_live_tag_sha(client, cand_tag)
-        versions_txt = client.get(f"contents/versions.toml?ref={cand_sha}", mode="text")
-        root_cargo = client.get(f"contents/Cargo.toml?ref={cand_sha}", mode="text")
-        sdk_cargo = client.get(f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={cand_sha}", mode="text")
-    except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
-        return False, f"failed to load release metadata for {cand_tag}: {exc}"
-
-    manifest_ver = parse_toml_section_value(versions_txt, None, "version")
-    abi_ver = parse_toml_section_value(versions_txt, None, "abi_version")
-    sdk_ver = resolve_crate_version(root_cargo, sdk_cargo)
-    if manifest_ver != cand_version or not abi_ver or not sdk_ver:
-        return False, f"metadata mismatch for {cand_tag} at {cand_sha[:12]}"
-
-    state, reason = classify_existing_release(
-        client,
-        release,
-        tag=cand_tag,
-        expected_sha=cand_sha,
-        version=cand_version,
-        abi_version=abi_ver,
-        sdk_version=sdk_ver,
-        server_url=server_url,
-    )
-    return state == "HEALTHY", reason
 
 
 def promote_latest_release(
@@ -2105,10 +2291,10 @@ def promote_latest_release(
     self_release_id: int,
     tag: str,
     version: str,
-    server_url: str = "https://github.com",
 ) -> dict[str, Any] | None:
-    """Monotonically promote `self_release_id` to `latest` without ever moving `latest` backward
-    or promoting an unverified/empty release.
+    """Monotonically promote ONLY `self_release_id` to `latest`.
+
+    Never moves `latest` backward and never issues a recovery PATCH for any other release ID.
     """
     if "-" in version:
         return None
@@ -2121,8 +2307,7 @@ def promote_latest_release(
     if latest_ver is not None and latest_ver >= self_ver:
         return None
 
-    # (2) Read all_releases across all pages: if ANY higher published stable exists, do NOT promote self
-    #     (and NEVER blindly promote another unverified release).
+    # (2) Paginate all releases: if ANY higher published stable exists, do NOT promote self.
     all_releases = list_all_releases(client)
     if _has_higher_stable_in_list(all_releases, tag, self_ver):
         return None
@@ -2132,55 +2317,12 @@ def promote_latest_release(
     if pre_patch_latest_ver is not None and pre_patch_latest_ver >= self_ver:
         return None
 
-    # (4) Promote `self_release_id` (whose 21 assets + 7 signatures were just verified).
-    promoted = client.request(
+    # (4) Promote strictly `self_release_id` (and never any third-party release ID).
+    return client.request(
         "PATCH",
         f"releases/{self_release_id}",
         payload={"make_latest": "true"},
     )
-
-    # (5) Narrow post-promotion recovery: if a higher published stable release arrived during our
-    #     PATCH window and we moved `latest` backward over it, restore ONLY a cryptographically
-    #     verified (`HEALTHY`) higher release strictly greater than `current_latest`.
-    after_releases = list_all_releases(client)
-    higher_candidates: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
-    for rel in after_releases:
-        if rel.get("draft") or rel.get("prerelease") or rel.get("id") == self_release_id:
-            continue
-        ver = parse_stable_semver(rel.get("tag_name"))
-        if ver is not None and ver > self_ver:
-            higher_candidates.append((ver, rel))
-    if not higher_candidates:
-        return promoted
-
-    higher_candidates.sort(key=lambda item: item[0], reverse=True)
-    _, cur_latest_ver = _current_latest_stable_ver(client)
-    for cand_ver, cand in higher_candidates:
-        if cur_latest_ver is not None and cur_latest_ver >= cand_ver:
-            return None
-        healthy, reason = _verify_candidate_release_healthy(client, cand, server_url=server_url)
-        if not healthy:
-            print(
-                f"Refusing to promote unverified higher release {cand.get('tag_name')} "
-                f"(id={cand.get('id')}): {reason}",
-                file=sys.stderr,
-            )
-            continue
-        _, recheck_ver = _current_latest_stable_ver(client)
-        if recheck_ver is not None and recheck_ver >= cand_ver:
-            return None
-        restored = client.request(
-            "PATCH",
-            f"releases/{cand['id']}",
-            payload={"make_latest": "true"},
-        )
-        print(
-            f"Restored latest release pointer to verified higher release {cand.get('tag_name')} "
-            f"(id={cand['id']})"
-        )
-        return restored
-
-    return promoted
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -2197,6 +2339,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
     sig_names = [s for s, _ in sig_pairs]
+    checksum_files = ["ABI-SDK-SHA256SUMS", "SHA256SUMS"]
+    payload_files = [name for name in data_files if name not in ("SHA256SUMS", "ABI-SDK-SHA256SUMS")]
     owned_asset_names = set(data_files) | set(sig_names)
 
     def local_meta_for(files: list[str]) -> dict[str, tuple[int, str]]:
@@ -2211,9 +2355,24 @@ def cmd_publish(args: argparse.Namespace) -> int:
     data_meta = local_meta_for(data_files)
     sig_meta = local_meta_for(sig_names)
     try:
-        verify_dist_manifests(dist_dir, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
     except ValueError as exc:
         raise SystemExit(f"Pre-publish ABI manifest verification failed: {exc}")
+
+    is_prerelease = "-" in version
+
+    def promote_if_stable(release_id: int) -> dict[str, Any] | None:
+        if is_prerelease:
+            return None
+        try:
+            return promote_latest_release(
+                client,
+                self_release_id=release_id,
+                tag=tag,
+                version=version,
+            )
+        except (RuntimeError, urllib.error.URLError) as exc:
+            raise SystemExit(f"Failed to promote release {tag} (id={release_id}) to latest: {exc}")
 
     # Lookup existing public release (O(1)) and enforce 3-state guard BEFORE any mutation.
     quoted_tag = urllib.parse.quote(tag, safe="")
@@ -2233,9 +2392,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
         server_url=server_url,
     )
     if rel_state == "HEALTHY":
+        assert isinstance(existing_pub, dict) and isinstance(existing_pub.get("id"), int)
+        promoted = promote_if_stable(existing_pub["id"])
         print(
             f"Release {tag} is already published and cryptographically verified "
-            "(all 21 assets and 7 Sigstore bundles valid; idempotent no-op)."
+            f"(all 21 assets and 7 Sigstore bundles valid; promoted_latest={promoted is not None}; idempotent no-op)."
         )
         return 0
     if rel_state != "NOT_FOUND":
@@ -2244,7 +2405,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
             "refusing to delete or mutate assets on an already-published release (fail-closed)."
         )
 
-    is_prerelease = "-" in version
     with open(notes_path, "r", encoding="utf-8") as fh:
         release_notes = fh.read()
 
@@ -2319,51 +2479,109 @@ def cmd_publish(args: argparse.Namespace) -> int:
                         f"Draft {my_draft_id} has partial/conflicting asset state for {name}; failing closed without DELETE."
                     )
 
-    # Phase 1: upload all 14 deterministic data assets into the fresh draft.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(upload_one_asset, name) for name in data_files]
-        for fut in futs:
-            fut.result()
+    def verify_uploaded_assets(
+        release_obj: dict[str, Any],
+        *,
+        expected_data: list[str],
+        expected_sigs: list[str],
+    ) -> None:
+        grouped = assets_by_name(release_obj)
+        for name in expected_data:
+            size, digest = data_meta[name]
+            entries = grouped.get(name, [])
+            if len(entries) != 1:
+                raise SystemExit(f"Verification failed for {name}: expected 1 asset, found {len(entries)}")
+            a = entries[0]
+            if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
+                raise SystemExit(
+                    f"Verification failed for {name}: state={a.get('state')}, size={a.get('size')}!={size}, "
+                    f"digest={a.get('digest')}!={digest}"
+                )
+        for sig_name in expected_sigs:
+            size, digest = sig_meta[sig_name]
+            entries = grouped.get(sig_name, [])
+            if len(entries) != 1:
+                raise SystemExit(f"Verification failed for {sig_name}: expected 1 asset, found {len(entries)}")
+            a = entries[0]
+            if (
+                a.get("state") != "uploaded"
+                or a.get("size") != size
+                or (a.get("size") or 0) <= 0
+                or (a.get("digest") is not None and a.get("digest") != digest)
+            ):
+                raise SystemExit(
+                    f"Verification failed for uploaded {sig_name}: state={a.get('state')}, "
+                    f"size={a.get('size')}!={size}, digest={a.get('digest')}!={digest}"
+                )
 
-    # Phase 2: upload all 7 fresh `.sigstore.json` bundles LAST.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+    # Phase 1: upload all 7 `.sigstore.json` signatures FIRST, then enforce draft==True barrier before Phase 2.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sig_names)) as pool:
         futs = [pool.submit(upload_one_asset, name) for name in sig_names]
         for fut in futs:
             fut.result()
 
-    # Phase 3: re-fetch draft release and verify draft==True and all 21 assets before publishing.
+    phase1_rel = client.get(f"releases/{my_draft_id}")
+    if not phase1_rel or phase1_rel.get("draft") is not True:
+        raise SystemExit(
+            f"Aborting publish before Phase 2: draft {my_draft_id} for {tag} is no longer draft "
+            f"(draft={phase1_rel.get('draft') if isinstance(phase1_rel, dict) else None})"
+        )
+    verify_uploaded_assets(phase1_rel, expected_data=[], expected_sigs=sig_names)
+
+    # Phase 2: upload all 12 archives & standalone manifests, then enforce draft==True barrier before Phase 3.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(upload_one_asset, name) for name in payload_files]
+        for fut in futs:
+            fut.result()
+
+    phase2_rel = client.get(f"releases/{my_draft_id}")
+    if not phase2_rel or phase2_rel.get("draft") is not True:
+        raise SystemExit(
+            f"Aborting publish before Phase 3: draft {my_draft_id} for {tag} is no longer draft "
+            f"(draft={phase2_rel.get('draft') if isinstance(phase2_rel, dict) else None})"
+        )
+    verify_uploaded_assets(phase2_rel, expected_data=payload_files, expected_sigs=sig_names)
+
+    # Phase 3: upload ABI-SDK-SHA256SUMS and SHA256SUMS LAST, then verify draft==True and all 21 assets.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checksum_files)) as pool:
+        futs = [pool.submit(upload_one_asset, name) for name in checksum_files]
+        for fut in futs:
+            fut.result()
+
     verified = client.get(f"releases/{my_draft_id}")
-    if not verified or verified.get("draft") is not True:
-        raise SystemExit(f"Refusing to publish release {my_draft_id} for {tag}: no longer draft")
-    verified_grouped = assets_by_name(verified)
-    for name, (size, digest) in data_meta.items():
-        entries = verified_grouped.get(name, [])
-        if len(entries) != 1:
-            raise SystemExit(f"Verification failed for {name}: expected 1 asset, found {len(entries)}")
-        a = entries[0]
-        if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
-            raise SystemExit(
-                f"Verification failed for {name}: state={a.get('state')}, size={a.get('size')}!={size}, "
-                f"digest={a.get('digest')}!={digest}"
+    if not verified:
+        raise SystemExit(f"Refusing to publish release {my_draft_id} for {tag}: draft not found")
+    if verified.get("draft") is False:
+        # Draft was published externally right after all 21 assets (including signatures) landed:
+        # classify cryptographically and promote if HEALTHY, otherwise fail closed.
+        ext_state, ext_reason = classify_existing_release(
+            client,
+            verified,
+            tag=tag,
+            expected_sha=sha,
+            version=version,
+            abi_version=abi_version,
+            sdk_version=sdk_version,
+            server_url=server_url,
+        )
+        if ext_state == "HEALTHY":
+            promoted = promote_if_stable(my_draft_id)
+            print(
+                f"Release {tag} (id={my_draft_id}) was published externally after all 21 assets landed "
+                f"and passed full cryptographic verification (promoted_latest={promoted is not None})."
             )
-    for sig_name in sig_names:
-        entries = verified_grouped.get(sig_name, [])
-        if len(entries) != 1:
-            raise SystemExit(f"Verification failed for {sig_name}: expected 1 asset, found {len(entries)}")
-        a = entries[0]
-        size, digest = sig_meta[sig_name]
-        if (
-            a.get("state") != "uploaded"
-            or a.get("size") != size
-            or (a.get("digest") is not None and a.get("digest") != digest)
-        ):
-            raise SystemExit(
-                f"Verification failed for uploaded {sig_name}: state={a.get('state')}, "
-                f"size={a.get('size')}!={size}, digest={a.get('digest')}!={digest}"
-            )
+            return 0
+        raise SystemExit(
+            f"Draft {my_draft_id} for {tag} was published externally and failed verification ({ext_reason}); "
+            "failing closed."
+        )
+    if verified.get("draft") is not True:
+        raise SystemExit(
+            f"Refusing to publish release {my_draft_id} for {tag}: indeterminate draft={verified.get('draft')!r}"
+        )
+    verify_uploaded_assets(verified, expected_data=data_files, expected_sigs=sig_names)
 
     # Re-verify live git tag right before final PATCH draft: false.
-    # Never delete any release before a public release occupies `(repo, tag_name)`.
     try:
         verify_live_tag_sha(client, tag, sha)
     except TagVerificationError as exc:
@@ -2392,14 +2610,16 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 and raced_pub.get("id") not in (None, my_draft_id)
             ):
                 public_id = raced_pub["id"]
+                # Delete ONLY `my_draft_id` created in this process, after confirming it is still draft==True.
                 try:
-                    client.request("DELETE", f"releases/{my_draft_id}", allow_404=True)
+                    my_draft_check = client.get(f"releases/{my_draft_id}", allow_404=True)
+                    if isinstance(my_draft_check, dict) and my_draft_check.get("draft") is True:
+                        client.request("DELETE", f"releases/{my_draft_id}", allow_404=True)
                 except (RuntimeError, urllib.error.URLError) as del_exc:
                     print(
                         f"Warning: failed to delete superseded draft {my_draft_id}: {del_exc}",
                         file=sys.stderr,
                     )
-                _cleanup_sibling_drafts(client, tag, public_id=public_id)
                 raced_state, raced_reason = classify_existing_release(
                     client,
                     raced_pub,
@@ -2411,9 +2631,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     server_url=server_url,
                 )
                 if raced_state == "HEALTHY":
+                    promoted = promote_if_stable(public_id)
                     print(
                         f"Release {tag} was concurrently published (id={public_id}) and passed full "
-                        f"cryptographic verification; cleaned up superseded draft {my_draft_id}."
+                        f"cryptographic verification (promoted_latest={promoted is not None}); "
+                        f"cleaned up superseded draft {my_draft_id}."
                     )
                     return 0
                 raise SystemExit(
@@ -2432,19 +2654,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
             f"Atomic publish failed for {tag}: response draft={published.get('draft') if published else None}"
         )
 
-    # Phase 5: `my_draft_id` now holds `(repo, tag_name)` as draft==False; safely delete sibling drafts.
-    _cleanup_sibling_drafts(client, tag, public_id=my_draft_id)
-
-    # Phase 6: monotonic `latest` promotion (only for stable releases, never moving `latest` backward).
-    promoted = None
-    if not is_prerelease:
-        promoted = promote_latest_release(
-            client,
-            self_release_id=my_draft_id,
-            tag=tag,
-            version=version,
-            server_url=server_url,
-        )
+    # Phase 5: monotonic self-only `latest` promotion (never touches sibling/maintainer drafts).
+    promoted = promote_if_stable(my_draft_id)
 
     print(
         f"Published release {tag} (id={my_draft_id}, prerelease={is_prerelease}, "
