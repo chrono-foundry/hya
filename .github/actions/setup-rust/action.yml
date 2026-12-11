@@ -49,7 +49,7 @@ runs:
           local tc="$1"
           local installed
           installed="$(rustup component list --installed --toolchain "$tc" 2>/dev/null || true)"
-          for comp in "${components[@]}"; do
+          for comp in ${components[@]+"${components[@]}"}; do
             [ -z "$comp" ] && continue
             if ! grep -Eq "^${comp}(-|$)" <<< "$installed"; then
               return 1
@@ -63,7 +63,7 @@ runs:
           local missing=()
           local installed
           installed="$(rustup component list --installed --toolchain "$tc" 2>/dev/null || true)"
-          for comp in "${components[@]}"; do
+          for comp in ${components[@]+"${components[@]}"}; do
             [ -z "$comp" ] && continue
             if ! grep -Eq "^${comp}(-|$)" <<< "$installed"; then
               missing+=("$comp")
@@ -97,7 +97,7 @@ runs:
 
         if [ -z "$selected" ]; then
           args=(toolchain install "$pinned" --profile minimal --no-self-update)
-          for comp in "${components[@]}"; do
+          for comp in ${components[@]+"${components[@]}"}; do
             [ -z "$comp" ] && continue
             args+=(--component "$comp")
           done
