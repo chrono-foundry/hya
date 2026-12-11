@@ -205,6 +205,7 @@ async fn process_provider_end_to_end_discovery_streaming_retry_cancel_and_env() 
 [catalog]
 discover_local = false
 models_dev = false
+litellm = false
 [providers.anthropic]
 kind = "claude-sdk"
 base_url = "https://api.anthropic.com/v1"

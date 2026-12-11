@@ -355,6 +355,15 @@ pub(crate) async fn synced_litellm(enabled: bool, ttl: u64, force: bool) -> Opti
 mod tests {
     use super::*;
 
+    // `test_env` sets `HYA_DISABLE_MODELS_FETCH=1` before `main`, so a test
+    // reaches a remote catalog only if it opts in.
+    #[test]
+    fn test_processes_disable_remote_catalogs_by_default() {
+        let _env = crate::app::test_env::StableEnvGuard::new();
+        assert!(catalog_path(REGISTRY_FILE, true, 24).is_none());
+        assert!(catalog_path(LITELLM_FILE, true, 24).is_none());
+    }
+
     #[test]
     fn catalog_scope_normalizes_header_names_only() {
         let scope = |headers: &[(&str, &str)]| {
