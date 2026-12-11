@@ -141,3 +141,36 @@ return { echoed, namespace: describeNamespace("echo"), found: searchTools("ping 
     assert_eq!(description, None);
     assert!(later.contains("echo:DIRECT"), "{later}");
 }
+
+#[tokio::test]
+async fn parallel_nested_edits_keep_both_changes() {
+    let env = E2eEnvBuilder::new()
+        .code_mode("with_tools")
+        .project_file("nested.txt", format!("AAA\n{}\nBBB\n", "x".repeat(400_000)))
+        .build()
+        .await
+        .unwrap();
+    let script = r#"
+await Promise.all([
+  tools.edit({ path: 'nested.txt', old: 'AAA', new: 'aaa' }),
+  tools.edit({ path: 'nested.txt', old: 'BBB', new: 'bbb' }),
+]);
+return 'nested edits completed';
+"#;
+    let (_, requests) = prompt(
+        &env,
+        vec![
+            tool_step(TOOL, json!({"script": script})),
+            text_step("done"),
+        ],
+    )
+    .await;
+    assert!(requests.contains("nested edits completed"), "{requests}");
+    let text = env.read_project_file("nested.txt").unwrap();
+    assert!(
+        text.starts_with("aaa\n") && text.ends_with("\nbbb\n"),
+        "both edits must survive: head={:?}, tail={:?}",
+        text.lines().next(),
+        text.lines().last()
+    );
+}

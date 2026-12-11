@@ -32,7 +32,8 @@ still show a shortened excerpt, with no full-output handle.
 Within one assistant message, shell calls can run together. A shell call waits for earlier
 writes, and later reads and writes wait for the shell call. Calls with disjoint known
 file targets can run in parallel. An unresolved effect or a session-control call runs
-alone within its batch. Other sessions schedule their own calls independently.
+alone within its batch. Other sessions schedule their own calls independently. Nested calls
+from one Code Mode program or native tool call follow the same dependency rules.
 
 `/undo` records structured file edits. Files changed only by foreground or background
 shell commands stay as they are when you undo a turn. Workspace watches can report

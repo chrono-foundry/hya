@@ -1517,6 +1517,7 @@ impl TurnToolGate<'_> {
                     tctx.nested = NestedToolPlane::new(Arc::new(
                         super::super::nested_tools::TurnNestedTools {
                             tc: Arc::clone(ctx.tc),
+                            calls: Default::default(),
                             overloaded: nested_overload.clone(),
                             leaf: Arc::downgrade(&leaf),
                             activation_hooks: act_hooks.clone(),
