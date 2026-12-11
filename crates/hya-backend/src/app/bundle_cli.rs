@@ -15,7 +15,9 @@ use crate::bundle::{
     ApiScope, Bundle, BundleCatalog, CliCommand, PreparedCatalog, PreparedRuntimeKind,
 };
 use crate::engine::BundleApiReply;
-use crate::tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
+use crate::tool::host_runtime::{
+    HostError, HostProcessKind, HostRuntime, HostRuntimeContext, ScopeCatalogSnapshot,
+};
 use anyhow::Context as _;
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
@@ -29,6 +31,7 @@ pub(crate) struct CliContribution {
 }
 struct ReadOnlyCliHostRuntime {
     config_file: PathBuf,
+    runtime_context: Option<HostRuntimeContext>,
     snapshot: ScopeCatalogSnapshot,
 }
 
@@ -137,8 +140,19 @@ async fn invoke_offline(
         return Ok(None);
     };
     crate::bundle::require_native_abi(bid, rt.abi_version)?;
+    let config_file = crate::app::config::active_config_path();
+    let runtime_context = if pure {
+        None
+    } else {
+        Some(super::runtime::resolve_host_runtime_context(
+            &config_file,
+            super::config::state_profile()?,
+            HostProcessKind::Cli,
+        )?)
+    };
     let host: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
-        config_file: crate::app::config::active_config_path(),
+        config_file,
+        runtime_context,
         snapshot: build_read_only_scope_snapshot(&active, &cwd, &roots, pure || sel.is_bare())?,
     });
     #[cfg(unix)]
@@ -343,6 +357,9 @@ impl HostRuntime for ReadOnlyCliHostRuntime {
             .read(id)
             .map_err(|e| HostError::InvalidInput(format!("{e:#}")))
         })
+    }
+    fn runtime_context(&self) -> BoxFuture<'_, Result<Option<HostRuntimeContext>, HostError>> {
+        Box::pin(async move { Ok(self.runtime_context.clone()) })
     }
     fn resolve_scope_catalog<'a>(
         &'a self,

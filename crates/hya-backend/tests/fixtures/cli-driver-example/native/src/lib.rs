@@ -6,7 +6,9 @@ use hya_bundle_sdk::serde_json::{Value, json};
 use hya_bundle_sdk::status::{STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND};
 use hya_bundle_sdk::wire::{
     self as w, bundle as b,
-    handshake::{Concurrency, DescribeResponse, Export, Registration, registration},
+    handshake::{
+        Concurrency, DescribeResponse, Export, InterfaceRequirement, Registration, registration,
+    },
 };
 use hya_bundle_sdk::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 
@@ -28,6 +30,11 @@ impl BundleAuthor for Example {
                 revision: driver::REVISION,
                 handle: 1,
                 name: "echo".into(),
+                ..Default::default()
+            }],
+            optional: vec![InterfaceRequirement {
+                interface: "hya.native.v3.host.CatalogReader".into(),
+                min_revision: 2,
                 ..Default::default()
             }],
             registrations: vec![Registration {
@@ -65,10 +72,16 @@ impl BundleAuthor for Example {
 impl driver::Handler<CallContext<'_>, AttachmentData> for Example {
     async fn run(
         &self,
-        _: &CallContext<'_>,
+        ctx: &CallContext<'_>,
         request: Packet<b::RunRequest, AttachmentData>,
     ) -> Reply<b::RunResponse> {
         let args: Value = decode_body(&request, &request.message.args)?.unwrap_or_default();
+        if args["runtime_context"].as_bool() == Some(true) {
+            return Ok(Packet::new(b::RunResponse {
+                stdout: runtime_context_json(ctx).await?,
+                ..Default::default()
+            }));
+        }
         let text = args["text"].as_str().ok_or_else(|| CallError {
             code: STATUS_INVALID_ARGUMENT,
             message: "`text` is required".into(),
@@ -94,7 +107,7 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for Example {
 impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
     async fn handle(
         &self,
-        _: &CallContext<'_>,
+        ctx: &CallContext<'_>,
         request: Packet<b::HandleRequest, AttachmentData>,
     ) -> Reply<w::BundleApiResult> {
         let body: Value = decode_body(&request, &request.message.body)?.unwrap_or_default();
@@ -107,6 +120,9 @@ impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
                 let session = request.message.session.as_deref().unwrap_or_default();
                 let cwd = body["cwd"].as_str().unwrap_or_default();
                 format!("session {session}\ncwd {cwd}\n")
+            }
+            "status" if args["runtime_context"].as_bool() == Some(true) => {
+                runtime_context_json(ctx).await?
             }
             "status" => {
                 let name = args["name"].as_str().unwrap_or("example");
@@ -124,6 +140,19 @@ impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
         )?);
         Ok(reply)
     }
+}
+
+async fn runtime_context_json(ctx: &CallContext<'_>) -> Result<String, CallError> {
+    let context = ctx.host().runtime_context().await?;
+    Ok(json!({
+        "profile": context.profile,
+        "config_file": context.config_file,
+        "config_dir": context.config_dir,
+        "state_dir": context.state_dir,
+        "profile_state_dir": context.profile_state_dir,
+        "process_kind": context.process_kind().as_str_name(),
+    })
+    .to_string())
 }
 
 hya_bundle_sdk::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "1.0.0");

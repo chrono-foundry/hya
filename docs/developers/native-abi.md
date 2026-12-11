@@ -239,13 +239,29 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `TurnRunner` | `3` | `RunTurn`, `RunTurnWithAdmission` (paired with `bundle.Admission`), `SpawnSessionAndRun`, `StopFencedSidecar`, `CancelTurn`, and `TurnStatus`. |
 | `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
 | `EventBus` | `5` | Filtered `Subscribe` conduits and `PublishExtension`. |
-| `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, and check agent/permission authorization. |
+| `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, the executing host context (`GetRuntimeContext`, revision 2), and check agent/permission authorization. |
 | `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 
+Use `ctx.host().runtime_context().await?` from a driver, BundleApi endpoint, or other native
+bundle call to query `CatalogReader.GetRuntimeContext(Empty)` (method `9`). Declare
+`{ interface_id: 6, min_revision: 2 }` under `runtime.required_interfaces` in `bundle.yaml`
+and declare the same requirement in `BundleAuthor::describe`.
+For optional support, use `optional_interfaces` and check `ctx.has_interface(dispatch::host::catalog_reader::ID, 2)` before calling.
+
+`RuntimeContext.profile` is the active state profile. `config_file` is the selected config file
+and `config_dir` is its parent. `state_dir` is the root state directory. `profile_state_dir`
+equals `state_dir` for `default` and points to `state_dir/profiles/<profile>` for other profiles.
+Each path is an absolute Unix `OsStr` encoded as raw bytes. In Rust, reconstruct a path with
+`Path::new(OsStr::from_bytes(&context.config_file))` using `std::os::unix::ffi::OsStrExt`.
+
+`process_kind` is `CLI` for direct CLI execution and `SERVER` for daemon execution. A
+database-backed CLI command routed to a running daemon receives that daemon's context. In
+pure context, the RPC returns an empty profile and paths and an `UNSPECIFIED` process kind.
+
 Conversely, bundles can export:
 - **`bundle.Service` (`101`):** Background lifecycle (`Start`, `Stop`, `Health`, plus optional `CancelSession` and `WaitSessionIdle`). Spawn background tasks with `ctx.spawn_service(...)` and await `ServiceTask::stop()` on shutdown.
-- **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`.
+- **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`. Drivers can query `GetRuntimeContext` to use the selected profile and config path.
 - **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
 - **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.
 

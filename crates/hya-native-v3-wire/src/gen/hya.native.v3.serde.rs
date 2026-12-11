@@ -2,6 +2,7 @@
 crate::protojson::impl_enum!(Encoding, ["ENCODING_UNSPECIFIED", "ENCODING_PROTOBUF", "ENCODING_PROTOJSON"]);
 crate::protojson::impl_enum!(DeliveryClass, ["DELIVERY_CLASS_UNSPECIFIED", "DELIVERY_CLASS_LOSSLESS_ORDERED", "DELIVERY_CLASS_CONFLATABLE", "DELIVERY_CLASS_DROPPABLE"]);
 crate::protojson::impl_enum!(Direction, ["DIRECTION_UNSPECIFIED", "DIRECTION_HOST_TO_BUNDLE", "DIRECTION_BUNDLE_TO_HOST"]);
+crate::protojson::impl_enum!(HostProcessKind, ["HOST_PROCESS_KIND_UNSPECIFIED", "HOST_PROCESS_KIND_SERVER", "HOST_PROCESS_KIND_CLI"]);
 crate::protojson::impl_enum!(MessageRole, ["MESSAGE_ROLE_UNSPECIFIED", "MESSAGE_ROLE_SYSTEM", "MESSAGE_ROLE_USER", "MESSAGE_ROLE_ASSISTANT", "MESSAGE_ROLE_TOOL", "MESSAGE_ROLE_DEVELOPER"]);
 crate::protojson::impl_enum!(NoticesPolicy, ["NOTICES_POLICY_UNSPECIFIED", "NOTICES_POLICY_ALLOWED", "NOTICES_POLICY_NOT_IN_RESULT", "NOTICES_POLICY_NOT_IN_ROUND"]);
 crate::protojson::impl_enum!(ReasoningReplay, ["REASONING_REPLAY_UNSPECIFIED", "REASONING_REPLAY_NONE", "REASONING_REPLAY_PROVIDER_DATA", "REASONING_REPLAY_SIGNED_CURRENT_TURN", "REASONING_REPLAY_REASONING_CONTENT", "REASONING_REPLAY_GOOGLE_THOUGHT"]);
@@ -14,6 +15,18 @@ crate::protojson::impl_de_msg!(
     deny_unknown: false,
     Empty,
     fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RuntimeContext,
+    fields: [
+        (profile, "profile", plain),
+        (config_file, "configFile" | "config_file", bytes),
+        (config_dir, "configDir" | "config_dir", bytes),
+        (state_dir, "stateDir" | "state_dir", bytes),
+        (profile_state_dir, "profileStateDir" | "profile_state_dir", bytes),
+        (process_kind, "processKind" | "process_kind", enum(crate::wire::HostProcessKind)),
     ]
 );
 crate::protojson::impl_de_msg!(

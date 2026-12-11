@@ -228,6 +228,22 @@ dto! {
     struct DriverRequest { session: SessionId, agent: Option<AgentName>, model: Option<ModelRef>, workdir: PathBuf, args: Value }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum HostProcessKind {
+    Server,
+    Cli,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostRuntimeContext {
+    pub profile: String,
+    pub config_file: PathBuf,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub profile_state_dir: PathBuf,
+    pub process_kind: HostProcessKind,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppendBatch {
     pub fence: Option<ActorClaim>,
@@ -388,6 +404,7 @@ pub trait HostRuntime: Send + Sync {
         fn get_bundle(_id: &'a str) -> Option<Bundle> => Ok(None);
         fn bundle_config(_id: &'a str) -> Value => Ok(Value::Null);
         fn global_config() -> Value => Ok(Value::Null);
+        fn runtime_context() -> Option<HostRuntimeContext> => Ok(None);
         fn resolve_scope_catalog(_s: Option<SessionId>, _d: Option<&'a Path>) -> ScopeCatalogSnapshot => unavailable("scope catalog resolution is unavailable in this runtime");
         fn agent_call_options(_s: SessionId, _a: &'a AgentName) -> Option<AgentCallOptions> => unavailable("agent call options are unavailable in this runtime");
         fn authorize_agent_run(_s: SessionId, _c: &'a AgentName, _a: &'a AgentName) -> () => Ok(());

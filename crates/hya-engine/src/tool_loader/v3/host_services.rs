@@ -1703,6 +1703,23 @@ rpc_impl! { catalog_reader {
         let val = self.host.global_config().await.he()?;
         ok_with(|out| { out.message.config = Some(json(out, &select_json(val, r.message.field_mask.as_ref())?)?); Ok(()) })
     },
+    get_runtime_context(self, _c, _r: w::Empty) -> w::RuntimeContext => {
+        let Some(context) = self.host.runtime_context().await.he()? else {
+            return ok(w::RuntimeContext::default());
+        };
+        let process_kind = match context.process_kind {
+            abi::HostProcessKind::Server => w::HostProcessKind::Server,
+            abi::HostProcessKind::Cli => w::HostProcessKind::Cli,
+        };
+        ok(w::RuntimeContext {
+            profile: context.profile,
+            config_file: path_bytes(&context.config_file),
+            config_dir: path_bytes(&context.config_dir),
+            state_dir: path_bytes(&context.state_dir),
+            profile_state_dir: path_bytes(&context.profile_state_dir),
+            process_kind: process_kind as i32,
+        })
+    },
     resolve_scope_catalog(self, _c, r: h::ResolveScopeCatalogRequest) -> h::ResolveScopeCatalogResponse => {
         let h::ResolveScopeCatalogRequest { session, directory, page, field_mask } = r.message;
         let fields = ["workdir", "project_roots", "bundles", "runtime_fingerprint", "diagnostics"];

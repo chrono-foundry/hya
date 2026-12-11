@@ -3,6 +3,49 @@
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Empty {}
+/// Resolved process context. Paths are absolute Unix OsStr bytes.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RuntimeContext {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "profile", skip_serializing_if = "String::is_empty")]
+    pub profile: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    #[serde(
+        rename = "configFile",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes"
+    )]
+    pub config_file: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    #[serde(
+        rename = "configDir",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes"
+    )]
+    pub config_dir: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    #[serde(
+        rename = "stateDir",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes"
+    )]
+    pub state_dir: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    #[serde(
+        rename = "profileStateDir",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes"
+    )]
+    pub profile_state_dir: ::prost::alloc::vec::Vec<u8>,
+    #[prost(enumeration = "HostProcessKind", tag = "6")]
+    #[serde(
+        rename = "processKind",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::wire::HostProcessKind>::ser"
+    )]
+    pub process_kind: i32,
+}
 /// Zero-based index into the accompanying attachment table. An absent reference and index zero are distinct.
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -633,6 +676,35 @@ impl Direction {
             "DIRECTION_UNSPECIFIED" => Some(Self::Unspecified),
             "DIRECTION_HOST_TO_BUNDLE" => Some(Self::HostToBundle),
             "DIRECTION_BUNDLE_TO_HOST" => Some(Self::BundleToHost),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum HostProcessKind {
+    Unspecified = 0,
+    Server = 1,
+    Cli = 2,
+}
+impl HostProcessKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "HOST_PROCESS_KIND_UNSPECIFIED",
+            Self::Server => "HOST_PROCESS_KIND_SERVER",
+            Self::Cli => "HOST_PROCESS_KIND_CLI",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "HOST_PROCESS_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "HOST_PROCESS_KIND_SERVER" => Some(Self::Server),
+            "HOST_PROCESS_KIND_CLI" => Some(Self::Cli),
             _ => None,
         }
     }

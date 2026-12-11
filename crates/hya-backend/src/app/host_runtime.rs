@@ -67,6 +67,7 @@ fn map_turn(e: CoreError) -> HostError {
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
+    runtime_context: Option<HostRuntimeContext>,
     auth_file: Option<PathBuf>,
     models_file: Option<PathBuf>,
     default_agent: AgentSpec,
@@ -254,6 +255,7 @@ impl AppHostRuntime {
         Self {
             storage: StoreHostAdapter::new(store, owner_run_id),
             config_file,
+            runtime_context: None,
             auth_file: None,
             models_file: None,
             default_agent,
@@ -268,6 +270,11 @@ impl AppHostRuntime {
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_runtime_context(mut self, context: HostRuntimeContext) -> Self {
+        self.runtime_context = Some(context);
+        self
     }
 
     pub(crate) fn attach_provider_kinds(
@@ -1015,6 +1022,10 @@ impl HostRuntime for AppHostRuntime {
             let Ok(b) = self.on_host(async move { self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core) }).await else { return Ok(None); };
             Ok(b.bundle_catalog().bundles().iter().find(|x| x.identity().id == id).map(|b| crate::bundle::without_binary_payloads(b)))
         }
+        runtime_context() -> Option<HostRuntimeContext> {
+            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(None); }
+            Ok(self.runtime_context.clone())
+        }
         global_config() -> Value {
             if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(Value::Null); }
             self.on_host(async move {
@@ -1378,14 +1389,24 @@ mod tests {
                 workdir: dir.clone(),
                 reasoning: None,
             };
-            let host = Arc::new(AppHostRuntime::new(
-                store.clone(),
-                OwnerRunId::new(),
-                config_file.clone(),
-                Arc::clone(&router),
-                agent,
-                Arc::new(CategoryRegistry::default()),
-            ));
+            let host = Arc::new(
+                AppHostRuntime::new(
+                    store.clone(),
+                    OwnerRunId::new(),
+                    config_file.clone(),
+                    Arc::clone(&router),
+                    agent,
+                    Arc::new(CategoryRegistry::default()),
+                )
+                .with_runtime_context(HostRuntimeContext {
+                    profile: "default".into(),
+                    config_file: config_file.clone(),
+                    config_dir: dir.clone(),
+                    state_dir: dir.join("state"),
+                    profile_state_dir: dir.join("state"),
+                    process_kind: HostProcessKind::Cli,
+                }),
+            );
             let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
             let engine = Arc::new(
                 SessionEngine::new(
@@ -1447,6 +1468,8 @@ mod tests {
         );
         let (pure_host, _pe) = build(true);
         assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
+        assert!(host.runtime_context().await.unwrap().is_some());
+        assert!(pure_host.runtime_context().await.unwrap().is_none());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

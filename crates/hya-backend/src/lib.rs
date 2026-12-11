@@ -53,9 +53,12 @@ pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub(crate) fn state_dir_path() -> PathBuf {
+    crate::version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"))
+}
+
 pub(crate) fn state_dir() -> PathBuf {
-    let dir =
-        crate::version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"));
+    let dir = state_dir_path();
     let _ = create_private_dir(&dir);
     dir
 }

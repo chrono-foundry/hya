@@ -200,6 +200,16 @@ impl HostRuntime<'_> {
         let c = self.0;
         m.call(c.0.encoding, req, |id, p| c.reverse(id, p)).await
     }
+    /// Read the executing host's profile, paths, and process kind (CatalogReader revision 2).
+    /// In pure context the host returns an empty message.
+    pub async fn runtime_context(&self) -> Res<wire::RuntimeContext> {
+        self.call(
+            dispatch::host::catalog_reader::GET_RUNTIME_CONTEXT,
+            Packet::new(wire::Empty {}),
+        )
+        .await
+        .map(|p| p.message)
+    }
     /// Configure the host-native stream governor's depth-tier policy.
     pub async fn configure_stream_governor(&self, policy: wire::host::ConfigureRequest) -> Res<()> {
         let m = dispatch::host::stream_governor::CONFIGURE;

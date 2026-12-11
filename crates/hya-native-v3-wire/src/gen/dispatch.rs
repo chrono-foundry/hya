@@ -103,6 +103,8 @@ pub const CATALOG_READER_AGENT_CALL_OPTIONS: u32 = 6;
 pub const CATALOG_READER_AUTHORIZE_AGENT_RUN: u32 = 7;
 /// Dispatch method ID for CatalogReader.AuthorizePermission.
 pub const CATALOG_READER_AUTHORIZE_PERMISSION: u32 = 8;
+/// Dispatch method ID for CatalogReader.GetRuntimeContext.
+pub const CATALOG_READER_GET_RUNTIME_CONTEXT: u32 = 9;
 /// Dispatch interface ID for ExtensionRegistry.
 pub const INTERFACE_EXTENSION_REGISTRY: u32 = 7;
 /// Dispatch method ID for ExtensionRegistry.HasBundle.
@@ -342,7 +344,7 @@ pub const REVISIONS: &[(&str, u32, u32)] = &[
     ("hya.native.v3.host.TurnRunner", 3, 1),
     ("hya.native.v3.host.ModelCaller", 4, 1),
     ("hya.native.v3.host.EventBus", 5, 1),
-    ("hya.native.v3.host.CatalogReader", 6, 1),
+    ("hya.native.v3.host.CatalogReader", 6, 2),
     ("hya.native.v3.host.ExtensionRegistry", 7, 1),
     ("hya.native.v3.host.DeadlineService", 8, 2),
     ("hya.native.v3.host.BackgroundJobs", 9, 2),
@@ -492,7 +494,7 @@ pub mod host {
         PUBLISH_EXTENSION: publish_extension(crate::wire::host::PublishExtensionRequest) -> crate::wire::Empty = (2, 1);
     }
     crate::rpc::service! {
-        catalog_reader = (6, 1);
+        catalog_reader = (6, 2);
         GET_AGENT: get_agent(crate::wire::host::GetAgentRequest) -> crate::wire::host::GetAgentResponse = (1, 1);
         GET_BUNDLE: get_bundle(crate::wire::host::GetBundleRequest) -> crate::wire::host::GetBundleResponse = (2, 1);
         BUNDLE_CONFIG: bundle_config(crate::wire::host::BundleConfigRequest) -> crate::wire::host::BundleConfigResponse = (3, 1);
@@ -501,6 +503,7 @@ pub mod host {
         AGENT_CALL_OPTIONS: agent_call_options(crate::wire::host::AgentCallOptionsRequest) -> crate::wire::host::AgentCallOptionsResponse = (6, 1);
         AUTHORIZE_AGENT_RUN: authorize_agent_run(crate::wire::host::AuthorizeAgentRunRequest) -> crate::wire::Empty = (7, 1);
         AUTHORIZE_PERMISSION: authorize_permission(crate::wire::host::AuthorizePermissionRequest) -> crate::wire::Empty = (8, 1);
+        GET_RUNTIME_CONTEXT: get_runtime_context(crate::wire::Empty) -> crate::wire::RuntimeContext = (9, 2);
     }
     crate::rpc::service! {
         extension_registry = (7, 1);

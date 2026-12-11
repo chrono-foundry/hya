@@ -8,6 +8,8 @@ runtime:
   kind: native
   abi_version: 3
   crate_dir: native
+  optional_interfaces:
+    - { interface_id: 6, min_revision: 2 }
   capabilities:
     - drivers
     - apis
@@ -19,17 +21,20 @@ cli:
       - { id: text, long: text, required: true, help: Text to print. }
       - { id: times, long: times, value: integer, default: "1", help: How many times. }
       - { id: loud, long: loud, value: flag, help: Print in upper case. }
+      - { id: runtime_context, long: runtime-context, value: flag, help: Print resolved host context. }
   - name: example-status
     about: Ask the example bundle's BundleApi for its status.
     api: status
     args:
       - { id: name, long: name, help: Name shown in the status line. }
+      - { id: runtime_context, long: runtime-context, value: flag, help: Print resolved host context. }
   - name: example-db-status
     about: Ask the example bundle's BundleApi for its status, on `--db`.
     api: status
     database: true
     args:
       - { id: name, long: name, help: Name shown in the status line. }
+      - { id: runtime_context, long: runtime-context, value: flag, help: Print resolved host context. }
   - name: example-session
     about: Report the Session the example bundle's Session-scope endpoint runs for.
     api: session
