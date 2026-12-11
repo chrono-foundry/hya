@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -541,14 +542,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("check_name=ci-gate", release_script)
 
         # Fallback tag build and fallback publish are strictly gated on fast-release
-        # succeeding (meaning tag/main/ci-gate/version checks passed) with published=false,
+        # succeeding (meaning tag/main/ci-gate/version checks passed) with published=false
+        # (and await-donor outside release-publish when an active donor exists),
         # AND fallback-release independently enforces the inline Step 1 gate before fetching release_ci.py.
+        await_donor = job_block(release, "await-donor")
+        self.assertIn("needs: [fast-release]\n", await_donor)
+        self.assertIn("needs.fast-release.outputs.active_donor == 'true'", await_donor)
+        self.assertNotIn("concurrency:", await_donor)
         build = job_block(release, "build")
-        self.assertIn("needs: [fast-release, plan]\n", build)
+        self.assertIn("needs: [fast-release, await-donor, plan]\n", build)
         self.assertIn("needs.fast-release.result == 'success'", build)
         self.assertIn("needs.fast-release.outputs.published == 'false'", build)
         fallback = job_block(release, "fallback-release")
-        self.assertIn("needs: [fast-release, build]\n", fallback)
+        self.assertIn("needs: [fast-release, await-donor, build]\n", fallback)
         self.assertIn("needs.fast-release.result == 'success'", fallback)
         self.assertIn("needs.fast-release.outputs.published == 'false'", fallback)
         self.assertIn("needs.build.result == 'success'", fallback)
@@ -619,11 +625,11 @@ class WorkflowTests(unittest.TestCase):
             "workflow-level concurrency must not set queue: max alongside cancel-in-progress on non-tag runs",
         )
 
-        # Jobs & fast-release invariants (Round-5 Findings 1-3: job-level release-publish concurrency
-        # with queue: max on fast-release & fallback-release; inline Step 1 gate < 6,000 chars before
-        # release_ci.py fetch; no sibling draft deletion; no third-party recovery PATCH; parallel Cosign init)
+        # Jobs & fast-release invariants (Round-6: fast-release passes --max-wait-seconds 0 so it never
+        # polls while holding release-publish; unserialized await-donor handles 900s polling outside
+        # release-publish; inline Step 1 gate < 6,500 chars before release_ci.py fetch; 0 asset DELETEs)
         jobs = release_doc["jobs"]
-        self.assertEqual(list(jobs.keys()), ["fast-release", "plan", "build", "fallback-release"])
+        self.assertEqual(list(jobs.keys()), ["fast-release", "await-donor", "plan", "build", "fallback-release"])
         fast = jobs["fast-release"]
         self.assertEqual(fast["if"], "github.ref_type == 'tag'")
         expected_pub_concurrency = {
@@ -632,13 +638,13 @@ class WorkflowTests(unittest.TestCase):
             "queue": "max",
         }
         self.assertEqual(fast["concurrency"], expected_pub_concurrency)
+        self.assertEqual(set(fast["outputs"].keys()), {"published", "active_donor"})
         self.assertEqual(fast["steps"][0]["name"], "Validate release tag and main ci-gate")
-        self.assertLess(len(fast["steps"][0]["run"]), 6000)
+        self.assertLess(len(fast["steps"][0]["run"]), 6500)
         self.assertNotIn("release_ci.py", fast["steps"][0]["run"])
-        # Round-4/5 invariants: never call DELETE on assets, never delete sibling drafts, never recovery-PATCH third-party IDs.
+        # Round-4/5/6 invariants: never call DELETE on assets, never delete sibling drafts.
         self.assertNotIn("delete_owned_assets", release_script_src)
         self.assertNotIn("_cleanup_sibling_drafts", release_script_src)
-        self.assertNotIn("_verify_candidate_release_healthy", release_script_src)
         self.assertNotRegex(release_script_src, r'request\(\s*"DELETE",\s*f?"releases/assets/')
         delete_calls = re.findall(r'request\(\s*"DELETE"\s*,\s*([^,\)]+)', release_script_src)
         self.assertEqual(delete_calls, ['f"releases/{my_draft_id}"'])
@@ -651,6 +657,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("gh release ", release_text)
         fast_pub_run = next(s["run"] for s in fast["steps"] if s.get("id") == "publish")
         self.assertIn("check-existing --marker", fast_pub_run)
+        self.assertIn("donor-acquire \"$donor_ready\" --max-wait-seconds 0", fast_pub_run)
         self.assertIn("cosign signing-config create --with-default-rekor-v2", fast_pub_run)
         self.assertIn("cosign initialize", fast_pub_run)
         self.assertIn("cosign_init_pid=$!", fast_pub_run)
@@ -660,6 +667,21 @@ class WorkflowTests(unittest.TestCase):
             fast_pub_run.index("donor-acquire"),
             "Cosign init must start in background before donor-acquire",
         )
+
+        # Round-6 Finding 2: await-donor polls up to 900s OUTSIDE release-publish concurrency!
+        await_job = jobs["await-donor"]
+        self.assertNotIn("concurrency", await_job)
+        self.assertNotIn("environment", await_job)
+        self.assertEqual(await_job["runs-on"], "ubuntu-22.04")
+        self.assertEqual(await_job["needs"], ["fast-release"])
+        self.assertEqual(
+            await_job["permissions"],
+            {"contents": "read", "actions": "read", "pull-requests": "read"},
+        )
+        self.assertEqual(set(await_job["outputs"].keys()), {"donor_ready"})
+        self.assertIn("!cancelled()", await_job["if"])
+        self.assertIn("needs.fast-release.outputs.active_donor == 'true'", await_job["if"])
+        self.assertIn("--max-wait-seconds 900", await_job["steps"][0]["run"])
 
         # plan restricts pull_request to same-repo PRs targeting main and labelled `release`.
         plan = jobs["plan"]
@@ -696,10 +718,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(upload_step["with"]["retention-days"], 14)
         self.assertIn("dist/build-provenance-*.json", upload_step["with"]["path"])
 
-        # fallback-release serializes via release-publish concurrency with queue: max (Round-5 Finding 2),
-        # runs inline Step 1 gate (< 6,000 chars), signs on ubuntu-22.04, and guards always() with !cancelled().
+        # fallback-release serializes via release-publish concurrency with queue: max,
+        # runs inline Step 1 gate (< 6,500 chars), supports both build artifacts and awaited donor,
+        # signs on ubuntu-22.04, and guards always() with !cancelled().
         fallback = jobs["fallback-release"]
         self.assertIn("!cancelled()", fallback["if"])
+        self.assertEqual(fallback["needs"], ["fast-release", "await-donor", "build"])
         self.assertEqual(fallback["concurrency"], expected_pub_concurrency)
         self.assertEqual(fallback["steps"][0]["name"], "Validate release tag and main ci-gate")
         self.assertEqual(fallback["steps"][0]["run"], fast["steps"][0]["run"])
@@ -707,8 +731,86 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(fallback["environment"], "release")
         self.assertEqual(
             fallback["permissions"],
-            {"contents": "write", "checks": "read", "actions": "read", "id-token": "write"},
+            {
+                "contents": "write",
+                "checks": "read",
+                "actions": "read",
+                "pull-requests": "read",
+                "id-token": "write",
+            },
         )
+        dl_step = next(s for s in fallback["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+        self.assertEqual(dl_step["if"], "needs.build.result == 'success'")
+        fb_pub_run = next(s["run"] for s in fallback["steps"] if s.get("name") == "Assemble, sign, and publish release")
+        self.assertIn("donor-acquire \"$donor_ready\" --max-wait-seconds 0", fb_pub_run)
+
+        # Exhaustive truth-table verification of tag-run `if:` routing across await-donor / build / fallback-release.
+        def eval_expr(expr: str, ctx: dict[str, Any]) -> bool:
+            py = expr.replace("&&", " and ").replace("||", " or ")
+            py = re.sub(r"!(?!=)", " not ", py)
+            py = re.sub(r"needs\.([a-z-]+)\.outputs\.([a-z_]+)", lambda m: f"ctx['needs']['{m.group(1)}']['outputs'].get('{m.group(2)}', '')", py)
+            py = re.sub(r"needs\.([a-z-]+)\.result", lambda m: f"ctx['needs']['{m.group(1)}']['result']", py)
+            py = py.replace("github.ref_type", "ctx['ref_type']")
+            return bool(eval(py, {"__builtins__": {}, "always": lambda: True, "cancelled": lambda: ctx["cancelled"]}, {"ctx": ctx}))
+
+        # (a) fast-release published immediately -> await-donor, build, fallback-release all skipped.
+        base_ctx = {
+            "ref_type": "tag",
+            "cancelled": False,
+            "needs": {
+                "fast-release": {"result": "success", "outputs": {"published": "true", "active_donor": "false"}},
+                "await-donor": {"result": "skipped", "outputs": {}},
+                "plan": {"result": "skipped", "outputs": {}},
+                "build": {"result": "skipped", "outputs": {}},
+            },
+        }
+        self.assertFalse(eval_expr(await_job["if"], base_ctx))
+        self.assertFalse(eval_expr(build["if"], base_ctx))
+        self.assertFalse(eval_expr(fallback["if"], base_ctx))
+
+        # (b) fast-release miss + active_donor=false -> await-donor skipped, build runs, then fallback-release runs.
+        ctx_no_active = {
+            **base_ctx,
+            "needs": {
+                **base_ctx["needs"],
+                "fast-release": {"result": "success", "outputs": {"published": "false", "active_donor": "false"}},
+            },
+        }
+        self.assertFalse(eval_expr(await_job["if"], ctx_no_active))
+        self.assertTrue(eval_expr(build["if"], ctx_no_active))
+        self.assertFalse(eval_expr(fallback["if"], ctx_no_active))
+        ctx_no_active_built = {**ctx_no_active, "needs": {**ctx_no_active["needs"], "build": {"result": "success", "outputs": {}}}}
+        self.assertTrue(eval_expr(fallback["if"], ctx_no_active_built))
+
+        # (c) fast-release miss + active_donor=true -> await-donor runs!
+        #     (c1) await-donor returns donor_ready=true -> build SKIPPED, fallback-release RUNS!
+        ctx_active_hit = {
+            **base_ctx,
+            "needs": {
+                **base_ctx["needs"],
+                "fast-release": {"result": "success", "outputs": {"published": "false", "active_donor": "true"}},
+                "await-donor": {"result": "success", "outputs": {"donor_ready": "true"}},
+            },
+        }
+        self.assertTrue(eval_expr(await_job["if"], ctx_active_hit))
+        self.assertFalse(eval_expr(build["if"], ctx_active_hit))
+        self.assertTrue(eval_expr(fallback["if"], ctx_active_hit))
+
+        #     (c2) await-donor returns donor_ready=false -> build RUNS, fallback-release waits for build!
+        ctx_active_miss = {
+            **ctx_active_hit,
+            "needs": {**ctx_active_hit["needs"], "await-donor": {"result": "success", "outputs": {"donor_ready": "false"}}},
+        }
+        self.assertTrue(eval_expr(build["if"], ctx_active_miss))
+        self.assertFalse(eval_expr(fallback["if"], ctx_active_miss))
+        ctx_active_miss_built = {**ctx_active_miss, "needs": {**ctx_active_miss["needs"], "build": {"result": "success", "outputs": {}}}}
+        self.assertTrue(eval_expr(fallback["if"], ctx_active_miss_built))
+
+        #     (c3) workflow cancelled -> await-donor, build, fallback-release ALL skipped!
+        ctx_cancelled = {**ctx_active_hit, "cancelled": True}
+        self.assertFalse(eval_expr(await_job["if"], ctx_cancelled))
+        self.assertFalse(eval_expr(build["if"], ctx_cancelled))
+        self.assertFalse(eval_expr(fallback["if"], ctx_cancelled))
 
         # install-smoke pins macOS to macos-26.
         smoke_matrix = smoke_doc["jobs"]["install"]["strategy"]["matrix"]["include"]
@@ -1191,7 +1293,7 @@ class WorkflowTests(unittest.TestCase):
         fast_step0 = doc["jobs"]["fast-release"]["steps"][0]["run"]
         fb_step0 = doc["jobs"]["fallback-release"]["steps"][0]["run"]
         self.assertEqual(fast_step0, fb_step0)
-        self.assertLess(len(fast_step0), 6000)
+        self.assertLess(len(fast_step0), 6500)
         self.assertNotIn("release_ci.py", fast_step0)
         m = re.search(r"python3 - <<'PY'\n(.*?)\nPY\b", fast_step0, re.S)
         self.assertIsNotNone(m)
@@ -1674,6 +1776,369 @@ class WorkflowTests(unittest.TestCase):
             )
             res = run_inline()
             self.assertEqual(res.returncode, 0, f"page-2 push run and page-2 ci-gate check-run must be found: {res.stderr}")
+
+            # Round-6 Finding 1 PoC (a): Failed Rust `build-bin` + green frontend-only `workflow_dispatch`
+            # (`darwin-lint: skipped`, `build-bin: success` with Rust tests skipped) MUST be REJECTED!
+            seed_ok()
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 710,
+                            "run_number": 60,
+                            "run_attempt": 1,
+                            "created_at": "2026-06-01T00:00:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 711,
+                            "run_number": 61,
+                            "run_attempt": 1,
+                            "created_at": "2026-06-01T00:05:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
+                {
+                    "check_runs": [
+                        {
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                            "details_url": f"https://github.com/{repo}/actions/runs/711/job/1",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/710/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:01:00Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-06-01T00:02:00Z"},
+                        {"name": "build-bin", "conclusion": "failure", "completed_at": "2026-06-01T00:03:00Z"},
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-06-01T00:02:00Z"},
+                        {"name": "docs", "conclusion": "success", "completed_at": "2026-06-01T00:02:00Z"},
+                        {"name": "ci-gate", "conclusion": "failure", "completed_at": "2026-06-01T00:03:05Z"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/711/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:06:00Z"},
+                        {"name": "darwin-lint", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {
+                            "name": "build-bin",
+                            "conclusion": "success",
+                            "completed_at": "2026-06-01T00:06:10Z",
+                            "steps": [
+                                {"name": "Lookup cached prebuilt binaries", "conclusion": "success"},
+                                {"name": "workspace unit and integration tests", "conclusion": "skipped"},
+                            ],
+                        },
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-06-01T00:06:30Z"},
+                        {"name": "tui", "conclusion": "success", "completed_at": "2026-06-01T00:07:00Z"},
+                        {"name": "docs", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-06-01T00:07:05Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertNotEqual(res.returncode, 0, "frontend-only build-bin must NEVER supersede failed Rust build-bin")
+            self.assertIn("build-bin(rust)", res.stderr)
+            # Verify release_ci.validate_tag_on_main_and_ci_gate enforces the exact same rule!
+            gate_client = release_ci.GitHubClient(api_url=base, repo=repo, token="tok")
+            with self.assertRaises(SystemExit) as ctx_f1a:
+                release_ci.validate_tag_on_main_and_ci_gate(gate_client, tag="v0.64.0", sha=sha)
+            self.assertIn("build-bin(rust)", str(ctx_f1a.exception))
+
+            # Round-6 Finding 1 PoC (b): Standalone `tui` failure is NOT superseded by `build-bin(rust)`
+            # when co-located PTY steps were skipped (e.g. scope=rust, tui=false), and IS superseded ONLY
+            # when co-located PTY steps actually ran and succeeded!
+            set_json(
+                f"/repos/{repo}/actions/runs/710/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:01:00Z"},
+                        {"name": "darwin-lint", "conclusion": "skipped", "completed_at": "2026-06-01T00:01:01Z"},
+                        {"name": "build-bin", "conclusion": "success", "completed_at": "2026-06-01T00:01:10Z"},
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-06-01T00:01:20Z"},
+                        {"name": "tui", "conclusion": "failure", "completed_at": "2026-06-01T00:02:00Z"},
+                        {"name": "docs", "conclusion": "skipped", "completed_at": "2026-06-01T00:01:01Z"},
+                        {"name": "ci-gate", "conclusion": "failure", "completed_at": "2026-06-01T00:02:05Z"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/711/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:06:00Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-06-01T00:06:30Z"},
+                        {
+                            "name": "build-bin",
+                            "conclusion": "success",
+                            "completed_at": "2026-06-01T00:07:00Z",
+                            "steps": [
+                                {"name": "workspace unit and integration tests", "conclusion": "success"},
+                                {"name": "install TUI packages for co-located PTY suite", "conclusion": "skipped"},
+                                {"name": "TUI real-PTY parity suite", "conclusion": "skipped"},
+                            ],
+                        },
+                        {"name": "frontend", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {"name": "tui", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {"name": "docs", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-06-01T00:07:05Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertNotEqual(res.returncode, 0, "Rust build-bin with skipped co-located PTY must NOT supersede failed tui")
+            self.assertIn("tui", res.stderr)
+            with self.assertRaises(SystemExit) as ctx_f1b:
+                release_ci.validate_tag_on_main_and_ci_gate(gate_client, tag="v0.64.0", sha=sha)
+            self.assertIn("tui", str(ctx_f1b.exception))
+
+            # Now mark co-located PTY steps as succeeded on run 711 -> MUST admit!
+            set_json(
+                f"/repos/{repo}/actions/runs/711/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:06:00Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-06-01T00:06:30Z"},
+                        {
+                            "name": "build-bin",
+                            "conclusion": "success",
+                            "completed_at": "2026-06-01T00:07:00Z",
+                            "steps": [
+                                {"name": "workspace unit and integration tests", "conclusion": "success"},
+                                {"name": "install TUI packages for co-located PTY suite", "conclusion": "success"},
+                                {"name": "TUI real-PTY parity suite", "conclusion": "success"},
+                            ],
+                        },
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-06-01T00:06:40Z"},
+                        {"name": "tui", "conclusion": "skipped", "completed_at": "2026-06-01T00:06:01Z"},
+                        {"name": "docs", "conclusion": "success", "completed_at": "2026-06-01T00:06:45Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-06-01T00:07:05Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertEqual(res.returncode, 0, f"build-bin(rust) with passing co-located PTY must supersede failed tui: {res.stderr}")
+            self.assertEqual(release_ci.validate_tag_on_main_and_ci_gate(gate_client, tag="v0.64.0", sha=sha), 711)
+
+            # Round-6 Finding 1 PoC (c): `build-bin: success` with `workspace unit and integration tests: skipped`
+            # must NEVER be credited as `build-bin(rust)` even if darwin-lint succeeded!
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {"workflow_runs": []},
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/711/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-06-01T00:06:00Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-06-01T00:06:30Z"},
+                        {
+                            "name": "build-bin",
+                            "conclusion": "success",
+                            "completed_at": "2026-06-01T00:07:00Z",
+                            "steps": [
+                                {"name": "workspace unit and integration tests", "conclusion": "skipped"},
+                            ],
+                        },
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-06-01T00:06:40Z"},
+                        {"name": "docs", "conclusion": "success", "completed_at": "2026-06-01T00:06:45Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-06-01T00:07:05Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertNotEqual(res.returncode, 0, "skipped workspace tests must not satisfy build-bin(rust) baseline")
+            self.assertIn("baseline", res.stderr)
+
+            # Round-6 Finding 3 PoC: Re-run `push` attempt 2 (older created_at=13:53Z, newer job completed_at=14:04:48.9Z)
+            # MUST sort AFTER an intermediate failed `workflow_dispatch` (created_at=13:56Z, completed_at=13:58:00.123Z)
+            # — AND vice versa when a rerun with older created_at FAILS after a passing intermediate dispatch!
+            seed_ok()
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 48561280108,
+                            "run_number": 50,
+                            "run_attempt": 2,
+                            "created_at": "2026-12-10T13:53:12Z",
+                            "updated_at": "2026-12-10T14:04:49Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 48561299999,
+                            "run_number": 51,
+                            "run_attempt": 1,
+                            "created_at": "2026-12-10T13:56:00Z",
+                            "updated_at": "2026-12-10T13:58:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100&page=1",
+                {
+                    "check_runs": [
+                        {
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                            "details_url": f"https://github.com/{repo}/actions/runs/48561280108/job/149211823898",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/48561280108/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-12-10T13:53:22Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-12-10T13:54:54Z"},
+                        {
+                            "name": "build-bin",
+                            "conclusion": "success",
+                            "completed_at": "2026-12-10T14:04:43.9Z",
+                            "steps": [
+                                {"name": "workspace unit and integration tests", "conclusion": "success"},
+                                {"name": "install TUI packages for co-located PTY suite", "conclusion": "success"},
+                                {"name": "TUI real-PTY parity suite", "conclusion": "success"},
+                            ],
+                        },
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-12-10T13:53:48Z"},
+                        {"name": "docs", "conclusion": "success", "completed_at": "2026-12-10T13:53:43Z"},
+                        {"name": "tui", "conclusion": "skipped", "completed_at": "2026-12-10T14:04:43Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.9Z"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/48561299999/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-12-10T13:56:10Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-12-10T13:57:00Z"},
+                        {"name": "build-bin", "conclusion": "failure", "completed_at": "2026-12-10T13:58:00.123Z"},
+                        {"name": "ci-gate", "conclusion": "failure", "completed_at": "2026-12-10T13:58:01.123Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertEqual(res.returncode, 0, f"green rerun attempt 2 completing later must sort last and admit: {res.stderr}")
+            self.assertEqual(release_ci.validate_tag_on_main_and_ci_gate(gate_client, tag="v0.64.0", sha=sha), 48561280108)
+
+            # Reverse: fractional-second numeric ordering (14:04:48.9Z > 14:04:48.123Z) where the later rerun FAILED!
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 48561280108,
+                            "run_number": 50,
+                            "run_attempt": 2,
+                            "created_at": "2026-12-10T13:53:12Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed&per_page=100&page=1",
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 48561299999,
+                            "run_number": 51,
+                            "run_attempt": 1,
+                            "created_at": "2026-12-10T13:56:00Z",
+                            "head_sha": sha,
+                            "head_repository": {"full_name": repo},
+                            "event": "workflow_dispatch",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/48561280108/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-12-10T13:53:22Z"},
+                        {"name": "build-bin", "conclusion": "failure", "completed_at": "2026-12-10T14:04:48.9Z"},
+                        {"name": "ci-gate", "conclusion": "failure", "completed_at": "2026-12-10T14:04:48.9Z"},
+                    ]
+                },
+            )
+            set_json(
+                f"/repos/{repo}/actions/runs/48561299999/jobs?per_page=100&page=1",
+                {
+                    "jobs": [
+                        {"name": "changes", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.100Z"},
+                        {"name": "darwin-lint", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.110Z"},
+                        {"name": "build-bin", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.120Z"},
+                        {"name": "frontend", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.121Z"},
+                        {"name": "docs", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.122Z"},
+                        {"name": "ci-gate", "conclusion": "success", "completed_at": "2026-12-10T14:04:48.123Z"},
+                    ]
+                },
+            )
+            res = run_inline()
+            self.assertNotEqual(res.returncode, 0, "failed rerun at .9Z must sort AFTER passing dispatch at .123Z and reject")
+            self.assertIn("48561280108", res.stderr)
+            with self.assertRaises(SystemExit) as ctx_f3:
+                release_ci.validate_tag_on_main_and_ci_gate(gate_client, tag="v0.64.0", sha=sha)
+            self.assertIn("48561280108", str(ctx_f3.exception))
         finally:
             server.shutdown()
             server.server_close()
@@ -3040,6 +3505,130 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 9001)
+
+                # Round-6 Finding 2 PoC: `--max-wait-seconds 0` in `fast-release` returns immediately
+                # without polling while accurately reporting `active_donor=true` vs `active_donor=false`
+                # in GITHUB_OUTPUT, AND `await-donor` mode resolves metadata via contents:read without
+                # needing pre-set VERSION/TAG_TREE_SHA env vars!
+                donor_ready.unlink()
+                seed_common("0.64.0")
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1", {"workflow_runs": []})
+                active_run = {
+                    "id": 9100,
+                    "head_sha": sha,
+                    "head_branch": "main",
+                    "head_repository": {"full_name": repo},
+                    "event": "push",
+                    "status": "in_progress",
+                    "conclusion": None,
+                }
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30", {"workflow_runs": [active_run]})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": [active_run]})
+                set_json(
+                    f"/repos/{repo}/actions/runs/9100/jobs?per_page=100",
+                    {
+                        "jobs": [
+                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
+                            {
+                                "name": "build x86_64-unknown-linux-gnu",
+                                "status": "in_progress",
+                                "conclusion": None,
+                                "steps": [{"name": "Mode prebuild", "status": "completed", "conclusion": "success"}],
+                            },
+                        ]
+                    },
+                )
+                gh_out = tmp_path / "donor_gh_output.txt"
+                gh_out.write_text("", encoding="utf-8")
+                t0 = time.monotonic()
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready), "--max-wait-seconds", "0"],
+                    cwd=tmp,
+                    env={**donor_env, "GITHUB_OUTPUT": str(gh_out), "DONOR_POLL_TIMEOUT_SECONDS": "60"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertLess(elapsed, 5.0, f"--max-wait-seconds 0 must never sleep/poll: elapsed={elapsed:.2f}s")
+                self.assertFalse(donor_ready.exists())
+                out_text = gh_out.read_text(encoding="utf-8")
+                self.assertIn("donor_ready=false\n", out_text)
+                self.assertIn("active_donor=true\n", out_text)
+
+                # With NO active eligible producer (e.g. warm-cache run where Mode prebuild was skipped) -> active_donor=false!
+                set_json(
+                    f"/repos/{repo}/actions/runs/9100/jobs?per_page=100",
+                    {
+                        "jobs": [
+                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
+                            {
+                                "name": "build x86_64-unknown-linux-gnu",
+                                "status": "in_progress",
+                                "conclusion": None,
+                                "steps": [{"name": "Mode prebuild", "status": "completed", "conclusion": "skipped"}],
+                            },
+                        ]
+                    },
+                )
+                gh_out.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready), "--max-wait-seconds", "0"],
+                    cwd=tmp,
+                    env={**donor_env, "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out_text = gh_out.read_text(encoding="utf-8")
+                self.assertIn("donor_ready=false\n", out_text)
+                self.assertIn("active_donor=false\n", out_text)
+
+                # `await-donor` mode (no VERSION/ABI_VERSION/TAG_TREE_SHA env vars) resolves metadata via contents:read!
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 9101,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                seed_donor_artifacts(9101, event_name="push")
+                gh_out.write_text("", encoding="utf-8")
+                await_env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_REF_NAME": "v0.64.0",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": "999999",
+                    "GH_TOKEN": "tok",
+                    "GITHUB_OUTPUT": str(gh_out),
+                }
+                for k in ("VERSION", "ABI_VERSION", "SDK_VERSION", "TAG_TREE_SHA", "TAG_WORKFLOW_SHA256", "TAG_SCRIPT_SHA256"):
+                    await_env.pop(k, None)
+                res = subprocess.run(
+                    [sys.executable, release_ci_path, "donor-acquire", str(donor_ready), "--max-wait-seconds", "2"],
+                    cwd=tmp,
+                    env=await_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(donor_ready.exists())
+                self.assertIn("donor_ready=true\n", gh_out.read_text(encoding="utf-8"))
         finally:
             server.shutdown()
             server.server_close()
@@ -3355,11 +3944,14 @@ class WorkflowTests(unittest.TestCase):
                 ca_dir.mkdir()
                 signer_cache: dict[str, tuple[pathlib.Path, pathlib.Path, bytes]] = {}
 
-                def get_signer(version: str) -> tuple[pathlib.Path, pathlib.Path, bytes]:
+                def get_signer(version: str, *, sha_val: str = commit_sha) -> tuple[pathlib.Path, pathlib.Path, bytes]:
                     tag = f"v{version}"
-                    if tag not in signer_cache:
-                        signer_cache[tag] = self._create_synthetic_fulcio_ca(ca_dir, repo=repo, tag=tag)
-                    return signer_cache[tag]
+                    key = f"{tag}:{sha_val}"
+                    if key not in signer_cache:
+                        signer_cache[key] = self._create_synthetic_fulcio_ca(
+                            ca_dir, repo=repo, tag=tag, commit_sha=sha_val, suffix=sha_val[:8]
+                        )
+                    return signer_cache[key]
 
                 def register_tag(version: str, *, annotated: bool = False, sha_val: str = commit_sha) -> None:
                     tag = f"v{version}"
@@ -3375,8 +3967,9 @@ class WorkflowTests(unittest.TestCase):
                     salt: str = "v1",
                     abi_version: str = "3.0.0",
                     sdk_version: str = "0.1.0",
+                    sha_val: str = commit_sha,
                 ) -> pathlib.Path:
-                    ca_pem, leaf_key, leaf_der = get_signer(version)
+                    ca_pem, leaf_key, leaf_der = get_signer(version, sha_val=sha_val)
                     dist_dir.mkdir(parents=True, exist_ok=True)
                     sha_lines = []
                     abi_lines = []
@@ -3801,8 +4394,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(patch_calls[0][2]["make_latest"], "false")
                 self.assertEqual(state["latest_release_id"], pub_064["id"], "broken empty v0.75.0 must NEVER be promoted to latest")
 
-                # 8C. Round-5 Finding 2 PoC: `promote_latest_release` ONLY EVER patches `self_release_id`
-                #     and NEVER issues a third-party recovery PATCH (so it can never clobber a 3rd publisher's newer latest!).
+                # 8C. Round-6 Finding 5 PoC (a): Out-of-band BROKEN/EMPTY `v0.75.0` appearing DURING
+                #     `v0.73.0`'s promotion PATCH MUST FAIL CLOSED (exit 1) with ZERO PATCH to `v0.75.0`!
                 state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.72.0", "v0.75.0")]
                 state["latest_release_id"] = pub_064["id"]
                 race3_dir = tmp_path / "v073"
@@ -3812,31 +4405,90 @@ class WorkflowTests(unittest.TestCase):
                 register_tag("0.73.0")
                 state["mutations"].clear()
 
-                def inject_other_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
+                def inject_broken_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
                     if req == {"make_latest": "true"} and not any(r["tag_name"] == "v0.75.0" for r in state["releases"]):
                         state["releases"].insert(
                             0,
                             {"id": 9997, "tag_name": "v0.75.0", "draft": False, "prerelease": False, "assets": []},
                         )
 
-                state["on_before_patch"] = inject_other_v075_on_promote
+                state["on_before_patch"] = inject_broken_v075_on_promote
                 res = run_cmd(race3_dir, version="0.73.0", subcmd_args=["publish"], ca_pem=ca_073)
                 state["on_before_patch"] = None
-                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotEqual(res.returncode, 0, "broken out-of-band v0.75.0 during promotion PATCH must fail closed")
+                self.assertIn("v0.75.0", res.stderr)
                 pub_073 = next(r for r in state["releases"] if r["tag_name"] == "v0.73.0")
                 patch_targets = {m[1] for m in state["mutations"] if m[0] == "PATCH"}
                 self.assertEqual(
                     patch_targets,
                     {f"/repos/{repo}/releases/{pub_073['id']}"},
-                    f"promote_latest_release must ONLY EVER PATCH self_release_id: {state['mutations']}",
+                    f"must NEVER issue recovery PATCH to unhealthy v0.75.0: {state['mutations']}",
                 )
                 state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.73.0", "v0.75.0")]
                 state["latest_release_id"] = pub_064["id"]
 
-                # 8D. Round-5 Finding 4 PoC: Signatures-first 3-phase upload with inter-phase `draft == True` barriers!
-                #     - Published right after Phase 1 (signatures) -> aborts BEFORE uploading any archive or SHA256SUMS!
-                #     - Published right after Phase 2 (12 payloads) -> aborts BEFORE uploading SHA256SUMS!
-                #     - Published right after Phase 3 (all 21 assets including signatures) -> verifies HEALTHY & promotes!
+                # 8C-2. Round-6 Finding 5 PoC (b): Out-of-band HEALTHY `v0.75.0` published DURING `v0.74.0`'s
+                #       promotion PATCH is detected post-PATCH, cryptographically verified HEALTHY via live tag +
+                #       `versions.toml` + `Cargo.toml` + `hya-bundle-sdk/Cargo.toml`, and restored to `latest`!
+                v075_sha = "5" * 40
+                v075_dir = tmp_path / "v075_oob"
+                v075_dir.mkdir()
+                (v075_dir / "RELEASE_NOTES.md").write_text("# 0.75.0\n\nNotes.\n", encoding="utf-8")
+                # Use one shared CA bundle file (ca_074 + ca_075 concatenated) so verify_sigstore_bundle validates both.
+                ca_075 = seed_dist(v075_dir / "dist", "0.75.0", sha_val=v075_sha)
+                register_tag("0.75.0", sha_val=v075_sha)
+                state["contents"][f"/repos/{repo}/contents/versions.toml?ref={v075_sha}"] = (
+                    b'version = "0.75.0"\nabi_version = "3.0.0"\nminimum_backend_version = "0.60.0"\n'
+                )
+                state["contents"][f"/repos/{repo}/contents/Cargo.toml?ref={v075_sha}"] = (
+                    b'[workspace.package]\nversion = "0.75.0"\n'
+                )
+                state["contents"][f"/repos/{repo}/contents/crates/hya-bundle-sdk/Cargo.toml?ref={v075_sha}"] = (
+                    b'[package]\nname = "hya-bundle-sdk"\nversion = "0.1.0"\n'
+                )
+                res = run_cmd(v075_dir, version="0.75.0", subcmd_args=["publish"], ca_pem=ca_075, sha_override=v075_sha)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                healthy_v075 = next(r for r in state["releases"] if r["tag_name"] == "v0.75.0")
+                # Remove v0.75.0 temporarily, then inject it right as v0.74.0 sends PATCH make_latest=true!
+                state["releases"] = [r for r in state["releases"] if r["id"] != healthy_v075["id"]]
+                state["latest_release_id"] = pub_064["id"]
+
+                v074_dir = tmp_path / "v074_oob"
+                v074_dir.mkdir()
+                (v074_dir / "RELEASE_NOTES.md").write_text("# 0.74.0\n\nNotes.\n", encoding="utf-8")
+                ca_074 = seed_dist(v074_dir / "dist", "0.74.0")
+                combined_ca = tmp_path / "combined_ca_074_075.pem"
+                combined_ca.write_bytes(ca_074.read_bytes() + b"\n" + ca_075.read_bytes())
+                register_tag("0.74.0")
+                state["mutations"].clear()
+
+                def inject_healthy_v075_on_promote(_rid: int, req: dict[str, Any]) -> None:
+                    if req == {"make_latest": "true"} and not any(r["id"] == healthy_v075["id"] for r in state["releases"]):
+                        state["releases"].insert(0, healthy_v075)
+                        state["latest_release_id"] = healthy_v075["id"]
+
+                state["on_before_patch"] = inject_healthy_v075_on_promote
+                res = run_cmd(v074_dir, version="0.74.0", subcmd_args=["publish"], ca_pem=combined_ca)
+                state["on_before_patch"] = None
+                self.assertEqual(res.returncode, 0, f"healthy out-of-band v0.75.0 recovery must succeed: {res.stderr}")
+                self.assertEqual(
+                    state["latest_release_id"],
+                    healthy_v075["id"],
+                    "post-PATCH recovery must restore latest to healthy out-of-band v0.75.0",
+                )
+                recovery_patches = [
+                    m for m in state["mutations"]
+                    if m[0] == "PATCH" and m[1] == f"/repos/{repo}/releases/{healthy_v075['id']}" and m[2] == {"make_latest": "true"}
+                ]
+                self.assertEqual(len(recovery_patches), 1, f"expected single recovery PATCH for v0.75.0: {state['mutations']}")
+                state["releases"] = [r for r in state["releases"] if r["tag_name"] not in ("v0.74.0", "v0.75.0")]
+                state["latest_release_id"] = pub_064["id"]
+
+                # 8D. Round-6 Finding 4 PoC:
+                #     (a) Fresh staging drafts use `[CI staging — do not publish] <tag>`, reset to `<tag>` on final PATCH.
+                #     (b) External publish mid-upload at Phase 1 (after 7 sigs), Phase 2 (after 19 assets), or Phase 3
+                #         NEVER strands the release at 7 or 19 assets: finishes uploading all 21 assets additively
+                #         (0 DELETEs!), restores clean title `<tag>`, verifies HEALTHY, and promotes `latest`!
                 for barrier_phase, ver in ((1, "0.76.0"), (2, "0.77.0"), (3, "0.78.0")):
                     b_dir = tmp_path / f"barrier_{barrier_phase}"
                     b_dir.mkdir()
@@ -3857,23 +4509,90 @@ class WorkflowTests(unittest.TestCase):
                     state["on_get_release_id"] = flip_draft_at_barrier
                     res = run_cmd(b_dir, version=ver, subcmd_args=["publish"], ca_pem=ca_b)
                     state["on_get_release_id"] = None
-                    if barrier_phase == 1:
-                        self.assertNotEqual(res.returncode, 0, "Phase 1 barrier must fail closed when draft becomes public")
-                        self.assertEqual(len(state["upload_order"]), 7)
-                        self.assertTrue(all(n.endswith(".sigstore.json") for n in state["upload_order"]))
-                        self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]))
-                    elif barrier_phase == 2:
-                        self.assertNotEqual(res.returncode, 0, "Phase 2 barrier must fail closed when draft becomes public")
-                        self.assertEqual(len(state["upload_order"]), 19)
-                        self.assertNotIn("SHA256SUMS", state["upload_order"])
-                        self.assertNotIn("ABI-SDK-SHA256SUMS", state["upload_order"])
-                        self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]))
-                    else:
-                        self.assertEqual(res.returncode, 0, f"Phase 3 externally published HEALTHY release must succeed: {res.stderr}")
-                        self.assertEqual(len(state["upload_order"]), 21)
-                        pub_b = next(r for r in state["releases"] if r["tag_name"] == f"v{ver}")
-                        self.assertEqual(state["latest_release_id"], pub_b["id"])
+                    self.assertEqual(
+                        res.returncode,
+                        0,
+                        f"Phase {barrier_phase} external publish must complete all 21 assets additively: {res.stderr}",
+                    )
+                    post_call = next(m for m in state["mutations"] if m[0] == "POST")
+                    self.assertEqual(post_call[2]["name"], f"[CI staging — do not publish] v{ver}")
+                    self.assertEqual(len(state["upload_order"]), 21)
+                    self.assertFalse(any(m[0] in ("DELETE_ASSET", "DELETE_RELEASE") for m in state["mutations"]))
+                    pub_b = next(r for r in state["releases"] if r["tag_name"] == f"v{ver}")
+                    self.assertEqual(pub_b["name"], f"v{ver}", "final metadata PATCH must clear staging title")
+                    self.assertEqual(len(pub_b["assets"]), 21)
+                    self.assertEqual(state["latest_release_id"], pub_b["id"])
                     state["releases"] = [r for r in state["releases"] if r["tag_name"] != f"v{ver}"]
+                    state["latest_release_id"] = pub_064["id"]
+
+                # 8D-2. Round-6 Finding 4 PoC (retry on interrupted 19-asset public release):
+                #       An existing public release with 19 verified assets (7 sigs + 12 payloads, missing
+                #       ABI-SDK-SHA256SUMS + SHA256SUMS) is classified INCOMPLETE_ADDITIVE by `check-existing`,
+                #       then additively completed by `publish` (uploading ONLY the 2 missing files, 0 DELETEs,
+                #       even with newly signed local ephemeral .sigstore.json bundles!), verified HEALTHY, and promoted!
+                add_dir = tmp_path / "v079_additive"
+                add_dir.mkdir()
+                (add_dir / "RELEASE_NOTES.md").write_text("# 0.79.0\n\nNotes.\n", encoding="utf-8")
+                ca_079 = seed_dist(add_dir / "dist", "0.79.0")
+                register_tag("0.79.0")
+                res = run_cmd(add_dir, version="0.79.0", subcmd_args=["publish"], ca_pem=ca_079)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                pub_079 = next(r for r in state["releases"] if r["tag_name"] == "v0.79.0")
+                # Simulate interrupted upload: drop ABI-SDK-SHA256SUMS and SHA256SUMS, set staging title, stale latest.
+                pub_079["assets"] = [a for a in pub_079["assets"] if a["name"] not in ("SHA256SUMS", "ABI-SDK-SHA256SUMS")]
+                pub_079["name"] = "[CI staging — do not publish] v0.79.0"
+                self.assertEqual(len(pub_079["assets"]), 19)
+                state["latest_release_id"] = pub_064["id"]
+
+                # Re-sign local dist/ with fresh ephemeral key (same payloads/manifests, NEW .sigstore.json bytes)
+                # to prove retry verifies existing public .sigstore.json against dist/ instead of byte-comparing!
+                retry_079_dir = tmp_path / "v079_retry"
+                retry_079_dir.mkdir()
+                (retry_079_dir / "RELEASE_NOTES.md").write_text("# 0.79.0\n\nNotes.\n", encoding="utf-8")
+                shutil.copytree(add_dir / "dist", retry_079_dir / "dist")
+                _, fresh_key, fresh_der = self._create_synthetic_fulcio_ca(retry_079_dir, tag="v0.79.0", commit_sha=commit_sha, suffix="retry")
+                for sf in (retry_079_dir / "dist").glob("*.sigstore.json"):
+                    target_blob = (retry_079_dir / "dist" / sf.name[: -len(".sigstore.json")]).read_bytes()
+                    sf.write_bytes(self._sign_synthetic_bundle(fresh_key, fresh_der, target_blob))
+
+                if noop_marker.exists():
+                    noop_marker.unlink()
+                state["mutations"].clear()
+                res = run_cmd(retry_079_dir, version="0.79.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_079)
+                self.assertEqual(res.returncode, 0, f"check-existing must classify 19-asset partial release INCOMPLETE_ADDITIVE: {res.stderr}")
+                self.assertFalse(noop_marker.exists(), "INCOMPLETE_ADDITIVE must NOT write noop marker")
+                self.assertEqual(state["mutations"], [])
+
+                state["upload_order"].clear()
+                res = run_cmd(retry_079_dir, version="0.79.0", subcmd_args=["publish"], ca_pem=ca_079)
+                self.assertEqual(res.returncode, 0, f"publish must additively upload ONLY the 2 missing checksum files: {res.stderr}")
+                self.assertEqual(sorted(state["upload_order"]), ["ABI-SDK-SHA256SUMS", "SHA256SUMS"])
+                self.assertFalse(any(m[0] in ("DELETE_ASSET", "DELETE_RELEASE", "POST") for m in state["mutations"]))
+                self.assertEqual(len(pub_079["assets"]), 21)
+                self.assertEqual(pub_079["name"], "v0.79.0")
+                self.assertEqual(state["latest_release_id"], pub_079["id"])
+
+                # 8D-3. Round-6 Finding 4 PoC (foreign asset OR corrupt payload on partial public release fails closed with 0 mutations!):
+                pub_079["assets"] = [a for a in pub_079["assets"] if a["name"] != "SHA256SUMS"]
+                # First test corrupt/mismatched payload digest on partial release:
+                tar_asset = next(a for a in pub_079["assets"] if a["name"].endswith(".tar.xz"))
+                orig_tar_digest = tar_asset["digest"]
+                tar_asset["digest"] = "sha256:" + "f" * 64
+                state["mutations"].clear()
+                res = run_cmd(retry_079_dir, version="0.79.0", subcmd_args=["publish"], ca_pem=ca_079)
+                self.assertNotEqual(res.returncode, 0, "mismatched payload digest on partial public release must fail closed")
+                self.assertEqual(state["mutations"], [], "mismatched payload digest must perform 0 mutations")
+                tar_asset["digest"] = orig_tar_digest
+
+                # Next test foreign asset injected on partial release:
+                pub_079["assets"].append({"id": 777777, "name": "evil.bin", "state": "uploaded", "size": 4, "digest": "sha256:" + "0" * 64})
+                state["mutations"].clear()
+                res = run_cmd(retry_079_dir, version="0.79.0", subcmd_args=["check-existing", "--marker", str(noop_marker)], ca_pem=ca_079)
+                self.assertNotEqual(res.returncode, 0, "foreign asset on partial public release must fail check-existing closed")
+                res = run_cmd(retry_079_dir, version="0.79.0", subcmd_args=["publish"], ca_pem=ca_079)
+                self.assertNotEqual(res.returncode, 0, "foreign asset on partial public release must fail publish closed")
+                self.assertEqual(state["mutations"], [], "foreign asset rejection must perform 0 mutations")
+                state["releases"] = [r for r in state["releases"] if r["tag_name"] != "v0.79.0"]
                 state["latest_release_id"] = pub_064["id"]
 
                 # 9. Round-5 Finding 3 PoC: ZERO DELETE /releases/assets/<id> calls, fresh-draft staging,

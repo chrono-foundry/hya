@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import datetime
 import hashlib
 import io
 import json
@@ -52,11 +53,14 @@ DETERMINISTIC_MTIME = 315532800  # 1980-01-01T00:00:00Z
 REQUIRED_FULL_DISPATCH_JOBS = (
     "changes",
     "darwin-lint",
-    "build-bin",
+    "build-bin(rust)",
     "frontend",
     "docs",
     "ci-gate",
 )
+CI_RUST_TESTS_STEP = "workspace unit and integration tests"
+CI_PTY_INSTALL_STEP = "install TUI packages for co-located PTY suite"
+CI_PTY_PARITY_STEP = "TUI real-PTY parity suite"
 
 
 class GitHubAPIError(RuntimeError):
@@ -1150,11 +1154,15 @@ def verify_existing_public_release(
             raise
         return False, f"failed to verify live git tag: {exc}"
 
-    # (2) Verify all 21 expected asset filenames exist with state == uploaded, size > 0,
-    #     and valid sha256:<hex> digests on all 14 non-signature assets.
+    # (2) Verify exact 21 expected asset filenames exist with state == uploaded, size > 0,
+    #     zero foreign/unexpected assets, and valid sha256:<hex> digests on all 14 non-signature assets.
     data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
     sig_names = [s for s, _ in sig_pairs]
+    expected_all = set(data_files) | set(sig_names)
     grouped = assets_by_name(release)
+    extra_assets = sorted(set(grouped.keys()) - expected_all)
+    if extra_assets:
+        return False, f"unexpected foreign release asset(s): {extra_assets}"
 
     asset_digests: dict[str, str] = {}
     asset_objs: dict[str, dict[str, Any]] = {}
@@ -1511,6 +1519,22 @@ def paginate_github_list(client: GitHubClient, path_base: str, key: str) -> list
         page += 1
 
 
+def _parse_iso_ts(val: Any) -> float:
+    """Parse an ISO-8601 timestamp string into a UTC epoch float (0.0 if missing/invalid)."""
+    if not isinstance(val, str) or not val.strip():
+        return 0.0
+    norm = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], val.strip())
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(norm)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
 def validate_tag_on_main_and_ci_gate(
     client: GitHubClient,
     *,
@@ -1602,12 +1626,37 @@ def validate_tag_on_main_and_ci_gate(
         ):
             seen_runs[rid] = r
 
-    run_order_key = lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0)
-    ci_runs = sorted(seen_runs.values(), key=run_order_key)
-    if not ci_runs:
+    if not seen_runs:
         raise SystemExit(
             f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run found on {sha}"
         )
+
+    run_ids = list(seen_runs.keys())
+    jobs_by_run: dict[int, list[dict[str, Any]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(run_ids))) as pool:
+        futs = {
+            rid: pool.submit(paginate_github_list, client, f"actions/runs/{rid}/jobs", "jobs")
+            for rid in run_ids
+        }
+        for rid, fut in futs.items():
+            jobs_by_run[rid] = fut.result()
+
+    attempt_ts_by_run: dict[int, float] = {}
+    for rid, r in seen_runs.items():
+        job_ts = [
+            _parse_iso_ts(j.get("completed_at") or j.get("started_at"))
+            for j in jobs_by_run.get(rid, [])
+            if isinstance(j, dict)
+        ]
+        max_job_ts = max(job_ts) if job_ts else 0.0
+        attempt_ts_by_run[rid] = (
+            max_job_ts if max_job_ts > 0.0 else _parse_iso_ts(r.get("updated_at") or r.get("created_at"))
+        )
+
+    ci_runs = sorted(
+        seen_runs.values(),
+        key=lambda r: (attempt_ts_by_run[r["id"]], int(r.get("run_attempt") or 1), int(r.get("id") or 0)),
+    )
 
     latest_ci_run = ci_runs[-1]
     latest_ci_run_id = latest_ci_run["id"]
@@ -1631,23 +1680,15 @@ def validate_tag_on_main_and_ci_gate(
             f"latest canonical ci.yml run {latest_ci_run_id} on {sha}"
         )
 
-    run_ids = [r["id"] for r in ci_runs]
-    jobs_by_run: dict[int, list[dict[str, Any]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(run_ids))) as pool:
-        futs = {
-            rid: pool.submit(paginate_github_list, client, f"actions/runs/{rid}/jobs", "jobs")
-            for rid in run_ids
-        }
-        for rid, fut in futs.items():
-            jobs_by_run[rid] = fut.result()
-
     if not jobs_by_run.get(latest_ci_run_id):
         raise SystemExit(f"release tag '{tag}': canonical ci.yml run {latest_ci_run_id} has no job records")
 
-    run_job_conclusions: dict[int, dict[str, Any]] = {}
+    run_eff_jobs: dict[int, dict[str, Any]] = {}
+    run_pty_ok: dict[int, bool] = {}
     for r in ci_runs:
         rid = r["id"]
         jm: dict[str, Any] = {}
+        bb_steps: dict[str, Any] = {}
         for j in jobs_by_run.get(rid, []):
             jname = j.get("name")
             jconc = j.get("conclusion")
@@ -1665,9 +1706,34 @@ def validate_tag_on_main_and_ci_gate(
                 or (prev == "success" and jconc not in ("success", "skipped"))
             ):
                 jm[jname] = jconc
-        run_job_conclusions[rid] = jm
+            if jname == "build-bin":
+                for st in j.get("steps") or []:
+                    if isinstance(st, dict) and st.get("name"):
+                        bb_steps[st["name"]] = st.get("conclusion")
 
-    if run_job_conclusions[latest_ci_run_id].get("ci-gate") != "success":
+        eff: dict[str, Any] = {k: v for k, v in jm.items() if k != "build-bin"}
+        bb_conc = jm.get("build-bin")
+        dl_conc = jm.get("darwin-lint")
+        pty_ok = False
+        if bb_conc is not None and bb_conc != "skipped":
+            if dl_conc == "skipped":
+                eff["build-bin(frontend-only)"] = bb_conc
+            elif bb_conc == "success":
+                if dl_conc is not None and (not bb_steps or bb_steps.get(CI_RUST_TESTS_STEP) == "success"):
+                    eff["build-bin(rust)"] = "success"
+                    pty_ok = (
+                        dl_conc == "success"
+                        and bb_steps.get(CI_PTY_INSTALL_STEP) == "success"
+                        and bb_steps.get(CI_PTY_PARITY_STEP) == "success"
+                    )
+                else:
+                    eff["build-bin(frontend-only)"] = "success"
+            else:
+                eff["build-bin(rust)"] = bb_conc
+        run_eff_jobs[rid] = eff
+        run_pty_ok[rid] = pty_ok
+
+    if run_eff_jobs[latest_ci_run_id].get("ci-gate") != "success":
         raise SystemExit(
             f"release tag '{tag}': admitting ci.yml run {latest_ci_run_id} missing passing ci-gate job"
         )
@@ -1675,13 +1741,13 @@ def validate_tag_on_main_and_ci_gate(
     has_baseline = any(
         (
             r.get("event") == "push"
-            and run_job_conclusions[r["id"]].get("changes") == "success"
-            and run_job_conclusions[r["id"]].get("ci-gate") in ("success", "failure")
+            and run_eff_jobs[r["id"]].get("changes") == "success"
+            and run_eff_jobs[r["id"]].get("ci-gate") in ("success", "failure")
         )
         or (
             r.get("event") == "workflow_dispatch"
-            and run_job_conclusions[r["id"]].get("ci-gate") in ("success", "failure")
-            and all(run_job_conclusions[r["id"]].get(n) not in (None, "skipped") for n in REQUIRED_FULL_DISPATCH_JOBS)
+            and run_eff_jobs[r["id"]].get("ci-gate") in ("success", "failure")
+            and all(run_eff_jobs[r["id"]].get(n) not in (None, "skipped") for n in REQUIRED_FULL_DISPATCH_JOBS)
         )
         for r in ci_runs
     )
@@ -1693,18 +1759,20 @@ def validate_tag_on_main_and_ci_gate(
     latest_non_skipped: dict[str, tuple[int, int, Any]] = {}
     for idx, r in enumerate(ci_runs):
         rid = r["id"]
-        for jname, jconc in run_job_conclusions[rid].items():
+        for jname, jconc in run_eff_jobs[rid].items():
             if jconc != "skipped":
                 latest_non_skipped[jname] = (idx, rid, jconc)
 
     for jname, (idx, rid, jconc) in sorted(latest_non_skipped.items()):
         if jconc == "success":
             continue
-        # Standalone `tui` runs only when `rust=false`; a newer run where `build-bin` and
-        # `darwin-lint` both succeeded runs identical co-located PTY tests inside `build-bin`.
-        if jname == "tui" and any(
-            run_job_conclusions[ci_runs[k]["id"]].get("build-bin") == "success"
-            and run_job_conclusions[ci_runs[k]["id"]].get("darwin-lint") == "success"
+        # Standalone `tui` runs only when `rust=false`; a newer `build-bin(rust)` run ONLY
+        # supersedes it when co-located PTY steps actually ran and succeeded.
+        if jname == "tui" and any(run_pty_ok[ci_runs[k]["id"]] for k in range(idx + 1, len(ci_runs))):
+            continue
+        # Full `build-bin(rust)` is a strict superset of `build-bin(frontend-only)`.
+        if jname == "build-bin(frontend-only)" and any(
+            run_eff_jobs[ci_runs[k]["id"]].get("build-bin(rust)") == "success"
             for k in range(idx + 1, len(ci_runs))
         ):
             continue
@@ -1828,6 +1896,18 @@ def cmd_validate(_args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _extract_bundle_claimed_digest_hex(bundle_bytes: bytes) -> str | None:
+    try:
+        bundle = json.loads(bundle_bytes.decode("utf-8"))
+        digest_b64 = ((bundle.get("messageSignature") or {}).get("messageDigest") or {}).get("digest")
+        if not isinstance(digest_b64, str) or not digest_b64:
+            return None
+        raw = base64.b64decode(digest_b64, validate=True)
+        return raw.hex() if len(raw) == 32 else None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def classify_existing_release(
     client: GitHubClient,
     existing: dict[str, Any] | None,
@@ -1842,11 +1922,18 @@ def classify_existing_release(
     ca_bundle_path: str | None = None,
     use_cosign: bool | None = None,
 ) -> tuple[str, str]:
-    """Classify an existing release lookup into NOT_FOUND, HEALTHY, or UNHEALTHY.
+    """Classify an existing release lookup into NOT_FOUND, HEALTHY, INCOMPLETE_ADDITIVE, or UNHEALTHY.
 
     - NOT_FOUND: no release exists (404) or only an unpublished draft (`draft == True`) exists.
     - HEALTHY: existing public (`draft == False`) release passes live peeled tag check,
-      all 21 assets, manifest digests, and all 7 Sigstore bundle verifications (.1.13 + .1.17).
+      exact 21 assets (0 foreign), manifest digests, ABI lifecycle reconstruction, and all 7
+      Sigstore bundle verifications (.1.13 + .1.17).
+    - INCOMPLETE_ADDITIVE: existing public (`draft == False`) release passes live peeled tag check,
+      has `< 21` assets that are strictly a non-empty subset of the 21 expected assets (0 foreign,
+      0 duplicates, all uploaded & non-empty, >= 1 valid Sigstore bundle present), and every
+      already-present Sigstore bundle verifies for `(repo, tag, expected_sha, expected_owner_id)`.
+      `cmd_publish` will further verify every present asset against verified `dist/` before
+      additively uploading only the missing files (0 DELETEs).
     - UNHEALTHY: existing public (`draft == False`) release failed any verification check
       or encountered an indeterminate HTTP/cosign/tag error (MUST fail closed with 0 mutations).
     """
@@ -1854,27 +1941,143 @@ def classify_existing_release(
         return "NOT_FOUND", "no published release exists"
     if existing.get("draft") is not False:
         return "UNHEALTHY", f"indeterminate draft state {existing.get('draft')!r}"
+    if existing.get("tag_name") != tag:
+        return "UNHEALTHY", f"public release tag_name {existing.get('tag_name')!r} != {tag!r}"
 
     try:
-        healthy, reason = verify_existing_public_release(
-            client,
-            existing,
-            tag=tag,
-            expected_sha=expected_sha,
-            version=version,
-            abi_version=abi_version,
-            sdk_version=sdk_version,
-            expected_owner_id=expected_owner_id,
-            server_url=server_url,
-            ca_bundle_path=ca_bundle_path,
-            use_cosign=use_cosign,
+        resolved_owner_id = (
+            expected_owner_id
+            if expected_owner_id is not None
+            else resolve_expected_owner_id(client, client.repo)
         )
+        verify_live_tag_sha(client, tag, expected_sha)
     except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
         return "UNHEALTHY", str(exc)
 
-    if healthy:
-        return "HEALTHY", "ok"
-    return "UNHEALTHY", reason
+    data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
+    sig_names = [s for s, _ in sig_pairs]
+    expected_all = set(data_files) | set(sig_names)
+    grouped = assets_by_name(existing)
+
+    extra_assets = sorted(set(grouped.keys()) - expected_all)
+    if extra_assets:
+        return "UNHEALTHY", f"unexpected foreign release asset(s): {extra_assets}"
+
+    if set(grouped.keys()) == expected_all:
+        try:
+            healthy, reason = verify_existing_public_release(
+                client,
+                existing,
+                tag=tag,
+                expected_sha=expected_sha,
+                version=version,
+                abi_version=abi_version,
+                sdk_version=sdk_version,
+                expected_owner_id=resolved_owner_id,
+                server_url=server_url,
+                ca_bundle_path=ca_bundle_path,
+                use_cosign=use_cosign,
+            )
+        except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
+            return "UNHEALTHY", str(exc)
+        if healthy:
+            return "HEALTHY", "ok"
+        return "UNHEALTHY", reason
+
+    # Partial public release (< 21 assets): only classify as INCOMPLETE_ADDITIVE if strictly an
+    # interrupted CI additive upload with >= 1 valid Sigstore bundle and zero corrupt/conflicting assets.
+    present_sigs = [s for s in sig_names if s in grouped]
+    if not present_sigs:
+        return "UNHEALTHY", f"incomplete public release ({len(grouped)}/21 assets) has no Sigstore signature assets"
+
+    asset_objs: dict[str, dict[str, Any]] = {}
+    asset_digests: dict[str, str] = {}
+    data_set = set(data_files)
+    for name, entries in grouped.items():
+        if len(entries) != 1:
+            return "UNHEALTHY", f"expected 1 asset for {name}, found {len(entries)}"
+        a = entries[0]
+        if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+            return "UNHEALTHY", f"asset {name} not uploaded or empty"
+        if name in data_set:
+            m = SHA256_DIGEST_RE.match(a.get("digest") or "")
+            if not m:
+                return "UNHEALTHY", f"asset {name} missing sha256 digest ({a.get('digest')!r})"
+            asset_digests[name] = m.group(1)
+        asset_objs[name] = a
+
+    present_sig_pairs = [(s, t) for s, t in sig_pairs if s in grouped]
+    download_names = list(
+        dict.fromkeys(
+            [s for s, _ in present_sig_pairs]
+            + [t for _, t in present_sig_pairs if t in grouped]
+        )
+    )
+    downloaded: dict[str, bytes] = {}
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(download_names))) as pool:
+            futs = {
+                name: pool.submit(_download_release_asset, client, asset_objs[name])
+                for name in download_names
+            }
+            for name, fut in futs.items():
+                downloaded[name] = fut.result()
+    except (RuntimeError, urllib.error.URLError, ValueError, OSError) as exc:
+        return "UNHEALTHY", f"failed to download partial release assets for verification: {exc}"
+
+    will_use_cosign = (
+        use_cosign is True
+        or (
+            use_cosign is None
+            and os.environ.get("RELEASE_CI_SKIP_COSIGN_VERIFY") != "1"
+            and shutil.which("cosign") is not None
+        )
+    )
+    if will_use_cosign and any(t in grouped for _, t in present_sig_pairs):
+        init_proc = subprocess.run(["cosign", "initialize"], capture_output=True, text=True, check=False)
+        if init_proc.returncode != 0:
+            return "UNHEALTHY", f"cosign initialize failed: {init_proc.stderr.strip() or init_proc.stdout.strip()}"
+
+    for sig_name, target_name in present_sig_pairs:
+        if target_name in grouped:
+            raw_target = downloaded[target_name]
+            if len(raw_target) != asset_objs[target_name].get("size"):
+                return "UNHEALTHY", f"downloaded {target_name} size mismatch on partial release"
+            actual_hex = hashlib.sha256(raw_target).hexdigest()
+            if actual_hex != asset_digests[target_name]:
+                return "UNHEALTHY", f"downloaded {target_name} digest mismatch on partial release"
+            ok, reason = verify_sigstore_bundle(
+                downloaded[sig_name],
+                repo=client.repo,
+                tag=tag,
+                expected_sha=expected_sha,
+                expected_owner_id=resolved_owner_id,
+                blob_bytes=raw_target,
+                expected_digest_hex=asset_digests[target_name],
+                server_url=server_url,
+                ca_bundle_path=ca_bundle_path,
+                use_cosign=use_cosign,
+            )
+        else:
+            claimed_hex = _extract_bundle_claimed_digest_hex(downloaded[sig_name])
+            if not claimed_hex:
+                return "UNHEALTHY", f"{sig_name} missing valid messageDigest on partial release"
+            ok, reason = verify_sigstore_bundle(
+                downloaded[sig_name],
+                repo=client.repo,
+                tag=tag,
+                expected_sha=expected_sha,
+                expected_owner_id=resolved_owner_id,
+                blob_bytes=None,
+                expected_digest_hex=claimed_hex,
+                server_url=server_url,
+                ca_bundle_path=ca_bundle_path,
+                use_cosign=False,
+            )
+        if not ok:
+            return "UNHEALTHY", f"{sig_name} verification failed on partial release: {reason}"
+
+    return "INCOMPLETE_ADDITIVE", f"partial additive release ({len(grouped)}/21 verified assets present)"
 
 
 def cmd_check_existing(args: argparse.Namespace) -> int:
@@ -1904,6 +2107,12 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
     )
     if state == "NOT_FOUND":
         return 0
+    if state == "INCOMPLETE_ADDITIVE":
+        print(
+            f"Release {tag} is a verified partial public release ({reason}); "
+            "proceeding to acquire/sign dist/ for additive-only completion (0 DELETEs)."
+        )
+        return 0
     if state == "HEALTHY":
         assert isinstance(existing, dict) and isinstance(existing.get("id"), int)
         promoted = None
@@ -1914,6 +2123,7 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
                     self_release_id=existing["id"],
                     tag=tag,
                     version=version,
+                    server_url=server_url,
                 )
             except (RuntimeError, urllib.error.URLError) as exc:
                 raise SystemExit(f"Failed to promote existing healthy release {tag} to latest: {exc}")
@@ -1938,18 +2148,88 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _write_github_output(pairs: dict[str, str]) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT", "")
+    if not gh_out:
+        return
+    with open(gh_out, "a", encoding="utf-8") as fh:
+        for k, v in pairs.items():
+            fh.write(f"{k}={v}\n")
+
+
+def _resolve_donor_metadata(client: GitHubClient, github_sha: str) -> tuple[str, str, str, str, str, str]:
+    """Return `(version, abi_version, sdk_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256)`.
+
+    Uses env vars populated by `validate` when available (0 extra API calls in `fast-release`),
+    or fetches metadata at `ref=github_sha` using `contents: read` (for `await-donor`).
+    """
+    env_vals = tuple(
+        os.environ.get(k, "")
+        for k in (
+            "VERSION",
+            "ABI_VERSION",
+            "SDK_VERSION",
+            "TAG_TREE_SHA",
+            "TAG_WORKFLOW_SHA256",
+            "TAG_SCRIPT_SHA256",
+        )
+    )
+    if all(env_vals):
+        return env_vals  # type: ignore[return-value]
+
+    tag = os.environ.get("GITHUB_REF_NAME", "")
+    m = TAG_RE.match(tag)
+    if not m:
+        raise SystemExit(f"release tag '{tag}' must match vx.x.x[-suffix]")
+    version = os.environ.get("VERSION") or m.group(1)
+
+    reqs = {
+        "commit": (f"commits/{github_sha}", "json"),
+        "versions": (f"contents/versions.toml?ref={github_sha}", "text"),
+        "root_cargo": (f"contents/Cargo.toml?ref={github_sha}", "text"),
+        "sdk_cargo": (f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={github_sha}", "text"),
+        "workflow": (f"contents/.github/workflows/release.yml?ref={github_sha}", "bytes"),
+        "script": (f"contents/.github/scripts/release_ci.py?ref={github_sha}", "bytes"),
+    }
+    res: dict[str, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {k: pool.submit(client.get, p, mode=mode) for k, (p, mode) in reqs.items()}
+        for k, fut in futs.items():
+            try:
+                res[k] = fut.result()
+            except RuntimeError as exc:
+                raise SystemExit(str(exc))
+
+    abi_version = parse_toml_section_value(res["versions"], None, "abi_version")
+    sdk_version = resolve_crate_version(res["root_cargo"], res["sdk_cargo"])
+    if not abi_version:
+        raise SystemExit("versions.toml abi_version is missing")
+    if not sdk_version:
+        raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
+    tag_tree_sha = res["commit"]["commit"]["tree"]["sha"]
+    tag_wf_sha256 = hashlib.sha256(res["workflow"]).hexdigest()
+    tag_script_sha256 = hashlib.sha256(res["script"]).hexdigest()
+    return version, abi_version, sdk_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256
+
+
 def cmd_donor_acquire(args: argparse.Namespace) -> int:
     out_path = args.out_path
     client = client_from_env()
     github_sha = os.environ["GITHUB_SHA"]
-    version = os.environ["VERSION"]
-    abi_version = os.environ["ABI_VERSION"]
-    sdk_version = os.environ["SDK_VERSION"]
-    tag_tree_sha = os.environ["TAG_TREE_SHA"]
-    tag_workflow_sha256 = os.environ["TAG_WORKFLOW_SHA256"]
-    tag_script_sha256 = os.environ["TAG_SCRIPT_SHA256"]
+    (
+        version,
+        abi_version,
+        sdk_version,
+        tag_tree_sha,
+        tag_workflow_sha256,
+        tag_script_sha256,
+    ) = _resolve_donor_metadata(client, github_sha)
     current_run_id = int(os.environ["GITHUB_RUN_ID"])
-    poll_timeout = float(os.environ.get("DONOR_POLL_TIMEOUT_SECONDS", "900"))
+    poll_timeout = (
+        float(args.max_wait_seconds)
+        if getattr(args, "max_wait_seconds", None) is not None
+        else float(os.environ.get("DONOR_POLL_TIMEOUT_SECONDS", "900"))
+    )
     poll_interval = float(os.environ.get("DONOR_POLL_INTERVAL_SECONDS", "5"))
 
     cache = DonorMetadataCache(
@@ -2071,7 +2351,8 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
                         return False
         return True
 
-    deadline = time.monotonic() + poll_timeout
+    deadline = time.monotonic() + max(0.0, poll_timeout)
+    has_active_donor = False
     while True:
         # Phase 1: check exact-SHA completed runs FIRST (0 commits/<sha> calls on hit).
         exact_completed = client.get(
@@ -2089,6 +2370,7 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
                 continue
             ok, reason = download_and_verify_donor(run, artifacts)
             if ok:
+                _write_github_output({"donor_ready": "true", "active_donor": "false"})
                 return 0
             print(f"Discarding exact-SHA donor run {rid}: {reason}", flush=True)
             tried_completed_ids.add(rid)
@@ -2123,15 +2405,15 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
                             continue
                         ok, reason = download_and_verify_donor(run, arts)
                         if ok:
+                            _write_github_output({"donor_ready": "true", "active_donor": "false"})
                             return 0
                         print(f"Discarding tree-matched donor run {run['id']}: {reason}", flush=True)
                         tried_completed_ids.add(run["id"])
             if len(page_runs) < 100:
                 break
 
-        # Phase 3: check active matching producer runs (reject non-producers immediately).
-        if time.monotonic() >= deadline:
-            break
+        # Phase 3: ALWAYS inspect active matching producer runs once (even when poll_timeout == 0)
+        # so `fast-release` knows whether to hand off to unserialized `await-donor` or go straight to `build`.
         exact_recent = client.get(
             f"actions/workflows/release.yml/runs?head_sha={github_sha}&per_page=30"
         ).get("workflow_runs", [])
@@ -2159,7 +2441,8 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
                 print(f"Ignoring non-producer active run {run['id']} (0s wait)", flush=True)
                 rejected_active_ids.add(run["id"])
 
-        if matching_active and time.monotonic() < deadline:
+        has_active_donor = bool(matching_active)
+        if matching_active and poll_timeout > 0.0 and time.monotonic() < deadline:
             ids = ", ".join(f"{r['id']}({r['status']})" for r in matching_active)
             print(f"Waiting for in-flight matching release pre-build run(s): {ids}", flush=True)
             time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
@@ -2167,7 +2450,11 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
 
         break
 
-    print("No valid pre-built release-assets donor found; falling back to build job.")
+    _write_github_output({"donor_ready": "false", "active_donor": "true" if has_active_donor else "false"})
+    if has_active_donor:
+        print("Matching in-flight release pre-build detected (active_donor=true); deferring wait outside release-publish.")
+    else:
+        print("No valid pre-built release-assets donor found (active_donor=false); falling back to build job.")
     return 0
 
 
@@ -2285,16 +2572,72 @@ def _current_latest_stable_ver(client: GitHubClient) -> tuple[dict[str, Any] | N
     return None, None
 
 
+def _verify_out_of_band_release_healthy(
+    client: GitHubClient,
+    release_obj: dict[str, Any],
+    *,
+    server_url: str = "https://github.com",
+    expected_owner_id: str | None = None,
+    ca_bundle_path: str | None = None,
+    use_cosign: bool | None = None,
+) -> tuple[bool, str]:
+    """Verify an out-of-band published stable release before any recovery `make_latest=true` PATCH."""
+    other_tag = release_obj.get("tag_name")
+    other_id = release_obj.get("id")
+    if not isinstance(other_tag, str) or not isinstance(other_id, int):
+        return False, f"malformed release record: {release_obj!r}"
+    m = TAG_RE.match(other_tag)
+    if not m:
+        return False, f"invalid tag_name {other_tag!r}"
+    other_version = m.group(1)
+    try:
+        other_sha = resolve_live_tag_sha(client, other_tag)
+        versions_txt = client.get(f"contents/versions.toml?ref={other_sha}", mode="text")
+        root_cargo = client.get(f"contents/Cargo.toml?ref={other_sha}", mode="text")
+        sdk_cargo = client.get(f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={other_sha}", mode="text")
+        fresh_rel = client.get(f"releases/{other_id}")
+    except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
+        return False, str(exc)
+
+    manifest_version = parse_toml_section_value(versions_txt, None, "version")
+    abi_version = parse_toml_section_value(versions_txt, None, "abi_version")
+    sdk_version = resolve_crate_version(root_cargo, sdk_cargo)
+    if manifest_version != other_version:
+        return False, f"versions.toml version {manifest_version!r} != {other_version!r}"
+    if not abi_version:
+        return False, "versions.toml missing abi_version"
+    if not sdk_version:
+        return False, "crates/hya-bundle-sdk/Cargo.toml missing package version"
+
+    state, reason = classify_existing_release(
+        client,
+        fresh_rel,
+        tag=other_tag,
+        expected_sha=other_sha,
+        version=other_version,
+        abi_version=abi_version,
+        sdk_version=sdk_version,
+        server_url=server_url,
+        expected_owner_id=expected_owner_id,
+        ca_bundle_path=ca_bundle_path,
+        use_cosign=use_cosign,
+    )
+    return (state == "HEALTHY"), reason
+
+
 def promote_latest_release(
     client: GitHubClient,
     *,
     self_release_id: int,
     tag: str,
     version: str,
+    server_url: str = "https://github.com",
+    expected_owner_id: str | None = None,
+    ca_bundle_path: str | None = None,
+    use_cosign: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Monotonically promote ONLY `self_release_id` to `latest`.
-
-    Never moves `latest` backward and never issues a recovery PATCH for any other release ID.
+    """Monotonically promote `self_release_id` to `latest`, with post-PATCH verification
+    and bounded (<= 3 attempts) recovery against out-of-band external writers.
     """
     if "-" in version:
         return None
@@ -2317,11 +2660,73 @@ def promote_latest_release(
     if pre_patch_latest_ver is not None and pre_patch_latest_ver >= self_ver:
         return None
 
-    # (4) Promote strictly `self_release_id` (and never any third-party release ID).
-    return client.request(
+    # (4) Promote `self_release_id` to `latest`.
+    patched = client.request(
         "PATCH",
         f"releases/{self_release_id}",
         payload={"make_latest": "true"},
+    )
+
+    # (5) Post-PATCH verification & bounded recovery (up to 3 attempts) against out-of-band external writers.
+    def _read_top_and_latest() -> tuple[dict[str, Any], tuple[int, int, int], dict[str, Any] | None, tuple[int, int, int] | None]:
+        rels = list_all_releases(client)
+        cur_lat, cur_lat_ver = _current_latest_stable_ver(client)
+        published_stable = [
+            r
+            for r in rels
+            if not r.get("draft")
+            and not r.get("prerelease")
+            and parse_stable_semver(r.get("tag_name")) is not None
+        ]
+        if not published_stable:
+            raise RuntimeError("post-PATCH latest verification found no published stable releases")
+        top_rel = max(published_stable, key=lambda r: parse_stable_semver(r.get("tag_name")) or (0, 0, 0))
+        top_v = parse_stable_semver(top_rel.get("tag_name"))
+        assert top_v is not None
+        return top_rel, top_v, cur_lat, cur_lat_ver
+
+    for _attempt in range(3):
+        top, top_ver, current_latest, current_latest_ver = _read_top_and_latest()
+        if current_latest is not None and current_latest_ver == top_ver:
+            return patched
+        if current_latest_ver is not None and current_latest_ver > top_ver:
+            # Never demote if GET /releases/latest is already newer than the paginated snapshot; re-read.
+            continue
+
+        top_id = top.get("id")
+        if not isinstance(top_id, int):
+            raise RuntimeError(f"post-PATCH top stable release {top.get('tag_name')!r} missing integer id")
+        if top_id != self_release_id:
+            healthy, reason = _verify_out_of_band_release_healthy(
+                client,
+                top,
+                server_url=server_url,
+                expected_owner_id=expected_owner_id,
+                ca_bundle_path=ca_bundle_path,
+                use_cosign=use_cosign,
+            )
+            if not healthy:
+                raise RuntimeError(
+                    f"post-PATCH latest verification detected out-of-band stable release "
+                    f"{top.get('tag_name')} (id={top_id}) that failed health verification ({reason}); "
+                    "failing closed"
+                )
+
+        _, recheck_ver = _current_latest_stable_ver(client)
+        if recheck_ver is not None and recheck_ver >= top_ver:
+            continue
+        patched = client.request(
+            "PATCH",
+            f"releases/{top_id}",
+            payload={"make_latest": "true"},
+        )
+
+    top, top_ver, current_latest, current_latest_ver = _read_top_and_latest()
+    if current_latest is not None and current_latest_ver == top_ver:
+        return patched
+    raise RuntimeError(
+        f"post-PATCH latest verification failed to converge to {top.get('tag_name')!r} after 3 attempts "
+        f"(current latest={current_latest.get('tag_name') if isinstance(current_latest, dict) else None!r})"
     )
 
 
@@ -2354,6 +2759,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     data_meta = local_meta_for(data_files)
     sig_meta = local_meta_for(sig_names)
+    all_meta = {**data_meta, **sig_meta}
     try:
         verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
     except ValueError as exc:
@@ -2370,114 +2776,59 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 self_release_id=release_id,
                 tag=tag,
                 version=version,
+                server_url=server_url,
             )
         except (RuntimeError, urllib.error.URLError) as exc:
             raise SystemExit(f"Failed to promote release {tag} (id={release_id}) to latest: {exc}")
 
-    # Lookup existing public release (O(1)) and enforce 3-state guard BEFORE any mutation.
-    quoted_tag = urllib.parse.quote(tag, safe="")
-    try:
-        existing_pub = client.get(f"releases/tags/{quoted_tag}", allow_404=True)
-    except (RuntimeError, urllib.error.URLError) as exc:
-        raise SystemExit(f"Fail-closed error querying existing release {tag}: {exc}")
-
-    rel_state, reason = classify_existing_release(
-        client,
-        existing_pub,
-        tag=tag,
-        expected_sha=sha,
-        version=version,
-        abi_version=abi_version,
-        sdk_version=sdk_version,
-        server_url=server_url,
-    )
-    if rel_state == "HEALTHY":
-        assert isinstance(existing_pub, dict) and isinstance(existing_pub.get("id"), int)
-        promoted = promote_if_stable(existing_pub["id"])
-        print(
-            f"Release {tag} is already published and cryptographically verified "
-            f"(all 21 assets and 7 Sigstore bundles valid; promoted_latest={promoted is not None}; idempotent no-op)."
-        )
-        return 0
-    if rel_state != "NOT_FOUND":
-        raise SystemExit(
-            f"Existing public release {tag} failed verification ({reason}); "
-            "refusing to delete or mutate assets on an already-published release (fail-closed)."
+    def make_uploader(release_id: int, upload_url: str | None):
+        upload_base = (
+            re.sub(r"\{[^}]*\}$", "", upload_url)
+            if upload_url
+            else f"https://uploads.github.com/repos/{client.repo}/releases/{release_id}/assets"
         )
 
-    with open(notes_path, "r", encoding="utf-8") as fh:
-        release_notes = fh.read()
-
-    # Verify live git tag existence & peeled commit SHA BEFORE creating a fresh draft.
-    try:
-        verify_live_tag_sha(client, tag, sha)
-    except TagVerificationError as exc:
-        raise SystemExit(f"Aborting release publish: {exc}")
-
-    # Always stage into a fresh draft: true release (NEVER mutate pre-existing drafts or DELETE assets).
-    my_draft = client.request(
-        "POST",
-        "releases",
-        payload={
-            "tag_name": tag,
-            "target_commitish": sha,
-            "name": tag,
-            "body": release_notes,
-            "draft": True,
-            "prerelease": is_prerelease,
-        },
-    )
-    if not my_draft or my_draft.get("draft") is not True or not my_draft.get("id"):
-        raise SystemExit(f"Expected new draft release for {tag}, got: {my_draft}")
-
-    my_draft_id = my_draft["id"]
-    upload_url = my_draft.get("upload_url")
-    upload_base = (
-        re.sub(r"\{[^}]*\}$", "", upload_url)
-        if upload_url
-        else f"https://uploads.github.com/repos/{client.repo}/releases/{my_draft_id}/assets"
-    )
-    all_meta = {**data_meta, **sig_meta}
-
-    def upload_one_asset(name: str) -> Any:
-        if name not in owned_asset_names:
-            raise RuntimeError(f"Refusing to upload non-owned asset {name!r}")
-        path = os.path.join(dist_dir, name)
-        with open(path, "rb") as fh:
-            payload = fh.read()
-        expected_size, expected_digest = all_meta[name]
-        ctype = content_type_for(name)
-        target_url = f"{upload_base}?name={urllib.parse.quote(name, safe='')}"
-        for attempt in range(1, 4):
-            try:
-                return client.request(
-                    "POST",
-                    None,
-                    full_url=target_url,
-                    raw_bytes=payload,
-                    content_type=ctype,
-                    timeout=180,
-                )
-            except (RuntimeError, urllib.error.URLError, TimeoutError) as exc:
-                if attempt == 3:
-                    raise SystemExit(f"Failed to upload release asset {name} after 3 attempts: {exc}")
-                time.sleep(retry_sleep)
-                refreshed = client.get(f"releases/{my_draft_id}")
-                if not refreshed or refreshed.get("draft") is not True:
-                    raise SystemExit(f"Refusing to continue mutating release {my_draft_id}: no longer draft")
-                entries = assets_by_name(refreshed).get(name, [])
-                if len(entries) == 1:
-                    a = entries[0]
-                    digest_ok = a.get("digest") == expected_digest or (
-                        name.endswith(".sigstore.json") and a.get("digest") is None
+        def upload_one_asset(name: str) -> Any:
+            if name not in owned_asset_names:
+                raise RuntimeError(f"Refusing to upload non-owned asset {name!r}")
+            path = os.path.join(dist_dir, name)
+            with open(path, "rb") as fh:
+                payload = fh.read()
+            expected_size, expected_digest = all_meta[name]
+            ctype = content_type_for(name)
+            target_url = f"{upload_base}?name={urllib.parse.quote(name, safe='')}"
+            for attempt in range(1, 4):
+                try:
+                    return client.request(
+                        "POST",
+                        None,
+                        full_url=target_url,
+                        raw_bytes=payload,
+                        content_type=ctype,
+                        timeout=180,
                     )
-                    if a.get("state") == "uploaded" and a.get("size") == expected_size and digest_ok:
-                        return a
-                if entries:
-                    # Never call DELETE /releases/assets/<id>; fail closed so retry uses a clean fresh draft.
-                    raise SystemExit(
-                        f"Draft {my_draft_id} has partial/conflicting asset state for {name}; failing closed without DELETE."
-                    )
+                except (RuntimeError, urllib.error.URLError, TimeoutError) as exc:
+                    if attempt == 3:
+                        raise SystemExit(f"Failed to upload release asset {name} after 3 attempts: {exc}")
+                    time.sleep(retry_sleep)
+                    refreshed = client.get(f"releases/{release_id}")
+                    if not refreshed:
+                        raise SystemExit(f"Refusing to continue uploading to release {release_id}: not found")
+                    entries = assets_by_name(refreshed).get(name, [])
+                    if len(entries) == 1:
+                        a = entries[0]
+                        digest_ok = a.get("digest") == expected_digest or (
+                            name.endswith(".sigstore.json") and a.get("digest") is None
+                        )
+                        if a.get("state") == "uploaded" and a.get("size") == expected_size and digest_ok:
+                            return a
+                    if entries:
+                        # Never call DELETE /releases/assets/<id>; fail closed without deleting assets.
+                        raise SystemExit(
+                            f"Release {release_id} has partial/conflicting asset state for {name}; failing closed without DELETE."
+                        )
+
+        return upload_one_asset
 
     def verify_uploaded_assets(
         release_obj: dict[str, Any],
@@ -2486,6 +2837,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
         expected_sigs: list[str],
     ) -> None:
         grouped = assets_by_name(release_obj)
+        extra = sorted(set(grouped.keys()) - owned_asset_names)
+        if extra:
+            raise SystemExit(f"Verification failed: unexpected foreign release asset(s) {extra}")
         for name in expected_data:
             size, digest = data_meta[name]
             entries = grouped.get(name, [])
@@ -2514,49 +2868,274 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     f"size={a.get('size')}!={size}, digest={a.get('digest')}!={digest}"
                 )
 
-    # Phase 1: upload all 7 `.sigstore.json` signatures FIRST, then enforce draft==True barrier before Phase 2.
+    def pending_phase_files(release_obj: dict[str, Any], phase_files: list[str]) -> list[str]:
+        """Return filenames in `phase_files` not yet uploaded on `release_obj`; fail closed on any conflict."""
+        grouped = assets_by_name(release_obj)
+        extra = sorted(set(grouped.keys()) - owned_asset_names)
+        if extra:
+            raise SystemExit(f"Refusing to continue upload: unexpected foreign asset(s) {extra}")
+        missing: list[str] = []
+        for name in phase_files:
+            entries = grouped.get(name, [])
+            if not entries:
+                missing.append(name)
+                continue
+            if len(entries) != 1:
+                raise SystemExit(f"Conflicting duplicate asset {name!r} on release; failing closed without DELETE.")
+            a = entries[0]
+            expected_size, expected_digest = all_meta[name]
+            digest_ok = a.get("digest") == expected_digest or (
+                name.endswith(".sigstore.json") and a.get("digest") is None
+            )
+            if a.get("state") != "uploaded" or a.get("size") != expected_size or not digest_ok:
+                raise SystemExit(
+                    f"Conflicting existing asset {name!r} on release (size={a.get('size')}!={expected_size}, "
+                    f"digest={a.get('digest')}!={expected_digest}); failing closed without DELETE."
+                )
+        return missing
+
+    # Lookup existing public release (O(1)) and enforce 4-state guard BEFORE any mutation.
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    try:
+        existing_pub = client.get(f"releases/tags/{quoted_tag}", allow_404=True)
+    except (RuntimeError, urllib.error.URLError) as exc:
+        raise SystemExit(f"Fail-closed error querying existing release {tag}: {exc}")
+
+    rel_state, reason = classify_existing_release(
+        client,
+        existing_pub,
+        tag=tag,
+        expected_sha=sha,
+        version=version,
+        abi_version=abi_version,
+        sdk_version=sdk_version,
+        server_url=server_url,
+    )
+    if rel_state == "HEALTHY":
+        assert isinstance(existing_pub, dict) and isinstance(existing_pub.get("id"), int)
+        promoted = promote_if_stable(existing_pub["id"])
+        print(
+            f"Release {tag} is already published and cryptographically verified "
+            f"(all 21 assets and 7 Sigstore bundles valid; promoted_latest={promoted is not None}; idempotent no-op)."
+        )
+        return 0
+
+    with open(notes_path, "r", encoding="utf-8") as fh:
+        release_notes = fh.read()
+
+    if rel_state == "INCOMPLETE_ADDITIVE":
+        assert isinstance(existing_pub, dict) and isinstance(existing_pub.get("id"), int)
+        pub_id = existing_pub["id"]
+        try:
+            verify_live_tag_sha(client, tag, sha)
+            resolved_owner_id = resolve_expected_owner_id(client, client.repo)
+        except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
+            raise SystemExit(f"Aborting additive release completion for {tag}: {exc}")
+
+        # Verify EVERY already-present asset on the public release matches our verified dist/
+        # (matching SHA-256 digest for data/manifests; full Sigstore verification over dist/ blob for .sigstore.json)
+        # BEFORE performing any additive upload (0 DELETEs!).
+        grouped = assets_by_name(existing_pub)
+        extra = sorted(set(grouped.keys()) - owned_asset_names)
+        if extra:
+            raise SystemExit(f"Existing partial release {tag} has foreign asset(s) {extra}; failing closed.")
+        for name, entries in grouped.items():
+            if len(entries) != 1:
+                raise SystemExit(f"Existing partial release {tag} has duplicate asset {name!r}; failing closed.")
+            a = entries[0]
+            if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+                raise SystemExit(f"Existing partial release {tag} has incomplete asset {name!r}; failing closed.")
+            if name in data_meta:
+                exp_size, exp_digest = data_meta[name]
+                if a.get("size") != exp_size or a.get("digest") != exp_digest:
+                    raise SystemExit(
+                        f"Existing partial release {tag} asset {name!r} does not match verified dist/ "
+                        f"(size={a.get('size')}!={exp_size}, digest={a.get('digest')}!={exp_digest}); "
+                        "failing closed with 0 mutations."
+                    )
+
+        present_sig_pairs = [(s, t) for s, t in sig_pairs if s in grouped]
+        downloaded_sigs: dict[str, bytes] = {}
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(present_sig_pairs))) as pool:
+                futs = {
+                    s: pool.submit(_download_release_asset, client, grouped[s][0])
+                    for s, _ in present_sig_pairs
+                }
+                for s, fut in futs.items():
+                    downloaded_sigs[s] = fut.result()
+        except (RuntimeError, urllib.error.URLError, ValueError, OSError) as exc:
+            raise SystemExit(f"Failed downloading existing signature assets on {tag}: {exc}")
+
+        if present_sig_pairs and os.environ.get("RELEASE_CI_SKIP_COSIGN_VERIFY") != "1" and shutil.which("cosign") is not None:
+            init_proc = subprocess.run(["cosign", "initialize"], capture_output=True, text=True, check=False)
+            if init_proc.returncode != 0:
+                raise SystemExit(f"cosign initialize failed: {init_proc.stderr.strip() or init_proc.stdout.strip()}")
+
+        for sig_name, target_name in present_sig_pairs:
+            with open(os.path.join(dist_dir, target_name), "rb") as fh:
+                dist_blob = fh.read()
+            dist_hex = hashlib.sha256(dist_blob).hexdigest()
+            ok, sig_reason = verify_sigstore_bundle(
+                downloaded_sigs[sig_name],
+                repo=client.repo,
+                tag=tag,
+                expected_sha=sha,
+                expected_owner_id=resolved_owner_id,
+                blob_bytes=dist_blob,
+                expected_digest_hex=dist_hex,
+                server_url=server_url,
+            )
+            if not ok:
+                raise SystemExit(
+                    f"Existing partial release {tag} signature {sig_name!r} does not verify against dist/{target_name} "
+                    f"({sig_reason}); failing closed with 0 mutations."
+                )
+
+        # Additively upload ONLY the missing files in signature-first, checksums-last order (0 DELETEs!).
+        upload_pub = make_uploader(pub_id, existing_pub.get("upload_url"))
+        for phase_files, workers in (
+            ([s for s in sig_names if s not in grouped], len(sig_names)),
+            ([p for p in payload_files if p not in grouped], 6),
+            ([c for c in checksum_files if c not in grouped], len(checksum_files)),
+        ):
+            if not phase_files:
+                continue
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(phase_files))) as pool:
+                futs = [pool.submit(upload_pub, name) for name in phase_files]
+                for fut in futs:
+                    fut.result()
+
+        client.request(
+            "PATCH",
+            f"releases/{pub_id}",
+            payload={
+                "name": tag,
+                "body": release_notes,
+                "prerelease": is_prerelease,
+                "make_latest": "false",
+            },
+        )
+        completed_pub = client.get(f"releases/{pub_id}")
+        final_state, final_reason = classify_existing_release(
+            client,
+            completed_pub,
+            tag=tag,
+            expected_sha=sha,
+            version=version,
+            abi_version=abi_version,
+            sdk_version=sdk_version,
+            server_url=server_url,
+        )
+        if final_state != "HEALTHY":
+            raise SystemExit(
+                f"Additive completion of public release {tag} (id={pub_id}) failed final verification "
+                f"({final_reason}); failing closed."
+            )
+        promoted = promote_if_stable(pub_id)
+        print(
+            f"Completed partial public release {tag} additively (id={pub_id}, 0 DELETEs, "
+            f"all 21 assets verified HEALTHY, promoted_latest={promoted is not None})."
+        )
+        return 0
+
+    if rel_state != "NOT_FOUND":
+        raise SystemExit(
+            f"Existing public release {tag} failed verification ({reason}); "
+            "refusing to delete or mutate assets on an already-published release (fail-closed)."
+        )
+
+    # Verify live git tag existence & peeled commit SHA BEFORE creating a fresh draft.
+    try:
+        verify_live_tag_sha(client, tag, sha)
+    except TagVerificationError as exc:
+        raise SystemExit(f"Aborting release publish: {exc}")
+
+    # Always stage into a fresh draft: true release with explicit staging title
+    # (NEVER mutate pre-existing drafts or DELETE assets).
+    my_draft = client.request(
+        "POST",
+        "releases",
+        payload={
+            "tag_name": tag,
+            "target_commitish": sha,
+            "name": f"[CI staging — do not publish] {tag}",
+            "body": release_notes,
+            "draft": True,
+            "prerelease": is_prerelease,
+        },
+    )
+    if not my_draft or my_draft.get("draft") is not True or not my_draft.get("id"):
+        raise SystemExit(f"Expected new draft release for {tag}, got: {my_draft}")
+
+    my_draft_id = my_draft["id"]
+    upload_one_asset = make_uploader(my_draft_id, my_draft.get("upload_url"))
+
+    # Phase 1: upload all 7 `.sigstore.json` signatures FIRST.
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(sig_names)) as pool:
         futs = [pool.submit(upload_one_asset, name) for name in sig_names]
         for fut in futs:
             fut.result()
 
     phase1_rel = client.get(f"releases/{my_draft_id}")
-    if not phase1_rel or phase1_rel.get("draft") is not True:
+    if not phase1_rel or phase1_rel.get("draft") not in (True, False):
         raise SystemExit(
-            f"Aborting publish before Phase 2: draft {my_draft_id} for {tag} is no longer draft "
+            f"Aborting publish before Phase 2: release {my_draft_id} for {tag} has indeterminate state "
             f"(draft={phase1_rel.get('draft') if isinstance(phase1_rel, dict) else None})"
         )
     verify_uploaded_assets(phase1_rel, expected_data=[], expected_sigs=sig_names)
 
-    # Phase 2: upload all 12 archives & standalone manifests, then enforce draft==True barrier before Phase 3.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(upload_one_asset, name) for name in payload_files]
-        for fut in futs:
-            fut.result()
+    # Phase 2: upload any remaining archives & standalone manifests (even if my_draft_id was
+    # externally published mid-upload, finish uploading instead of stranding at 7/21 assets).
+    phase2_pending = pending_phase_files(phase1_rel, payload_files)
+    if phase2_pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(phase2_pending))) as pool:
+            futs = [pool.submit(upload_one_asset, name) for name in phase2_pending]
+            for fut in futs:
+                fut.result()
 
     phase2_rel = client.get(f"releases/{my_draft_id}")
-    if not phase2_rel or phase2_rel.get("draft") is not True:
+    if not phase2_rel or phase2_rel.get("draft") not in (True, False):
         raise SystemExit(
-            f"Aborting publish before Phase 3: draft {my_draft_id} for {tag} is no longer draft "
+            f"Aborting publish before Phase 3: release {my_draft_id} for {tag} has indeterminate state "
             f"(draft={phase2_rel.get('draft') if isinstance(phase2_rel, dict) else None})"
         )
     verify_uploaded_assets(phase2_rel, expected_data=payload_files, expected_sigs=sig_names)
 
-    # Phase 3: upload ABI-SDK-SHA256SUMS and SHA256SUMS LAST, then verify draft==True and all 21 assets.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(checksum_files)) as pool:
-        futs = [pool.submit(upload_one_asset, name) for name in checksum_files]
-        for fut in futs:
-            fut.result()
+    # Phase 3: upload ABI-SDK-SHA256SUMS and SHA256SUMS LAST (never strand at 19/21 assets).
+    phase3_pending = pending_phase_files(phase2_rel, checksum_files)
+    if phase3_pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(phase3_pending)) as pool:
+            futs = [pool.submit(upload_one_asset, name) for name in phase3_pending]
+            for fut in futs:
+                fut.result()
 
     verified = client.get(f"releases/{my_draft_id}")
     if not verified:
         raise SystemExit(f"Refusing to publish release {my_draft_id} for {tag}: draft not found")
     if verified.get("draft") is False:
-        # Draft was published externally right after all 21 assets (including signatures) landed:
-        # classify cryptographically and promote if HEALTHY, otherwise fail closed.
+        # Staging draft was published externally mid-upload: we finished uploading all 21 assets
+        # (signatures first, checksums last, 0 DELETEs). Now verify live tag, restore final title/body/prerelease,
+        # require full HEALTHY classification (catches any foreign/corrupt injection), and promote latest.
+        verify_uploaded_assets(verified, expected_data=data_files, expected_sigs=sig_names)
+        try:
+            verify_live_tag_sha(client, tag, sha)
+        except TagVerificationError as exc:
+            raise SystemExit(f"Aborting metadata finalization for externally published release {my_draft_id}: {exc}")
+        client.request(
+            "PATCH",
+            f"releases/{my_draft_id}",
+            payload={
+                "name": tag,
+                "body": release_notes,
+                "prerelease": is_prerelease,
+                "make_latest": "false",
+            },
+        )
+        verified_pub = client.get(f"releases/{my_draft_id}")
         ext_state, ext_reason = classify_existing_release(
             client,
-            verified,
+            verified_pub,
             tag=tag,
             expected_sha=sha,
             version=version,
@@ -2567,7 +3146,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
         if ext_state == "HEALTHY":
             promoted = promote_if_stable(my_draft_id)
             print(
-                f"Release {tag} (id={my_draft_id}) was published externally after all 21 assets landed "
+                f"Release {tag} (id={my_draft_id}) was published externally mid-upload; "
+                f"completed all 21 assets additively (0 DELETEs), restored release metadata, "
                 f"and passed full cryptographic verification (promoted_latest={promoted is not None})."
             )
             return 0
@@ -2654,7 +3234,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             f"Atomic publish failed for {tag}: response draft={published.get('draft') if published else None}"
         )
 
-    # Phase 5: monotonic self-only `latest` promotion (never touches sibling/maintainer drafts).
+    # Phase 5: monotonic `latest` promotion with post-PATCH verification & bounded recovery.
     promoted = promote_if_stable(my_draft_id)
 
     print(
@@ -3064,6 +3644,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_acq = sub.add_parser("donor-acquire")
     p_acq.add_argument("out_path")
+    p_acq.add_argument("--max-wait-seconds", type=float, default=None)
     p_acq.set_defaults(func=cmd_donor_acquire)
 
     p_sign = sub.add_parser("sign")

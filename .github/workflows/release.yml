@@ -47,6 +47,7 @@ jobs:
       id-token: write
     outputs:
       published: ${{ steps.publish.outputs.published }}
+      active_donor: ${{ steps.publish.outputs.active_donor }}
     steps:
       - name: Validate release tag and main ci-gate
         shell: bash
@@ -55,134 +56,130 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import concurrent.futures as cf, json, os, re, urllib.error, urllib.request
+          import concurrent.futures as cf, datetime as dt, json, os, re, urllib.error, urllib.request
 
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag, repo, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          def fail(m): raise SystemExit(f"release tag '{tag}': {m}")
           if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
-              raise SystemExit(f"release tag '{tag}' must match vx.x.x[-suffix]")
-
+            fail("must match vx.x.x[-suffix]")
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           srv = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
-          hdrs = {
-              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-              "User-Agent": "hya-release-workflow",
-          }
+          hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hya-release-workflow"}
 
-          def gh_get(path):
-              req = urllib.request.Request(f"{api}/repos/{repo}/{path}", headers=hdrs)
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      return json.loads(resp.read().decode("utf-8"))
-              except urllib.error.HTTPError as exc:
-                  raise SystemExit(f"GitHub API GET {path} failed ({exc.code}): {exc.read().decode('utf-8', 'replace')}")
+          def gh_get(p):
+            try:
+              with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/{p}", headers=hdrs), timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+              raise SystemExit(f"GET {p} failed ({e.code}): {e.read().decode('utf-8', 'replace')}")
 
-          def gh_pag(path, key):
-              out, page, sep = [], 1, "&" if "?" in path else "?"
-              while True:
-                  batch = (gh_get(f"{path}{sep}per_page=100&page={page}") or {}).get(key, [])
-                  out.extend(batch)
-                  if len(batch) < 100:
-                      return out
-                  page += 1
+          def gh_pag(p, k):
+            out, pg, sep = [], 1, "&" if "?" in p else "?"
+            while True:
+              b = (gh_get(f"{p}{sep}per_page=100&page={pg}") or {}).get(k, [])
+              out.extend(b)
+              if len(b) < 100: return out
+              pg += 1
+
+          def iso_ts(v):
+            if not isinstance(v, str) or not v.strip(): return 0.0
+            s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], v.strip())
+            if s.endswith("Z"): s = s[:-1] + "+00:00"
+            try: t = dt.datetime.fromisoformat(s)
+            except ValueError: return 0.0
+            return (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
 
           with cf.ThreadPoolExecutor(max_workers=4) as pool:
-              f_cmp = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
-              f_push = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
-              f_disp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
-              f_chk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
-              st = f_cmp.result().get("status")
-              raw_runs = f_push.result() + f_disp.result()
-              checks = f_chk.result()
+            fc = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
+            fp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
+            fd = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
+            fk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
+            st, raw_runs, checks = fc.result().get("status"), fp.result() + fd.result(), fk.result()
 
           if st not in ("identical", "ahead"):
-              raise SystemExit(f"release tag '{tag}' points at {sha}, which is not on main (status: {st})")
+            fail(f"points at {sha}, not on main (status: {st})")
 
-          seen = {}
-          for r in raw_runs:
-              rid = r.get("id")
-              if (
-                  isinstance(rid, int)
-                  and (r.get("head_repository") or {}).get("full_name") == repo
-                  and r.get("head_sha") == sha
-                  and r.get("status") == "completed"
-                  and r.get("event") in ("push", "workflow_dispatch")
-              ):
-                  seen[rid] = r
-          okey = lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0)
-          ci_runs = sorted(seen.values(), key=okey)
-          if not ci_runs:
-              raise SystemExit(f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run on {sha}")
+          seen = {
+            r["id"]: r for r in raw_runs
+            if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo
+            and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") in ("push", "workflow_dispatch")
+          }
+          if not seen:
+            fail(f"no completed canonical ci.yml push/workflow_dispatch run on {sha}")
 
-          latest = ci_runs[-1]
-          lid = latest["id"]
+          with cf.ThreadPoolExecutor(max_workers=min(8, len(seen))) as pool:
+            jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in seen}.items()}
+
+          ats = {}
+          for rid, r in seen.items():
+            jts = [iso_ts(j.get("completed_at") or j.get("started_at")) for j in jmap.get(rid, []) if isinstance(j, dict)]
+            mj = max(jts) if jts else 0.0
+            ats[rid] = mj if mj > 0.0 else iso_ts(r.get("updated_at") or r.get("created_at"))
+          ci_runs = sorted(seen.values(), key=lambda r: (ats[r["id"]], int(r.get("run_attempt") or 1), int(r.get("id") or 0)))
+
+          latest, lid = ci_runs[-1], ci_runs[-1]["id"]
           if latest.get("conclusion") != "success":
-              raise SystemExit(f"release tag '{tag}': latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
-
+            fail(f"latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
           pfx = f"{srv}/{repo}/actions/runs/{lid}/"
           if not any(
-              c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
-              and c.get("status") == "completed" and c.get("conclusion") == "success"
-              and (c.get("details_url") or "").startswith(pfx) for c in checks
+            c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
+            and c.get("status") == "completed" and c.get("conclusion") == "success"
+            and (c.get("details_url") or "").startswith(pfx) for c in checks
           ):
-              raise SystemExit(f"release tag '{tag}': no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
-
-          rids = [r["id"] for r in ci_runs]
-          with cf.ThreadPoolExecutor(max_workers=min(8, len(rids))) as pool:
-              jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in rids}.items()}
-
+            fail(f"no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
           if not jmap.get(lid):
-              raise SystemExit(f"release tag '{tag}': canonical ci.yml run {lid} has no job records")
+            fail(f"canonical ci.yml run {lid} has no job records")
 
-          rjobs = {}
+          ejobs, pty_ok = {}, {}
           for r in ci_runs:
-              rid = r["id"]
-              jm = {}
-              for j in jmap.get(rid, []):
-                  jn, jc = j.get("name"), j.get("conclusion")
-                  if not jn:
-                      continue
-                  if rid == lid and jc not in ("success", "skipped"):
-                      raise SystemExit(f"release tag '{tag}': job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
-                  prev = jm.get(jn)
-                  if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
-                      jm[jn] = jc
-              rjobs[rid] = jm
+            rid, jm, bbs = r["id"], {}, {}
+            for j in jmap.get(rid, []):
+              jn, jc = j.get("name"), j.get("conclusion")
+              if not jn: continue
+              if rid == lid and jc not in ("success", "skipped"):
+                fail(f"job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
+              prev = jm.get(jn)
+              if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
+                jm[jn] = jc
+              if jn == "build-bin":
+                for s in j.get("steps") or []:
+                  if isinstance(s, dict) and s.get("name"): bbs[s["name"]] = s.get("conclusion")
+            eff = {k: v for k, v in jm.items() if k != "build-bin"}
+            bb, dl, pok = jm.get("build-bin"), jm.get("darwin-lint"), False
+            if bb not in (None, "skipped"):
+              if dl == "skipped":
+                eff["build-bin(frontend-only)"] = bb
+              elif bb == "success":
+                if dl is not None and (not bbs or bbs.get("workspace unit and integration tests") == "success"):
+                  eff["build-bin(rust)"] = "success"
+                  pok = dl == "success" and bbs.get("install TUI packages for co-located PTY suite") == "success" and bbs.get("TUI real-PTY parity suite") == "success"
+                else:
+                  eff["build-bin(frontend-only)"] = "success"
+              else:
+                eff["build-bin(rust)"] = bb
+            ejobs[rid], pty_ok[rid] = eff, pok
 
-          if rjobs[lid].get("ci-gate") != "success":
-              raise SystemExit(f"release tag '{tag}': admitting ci.yml run {lid} missing passing ci-gate job")
+          if ejobs[lid].get("ci-gate") != "success":
+            fail(f"admitting ci.yml run {lid} missing passing ci-gate job")
 
-          req = ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate")
-          has_baseline = any(
-              (r.get("event") == "push" and rjobs[r["id"]].get("changes") == "success" and rjobs[r["id"]].get("ci-gate") in ("success", "failure"))
-              or (
-                  r.get("event") == "workflow_dispatch"
-                  and rjobs[r["id"]].get("ci-gate") in ("success", "failure")
-                  and all(rjobs[r["id"]].get(n) not in (None, "skipped") for n in req)
-              )
-              for r in ci_runs
-          )
-          if not has_baseline:
-              raise SystemExit(f"release tag '{tag}': no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
+          req = ("changes", "darwin-lint", "build-bin(rust)", "frontend", "docs", "ci-gate")
+          if not any(
+            (r.get("event") == "push" and ejobs[r["id"]].get("changes") == "success" and ejobs[r["id"]].get("ci-gate") in ("success", "failure"))
+            or (r.get("event") == "workflow_dispatch" and ejobs[r["id"]].get("ci-gate") in ("success", "failure") and all(ejobs[r["id"]].get(n) not in (None, "skipped") for n in req))
+            for r in ci_runs
+          ):
+            fail(f"no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
 
           last_ns = {}
           for idx, r in enumerate(ci_runs):
-              for jn, jc in rjobs[r["id"]].items():
-                  if jc != "skipped":
-                      last_ns[jn] = (idx, r["id"], jc)
+            for jn, jc in ejobs[r["id"]].items():
+              if jc != "skipped": last_ns[jn] = (idx, r["id"], jc)
 
           for jn, (idx, rid, jc) in sorted(last_ns.items()):
-              if jc == "success":
-                  continue
-              if jn == "tui" and any(
-                  rjobs[ci_runs[k]["id"]].get("build-bin") == "success"
-                  and rjobs[ci_runs[k]["id"]].get("darwin-lint") == "success"
-                  for k in range(idx + 1, len(ci_runs))
-              ):
-                  continue
-              raise SystemExit(f"release tag '{tag}': job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
+            if jc == "success": continue
+            if jn == "tui" and any(pty_ok[ci_runs[k]["id"]] for k in range(idx + 1, len(ci_runs))): continue
+            if jn == "build-bin(frontend-only)" and any(ejobs[ci_runs[k]["id"]].get("build-bin(rust)") == "success" for k in range(idx + 1, len(ci_runs))): continue
+            fail(f"job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
 
           print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {lid} and ci-gate.")
           PY
@@ -216,10 +213,12 @@ jobs:
           python3 "$RUNNER_TEMP/release_ci.py" check-existing --marker "$noop_marker"
           if [[ -s "$noop_marker" ]]; then
             echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "active_donor=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # Overlap Cosign Rekor v2 config & TUF root init with donor lookup + download + verify.
+          # Overlap Cosign Rekor v2 config & TUF root init with instant donor lookup (0s wait so
+          # release-publish is never held while polling an in-flight prebuild).
           (
             set -euo pipefail
             cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
@@ -230,7 +229,7 @@ jobs:
           donor_ready="$RUNNER_TEMP/donor-ready.json"
           rm -f "$donor_ready"
           donor_rc=0
-          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" || donor_rc=$?
+          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 0 || donor_rc=$?
           if [[ "$donor_rc" -ne 0 ]]; then
             pkill -P "$cosign_init_pid" 2>/dev/null || true
             kill "$cosign_init_pid" 2>/dev/null || true
@@ -249,6 +248,39 @@ jobs:
           python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
           python3 "$RUNNER_TEMP/release_ci.py" publish
           echo "published=true" >> "$GITHUB_OUTPUT"
+
+  await-donor:
+    name: await prebuilt release assets
+    needs: [fast-release]
+    if: >-
+      always() && !cancelled() && github.ref_type == 'tag' &&
+      needs.fast-release.result == 'success' &&
+      needs.fast-release.outputs.published == 'false' &&
+      needs.fast-release.outputs.active_donor == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      donor_ready: ${{ steps.wait.outputs.donor_ready }}
+    steps:
+      - id: wait
+        name: Poll in-flight prebuild outside release-publish queue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/release_ci.py"
+          donor_ready="$RUNNER_TEMP/donor-ready.json"
+          rm -f "$donor_ready"
+          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 900
 
   plan:
     name: plan release build
@@ -287,13 +319,15 @@ jobs:
 
   build:
     name: build ${{ matrix.target }}
-    needs: [fast-release, plan]
+    needs: [fast-release, await-donor, plan]
     if: >-
       always() && !cancelled() &&
       ((github.ref_type != 'tag' && needs.plan.result == 'success' &&
         (needs.plan.outputs.mode == 'prebuild' || needs.plan.outputs.mode == 'warm-cache')) ||
        (github.ref_type == 'tag' && needs.fast-release.result == 'success' &&
-        needs.fast-release.outputs.published == 'false'))
+        needs.fast-release.outputs.published == 'false' &&
+        (needs.fast-release.outputs.active_donor != 'true' ||
+         (needs.await-donor.result == 'success' && needs.await-donor.outputs.donor_ready != 'true'))))
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
@@ -523,12 +557,13 @@ jobs:
 
   fallback-release:
     name: publish GitHub release (fallback)
-    needs: [fast-release, build]
+    needs: [fast-release, await-donor, build]
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' &&
       needs.fast-release.result == 'success' &&
       needs.fast-release.outputs.published == 'false' &&
-      needs.build.result == 'success'
+      ((needs.await-donor.result == 'success' && needs.await-donor.outputs.donor_ready == 'true') ||
+       needs.build.result == 'success')
     concurrency:
       group: release-publish
       cancel-in-progress: false
@@ -539,6 +574,7 @@ jobs:
       contents: write
       checks: read
       actions: read
+      pull-requests: read
       id-token: write
     steps:
       - name: Validate release tag and main ci-gate
@@ -548,138 +584,135 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import concurrent.futures as cf, json, os, re, urllib.error, urllib.request
+          import concurrent.futures as cf, datetime as dt, json, os, re, urllib.error, urllib.request
 
-          tag = os.environ["GITHUB_REF_NAME"]
+          tag, repo, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          def fail(m): raise SystemExit(f"release tag '{tag}': {m}")
           if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
-              raise SystemExit(f"release tag '{tag}' must match vx.x.x[-suffix]")
-
+            fail("must match vx.x.x[-suffix]")
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           srv = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
-          hdrs = {
-              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-              "User-Agent": "hya-release-workflow",
-          }
+          hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hya-release-workflow"}
 
-          def gh_get(path):
-              req = urllib.request.Request(f"{api}/repos/{repo}/{path}", headers=hdrs)
-              try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      return json.loads(resp.read().decode("utf-8"))
-              except urllib.error.HTTPError as exc:
-                  raise SystemExit(f"GitHub API GET {path} failed ({exc.code}): {exc.read().decode('utf-8', 'replace')}")
+          def gh_get(p):
+            try:
+              with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/{p}", headers=hdrs), timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+              raise SystemExit(f"GET {p} failed ({e.code}): {e.read().decode('utf-8', 'replace')}")
 
-          def gh_pag(path, key):
-              out, page, sep = [], 1, "&" if "?" in path else "?"
-              while True:
-                  batch = (gh_get(f"{path}{sep}per_page=100&page={page}") or {}).get(key, [])
-                  out.extend(batch)
-                  if len(batch) < 100:
-                      return out
-                  page += 1
+          def gh_pag(p, k):
+            out, pg, sep = [], 1, "&" if "?" in p else "?"
+            while True:
+              b = (gh_get(f"{p}{sep}per_page=100&page={pg}") or {}).get(k, [])
+              out.extend(b)
+              if len(b) < 100: return out
+              pg += 1
+
+          def iso_ts(v):
+            if not isinstance(v, str) or not v.strip(): return 0.0
+            s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], v.strip())
+            if s.endswith("Z"): s = s[:-1] + "+00:00"
+            try: t = dt.datetime.fromisoformat(s)
+            except ValueError: return 0.0
+            return (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
 
           with cf.ThreadPoolExecutor(max_workers=4) as pool:
-              f_cmp = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
-              f_push = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
-              f_disp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
-              f_chk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
-              st = f_cmp.result().get("status")
-              raw_runs = f_push.result() + f_disp.result()
-              checks = f_chk.result()
+            fc = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
+            fp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
+            fd = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
+            fk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
+            st, raw_runs, checks = fc.result().get("status"), fp.result() + fd.result(), fk.result()
 
           if st not in ("identical", "ahead"):
-              raise SystemExit(f"release tag '{tag}' points at {sha}, which is not on main (status: {st})")
+            fail(f"points at {sha}, not on main (status: {st})")
 
-          seen = {}
-          for r in raw_runs:
-              rid = r.get("id")
-              if (
-                  isinstance(rid, int)
-                  and (r.get("head_repository") or {}).get("full_name") == repo
-                  and r.get("head_sha") == sha
-                  and r.get("status") == "completed"
-                  and r.get("event") in ("push", "workflow_dispatch")
-              ):
-                  seen[rid] = r
-          okey = lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0)
-          ci_runs = sorted(seen.values(), key=okey)
-          if not ci_runs:
-              raise SystemExit(f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run on {sha}")
+          seen = {
+            r["id"]: r for r in raw_runs
+            if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo
+            and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") in ("push", "workflow_dispatch")
+          }
+          if not seen:
+            fail(f"no completed canonical ci.yml push/workflow_dispatch run on {sha}")
 
-          latest = ci_runs[-1]
-          lid = latest["id"]
+          with cf.ThreadPoolExecutor(max_workers=min(8, len(seen))) as pool:
+            jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in seen}.items()}
+
+          ats = {}
+          for rid, r in seen.items():
+            jts = [iso_ts(j.get("completed_at") or j.get("started_at")) for j in jmap.get(rid, []) if isinstance(j, dict)]
+            mj = max(jts) if jts else 0.0
+            ats[rid] = mj if mj > 0.0 else iso_ts(r.get("updated_at") or r.get("created_at"))
+          ci_runs = sorted(seen.values(), key=lambda r: (ats[r["id"]], int(r.get("run_attempt") or 1), int(r.get("id") or 0)))
+
+          latest, lid = ci_runs[-1], ci_runs[-1]["id"]
           if latest.get("conclusion") != "success":
-              raise SystemExit(f"release tag '{tag}': latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
-
+            fail(f"latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
           pfx = f"{srv}/{repo}/actions/runs/{lid}/"
           if not any(
-              c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
-              and c.get("status") == "completed" and c.get("conclusion") == "success"
-              and (c.get("details_url") or "").startswith(pfx) for c in checks
+            c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
+            and c.get("status") == "completed" and c.get("conclusion") == "success"
+            and (c.get("details_url") or "").startswith(pfx) for c in checks
           ):
-              raise SystemExit(f"release tag '{tag}': no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
-
-          rids = [r["id"] for r in ci_runs]
-          with cf.ThreadPoolExecutor(max_workers=min(8, len(rids))) as pool:
-              jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in rids}.items()}
-
+            fail(f"no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
           if not jmap.get(lid):
-              raise SystemExit(f"release tag '{tag}': canonical ci.yml run {lid} has no job records")
+            fail(f"canonical ci.yml run {lid} has no job records")
 
-          rjobs = {}
+          ejobs, pty_ok = {}, {}
           for r in ci_runs:
-              rid = r["id"]
-              jm = {}
-              for j in jmap.get(rid, []):
-                  jn, jc = j.get("name"), j.get("conclusion")
-                  if not jn:
-                      continue
-                  if rid == lid and jc not in ("success", "skipped"):
-                      raise SystemExit(f"release tag '{tag}': job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
-                  prev = jm.get(jn)
-                  if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
-                      jm[jn] = jc
-              rjobs[rid] = jm
+            rid, jm, bbs = r["id"], {}, {}
+            for j in jmap.get(rid, []):
+              jn, jc = j.get("name"), j.get("conclusion")
+              if not jn: continue
+              if rid == lid and jc not in ("success", "skipped"):
+                fail(f"job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
+              prev = jm.get(jn)
+              if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
+                jm[jn] = jc
+              if jn == "build-bin":
+                for s in j.get("steps") or []:
+                  if isinstance(s, dict) and s.get("name"): bbs[s["name"]] = s.get("conclusion")
+            eff = {k: v for k, v in jm.items() if k != "build-bin"}
+            bb, dl, pok = jm.get("build-bin"), jm.get("darwin-lint"), False
+            if bb not in (None, "skipped"):
+              if dl == "skipped":
+                eff["build-bin(frontend-only)"] = bb
+              elif bb == "success":
+                if dl is not None and (not bbs or bbs.get("workspace unit and integration tests") == "success"):
+                  eff["build-bin(rust)"] = "success"
+                  pok = dl == "success" and bbs.get("install TUI packages for co-located PTY suite") == "success" and bbs.get("TUI real-PTY parity suite") == "success"
+                else:
+                  eff["build-bin(frontend-only)"] = "success"
+              else:
+                eff["build-bin(rust)"] = bb
+            ejobs[rid], pty_ok[rid] = eff, pok
 
-          if rjobs[lid].get("ci-gate") != "success":
-              raise SystemExit(f"release tag '{tag}': admitting ci.yml run {lid} missing passing ci-gate job")
+          if ejobs[lid].get("ci-gate") != "success":
+            fail(f"admitting ci.yml run {lid} missing passing ci-gate job")
 
-          req = ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate")
-          has_baseline = any(
-              (r.get("event") == "push" and rjobs[r["id"]].get("changes") == "success" and rjobs[r["id"]].get("ci-gate") in ("success", "failure"))
-              or (
-                  r.get("event") == "workflow_dispatch"
-                  and rjobs[r["id"]].get("ci-gate") in ("success", "failure")
-                  and all(rjobs[r["id"]].get(n) not in (None, "skipped") for n in req)
-              )
-              for r in ci_runs
-          )
-          if not has_baseline:
-              raise SystemExit(f"release tag '{tag}': no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
+          req = ("changes", "darwin-lint", "build-bin(rust)", "frontend", "docs", "ci-gate")
+          if not any(
+            (r.get("event") == "push" and ejobs[r["id"]].get("changes") == "success" and ejobs[r["id"]].get("ci-gate") in ("success", "failure"))
+            or (r.get("event") == "workflow_dispatch" and ejobs[r["id"]].get("ci-gate") in ("success", "failure") and all(ejobs[r["id"]].get(n) not in (None, "skipped") for n in req))
+            for r in ci_runs
+          ):
+            fail(f"no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
 
           last_ns = {}
           for idx, r in enumerate(ci_runs):
-              for jn, jc in rjobs[r["id"]].items():
-                  if jc != "skipped":
-                      last_ns[jn] = (idx, r["id"], jc)
+            for jn, jc in ejobs[r["id"]].items():
+              if jc != "skipped": last_ns[jn] = (idx, r["id"], jc)
 
           for jn, (idx, rid, jc) in sorted(last_ns.items()):
-              if jc == "success":
-                  continue
-              if jn == "tui" and any(
-                  rjobs[ci_runs[k]["id"]].get("build-bin") == "success"
-                  and rjobs[ci_runs[k]["id"]].get("darwin-lint") == "success"
-                  for k in range(idx + 1, len(ci_runs))
-              ):
-                  continue
-              raise SystemExit(f"release tag '{tag}': job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
+            if jc == "success": continue
+            if jn == "tui" and any(pty_ok[ci_runs[k]["id"]] for k in range(idx + 1, len(ci_runs))): continue
+            if jn == "build-bin(frontend-only)" and any(ejobs[ci_runs[k]["id"]].get("build-bin(rust)") == "success" for k in range(idx + 1, len(ci_runs))): continue
+            fail(f"job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
 
           print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {lid} and ci-gate.")
           PY
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - if: needs.build.result == 'success'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-assets-*
           path: artifacts
@@ -690,6 +723,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          BUILD_RESULT: ${{ needs.build.result }}
         run: |
           set -euo pipefail
           curl -fsSL \
@@ -703,7 +737,11 @@ jobs:
           export VERSION
           meta_env="$RUNNER_TEMP/fallback-meta.env"
           rm -f "$meta_env"
-          python3 "$RUNNER_TEMP/release_ci.py" fallback-prepare "$VERSION" "$meta_env"
+          if [[ "$BUILD_RESULT" == "success" ]]; then
+            python3 "$RUNNER_TEMP/release_ci.py" fallback-prepare "$VERSION" "$meta_env"
+          else
+            GITHUB_ENV="$meta_env" python3 "$RUNNER_TEMP/release_ci.py" validate
+          fi
           set -a
           # shellcheck source=/dev/null
           source "$meta_env"
@@ -716,7 +754,36 @@ jobs:
             exit 0
           fi
 
-          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
-          cosign initialize
+          if [[ "$BUILD_RESULT" == "success" ]]; then
+            cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+            cosign initialize
+          else
+            (
+              set -euo pipefail
+              cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+              cosign initialize
+            ) &
+            cosign_init_pid=$!
+
+            donor_ready="$RUNNER_TEMP/donor-ready.json"
+            rm -f "$donor_ready"
+            donor_rc=0
+            python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 0 || donor_rc=$?
+            if [[ "$donor_rc" -ne 0 ]]; then
+              pkill -P "$cosign_init_pid" 2>/dev/null || true
+              kill "$cosign_init_pid" 2>/dev/null || true
+              wait "$cosign_init_pid" 2>/dev/null || true
+              exit "$donor_rc"
+            fi
+            if [[ ! -s "$donor_ready" ]]; then
+              pkill -P "$cosign_init_pid" 2>/dev/null || true
+              kill "$cosign_init_pid" 2>/dev/null || true
+              wait "$cosign_init_pid" 2>/dev/null || true
+              echo "Error: awaited prebuilt donor artifact expired or is no longer available; re-run this release workflow to trigger a clean fallback build." >&2
+              exit 1
+            fi
+            wait "$cosign_init_pid"
+          fi
+
           python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
           python3 "$RUNNER_TEMP/release_ci.py" publish
