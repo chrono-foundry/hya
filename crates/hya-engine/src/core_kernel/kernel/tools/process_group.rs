@@ -231,11 +231,13 @@ impl BudgetGroup {
                     Ok(_) => wait_for_group_stop(pgid).await,
                     Err(e) => Err(e),
                 };
-                g.reap().await;
+                // A killed child may remain stuck in uninterruptible sleep.
+                drop(tokens);
                 let _ = reply.send(fg.and_then(|outcome| {
                     stop?;
                     Ok((outcome, summary))
                 }));
+                g.reap().await;
             }
         });
         let outcome = result.await.map_err(io::Error::other)?;
