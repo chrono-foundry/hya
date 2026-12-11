@@ -244,6 +244,50 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 | `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
 
+#### Identify and cancel a running turn
+
+`TurnRunner` revision 2, introduced in host **0.63.0**, assigns an opaque
+`turn_` + UUIDv7 ID when the host acquires a turn lease. Use
+`ctx.has_interface(dispatch::host::turn_runner::ID, 2)` to check for this
+revision, or require `{ interface_id: 3, min_revision: 2 }` in `bundle.yaml`
+and `BundleAuthor::describe`.
+
+`RunTurn`, `RunTurnWithAdmission`, and `SpawnSessionAndRun` accept an opt-in
+counted frame callback on the existing method IDs. Grant one item of credit
+to start. Once the host acquires the lease, it sends one
+`stream.TurnStarted { session, turn_id }` item before admission and execution.
+For a spawn, `session` is the newly created child. Unary invocations have no
+frame and still await the terminal `TurnOutcome`. An outcome includes
+`turn_id` whenever the call acquired a lease, including when admission skips
+execution or cancellation occurs before the assistant message starts.
+`bundle.AdmitRequest.turn_id` carries that same ID when invoking the admission
+callback. When a turn has no assistant message, its outcome omits
+`message_id` and has no output text.
+
+For example, use the SDK callback to capture the IDs before awaiting the
+outcome. The call needs only the initial credit.
+
+```rust
+let outcome = ctx.host().call_counted(
+    dispatch::host::turn_runner::RUN_TURN,
+    Packet::new(input),
+    std::num::NonZeroU64::MIN,
+    |frame: FrameBatch<wire::stream::TurnStarted, _>| {
+        // Hand the session and turn_id to the code tracking this run.
+        record_started(frame.packet.message);
+        0
+    },
+).await?;
+```
+
+`TurnStatus` includes `turn_id` in `TURN_STATE_RUNNING`, including turns
+started outside `TurnRunner`. Idle status has no ID. Pass the previously
+recorded ID in `CancelTurnRequest.turn_id` to cancel only that turn. The
+host checks the ID and selects the cancellation target atomically.
+A nonmatching ID or an idle session returns `signalled: false`. An empty
+or whitespace-only ID returns `INVALID_ARGUMENT`. Omitting the field
+preserves cancellation of whichever turn is active on the session.
+
 Use `ctx.host().runtime_context().await?` from a driver, BundleApi endpoint, or other native
 bundle call to query `CatalogReader.GetRuntimeContext(Empty)` (method `9`). Declare
 `{ interface_id: 6, min_revision: 2 }` under `runtime.required_interfaces` in `bundle.yaml`

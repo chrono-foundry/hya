@@ -965,6 +965,9 @@ pub struct TurnOutcome {
     #[prost(message, optional, tag = "7")]
     #[serde(rename = "outputBody", skip_serializing_if = "Option::is_none")]
     pub output_body: ::core::option::Option<super::AttachmentRef>,
+    #[prost(string, optional, tag = "8")]
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1018,6 +1021,9 @@ pub struct CancelTurnRequest {
     #[prost(string, optional, tag = "2")]
     #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
     pub reason: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "3")]
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -1039,6 +1045,9 @@ pub struct TurnStatusResponse {
     #[prost(string, optional, tag = "2")]
     #[serde(rename = "diagnostic", skip_serializing_if = "Option::is_none")]
     pub diagnostic: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "3")]
+    #[serde(rename = "turnId", skip_serializing_if = "Option::is_none")]
+    pub turn_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

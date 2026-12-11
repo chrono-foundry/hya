@@ -499,11 +499,15 @@ message TurnOutcome {
   optional string error = 5;
   repeated RouteOutcome route_outcomes = 6;
   AttachmentRef output_body = 7;
+  optional string turn_id = 8;
 }
 
 // Admission executes under the host lease after fenced readiness. The callback may reenter scoped storage.
+// Revision 2 (0.63.0) adds the opt-in counted stream.TurnStarted frame to the
+// three turn-starting methods. Calls without a counted frame callback remain unary.
 service TurnRunner {
   option (hya.native.v3.interface_id) = 3;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc RunTurn(TurnStartInput) returns (TurnOutcome) {
     option (hya.native.v3.method_id) = 1;
@@ -556,6 +560,7 @@ message SpawnSessionAndRunRequest {
 message CancelTurnRequest {
   string session = 1;
   optional string reason = 2;
+  optional string turn_id = 3;
 }
 
 message CancelTurnResponse {
@@ -565,6 +570,7 @@ message CancelTurnResponse {
 message TurnStatusResponse {
   TurnState state = 1;
   optional string diagnostic = 2;
+  optional string turn_id = 3;
 }
 
 message UserTextRequest {

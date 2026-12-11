@@ -760,7 +760,10 @@ pub(super) mod rewrite_host {
 }
 
 pub type DrivenTurnAdmission = Box<
-    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<MessageId>, CoreError>> + Send>>
+    dyn FnOnce(
+            CancellationToken,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<MessageId>, CoreError>> + Send>>
         + Send,
 >;
 
@@ -1245,7 +1248,8 @@ impl SessionEngine {
         sc: &FencedSidecars,
         c: CancellationToken,
     ) -> Result<DrivenTurnEnd, CoreError> {
-        self.run_driven_turn_with_admission(s, t, sc, None, c).await
+        self.run_driven_turn_with_admission(s, t, sc, None, c, MessageId::new())
+            .await
     }
 
     async fn ensure_fenced_sidecar(
@@ -1352,6 +1356,7 @@ impl SessionEngine {
         sidecars: &FencedSidecars,
         admission: Option<DrivenTurnAdmission>,
         cancel: CancellationToken,
+        message: MessageId,
     ) -> Result<DrivenTurnEnd, CoreError> {
         let DrivenTurn {
             agent,
@@ -1371,7 +1376,10 @@ impl SessionEngine {
                         return Ok(DrivenTurnEnd::Finished(FinishReason::Cancelled));
                     }
                 }
-                match admit().await? {
+                let admission_cancel = lease
+                    .as_ref()
+                    .map_or_else(|| cancel.clone(), |lease| lease.bind_cancel(&cancel));
+                match admit(admission_cancel).await? {
                     Some(p) => admitted_prompt = Some(p),
                     None => return Ok(DrivenTurnEnd::Skipped),
                 }
@@ -1382,8 +1390,9 @@ impl SessionEngine {
                     .with_admitted_prompt(admitted_prompt)
             };
             return self
-                .run_turn_with_external_dirs_and_claim(
+                .run_turn_with_message(
                     session,
+                    message,
                     &agent,
                     TurnActivation::Bound(binding),
                     req,
@@ -1397,7 +1406,13 @@ impl SessionEngine {
                 Some(l) => l,
                 None => {
                     return self
-                        .end_queued_turn(session, Some(&claim), admitted_prompt.is_some(), &cancel)
+                        .end_queued_turn(
+                            session,
+                            message,
+                            Some(&claim),
+                            admitted_prompt.is_some(),
+                            &cancel,
+                        )
                         .await
                         .map(DrivenTurnEnd::Finished);
                 }
@@ -1414,7 +1429,7 @@ impl SessionEngine {
             Ok(kept) => kept.unwrap_or_else(|| (Arc::from([]), None, None)),
             Err(e) => {
                 return self
-                    .end_unstarted_turn(lease, ap, &claim, &caller_cancel, Err(e))
+                    .end_unstarted_turn(lease, message, ap, &claim, &caller_cancel, Err(e))
                     .await
                     .map(DrivenTurnEnd::Finished);
             }
@@ -1423,6 +1438,7 @@ impl SessionEngine {
             let end = sidecars.terminate_lost(claim).await;
             self.end_unstarted_turn(
                 lease,
+                message,
                 ap,
                 &claim,
                 &caller_cancel,
@@ -1432,12 +1448,12 @@ impl SessionEngine {
             return Ok(end);
         }
         if let Some(admit) = admission {
-            match admit().await {
+            match admit(cancel.clone()).await {
                 Ok(Some(p)) => admitted_prompt = Some(p),
                 Ok(None) => return Ok(DrivenTurnEnd::Skipped),
                 Err(e) => {
                     return self
-                        .end_unstarted_turn(lease, ap, &claim, &caller_cancel, Err(e))
+                        .end_unstarted_turn(lease, message, ap, &claim, &caller_cancel, Err(e))
                         .await
                         .map(DrivenTurnEnd::Finished);
                 }
@@ -1455,7 +1471,7 @@ impl SessionEngine {
             resources,
             sidecar_tools: tools,
         };
-        let run = self.run_turn_with_external_dirs_and_claim(session, &agent, act, req);
+        let run = self.run_turn_with_message(session, message, &agent, act, req);
         let mut run = Box::pin(async move {
             match hooks {
                 Some(h) => scope_activation_hooks(session, h, run).await,
@@ -1484,16 +1500,16 @@ impl SessionEngine {
     async fn end_unstarted_turn(
         &self,
         lease: TurnLease,
+        message: MessageId,
         ap: bool,
         claim: &ActorClaim,
         caller_cancel: &CancellationToken,
         outcome: Result<FinishReason, CoreError>,
     ) -> Result<FinishReason, CoreError> {
-        let m = MessageId::new();
-        lease.set_message(m, ap);
+        lease.set_message(message, ap);
         self.end_leased_turn(
             lease,
-            m,
+            message,
             Some(claim),
             caller_cancel,
             caller_cancel,
@@ -1506,6 +1522,7 @@ impl SessionEngine {
     async fn end_queued_turn(
         &self,
         s: SessionId,
+        message: MessageId,
         claim: Option<&ActorClaim>,
         ap: bool,
         cancel: &CancellationToken,
@@ -1516,7 +1533,7 @@ impl SessionEngine {
             } else {
                 self.draining()
             };
-            let evs = unstarted_answer(s, MessageId::new(), FinishReason::Cancelled, cause, None);
+            let evs = unstarted_answer(s, message, FinishReason::Cancelled, cause, None);
             self.emit_batch_for_actor(claim, s, evs).await?;
         }
         Ok(FinishReason::Cancelled)
@@ -1527,12 +1544,24 @@ impl SessionEngine {
         session: SessionId,
         agent: &AgentSpec,
         activation: TurnActivation,
-        mut request: TurnRequestContext<'_>,
+        request: TurnRequestContext<'_>,
     ) -> Result<FinishReason, CoreError> {
         let message = request
             .user_call
             .as_ref()
             .map_or_else(MessageId::new, |c| c.message);
+        self.run_turn_with_message(session, message, agent, activation, request)
+            .await
+    }
+
+    async fn run_turn_with_message(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        agent: &AgentSpec,
+        activation: TurnActivation,
+        mut request: TurnRequestContext<'_>,
+    ) -> Result<FinishReason, CoreError> {
         let lease = match request.lease.take() {
             Some(l) if l.session() == session => l,
             Some(_) => {
@@ -1546,6 +1575,7 @@ impl SessionEngine {
                     return self
                         .end_queued_turn(
                             session,
+                            message,
                             request.actor_claim,
                             request.admitted_prompt.is_some(),
                             &request.cancel,

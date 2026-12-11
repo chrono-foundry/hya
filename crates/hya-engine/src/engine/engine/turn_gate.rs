@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId};
+use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +18,7 @@ tokio::task_local! { static HELD_TURNS: Vec<SessionId>; }
 
 pub(super) struct ActiveTurn {
     pub(super) id: u64,
+    pub(super) turn_id: TurnId,
     grant_lifetime: GrantLifetime,
     pub(super) cancel: CancellationToken,
     pub(super) cause: Option<FinishCause>,
@@ -160,10 +161,9 @@ impl TurnGate {
             )
             .into());
         }
-        let (_projection_pin, id) = (
-            self.store.pin_projection(s),
-            self.next_id.fetch_add(1, Ordering::Relaxed),
-        );
+        let _projection_pin = self.store.pin_projection(s);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let turn_id = TurnId::new();
         if let Some((ep, _)) = st.outcomes.get_mut(&s) {
             *ep = ep.wrapping_add(1);
         }
@@ -171,6 +171,7 @@ impl TurnGate {
             s,
             ActiveTurn {
                 id,
+                turn_id,
                 grant_lifetime: self.grants.lifetime(s),
                 cancel: CancellationToken::new(),
                 cause: None,
@@ -186,6 +187,7 @@ impl TurnGate {
             gate: Arc::clone(self),
             session: s,
             id,
+            turn_id,
         };
         Ok(TurnLease {
             hold,
@@ -305,6 +307,7 @@ pub(super) struct TurnHold {
     gate: Arc<TurnGate>,
     session: SessionId,
     id: u64,
+    turn_id: TurnId,
 }
 impl Drop for TurnHold {
     fn drop(&mut self) {
@@ -320,6 +323,10 @@ pub struct TurnLease {
 }
 
 impl TurnLease {
+    pub fn turn_id(&self) -> TurnId {
+        self.hold.turn_id
+    }
+
     fn edit(&self, f: impl FnOnce(&mut ActiveTurn)) {
         if let Some(t) = lock(&self.hold.gate.state)
             .active
@@ -429,6 +436,12 @@ impl SessionEngine {
     }
     pub fn active_turn_identity(&self, s: SessionId) -> Option<u64> {
         lock(&self.turn_gate.state).active.get(&s).map(|t| t.id)
+    }
+    pub fn active_turn_id(&self, s: SessionId) -> Option<TurnId> {
+        lock(&self.turn_gate.state)
+            .active
+            .get(&s)
+            .map(|t| t.turn_id)
     }
     pub fn active_turn_binding(&self, s: SessionId) -> Option<TurnBinding> {
         lock(&self.turn_gate.state)

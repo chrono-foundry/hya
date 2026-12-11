@@ -145,6 +145,17 @@ pub struct CommitReceipt {
     #[serde(rename = "envelopes", skip_serializing_if = "Vec::is_empty")]
     pub envelopes: ::prost::alloc::vec::Vec<super::Envelope>,
 }
+/// One counted item when a TurnRunner call acquires its turn lease.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TurnStarted {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "session", skip_serializing_if = "String::is_empty")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "turnId", skip_serializing_if = "String::is_empty")]
+    pub turn_id: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModelChunk {
     #[prost(oneof = "model_chunk::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8")]

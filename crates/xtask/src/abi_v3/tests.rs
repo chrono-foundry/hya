@@ -135,8 +135,8 @@ fn rejects_breaking_proto_and_c_edits() {
         ),
         (
             HOST,
-            "interface_revision) = 2;",
-            "interface_revision) = 1;",
+            "service CatalogReader {\n  option (hya.native.v3.interface_id) = 6;\n  option (hya.native.v3.interface_revision) = 2;",
+            "service CatalogReader {\n  option (hya.native.v3.interface_id) = 6;\n  option (hya.native.v3.interface_revision) = 1;",
             "requires a revision beyond its interface",
         ),
     ] {

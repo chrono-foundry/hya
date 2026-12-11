@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use std::sync::OnceLock;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use crate::app::InstalledBundleRefresh;
@@ -15,17 +18,21 @@ use crate::engine::{
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::store::SessionStore;
-use crate::tool::host_runtime::{HookPoint, HostRuntime};
+use crate::tool::host_runtime::{
+    HookPoint, HostError, HostRuntime, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+};
 use crate::tool::{PermissionPlane, PermissionPolicy};
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
     AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::{session_store, turn_runner},
     rpc::{CallError, Encoded, Method, WireMessage},
-    wire::host as h,
+    wire::{host as h, stream},
 };
 use serde_json::json;
+use tokio::sync::{Notify, oneshot};
 
 use super::*;
 use crate::tool_loader::Attachment;
@@ -132,11 +139,11 @@ struct Fixture {
 
 impl Fixture {
     async fn build(scripts: Vec<Vec<FakeStep>>, install_hooks: bool) -> Self {
-        Self::build_inner(scripts, install_hooks, true, Vec::new()).await
+        Self::build_inner(scripts, install_hooks, true, Vec::new(), None).await
     }
 
     async fn build_without_direct_load() -> Self {
-        Self::build_inner(Vec::new(), false, false, Vec::new()).await
+        Self::build_inner(Vec::new(), false, false, Vec::new(), None).await
     }
 
     async fn build_inner(
@@ -144,6 +151,7 @@ impl Fixture {
         install_hooks: bool,
         direct_load: bool,
         tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
+        extra_hook: Option<crate::engine::HookEntry>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
@@ -200,6 +208,10 @@ impl Fixture {
             engine = engine.with_hook_chain(crate::engine::HookChain::new(
                 super::hooks::entries(bundle, loaded, &host, false).unwrap(),
             ));
+        }
+        if let Some(hook) = extra_hook {
+            assert!(!install_hooks);
+            engine = engine.with_hook_chain(crate::engine::HookChain::new(vec![hook]));
         }
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
@@ -1660,6 +1672,7 @@ async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
         false,
         true,
         vec![(Arc::new(DelegateProbe), crate::tool::ToolPermission::Task)],
+        None,
     )
     .await;
     let session = run_turn_with_permission_hooks(&f, "delegate twice").await;
@@ -1689,5 +1702,220 @@ async fn v3_permission_ask_names_the_tool_call_on_every_in_call_path() {
         by_tool("write"),
         vec![json!({"path": "nested.md", "content": "nested"})]
     );
+    f.loaded().shutdown().await;
+}
+
+#[derive(Default)]
+struct ParkAdmission {
+    armed: AtomicBool,
+    parked: Notify,
+    waiter: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl NativeHook for ParkAdmission {
+    fn id(&self) -> &str {
+        "test/park-admission"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::TurnAdmit]
+    }
+
+    fn turn_admit(
+        &self,
+        _: NativeTurnAdmitInput,
+    ) -> BoxFuture<'_, Result<NativeTurnAdmitOutcome, HostError>> {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let (tx, rx) = oneshot::channel();
+                *self.waiter.lock().unwrap() = Some(tx);
+                self.parked.notify_one();
+                Ok(NativeTurnAdmitOutcome::Defer { until: rx })
+            } else {
+                Ok(NativeTurnAdmitOutcome::Admit)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn turn_identity_fences_cancel_and_excludes_the_previous_message() {
+    use hya_native_v3_wire::domain::{FinishReason, TurnId};
+
+    let hook = Arc::new(ParkAdmission::default());
+    let f = Fixture::build_inner(
+        vec![vec![
+            FakeStep::Text("previous output".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]],
+        false,
+        true,
+        Vec::new(),
+        Some(crate::engine::HookEntry::new(hook.clone())),
+    )
+    .await;
+    let run = |prompt: &str| h::TurnStartInput {
+        session: f.session(),
+        prompt: Some(prompt.to_owned()),
+        ..Default::default()
+    };
+    let prior = f
+        .rpc(turn_runner::RUN_TURN, run("previous turn"))
+        .await
+        .message;
+    let prior_id = prior.turn_id.unwrap();
+    assert_eq!(
+        prior_id
+            .parse::<TurnId>()
+            .unwrap()
+            .as_uuid()
+            .get_version_num(),
+        7
+    );
+    assert!(prior_id.starts_with("turn_"));
+    assert!(prior.message_id.is_some());
+    assert_eq!(prior.output_text, "previous output");
+
+    let status = || async {
+        f.rpc(
+            turn_runner::TURN_STATUS,
+            w::SessionRef {
+                session: f.session(),
+            },
+        )
+        .await
+        .message
+    };
+    let cancel = async |turn_id| {
+        f.rpc_packet(
+            turn_runner::CANCEL_TURN,
+            Packet::new(h::CancelTurnRequest {
+                session: f.session(),
+                reason: None,
+                turn_id,
+            }),
+        )
+        .await
+    };
+    hook.armed.store(true, Ordering::SeqCst);
+    let current = f.rpc(turn_runner::RUN_TURN, run("cancel before MessageStarted"));
+    tokio::pin!(current);
+    tokio::select! {
+        () = hook.parked.notified() => {}
+        _ = &mut current => panic!("turn finished before reaching the admission hook"),
+    }
+    let running = status().await;
+    assert_eq!(running.state, h::TurnState::Running as i32);
+    let current_id = running.turn_id.unwrap();
+    assert_ne!(current_id, prior_id);
+    assert!(!cancel(Some(prior_id)).await.unwrap().message.signalled);
+    for blank in ["", " \t "] {
+        assert_eq!(
+            cancel(Some(blank.into())).await.unwrap_err().code,
+            hya_native_v3_wire::ffi::STATUS_INVALID_ARGUMENT,
+        );
+    }
+    assert!(
+        cancel(Some(current_id.clone()))
+            .await
+            .unwrap()
+            .message
+            .signalled
+    );
+    let outcome = current.await.message;
+    assert_eq!(outcome.message_id, None);
+    assert_eq!(outcome.finish_reason, w::FinishReason::Cancelled as i32);
+    assert!(outcome.output_text.is_empty());
+    assert_eq!(outcome.turn_id.as_deref(), Some(current_id.as_str()));
+
+    let idle = status().await;
+    assert_eq!(idle.state, h::TurnState::Idle as i32);
+    assert_eq!(idle.turn_id, None);
+    assert!(
+        !cancel(Some(current_id.clone()))
+            .await
+            .unwrap()
+            .message
+            .signalled
+    );
+
+    // A lease acquired outside TurnRunner has an identity and supports legacy cancellation.
+    let lease = f.engine.try_begin_turn(f.root).unwrap();
+    let external = status().await;
+    assert_eq!(external.turn_id, Some(lease.turn_id().to_string()));
+    assert!(!cancel(Some(current_id)).await.unwrap().message.signalled);
+    assert!(cancel(None).await.unwrap().message.signalled);
+    drop(lease);
+    f.loaded().shutdown().await;
+}
+
+#[tokio::test]
+async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() {
+    use hya_native_v3_wire::domain::FinishReason;
+
+    let hook = Arc::new(ParkAdmission::default());
+    let f = Fixture::build_inner(
+        vec![vec![
+            FakeStep::Text("counted output".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]],
+        false,
+        true,
+        Vec::new(),
+        Some(crate::engine::HookEntry::new(hook.clone())),
+    )
+    .await;
+    let peer = f.loaded().client();
+    let turn = h::TurnStartInput {
+        session: f.session(),
+        prompt: Some("counted turn".into()),
+        ..Default::default()
+    };
+    let outcome: Packet<h::TurnOutcome, _> =
+        relay(&peer, 702, 20, Packet::new(turn)).await.unwrap();
+    assert_eq!(outcome.message.output_text, "counted output");
+
+    let skipped: Packet<h::TurnOutcome, _> = relay(
+        &peer,
+        702,
+        21,
+        Packet::new(h::TurnStartInput {
+            session: f.session(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(skipped.message.turn_id.is_some());
+    assert_eq!(skipped.message.message_id, None);
+    assert_eq!(skipped.message.finish_reason, 0);
+
+    // Park the child before MessageStarted so the relay can finish only via the early frame.
+    hook.armed.store(true, Ordering::SeqCst);
+    let started: Packet<stream::TurnStarted, _> = relay(
+        &peer,
+        702,
+        22,
+        Packet::new(h::SpawnSessionAndRunRequest {
+            parent: Some(f.session()),
+            agent: "worker".into(),
+            prompt: "child turn".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let child: SessionId = started.message.session.parse().unwrap();
+    assert_ne!(child, f.root);
+    assert_eq!(
+        f.host
+            .session_metadata(child)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent,
+        Some(f.root)
+    );
+    assert!(started.message.turn_id.starts_with("turn_"));
     f.loaded().shutdown().await;
 }

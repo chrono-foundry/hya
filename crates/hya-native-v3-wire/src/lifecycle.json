@@ -43,7 +43,7 @@
     {
       "name": "hya.native.v3.host.TurnRunner",
       "id": 3,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "RunTurn", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
@@ -270,7 +270,7 @@
     {
       "name": "hya.native.v3.bundle.Admission",
       "id": 106,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Admit", "id": 1, "revision": 1, "introduced_in": "0.55.0"}

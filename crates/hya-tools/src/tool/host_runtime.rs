@@ -9,7 +9,7 @@ pub use hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS;
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartId, ProjectChanges, ProjectId, Projection, SessionId,
-    TokenUsage, ToolCallId, ToolName, ToolSchema, UsagePurpose,
+    TokenUsage, ToolCallId, ToolName, ToolSchema, TurnId, UsagePurpose,
     bundle::{ApiMethod, Bundle, PreparedAgent},
     tool_error::ToolError,
 };
@@ -73,7 +73,7 @@ pub enum TurnStart {
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum TurnStatus {
     Idle,
-    Running,
+    Running(TurnId),
     Completed,
     Cancelled,
     Failed(String),
@@ -199,7 +199,7 @@ dto! {
     #[derive(Eq)] struct BundleClaimRequest { bundle: String, resource_key: String, owner_id: String, ttl_millis: u64, metadata: Value }
     #[derive(Eq)] struct BundleClaimLease { bundle: String, resource_key: String, owner_id: String, epoch: u64, expires_at_millis: i64, metadata: Value }
     #[derive(Eq)] struct TurnSpawnRequest { parent: Option<SessionId>, agent: AgentName, model: Option<ModelRef>, workdir: Option<PathBuf>, title: Option<String>, prompt: String, metadata: Option<Value> }
-    #[derive(Eq)] struct TurnOutcome { session: SessionId, message_id: Option<MessageId>, finish_reason: Option<FinishReason>, output_text: String, error: Option<String>, route_outcomes: Vec<TurnRouteOutcome> }
+    #[derive(Eq)] struct TurnOutcome { session: SessionId, turn_id: Option<TurnId>, message_id: Option<MessageId>, finish_reason: Option<FinishReason>, output_text: String, error: Option<String>, route_outcomes: Vec<TurnRouteOutcome> }
     #[derive(Eq)] struct TurnRouteOutcome { step: u32, candidate_index: u32, model: ModelRef, reasoning: String, failure_class: TurnRouteFailureClass }
     #[derive(Eq)] struct ModelCatalogEntry { provider_id: String, model_id: String, servable: bool, reasoning_variants: Vec<String> }
     #[derive(Eq)] struct ModelCatalogSnapshot { default_model: ModelRef, providers: Vec<String>, models: Vec<ModelCatalogEntry>, categories: BTreeMap<String, Vec<ModelRef>> }
@@ -316,8 +316,15 @@ impl ServiceHealth {
     }
 }
 
+pub type TurnStarted =
+    Box<dyn FnOnce(SessionId, TurnId) -> BoxFuture<'static, Result<(), HostError>> + Send>;
+
 pub trait TurnAdmission: Send + Sync {
-    fn admit<'a>(&'a self) -> BoxFuture<'a, Result<Option<MessageId>, HostError>>;
+    fn admit(
+        &self,
+        turn_id: Option<TurnId>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<MessageId>, HostError>>;
 }
 pub trait NativeDriver: Send + Sync {
     fn name(&self) -> &str;
@@ -392,7 +399,7 @@ pub trait HostRuntime: Send + Sync {
         fn run_turn(_r: TurnStartRequest, _c: CancellationToken) -> TurnOutcome => unavailable("turn runner unavailable");
         fn stop_fenced_sidecar(_c: ActorClaim) -> () => Ok(());
         fn spawn_session_and_run(_r: TurnSpawnRequest, _c: CancellationToken) -> TurnOutcome => unavailable("turn runner unavailable");
-        fn cancel_turn(_s: SessionId, _r: Option<String>) -> bool => unavailable("turn runner unavailable");
+        fn cancel_turn(_s: SessionId, _r: Option<String>, _turn_id: Option<String>) -> bool => unavailable("turn runner unavailable");
         fn turn_status(_s: SessionId) -> TurnStatus => Ok(TurnStatus::Idle);
         fn user_text(_s: SessionId, text: String) -> String => Ok(text);
         fn complete(_r: ModelCallRequest, _c: CancellationToken) -> ModelCallResponse => unavailable("model caller unavailable");
@@ -425,6 +432,7 @@ pub trait HostRuntime: Send + Sync {
         _bundle: &'a str,
         req: TurnStartRequest,
         adm: Option<Arc<dyn TurnAdmission>>,
+        _started: Option<TurnStarted>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
         match adm {
@@ -436,6 +444,7 @@ pub trait HostRuntime: Send + Sync {
         &'a self,
         _bundle: &'a str,
         req: TurnSpawnRequest,
+        _started: Option<TurnStarted>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
         self.spawn_session_and_run(req, cancel)
@@ -448,16 +457,17 @@ pub trait HostRuntime: Send + Sync {
     ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
         Box::pin(async move {
             if req.start == TurnStart::IfIdle
-                && matches!(self.turn_status(req.session).await?, TurnStatus::Running)
+                && matches!(self.turn_status(req.session).await?, TurnStatus::Running(_))
             {
                 return Err(HostError::Conflict(format!(
                     "session `{}` has an active turn",
                     req.session
                 )));
             }
-            if adm.admit().await?.is_none() {
+            if adm.admit(None, cancel.clone()).await?.is_none() {
                 return Ok(TurnOutcome {
                     session: req.session,
+                    turn_id: None,
                     message_id: None,
                     finish_reason: None,
                     output_text: String::new(),

@@ -1053,6 +1053,8 @@ export type ToolSchema = {
   readonly output_schema?: unknown | null
 }
 
+export type TurnId = string
+
 export type UsagePurpose = ("turn") |
 ("title") |
 ("compaction") |
@@ -1641,6 +1643,8 @@ export function isToolPartState(value: unknown): value is ToolPartState {
 export function isToolSchema(value: unknown): value is ToolSchema {
   return isRecord(value) && ("name" in value && isToolName(value["name"])) && ("description" in value && typeof value["description"] === "string") && ("input_schema" in value && true) && (value["output_schema"] === undefined || (value["output_schema"] === null || true))
 }
+
+export function isTurnId(value: unknown): value is TurnId { return typeof value === "string" }
 
 export function isUsagePurpose(value: unknown): value is UsagePurpose {
   return (value === "turn") ||

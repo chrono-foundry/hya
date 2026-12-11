@@ -75,7 +75,7 @@ pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use ids::{
     ActorClaim, ActorEpoch, ConfigGeneration, EventSeq, MemberId, MessageId, OperationId,
     OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
-    SessionId, ToolCallId,
+    SessionId, ToolCallId, TurnId,
 };
 pub use job::{JobEndReason, JobProjection};
 pub use message::{
