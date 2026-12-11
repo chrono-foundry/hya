@@ -1416,6 +1416,59 @@ fn bundle_install_uses_target_alias_over_unusable_registry_bundle() -> TestResul
 }
 
 #[test]
+fn bundle_install_selects_target_version_pinned_by_sibling() -> TestResult {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let scratch = Scratch::new("bundle-sibling-pin")?;
+    prerequisite_registry(
+        &scratch,
+        &[
+            ("consumer", &["local/cap"]),
+            ("suite", &["local/a@1.0.0", "local/consumer"]),
+        ],
+    )?;
+    let root = scratch.0.join("registry");
+    let mut versions = Vec::new();
+    for version in ["1.0.0", "2.0.0"] {
+        let package =
+            prerequisite_package_version(&scratch, "a", version, "overrides: local/cap\n")?;
+        let bytes = std::fs::read(package)?;
+        let filename = format!("a-{version}.hyabundle");
+        // The newest release cannot be downloaded; the sibling pin avoids it.
+        let stored: &[u8] = if version == "2.0.0" {
+            b"corrupt"
+        } else {
+            &bytes
+        };
+        std::fs::write(root.join(&filename), stored)?;
+        versions.push(json!({
+            "version": version, "published_at": "", "requires": [], "runtime_kind": "static",
+            "artifacts": [{ "target": "any", "filename": filename, "download_url": filename,
+                "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len() }],
+        }));
+    }
+    std::fs::write(
+        root.join("v2/bundles/local/a.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 2, "id": "local/a", "publisher": "local", "trust_tier": "local",
+            "versions": versions,
+        }))?,
+    )?;
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    assert_success(
+        "install an unpinned target pinned by its sibling",
+        &run(&["bundle", "install", "-y", "local/a", "local/suite"])?,
+    );
+    let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+    assert!(
+        listed.contains("local/a 1.0.0  active") && !listed.contains("inactive"),
+        "{listed}"
+    );
+    Ok(())
+}
+
+#[test]
 fn bundle_round2_uses_replacement_archive_alias() -> TestResult {
     for has_old_provider in [true, false] {
         let scratch = Scratch::new("bundle-replacement-alias")?;

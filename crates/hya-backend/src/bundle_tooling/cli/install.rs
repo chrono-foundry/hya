@@ -25,7 +25,7 @@ use crate::bundle_tooling::project_install::{
 use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
     RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, SelectedBundle, find_bundle,
-    find_profile, parse_sha256, resolve_selected, select,
+    find_profile, parse_sha256, pin_roots, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::server::BundleListing;
@@ -1577,12 +1577,18 @@ pub(super) async fn install_targets(
         ..*o
     };
     // Targets are installed whatever the plan is, and only their archives
-    // carry the `overrides` and namespace claims the plan needs.
+    // carry the `overrides` and namespace claims the plan needs. Only a
+    // sibling target can pin a target's version.
     let targets_only = ResolveOptions {
         no_deps: true,
         ..ResolveOptions::default()
     };
-    let selected = resolve_selected(&clients, &roots, &target, t.from_source, &targets_only)
+    let pinned = if roots.len() > 1 && !t.no_deps {
+        pin_roots(&clients, &roots, &target, t.from_source).await?
+    } else {
+        roots.clone()
+    };
+    let selected = resolve_selected(&clients, &pinned, &target, t.from_source, &targets_only)
         .await
         .map_err(install_resolution_error)?
         .bundles;

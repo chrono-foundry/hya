@@ -1587,6 +1587,47 @@ pub(crate) async fn resolve_selected(
     from_source: bool,
     options: &ResolveOptions,
 ) -> anyhow::Result<ResolvedInstall> {
+    let (resolved, _, result) = converge(clients, roots, target, from_source, options).await?;
+    result?;
+    Ok(resolved)
+}
+
+/// `roots` pinned to the versions a registry-only resolution selects for
+/// them. A failed edge only means the real plan decides; it reports errors.
+pub(crate) async fn pin_roots(
+    clients: &[RegistryClient],
+    roots: &[BundleSpec],
+    target: &ArtifactTarget,
+    from_source: bool,
+) -> anyhow::Result<Vec<BundleSpec>> {
+    let (_, pins, _) = converge(
+        clients,
+        roots,
+        target,
+        from_source,
+        &ResolveOptions::default(),
+    )
+    .await?;
+    Ok(roots
+        .iter()
+        .map(|r| BundleSpec {
+            id: r.id.clone(),
+            version: pins.get(&r.id).cloned(),
+        })
+        .collect())
+}
+
+async fn converge(
+    clients: &[RegistryClient],
+    roots: &[BundleSpec],
+    target: &ArtifactTarget,
+    from_source: bool,
+    options: &ResolveOptions,
+) -> anyhow::Result<(
+    ResolvedInstall,
+    BTreeMap<String, Version>,
+    anyhow::Result<()>,
+)> {
     let mut roots: Vec<_> = roots.iter().collect();
     roots.sort_by(|l, r| l.id.cmp(&r.id));
     let mut root_pins = BTreeMap::new();
@@ -1635,11 +1676,11 @@ pub(crate) async fn resolve_selected(
             result = result.and(visit);
         }
         if st.pins == st.observed {
-            result?;
-            return Ok(ResolvedInstall {
+            let resolved = ResolvedInstall {
                 bundles: st.out,
                 installed_prerequisites: st.installed_prerequisites,
-            });
+            };
+            return Ok((resolved, st.pins, result));
         }
         std::mem::swap(&mut st.pins, &mut st.observed);
     }
