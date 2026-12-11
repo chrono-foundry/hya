@@ -1334,7 +1334,7 @@ fn bundle_round2_activation_reports_only_requested_targets() -> TestResult {
 }
 
 #[test]
-fn bundle_round2_reuses_alias_from_same_id_upgrade() -> TestResult {
+fn bundle_install_refuses_alias_from_pinned_provider_upgrade() -> TestResult {
     let scratch = Scratch::new("bundle-upgrade-provider")?;
     prerequisite_registry(
         &scratch,
@@ -1351,18 +1351,67 @@ fn bundle_round2_reuses_alias_from_same_id_upgrade() -> TestResult {
         "install initial provider",
         &run(&["bundle", "install", "-y", "provider.hyabundle"])?,
     );
+    // The 2.0.0 archive's aliases are unknown until it is acquired, so the
+    // plan cannot keep using 1.0.0's alias.
     let out = run(&["bundle", "install", "-y", "local/suite"])?;
-    assert_success("upgrade alias provider through a pin", &out);
-    let installed = String::from_utf8(out.stdout)?;
+    assert!(!out.status.success(), "{}", combined_text(&out));
     assert!(
-        installed.contains("replaced local/provider 2.0.0 scope=user generation=2"),
-        "{installed}"
+        String::from_utf8(out.stderr.clone())?.contains(
+            "local/net-cap is provided by local/provider 1.0.0, which this install replaces with 2.0.0; install local/provider@2.0.0 first, then retry"
+        ),
+        "{}",
+        combined_text(&out)
     );
+    let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
     assert!(
-        installed.contains("installed local/app 1.0.0 scope=user generation=2"),
-        "{installed}"
+        listed.contains("local/provider 1.0.0") && !listed.contains("local/app"),
+        "{listed}"
     );
+    assert_success(
+        "follow the advice",
+        &run(&["bundle", "install", "-y", "local/provider@2.0.0"])?,
+    );
+    assert_success("retry", &run(&["bundle", "install", "-y", "local/suite"])?);
+    Ok(())
+}
 
+#[test]
+fn bundle_install_uses_target_alias_over_unusable_registry_bundle() -> TestResult {
+    let mut results = Vec::new();
+    for targets in [
+        ["local/new-owner", "local/mid-app"],
+        ["local/mid-app", "local/new-owner"],
+    ] {
+        let scratch = Scratch::new("bundle-target-alias")?;
+        prerequisite_registry(&scratch, &[])?;
+        write_prerequisite_version(&scratch, "common", "2.0.0", &[], "")?;
+        // The overridden bundle conflicts on a pin and cannot be downloaded.
+        write_prerequisite_release(&scratch, "net-cap", &["local/common@1.0.0"], "")?;
+        std::fs::write(scratch.0.join("registry/net-cap.hyabundle"), "corrupt")?;
+        write_prerequisite_release(
+            &scratch,
+            "new-owner",
+            &["local/common@2.0.0"],
+            "overrides: local/net-cap\n",
+        )?;
+        write_prerequisite_release(
+            &scratch,
+            "mid-app",
+            &["local/net-cap", "local/common@2.0.0"],
+            "",
+        )?;
+        let run = |args: &[&str]| scratch.hya().args(args).output();
+        let mut args = vec!["bundle", "install", "-y"];
+        args.extend_from_slice(&targets);
+        assert_success(&format!("install {targets:?}"), &run(&args)?);
+        let listed = String::from_utf8(run(&["bundle", "list"])?.stdout)?;
+        assert!(
+            !listed.contains("local/net-cap") && !listed.contains("inactive"),
+            "{listed}"
+        );
+        results.push(listed);
+    }
+    assert_eq!(results[0], results[1]);
     Ok(())
 }
 

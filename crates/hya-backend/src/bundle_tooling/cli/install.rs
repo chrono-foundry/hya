@@ -24,8 +24,8 @@ use crate::bundle_tooling::project_install::{
 };
 use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
-    RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, ResolvedInstall, SelectedBundle,
-    find_bundle, find_profile, parse_sha256, plan_selected, resolve_selected, select,
+    RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, SelectedBundle, find_bundle,
+    find_profile, parse_sha256, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::server::BundleListing;
@@ -856,7 +856,6 @@ enum AcquiredBundle {
     Project(Box<ReadyProjectBundle>),
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct RegistryClaim {
     id: String,
     namespace: String,
@@ -1530,6 +1529,15 @@ pub(super) async fn install_targets(
         }
     }
 
+    if !needs_registry
+        && !t.no_deps
+        && local
+            .iter()
+            .any(|(pkg, _)| !pkg.prepared.bundles()[0].requires().is_empty())
+    {
+        clients = RegistryConfig::load()?.clients(None)?;
+    }
+
     let (reg, installed) = open_existing_user_state().await?;
     let project = if o.scope == WriteScope::Project {
         try_project_bundles(&project_dir()?)?
@@ -1564,14 +1572,37 @@ pub(super) async fn install_targets(
         .map(|b| b.identity().id.as_str())
         .collect::<BTreeSet<_>>()
     });
-    let plan_options = |claims: &[RegistryClaim]| -> anyhow::Result<ResolveOptions> {
-        let mut options = ResolveOptions {
-            no_deps: t.no_deps,
-            ..ResolveOptions::default()
-        };
-        if t.no_deps {
-            return Ok(options);
-        }
+    let opts = RegOpts {
+        require_official: req_off,
+        ..*o
+    };
+    // Targets are installed whatever the plan is, and only their archives
+    // carry the `overrides` and namespace claims the plan needs.
+    let targets_only = ResolveOptions {
+        no_deps: true,
+        ..ResolveOptions::default()
+    };
+    let selected = resolve_selected(&clients, &roots, &target, t.from_source, &targets_only)
+        .await
+        .map_err(install_resolution_error)?
+        .bundles;
+    let fetched = acquire_selected(
+        selected.clone(),
+        &installed,
+        reg.as_ref(),
+        &target,
+        t.auto_toolchain,
+        &opts,
+    )
+    .await?;
+    let mut acquired: Vec<_> = selected.into_iter().zip(fetched).collect();
+    let mut used = BTreeSet::new();
+    if !t.no_deps {
+        let claims = acquired
+            .iter()
+            .map(|(_, item)| item.registry_claim(&installed))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut options = ResolveOptions::default();
         let mut ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
         let mut project_shadows = BTreeSet::new();
@@ -1663,87 +1694,44 @@ pub(super) async fn install_targets(
                     .push((bundle.identity().id.clone(), req.parse()?));
             }
         }
-        Ok(options)
-    };
-    let opts = RegOpts {
-        require_official: req_off,
-        ..*o
-    };
-    let mut registry_loaded = needs_registry;
-    let mut claims = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut acquired: BTreeMap<String, (SelectedBundle, AcquiredBundle)> = BTreeMap::new();
-    let (registry, used) = loop {
-        let options = plan_options(&claims)?;
-        let ResolvedInstall {
-            bundles,
-            installed_prerequisites,
-            mut error,
-        } = plan_selected(&clients, &roots, &target, t.from_source, &options).await?;
-        let missing = error
-            .as_ref()
-            .is_some_and(|e| matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))));
-        if missing && !registry_loaded {
-            clients = RegistryConfig::load()?.clients(None)?;
-            registry_loaded = true;
-            continue;
-        }
-        if !missing && let Some(error) = error.take() {
-            return Err(install_resolution_error(error));
-        }
-        let needed: Vec<_> = bundles
+        // One plan from the claims known before acquiring prerequisites.
+        // Registry metadata does not carry a prerequisite's own claims.
+        let plan = resolve_selected(&clients, &roots, &target, t.from_source, &options)
+            .await
+            .map_err(install_resolution_error)?;
+        let mut targets = std::mem::take(&mut acquired);
+        let needed: Vec<_> = plan
+            .bundles
             .iter()
-            .filter(|b| {
-                acquired
-                    .get(&b.manifest.id)
-                    .is_none_or(|(prior, _)| !b.same_release(prior))
-            })
+            .filter(|b| !targets.iter().any(|(a, _)| a.same_release(b)))
             .cloned()
             .collect();
-        let fetched = acquire_selected(
-            needed.clone(),
+        let mut fetched = acquire_selected(
+            needed,
             &installed,
             reg.as_ref(),
             &target,
             t.auto_toolchain,
             &opts,
         )
-        .await?;
-        for (b, item) in needed.into_iter().zip(fetched) {
-            acquired.insert(b.manifest.id.clone(), (b, item));
+        .await?
+        .into_iter();
+        for b in plan.bundles {
+            let item = match targets.iter().position(|(a, _)| a.same_release(&b)) {
+                Some(i) => targets.swap_remove(i).1,
+                None => fetched
+                    .next()
+                    .context("acquired fewer releases than planned")?,
+            };
+            acquired.push((b, item));
         }
-        let mut next_claims = bundles
-            .iter()
-            .map(|b| acquired[&b.manifest.id].1.registry_claim(&installed))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        next_claims.sort_unstable();
-        if t.no_deps || next_claims == claims {
-            if let Some(error) = error {
-                return Err(install_resolution_error(error));
-            }
-            let selected = bundles
-                .into_iter()
-                .map(|b| {
-                    let (_, item) = acquired
-                        .remove(&b.manifest.id)
-                        .with_context(|| format!("missing acquired release {}", b.manifest.id))?;
-                    Ok(item)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            break (selected, installed_prerequisites);
-        }
-        // Rebuild from the verified selection rather than accumulating namespace
-        // exclusions or aliases from bundles abandoned by a later pin.
-        ensure!(
-            seen.insert(std::mem::replace(&mut claims, next_claims)),
-            "registry provider selection does not converge"
-        );
-    };
+        used = plan.installed_prerequisites;
+    }
     let mut items = local
         .into_iter()
         .map(|(public, provenance)| prepare_inspected_bundle(public, None, o.scope, provenance))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    items.extend(registry);
+    items.extend(acquired.into_iter().map(|(_, item)| item));
     install_acquired(items, used, &installed, reg, &opts).await
 }
 
@@ -1759,7 +1747,7 @@ fn install_resolution_error(e: anyhow::Error) -> anyhow::Error {
         return e.context(hint);
     }
     if e.chain().count() > 1 && matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))) {
-        return e.context("cannot resolve prerequisite; configure a registry that provides it or retry with --no-deps");
+        return e.context("cannot resolve prerequisite; configure a registry that provides it, install the bundle that provides it through `overrides` first, or retry with --no-deps");
     }
     e
 }

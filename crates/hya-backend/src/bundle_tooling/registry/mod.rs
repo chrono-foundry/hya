@@ -122,7 +122,6 @@ pub(crate) enum ProviderSource {
 pub(crate) struct ResolvedInstall {
     pub(crate) bundles: Vec<SelectedBundle>,
     pub(crate) installed_prerequisites: BTreeSet<String>,
-    pub(crate) error: Option<anyhow::Error>,
 }
 
 #[derive(Default)]
@@ -937,7 +936,14 @@ impl ResolveState<'_> {
             .provided
             .get(id)?
             .iter()
-            .find(|p| pin.is_none_or(|pin| *pin == p.version))
+            .find(|p| pin.is_none_or(|pin| *pin == p.version) && self.replacement(p).is_none())
+    }
+
+    /// The release this install selects instead of provider `p`, when a pin
+    /// on `p`'s own ID replaces it. A replaced provider no longer satisfies
+    /// its aliases: the new release's claims are unknown until it is acquired.
+    fn replacement(&self, p: &PrerequisiteProvider) -> Option<&Version> {
+        self.pins.get(&p.id).filter(|v| **v != p.version)
     }
 
     async fn prefetch(&mut self, roots: &[&BundleSpec]) {
@@ -1039,7 +1045,23 @@ impl ResolveState<'_> {
                 }
                 return Ok(());
             }
-            self.visit_registry(id).await
+            let result = self.visit_registry(id).await;
+            if let Err(error) = &result
+                && is_bundle_not_found(error)
+                && let Some((p, v)) = self.options.provided.get(id).and_then(|ps| {
+                    ps.iter()
+                        .filter(|p| p.id != id)
+                        .find_map(|p| self.replacement(p).map(|v| (p, v)))
+                })
+            {
+                bail!(
+                    "{id} is provided by {} {}, which this install replaces with {v}; install {}@{v} first, then retry",
+                    p.id,
+                    p.version,
+                    p.id
+                );
+            }
+            result
         })
     }
 
@@ -1543,10 +1565,12 @@ pub(crate) async fn find_profile(
     }
     bail!("profile {name:?} not found")
 }
-fn requirement_error(error: anyhow::Error, owner: &str, dependency: &BundleSpec) -> anyhow::Error {
-    if error.chain().count() == 1
+fn is_bundle_not_found(error: &anyhow::Error) -> bool {
+    error.chain().count() == 1
         && matches!(error.downcast_ref(), Some(RegistryError::BundleNotFound(_)))
-    {
+}
+fn requirement_error(error: anyhow::Error, owner: &str, dependency: &BundleSpec) -> anyhow::Error {
+    if is_bundle_not_found(&error) {
         let mut requirement = dependency.id.clone();
         if let Some(version) = &dependency.version {
             requirement.push_str(&format!("@{version}"));
@@ -1557,20 +1581,6 @@ fn requirement_error(error: anyhow::Error, owner: &str, dependency: &BundleSpec)
     }
 }
 pub(crate) async fn resolve_selected(
-    clients: &[RegistryClient],
-    roots: &[BundleSpec],
-    target: &ArtifactTarget,
-    from_source: bool,
-    options: &ResolveOptions,
-) -> anyhow::Result<ResolvedInstall> {
-    let mut result = plan_selected(clients, roots, target, from_source, options).await?;
-    if let Some(error) = result.error.take() {
-        return Err(error);
-    }
-    Ok(result)
-}
-
-pub(crate) async fn plan_selected(
     clients: &[RegistryClient],
     roots: &[BundleSpec],
     target: &ArtifactTarget,
@@ -1625,10 +1635,10 @@ pub(crate) async fn plan_selected(
             result = result.and(visit);
         }
         if st.pins == st.observed {
+            result?;
             return Ok(ResolvedInstall {
                 bundles: st.out,
                 installed_prerequisites: st.installed_prerequisites,
-                error: result.err(),
             });
         }
         std::mem::swap(&mut st.pins, &mut st.observed);
