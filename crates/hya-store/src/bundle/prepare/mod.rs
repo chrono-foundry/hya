@@ -23,13 +23,16 @@ use crate::bundle::validation::{
 use crate::bundle::{
     AgentRole, ApiMethod, ApiScope, Bundle, BundleError, BundleIdentity, BundleSource,
     BundleToolPlane, ChatParamsScope, CliCommand, HandoffPolicy, ModelPolicy, NativeV3Encoding,
-    NativeV3Interface, NativeV3Metadata, PreparedAgent, PreparedApi, PreparedCatalog,
-    PreparedCheck, PreparedJsRuntimeMode, PreparedNativeCapability, PreparedPermissionMode,
-    PreparedProcessExtension, PreparedProcessKind, PreparedResource, PreparedRuntime,
-    PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, Res, ResourceView, SourceFile,
-    all_resources, bail_manifest, check_all, closure_paths, ensure_manifest, invalid_manifest,
-    prepare_native_v3_metadata, require_native_abi,
+    NativeV3Interface, NativeV3Metadata, PreparedAgent, PreparedApi, PreparedBundleProfile,
+    PreparedCatalog, PreparedCheck, PreparedJsRuntimeMode, PreparedNativeCapability,
+    PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind, PreparedResource,
+    PreparedRuntime, PreparedRuntimeKind, PreparedSchema, PreparedServiceRunIn, PreparedServices,
+    PreparedTuiExtension, Res, ResourceView, SourceFile, all_resources, bail_manifest, check_all,
+    closure_paths, ensure_manifest, invalid_manifest, prepare_native_v3_metadata,
+    require_native_abi,
 };
+
+use super::{validate_bundle_profile, validate_services};
 
 const MAX_COMMAND_BYTES: usize = 256 * 1024;
 fn default_check_timeout() -> u64 {
@@ -67,6 +70,8 @@ manifest_dto! {
         #[serde(default)] version_ref: Option<String>,
         identity: BundleIdentity,
         #[serde(default)] runtime: Option<SourceRuntime>,
+        #[serde(default)] profile: Option<PreparedBundleProfile>,
+        #[serde(default)] services: Option<PreparedServices>,
         #[serde(default)] check: Option<SourceCheck>,
         #[serde(default)] namespace: Option<String>,
         #[serde(default)] overrides: Option<String>,
@@ -791,7 +796,21 @@ fn prepare_bundle(
             extensions.sort_by(resource_order);
         }
     }
+    let mut profile = m.profile;
+    if let Some(p) = &mut profile {
+        for value in p.config.values_mut() {
+            value.sort_all_objects();
+        }
+        validate_bundle_profile(&bid, p, &agents)?;
+    }
+    if m.services.is_some() {
+        validate_services(&bid, runtime.as_ref())?;
+    }
     let mut bundle = Bundle {
+        profile,
+        services: m
+            .services
+            .filter(|s| s.run_in == PreparedServiceRunIn::Server),
         format_version: PREPARED_FORMAT_VERSION,
         check: m.check.map(|c| PreparedCheck {
             command: c.command,

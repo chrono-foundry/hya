@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, BufRead as _, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,11 +12,11 @@ use crate::app::bundle_registry::{
     BundleRegistryError, InstalledBundleSummary, NamespaceInstallPolicy, RequiredUnchangedBundle,
     VerifiedInstallCandidate, trust_tier_label,
 };
-use crate::app::config::state_profile;
+use crate::app::config::{ProfileConfig, active_config_path, profile_path, state_profile};
 use crate::app::installed_bundle_refresh::{
     PrerequisiteFailures, bundle_requirements, capabilities, partition_prerequisites,
 };
-use crate::bundle::{PreparedCatalog, TrustTier};
+use crate::bundle::{PreparedBundleProfile, PreparedCatalog, TrustTier};
 use crate::bundle_tooling::PublicPackageInspection;
 use crate::bundle_tooling::admin::{self as bundle_admin, Removed, SelfCheck};
 use crate::bundle_tooling::project_install::{
@@ -80,6 +81,8 @@ pub(super) struct RegOpts<'a> {
     pub(super) scope: WriteScope,
     pub(super) require_official: bool,
     pub(super) yes: bool,
+    // None for upgrades, Some(flag) for installs.
+    pub(super) profile_setup: Option<bool>,
     pub(super) db: &'a str,
     pub(super) fb: &'a FindBackend,
 }
@@ -347,10 +350,132 @@ pub(super) fn format_schema_rows(schemas: &[crate::bundle::PreparedSchema]) -> S
     out
 }
 
+fn profile_contents(id: &str, profile: &PreparedBundleProfile) -> anyhow::Result<String> {
+    let mut table = toml::Table::new();
+    if let Some(description) = &profile.description {
+        table.insert(
+            "description".into(),
+            toml::Value::String(description.clone()),
+        );
+    }
+    if let Some(agent) = &profile.default_agent {
+        table.insert(
+            "default_agent".into(),
+            toml::Value::String(agent.to_string()),
+        );
+    }
+    if !profile.config.is_empty() {
+        let bundles =
+            toml::Table::from_iter([(id.to_owned(), toml::Value::try_from(&profile.config)?)]);
+        table.insert("bundles".into(), toml::Value::Table(bundles));
+    }
+    let _: ProfileConfig = table.clone().try_into()?;
+    Ok(toml::to_string(&table)?)
+}
+
+fn setup_profile(
+    id: &str,
+    profile: Option<&PreparedBundleProfile>,
+    o: &RegOpts<'_>,
+) -> anyhow::Result<()> {
+    let (WriteScope::User, Some(profile), Some(explicit)) = (o.scope, profile, o.profile_setup)
+    else {
+        return Ok(());
+    };
+    let path = profile_path(&active_config_path(), &profile.name)?;
+    let shown = path.display();
+    if o.yes && !explicit {
+        println!("profile: pass --profile-setup to create {shown} if it is missing");
+        return Ok(());
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            println!("profile: preserved existing {shown}");
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect profile {shown}")),
+    }
+    if !explicit {
+        let mut stderr = io::stderr().lock();
+        write!(
+            stderr,
+            "Set up configuration profile {:?} at {shown}? [y/N] ",
+            profile.name
+        )?;
+        stderr.flush()?;
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+
+    let body = profile_contents(id, profile).with_context(|| format!("render profile {shown}"))?;
+    let dir = path.parent().context("profile directory is missing")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(body.as_bytes())?;
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => println!(
+            "profile: created {shown} (use hya --profile {})",
+            profile.name
+        ),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+            println!("profile: preserved existing {shown}")
+        }
+        Err(e) => return Err(e.error).with_context(|| format!("create profile {shown}")),
+    }
+    Ok(())
+}
+
+async fn remove_profile(
+    reg: &BundleRegistry,
+    id: &str,
+    profile: &PreparedBundleProfile,
+) -> anyhow::Result<()> {
+    let path = profile_path(&active_config_path(), &profile.name)?;
+    let shown = path.display();
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspect profile {shown}")),
+    };
+    let (catalogs, _) = reg
+        .listing_catalogs()
+        .await
+        .map_err(bundle_admin::store_error)?;
+    if catalogs
+        .iter()
+        .flat_map(PreparedCatalog::bundles)
+        .any(|bundle| {
+            bundle
+                .profile()
+                .is_some_and(|declared| declared.name == profile.name)
+        })
+    {
+        println!("profile: kept {shown} (still declared by a user bundle)");
+        return Ok(());
+    }
+    if metadata.is_file() && fs::read(&path)? == profile_contents(id, profile)?.as_bytes() {
+        fs::remove_file(&path)?;
+        println!("profile: removed {shown}");
+    } else {
+        println!("profile: kept modified {shown}");
+    }
+    Ok(())
+}
+
+struct Activation {
+    id: String,
+    digest: String,
+    profile: Option<String>,
+}
+
 async fn prove_activation_many(
     db: &str,
     scope: WriteScope,
-    items: &[(String, String)],
+    items: &[Activation],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
@@ -363,7 +488,7 @@ async fn prove_activation_many(
 async fn prove_activation_here(
     db: &str,
     scope: WriteScope,
-    items: &[(String, String)],
+    items: &[Activation],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
@@ -378,18 +503,21 @@ async fn prove_activation_here(
             owned_reg.as_ref()
         }
     };
-    let disabled = match reg_ref {
-        Some(r) => r.disabled_bundle_ids(&state_profile()?).await?,
-        None => BTreeSet::new(),
+    let profile = state_profile()?;
+    let overrides = match reg_ref {
+        Some(r) => r.profile_overrides(&profile).await?,
+        None => Default::default(),
     };
     let selection = crate::bundle::BuiltinBundleSelection::full();
     let directory = (scope == WriteScope::Project)
         .then(project_dir)
         .transpose()?;
     let inventory =
-        bundle_admin::inventory(&state_profile()?, directory.as_deref(), Some(&selection)).await?;
+        bundle_admin::inventory(&profile, directory.as_deref(), Some(&selection)).await?;
     let mut expected: BTreeSet<&str> = BTreeSet::new();
-    for (id, _) in items {
+    let enabled = |item: &Activation| overrides.allows(&profile, &item.id, item.profile.as_deref());
+    for item in items {
+        let id = &item.id;
         if let Some(unmet) = inventory
             .inactive
             .get(&(scope.as_str().to_owned(), id.clone()))
@@ -399,12 +527,12 @@ async fn prove_activation_here(
                 eprint!("; run 'hya bundle enable {prerequisite}'");
             }
             eprintln!();
-        } else if !disabled.contains(id) {
+        } else if enabled(item) {
             expected.insert(id.as_str());
         }
     }
     let inactive = expected.is_empty().then(|| {
-        if items.iter().all(|(id, _)| disabled.contains(id)) {
+        if items.iter().all(|item| !enabled(item)) {
             "installed, disabled"
         } else {
             "installed, inactive"
@@ -435,20 +563,20 @@ async fn prove_activation_here(
                 .message
                 .starts_with(&format!("bundle `{}` is not loaded: ", error.bundle_id))
     });
-    let installed: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+    let installed: BTreeSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
     report_refresh_errors_for(Some(&installed), &body.errors)
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
     if let Some(status) = inactive {
         println!("activation: {status}");
         return Ok(());
     }
-    let missing = items.iter().find_map(|(id, digest)| {
-        (expected.contains(id.as_str())
+    let missing = items.iter().find_map(|item| {
+        (expected.contains(item.id.as_str())
             && !body
                 .bundles
                 .iter()
-                .any(|b| b.id == *id && b.prepared_digest == *digest))
-        .then_some(id.as_str())
+                .any(|b| b.id == item.id && b.prepared_digest == item.digest))
+        .then_some(item.id.as_str())
     });
     if missing.is_none() {
         let idle = body.session_idle_secs.map_or_else(
@@ -556,13 +684,26 @@ pub(super) async fn remove(
         }
     };
     confirm(&sum, "remove", yes)?;
-    match bundle_admin::remove(id, proj.as_deref()).await? {
-        Removed::User { generation } => println!("removed {id} scope=user generation={generation}"),
-        Removed::Project { path } => println!("removed {id} scope=project path={}", path.display()),
-    }
+    let profile = match bundle_admin::remove(id, proj.as_deref()).await? {
+        Removed::User {
+            generation,
+            profile,
+        } => {
+            println!("removed {id} scope=user generation={generation}");
+            profile
+        }
+        Removed::Project { path } => {
+            println!("removed {id} scope=project path={}", path.display());
+            None
+        }
+    };
     let here = refresh_daemon(db, Some(id), fb).await;
     if proj.is_none() {
         refresh_other_profiles(db, fb).await;
+    }
+    if let Some(profile) = &profile {
+        let reg = bundle_admin::open_registry().await?;
+        remove_profile(&reg, id, profile).await?;
     }
     here
 }
@@ -835,6 +976,16 @@ struct BundleMeta {
     digest: String,
     agents: Vec<String>,
     check_cmd: Option<Vec<String>>,
+    profile: Option<PreparedBundleProfile>,
+}
+impl BundleMeta {
+    fn activation(&self) -> Activation {
+        Activation {
+            id: self.id.clone(),
+            digest: self.digest.clone(),
+            profile: self.profile.as_ref().map(|p| p.name.clone()),
+        }
+    }
 }
 struct ReadyUserBundle {
     meta: BundleMeta,
@@ -847,11 +998,7 @@ struct ReadyProjectBundle {
     public: PublicPackageInspection,
 }
 enum AcquiredBundle {
-    Unchanged {
-        required: RequiredUnchangedBundle,
-        version: String,
-        bundle_digest: String,
-    },
+    Unchanged(RequiredUnchangedBundle),
     User(Box<ReadyUserBundle>),
     Project(Box<ReadyProjectBundle>),
 }
@@ -860,6 +1007,7 @@ struct RegistryClaim {
     id: String,
     namespace: String,
     overrides: Option<String>,
+    profile: Option<String>,
     version: Version,
 }
 
@@ -871,15 +1019,14 @@ impl AcquiredBundle {
         let meta = match self {
             Self::User(item) => &item.meta,
             Self::Project(item) => &item.meta,
-            Self::Unchanged {
-                required, version, ..
-            } => {
+            Self::Unchanged(required) => {
                 let b = &installed[&required.bundle_id].bundle;
                 return Ok(RegistryClaim {
                     id: required.bundle_id.clone(),
                     namespace: b.namespace().to_owned(),
                     overrides: b.overrides().map(str::to_owned),
-                    version: version.parse()?,
+                    profile: b.profile().map(|profile| profile.name.clone()),
+                    version: b.identity().version.parse()?,
                 });
             }
         };
@@ -887,6 +1034,7 @@ impl AcquiredBundle {
             id: meta.id.clone(),
             namespace: meta.namespace.clone(),
             overrides: meta.overrides.clone(),
+            profile: meta.profile.as_ref().map(|profile| profile.name.clone()),
             version: meta.version.parse()?,
         })
     }
@@ -923,6 +1071,7 @@ fn prepare_inspected_bundle(
     crate::tool_loader::check_bundle_v3_compatibility(b)?;
     crate::app::bundle_registry::check_reserved_agents(b, &bundle_admin::reserved_agent_ids())?;
     let meta = BundleMeta {
+        profile: b.profile().cloned(),
         id: b.identity().id.clone(),
         namespace: b.namespace().to_owned(),
         overrides: b.overrides().map(str::to_owned),
@@ -1090,7 +1239,7 @@ async fn install_project_ready_list(
             item.meta.version,
             plan.target.display()
         );
-        activation.push((item.meta.id, item.meta.digest));
+        activation.push(item.meta.activation());
     }
     prove_activation_many(o.db, WriteScope::Project, &activation, None, o.fb).await
 }
@@ -1182,6 +1331,7 @@ async fn install_user_ready_list(
             "{verb} {} {} scope=user generation={} trust_tier={tier}",
             meta.id, meta.version, inst.generation
         );
+        setup_profile(&meta.id, meta.profile.as_ref(), o)?;
     }
     Ok(Some(reg))
 }
@@ -1244,7 +1394,7 @@ async fn acquire_selected(
             if !needs_official
                 || (ex.trust_tier == TrustTier::Official && ex.archive_sha256 == Some(art_sha))
             {
-                let (id, ver) = (&b.manifest.id, &b.version.version);
+                let id = &b.manifest.id;
                 b.registry.check_artifact(id, art, strict_eff).await?;
                 ensure!(
                     !strict_eff || art.sigstore_bundle_url.is_some(),
@@ -1254,16 +1404,12 @@ async fn acquire_selected(
                 crate::tool_loader::check_bundle_v3_compatibility(&ex.bundle)?;
                 slots.push((
                     idx,
-                    AcquiredBundle::Unchanged {
-                        required: RequiredUnchangedBundle {
-                            bundle_id: id.clone(),
-                            prepared_digest: ex.prepared_digest.clone(),
-                            source_digest: art_sha,
-                            require_official_archive_sha256: needs_official.then_some(art_sha),
-                        },
-                        version: ver.clone(),
-                        bundle_digest: ex.bundle.digest().to_owned(),
-                    },
+                    AcquiredBundle::Unchanged(RequiredUnchangedBundle {
+                        bundle_id: id.clone(),
+                        prepared_digest: ex.prepared_digest.clone(),
+                        source_digest: art_sha,
+                        require_official_archive_sha256: needs_official.then_some(art_sha),
+                    }),
                 ));
                 continue;
             }
@@ -1405,21 +1551,26 @@ async fn install_acquired(
             }
         })
         .collect();
+    let mut unchanged_profiles = Vec::new();
     let mut activation_items = Vec::new();
     for item in items {
         match item {
-            AcquiredBundle::Unchanged {
-                required,
-                version,
-                bundle_digest,
-            } => {
+            AcquiredBundle::Unchanged(required) => {
                 let id = &required.bundle_id;
-                println!("unchanged {id} {version}");
-                activation_items.push((id.clone(), bundle_digest));
+                let existing = &installed[id];
+                println!("unchanged {id} {}", existing.version);
+                activation_items.push(Activation {
+                    id: id.clone(),
+                    digest: existing.bundle.digest().to_owned(),
+                    profile: existing.bundle.profile().map(|p| p.name.clone()),
+                });
+                if let Some(profile) = existing.bundle.profile() {
+                    unchanged_profiles.push((id.clone(), profile));
+                }
                 required_unchanged.push(required);
             }
             AcquiredBundle::User(u) => {
-                activation_items.push((u.meta.id.clone(), u.meta.digest.clone()));
+                activation_items.push(u.meta.activation());
                 ready_user.push(*u);
             }
             AcquiredBundle::Project(p) => ready_project.push(*p),
@@ -1429,7 +1580,21 @@ async fn install_acquired(
     match o.scope {
         WriteScope::User => {
             let reg = install_user_ready_list(ready_user, reg, &required_unchanged, o).await?;
-            prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
+            for (id, profile) in unchanged_profiles {
+                setup_profile(&id, Some(profile), o)?;
+            }
+            let activated =
+                prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await;
+            if let Some(reg) = &reg {
+                for item in activation_items {
+                    if let Some(old) = installed.get(&item.id).and_then(|old| old.bundle.profile())
+                        && item.profile.as_deref() != Some(old.name.as_str())
+                    {
+                        remove_profile(reg, &item.id, old).await?;
+                    }
+                }
+            }
+            activated
         }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
@@ -1551,14 +1716,6 @@ pub(super) async fn install_targets(
         .iter()
         .map(|(pkg, _)| &pkg.prepared.bundles()[0])
         .collect();
-    let disabled = if !t.no_deps
-        && o.scope == WriteScope::Project
-        && let Some(reg) = &reg
-    {
-        reg.disabled_bundle_ids(&state_profile()?).await?
-    } else {
-        BTreeSet::new()
-    };
     // Project overlays can only reuse bundles from the user catalog that its
     // own scope can satisfy. Disabled bundles still count for installation.
     let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {
@@ -1604,6 +1761,11 @@ pub(super) async fn install_targets(
     let mut acquired: Vec<_> = selected.into_iter().zip(fetched).collect();
     let mut used = BTreeSet::new();
     if !t.no_deps {
+        let profile = state_profile()?;
+        let profile_overrides = match &reg {
+            Some(reg) if o.scope == WriteScope::Project => reg.profile_overrides(&profile).await?,
+            _ => Default::default(),
+        };
         let claims = acquired
             .iter()
             .map(|(_, item)| item.registry_claim(&installed))
@@ -1635,7 +1797,7 @@ pub(super) async fn install_targets(
                 && claims.iter().any(|c| {
                     let shadows_user = o.scope == WriteScope::Project && scope == WriteScope::User;
                     let claims_namespace = if shadows_user {
-                        !disabled.contains(&c.id)
+                        profile_overrides.allows(&profile, &c.id, c.profile.as_deref())
                     } else {
                         o.policy == NamespaceInstallPolicy::OverwriteConflicts
                     };
@@ -1652,7 +1814,7 @@ pub(super) async fn install_targets(
             }
             ids.insert(id.as_str());
             namespaces.insert((scope.as_str(), ns));
-            if scope == WriteScope::Project && !disabled.contains(id) {
+            if scope == WriteScope::Project && profile_overrides.allows_bundle(&profile, bundle) {
                 project_shadows.insert(ns);
             }
             if roots.iter().any(|spec: &BundleSpec| spec.id == *id)

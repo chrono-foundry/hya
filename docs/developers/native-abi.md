@@ -261,7 +261,7 @@ database-backed CLI command routed to a running daemon receives that daemon's co
 pure context, the RPC returns an empty profile and paths and an `UNSPECIFIED` process kind.
 
 Conversely, bundles can export:
-- **`bundle.Service` (`101`):** Background lifecycle (`Start`, `Stop`, `Health`, plus optional `CancelSession` and `WaitSessionIdle`). Spawn background tasks with `ctx.spawn_service(...)` and await `ServiceTask::stop()` on shutdown.
+- **`bundle.Service` (`101`):** Background lifecycle (`Start`, `Stop`, `Health`, plus optional `CancelSession` and `WaitSessionIdle`). Spawn background tasks with `ctx.spawn_service(...)` and await `ServiceTask::stop()` on shutdown. Set `services: { run_in: server }` in `bundle.yaml` to start services only in the server. The default `run_in: all` also starts them in short-lived CLI runtimes. Inside `Start`, use `CatalogReader.GetRuntimeContext` to read the active profile and host process kind.
 - **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`. Drivers can query `GetRuntimeContext` to use the selected profile and config path.
 - **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
 - **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.

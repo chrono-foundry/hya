@@ -349,7 +349,10 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
         .unwrap();
     assert_eq!(
         registry.uninstall("hya/pkg").await.unwrap(),
-        BundleUninstallOutcome::Removed { generation: 2 }
+        BundleUninstallOutcome::Removed {
+            generation: 2,
+            profile: None
+        }
     );
     assert!(registry.snapshot().await.unwrap().bundles.is_empty());
 

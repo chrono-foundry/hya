@@ -75,6 +75,54 @@ hya --profile review
 HYA_PROFILE=review hya exec "Review staged changes against main"
 ```
 
+### Set up a profile from a bundle
+
+A bundle can declare a dedicated configuration profile in `bundle.yaml`:
+
+```yaml
+profile:
+  name: bot
+  description: Background assistant
+  default_agent: bot-agent
+  config:
+    poll_secs: 30
+services:
+  run_in: server
+```
+
+Run `hya bundle install ./bot.hyabundle --profile-setup -y` to create
+`profiles/bot.toml` beside the active `config.toml`. Interactive user-scope
+installs also offer profile setup. With `-y` alone, a user-scope install prints
+a hint for `--profile-setup`. In a batch, setup applies to each user-scope
+bundle that declares a profile. Existing profile files are preserved.
+
+The generated file uses the optional `description` and `default_agent` at the
+top level and writes `config` under `[bundles."<bundle id>"]`. The profile name
+must be a valid configuration profile other than `default`. The bundle defaults
+to enabled in `bot`, including when you create that profile yourself. To enable
+it in another profile, run `hya --profile work bundle enable <bundle-id>`.
+To run its server, use `hya --profile bot server start`.
+
+For a bundle command, place `--profile` and any `--config` override before the
+bundle subcommand, as in `hya --profile bot bot-run`. You can also select the
+configuration profile with `HYA_PROFILE=bot`. If the command is available in
+another dedicated profile, Hya lists that profile and the command to run.
+
+Project-scope installs and removals leave the user's profile files alone.
+Create a project bundle's dedicated profile with `hya profile create <name>`
+if you need it.
+
+When a user-scope bundle is removed or an upgrade drops or renames its
+dedicated profile, Hya removes the old profile file only if it exactly matches
+the contents generated from the old manifest and no installed user-scope
+bundle still declares the profile. The profile's state directory and session
+history are preserved.
+
+For native bundles with the `services` capability, `services.run_in: server`
+limits service startup to the server. The default is `all`, which also allows
+services to start in short-lived CLI processes. Drivers and APIs remain
+callable when the bundle is enabled in the active profile.
+
 ### One server and session history per profile
 
 Each configuration profile keeps its own state, so you can run several background servers side by side—for example an unattended automation server next to your everyday one—and connect to any of them with `hya --profile <name>`:

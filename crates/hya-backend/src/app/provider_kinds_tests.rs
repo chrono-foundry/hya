@@ -49,7 +49,7 @@ async fn failing_provider_bundle_is_skipped_and_marked_unavailable() {
             process_bundle("good-prov", GOOD_PY),
             process_bundle("bad-prov", CRASH_PY),
         ],
-        disabled: Default::default(),
+        profile_overrides: Default::default(),
         unreadable: Vec::new(),
         preloaded: None,
     };

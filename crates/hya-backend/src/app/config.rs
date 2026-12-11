@@ -54,10 +54,10 @@ profile = \"full\"
 ";
 
 macro_rules! cli_slot {
-    ($st:ident: $t:ty; $vs:vis $set:ident, $vc:vis $clr:ident, $vg:vis $get:ident) => {
+    ($st:ident: $t:ty; $vs:vis $set:ident, $vg:vis $get:ident $(, $vc:vis $clr:ident)?) => {
         static $st: RwLock<Option<$t>> = RwLock::new(None);
         $vs fn $set(v: $t) { if let Ok(mut s) = $st.write() { *s = Some(v); } }
-        $vc fn $clr() { if let Ok(mut s) = $st.write() { *s = None; } }
+        $( $vc fn $clr() { if let Ok(mut s) = $st.write() { *s = None; } } )?
         $vg fn $get() -> Option<$t> { $st.read().ok().and_then(|s| s.clone()) }
     };
 }
@@ -85,8 +85,8 @@ macro_rules! str_enum {
 }
 pub(crate) use str_enum;
 
-cli_slot!(CLI_CONFIG: PathBuf; pub(crate) set_cli_config_path, pub(crate) clear_cli_config_path, cli_config_raw);
-cli_slot!(CLI_PROFILE: String; pub set_cli_profile, pub clear_cli_profile, pub cli_profile);
+cli_slot!(CLI_CONFIG: PathBuf; pub(crate) set_cli_config_path, cli_config_raw);
+cli_slot!(CLI_PROFILE: String; pub set_cli_profile, pub cli_profile, pub clear_cli_profile);
 
 pub mod schema {
     #[must_use]
@@ -424,6 +424,17 @@ pub(crate) fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelect
         .builtin)
 }
 
+pub(crate) fn configured_builtin_bundles_for_profile(
+    cfg: &Path,
+    profile: &str,
+) -> anyhow::Result<BuiltinBundleSelection> {
+    Ok(load_layers_for_profile(cfg, &[], Some(profile))?
+        .settings
+        .file
+        .bundles
+        .builtin)
+}
+
 pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     let path = active_config_path();
     if path.exists() {
@@ -587,12 +598,7 @@ pub(crate) type LayerProvenance = BTreeMap<Vec<String>, Vec<CS>>;
 
 pub(crate) fn profile_path(cfg: &Path, name: &str) -> anyhow::Result<PathBuf> {
     ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        crate::bundle::valid_profile_name(name),
         "invalid profile name {name:?}; use ASCII letters, digits, dots, underscores or hyphens"
     );
     Ok(cfg.with_file_name("profiles").join(format!("{name}.toml")))
@@ -995,6 +1001,14 @@ pub(crate) fn load_existing_layers(
     cfg: &Path,
     roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
+    load_layers_for_profile(cfg, roots, None)
+}
+
+fn load_layers_for_profile(
+    cfg: &Path,
+    roots: &[PathBuf],
+    profile: Option<&str>,
+) -> anyhow::Result<EffectiveConfigReport> {
     let base = read_table(cfg).context("parse hya config.toml")?;
     if let Some(b) = &base {
         ensure!(
@@ -1045,7 +1059,9 @@ pub(crate) fn load_existing_layers(
             active = (n.into(), s.clone());
         }
     }
-    let (name, src) = cli_profile()
+    let (name, src) = profile
+        .map(str::to_owned)
+        .or_else(cli_profile)
         .map(|n| (n, CS::Cli("--profile".into())))
         .or_else(|| {
             std::env::var("HYA_PROFILE")

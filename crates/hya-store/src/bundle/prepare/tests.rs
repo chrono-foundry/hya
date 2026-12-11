@@ -1144,3 +1144,54 @@ fn fixture_tool_descriptors_declare_array_items() {
     }
     assert!(missing.is_empty(), "{missing:#?}");
 }
+
+#[test]
+fn bundle_profile_and_services_manifest_validation() -> Result<(), BundleError> {
+    let prepare = |extra: &str| {
+        prepare_package(BundleSource::new(
+            "profile-services",
+            vec![SourceFile::new(
+                "bundle.yaml",
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bot, version: 1.0.0, publisher: acme }}\nagents: [{{ id: bot-agent, role: main }}]\n{extra}"
+                ),
+            )],
+        ))
+    };
+    let native = "runtime: { kind: native, abi_version: 3, capabilities: [services] }\n";
+    let profile = "profile: { name: bot, description: Dedicated bot, default_agent: bot-agent, config: { nested: { b: 2, a: 1 } } }\n";
+    let prepared = prepare(&format!(
+        "{native}{profile}services: {{ run_in: server }}\n"
+    ))?;
+    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest())?;
+    let bundle = &decoded.bundles()[0];
+    assert_eq!(bundle.profile().unwrap().name, "bot");
+    assert_eq!(
+        bundle.service_run_in(),
+        crate::bundle::PreparedServiceRunIn::Server
+    );
+    assert_eq!(
+        prepared.digest(),
+        prepare(&format!(
+            "{native}{}services: {{ run_in: server }}\n",
+            profile.replace("b: 2, a: 1", "a: 1, b: 2")
+        ))?
+        .digest()
+    );
+    assert_eq!(
+        prepare(native)?.digest(),
+        prepare(&format!("{native}services: {{ run_in: all }}\n"))?.digest()
+    );
+    for invalid in [
+        "profile: { name: default }",
+        "profile: { name: '../other' }",
+        "profile: { name: bot, default_agent: missing }",
+        "profile: { name: bot, isolated: true }",
+        "profile: { name: bot, config: { nested: [null] } }",
+        "services: { run_in: server }",
+        "runtime: { kind: native, abi_version: 3 }\nservices: { run_in: server }",
+    ] {
+        assert!(prepare(invalid).is_err(), "accepted {invalid}");
+    }
+    Ok(())
+}

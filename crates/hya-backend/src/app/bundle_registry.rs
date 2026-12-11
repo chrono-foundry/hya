@@ -32,8 +32,14 @@ const PROFILE_TABLES: [&str; 2] = [
     ) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS bundle_notice (id INTEGER PRIMARY KEY, text TEXT NOT NULL)",
 ];
+const PROFILE_ENABLED_TABLE: &str = "CREATE TABLE IF NOT EXISTS bundle_profile_enabled (
+    profile TEXT NOT NULL,
+    bundle_id TEXT NOT NULL,
+    PRIMARY KEY (profile, bundle_id)
+) WITHOUT ROWID";
 const MIGRATION_STATE: &str = "SELECT (SELECT user_version FROM pragma_user_version), \
-     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_disabled')";
+     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_disabled'), \
+     EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_profile_enabled')";
 static SHOW_NOTICES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Registries this process opens print and remove the notices left for the user (the
@@ -106,9 +112,12 @@ pub enum BundleInstallOutcome {
     Replaced { generation: u64 },
     Unchanged { generation: u64 },
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BundleUninstallOutcome {
-    Removed { generation: u64 },
+    Removed {
+        generation: u64,
+        profile: Option<crate::bundle::PreparedBundleProfile>,
+    },
 }
 #[derive(Clone, thiserror::Error, Debug)]
 pub enum BundleRegistryError {
@@ -192,12 +201,31 @@ reg_structs! {
         pub(crate) candidate: BundleInstallCandidate,
         stripped_bundle: Bundle,
     }
-    #[derive(Clone)] pub(crate) struct BundleCliCacheEntry { pub(crate) bundle_id: String, pub(crate) overrides: Option<String>, pub(crate) requires: Vec<String>, pub(crate) cli: Vec<CliCommand> }
+    #[derive(Clone)] pub(crate) struct BundleCliCacheEntry { pub(crate) bundle_id: String, pub(crate) dedicated_profile: Option<String>, pub(crate) overrides: Option<String>, pub(crate) requires: Vec<String>, pub(crate) cli: Vec<CliCommand> }
     #[derive(Clone, Eq, PartialEq)] pub(crate) struct InstalledBundleSummary {
         pub(crate) bundle_id: String, pub(crate) version: String, pub(crate) publisher: String,
         pub(crate) source_digest: [u8; 32], pub(crate) prepared_digest: String,
         pub(crate) trust_tier: TrustTier, pub requires_official_replacement: bool, pub(crate) archive_sha256: Option<[u8; 32]>,
         pub(crate) native_abi_major: Option<u32>, pub(crate) bundle: Bundle,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BundleProfileOverrides {
+    enabled: BTreeSet<String>,
+    pub(crate) disabled: BTreeSet<String>,
+}
+impl BundleProfileOverrides {
+    pub(crate) fn allows(&self, profile: &str, id: &str, dedicated: Option<&str>) -> bool {
+        !self.disabled.contains(id)
+            && (dedicated.is_none_or(|name| name == profile) || self.enabled.contains(id))
+    }
+    pub(crate) fn allows_bundle(&self, profile: &str, bundle: &Bundle) -> bool {
+        self.allows(
+            profile,
+            &bundle.identity().id,
+            bundle.profile().map(|p| p.name.as_str()),
+        )
     }
 }
 
@@ -642,20 +670,41 @@ impl BundleRegistry {
             .await?,
         )
     }
-    /// The bundles disabled in configuration profile `profile`.
-    pub async fn disabled_bundle_ids(
+    pub(crate) async fn profile_overrides(
         &self,
         profile: &str,
-    ) -> Result<BTreeSet<String>, BundleRegistryError> {
-        sqlx::query(
-            "SELECT bundle_id FROM bundle_profile_disabled WHERE profile = ? ORDER BY bundle_id",
+    ) -> Result<BundleProfileOverrides, BundleRegistryError> {
+        let mut overrides = BundleProfileOverrides::default();
+        for (id, enabled) in sqlx::query_as::<_, (String, bool)>(
+            "SELECT bundle_id, 0 FROM bundle_profile_disabled WHERE profile = ?1
+             UNION ALL
+             SELECT bundle_id, 1 FROM bundle_profile_enabled WHERE profile = ?1",
         )
         .bind(profile)
         .fetch_all(&self.pool)
         .await?
-        .into_iter()
-        .map(|r| r.try_get("bundle_id").map_err(Into::into))
-        .collect()
+        {
+            if enabled {
+                overrides.enabled.insert(id);
+            } else {
+                overrides.disabled.insert(id);
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// The bundles explicitly disabled in configuration profile `profile`.
+    pub async fn disabled_bundle_ids(
+        &self,
+        profile: &str,
+    ) -> Result<BTreeSet<String>, BundleRegistryError> {
+        sqlx::query("SELECT bundle_id FROM bundle_profile_disabled WHERE profile = ?")
+            .bind(profile)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|r| r.try_get("bundle_id").map_err(Into::into))
+            .collect()
     }
     pub async fn set_bundle_enabled(
         &self,
@@ -665,23 +714,63 @@ impl BundleRegistry {
     ) -> Result<u64, BundleRegistryError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let cur = Self::generation_in(&mut tx).await?;
-        let sql = if enabled {
-            "DELETE FROM bundle_profile_disabled WHERE profile = ? AND bundle_id = ?"
-        } else {
-            "INSERT OR IGNORE INTO bundle_profile_disabled(profile, bundle_id) VALUES (?, ?)"
-        };
-        let g = if sqlx::query(sql)
-            .bind(profile)
+        let record = sqlx::query(LISTING_MISS_ROW)
             .bind(id)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?
-            .rows_affected()
-            != 0
-        {
-            advance_generation(&mut tx, cur).await?
+            .as_ref()
+            .map(record_from_row_without_archive)
+            .transpose()?;
+        let default = record
+            .as_ref()
+            .and_then(|record| decode_record(record).ok())
+            .map(|prepared| {
+                prepared.bundles()[0]
+                    .profile()
+                    .is_none_or(|p| p.name == profile)
+            });
+        let (opted_in, opted_out): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM bundle_profile_enabled WHERE profile = ?1 AND bundle_id = ?2),
+                    EXISTS (SELECT 1 FROM bundle_profile_disabled WHERE profile = ?1 AND bundle_id = ?2)",
+        )
+        .bind(profile)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        // Project bundles and unreadable user bundles have no known registry default.
+        // Keep an explicit choice for them, including disabling a corrupt bundle.
+        let unchanged = if let Some(default) = default {
+            enabled == (!opted_out && (default || opted_in))
         } else {
-            cur
+            (opted_in, opted_out) == (enabled, !enabled)
         };
+        if unchanged {
+            tx.commit().await?;
+            return Ok(cur);
+        }
+        for sql in [
+            "DELETE FROM bundle_profile_enabled WHERE profile = ?1 AND bundle_id = ?2",
+            "DELETE FROM bundle_profile_disabled WHERE profile = ?1 AND bundle_id = ?2",
+        ] {
+            sqlx::query(sql)
+                .bind(profile)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if default != Some(enabled) {
+            let sql = if enabled {
+                "INSERT INTO bundle_profile_enabled(profile, bundle_id) VALUES (?1, ?2)"
+            } else {
+                "INSERT INTO bundle_profile_disabled(profile, bundle_id) VALUES (?1, ?2)"
+            };
+            sqlx::query(sql)
+                .bind(profile)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let g = advance_generation(&mut tx, cur).await?;
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
         Ok(g)
@@ -1207,6 +1296,22 @@ impl BundleRegistry {
                 state.bundles.remove(loser);
             }
             if needs_write {
+                if let Some(previous) = state.bundles.get(bid) {
+                    let previous_profile = previous.bundle.profile().map(|p| p.name.as_str());
+                    if previous_profile != item.stripped.profile().map(|p| p.name.as_str()) {
+                        // Discard overrides that repeated the previous manifest default.
+                        sqlx::query("DELETE FROM bundle_profile_enabled WHERE bundle_id = ?1 AND (?2 IS NULL OR profile = ?2)")
+                            .bind(bid)
+                            .bind(previous_profile)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("DELETE FROM bundle_profile_disabled WHERE bundle_id = ?1 AND profile <> ?2")
+                            .bind(bid)
+                            .bind(previous_profile)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
                 write_count += 1;
                 let id = item.stripped.identity();
                 let (trust_tier, archive_sha256, sigstore_bundle_json) = match &item.prov {
@@ -1552,6 +1657,11 @@ impl BundleRegistry {
             )
             .await;
         }
+        let profile = state
+            .bundles
+            .get(id)
+            .and_then(|r| r.bundle.profile())
+            .cloned();
         let rem: Vec<_> = state
             .bundles
             .iter()
@@ -1570,7 +1680,10 @@ impl BundleRegistry {
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
         self.reclaim_after_commit().await;
-        Ok(BundleUninstallOutcome::Removed { generation })
+        Ok(BundleUninstallOutcome::Removed {
+            generation,
+            profile,
+        })
     }
 
     async fn lock_archives(&self, exclusive: bool) -> Result<Option<File>, BundleRegistryError> {
@@ -1781,6 +1894,7 @@ impl BundleRegistry {
                 let bundle = &loaded.prepared.bundles()[0];
                 BundleCliCacheEntry {
                     bundle_id: loaded.record.bundle_id,
+                    dedicated_profile: bundle.profile().map(|p| p.name.clone()),
                     overrides: bundle.overrides().map(ToOwned::to_owned),
                     requires: bundle.requires().to_vec(),
                     cli: bundle.cli().to_vec(),
@@ -1862,12 +1976,12 @@ impl BundleRegistry {
     /// every profile and leaves a notice for the next `hya bundle` command, whichever process
     /// does it.
     async fn migrate(pool: &sqlx::SqlitePool) -> Result<(), BundleRegistryError> {
-        let current = |(v, p): (i64, bool)| v == SCHEMA_VERSION && p;
+        let current = |(v, p, d): (i64, bool, bool)| v == SCHEMA_VERSION && p && d;
         if current(sqlx::query_as(MIGRATION_STATE).fetch_one(pool).await?) {
             return Ok(());
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (version, profiled): (i64, bool) =
+        let (version, profiled, has_opt_ins): (i64, bool, bool) =
             sqlx::query_as(MIGRATION_STATE).fetch_one(&mut *tx).await?;
         if version != SCHEMA_VERSION {
             crate::store::embedded_migrator(BUNDLE_MIGRATIONS)
@@ -1914,6 +2028,9 @@ impl BundleRegistry {
                     .execute(&mut *tx)
                     .await?;
             }
+        }
+        if !has_opt_ins {
+            sqlx::query(PROFILE_ENABLED_TABLE).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -2868,10 +2985,12 @@ async fn delete_bundle_rows(
         .execute(&mut **tx)
         .await?
         .rows_affected();
-    sqlx::query("DELETE FROM bundle_profile_disabled WHERE bundle_id = ?")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    for sql in [
+        "DELETE FROM bundle_profile_disabled WHERE bundle_id = ?",
+        "DELETE FROM bundle_profile_enabled WHERE bundle_id = ?",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut **tx).await?;
+    }
     let has_legacy: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_disabled')",
     )
@@ -3899,8 +4018,11 @@ mod tests {
         .await?;
         assert_eq!((version, applied), (5, 5));
 
-        // Enabling in default profile is not undone by legacy row on reconnect.
+        // Migrating an existing per-profile registry must not replay the legacy disables.
         reg.set_bundle_enabled("default", "test/off", true).await?;
+        sqlx::query("DROP TABLE bundle_profile_enabled")
+            .execute(&reg.pool)
+            .await?;
         reg.pool.close().await;
         let reg = BundleRegistry::connect(&path_str).await?;
         assert!(

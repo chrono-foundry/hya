@@ -1289,16 +1289,7 @@ pub fn validate_relations(
             "requires entry `{r}` must be the `<publisher>/<name>` id of another bundle"
         );
     }
-    if let Some(n) = def_a
-        && !agents
-            .iter()
-            .any(|a| a.id == *n && a.role == AgentRole::Main && !a.private)
-    {
-        bail_manifest!(
-            bid,
-            "default_agent `{n}` must name a non-private `role: main` Agent of this bundle"
-        );
-    }
+    validate_default_agent(bid, def_a, agents)?;
     for a in agents {
         if a.can_spawn.iter().any(|t| t.as_str() == SPAWN_ANY_AGENT) && a.can_spawn.len() > 1 {
             bail_manifest!(
@@ -1310,6 +1301,73 @@ pub fn validate_relations(
     }
     Ok(())
 }
+
+fn validate_default_agent(
+    bid: &str,
+    def_a: Option<&AgentName>,
+    agents: &[PreparedAgent],
+) -> Res<()> {
+    if let Some(n) = def_a
+        && !agents
+            .iter()
+            .any(|a| a.id == *n && a.role == AgentRole::Main && !a.private)
+    {
+        bail_manifest!(
+            bid,
+            "default_agent `{n}` must name a non-private `role: main` Agent of this bundle"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a name can be used as a configuration profile's filename stem.
+#[must_use]
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn validate_bundle_profile(
+    bid: &str,
+    p: &PreparedBundleProfile,
+    agents: &[PreparedAgent],
+) -> Res<()> {
+    if p.name == "default" || !valid_profile_name(&p.name) {
+        bail_manifest!(bid, "invalid bundle profile name {:?}", p.name);
+    }
+    validate_default_agent(bid, p.default_agent.as_ref(), agents)?;
+    fn toml_value(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::Number(n) => n.is_i64() || n.is_f64(),
+            serde_json::Value::Array(a) => a.iter().all(toml_value),
+            serde_json::Value::Object(o) => o.values().all(toml_value),
+            _ => true,
+        }
+    }
+    if !p.config.values().all(toml_value) {
+        bail_manifest!(bid, "profile.config must contain TOML-compatible values");
+    }
+    Ok(())
+}
+
+fn validate_services(bid: &str, runtime: Option<&PreparedRuntime>) -> Res<()> {
+    if !runtime.is_some_and(|r| {
+        r.kind == PreparedRuntimeKind::Native
+            && r.capabilities.contains(&PreparedNativeCapability::Services)
+    }) {
+        bail_manifest!(
+            bid,
+            "services requires a native runtime with the services capability"
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_tui(tui: &PreparedTuiExtension, exts: &[PreparedResource]) -> Result<(), String> {
     if tui.api_version != 2 {
         return Err("tui.api_version must be 2".into());
@@ -1846,6 +1904,8 @@ impl Serialize for BundleWithoutDigest<'_> {
             requires,
             default_agent,
             tool_plane,
+            profile,
+            services,
             digest: _,
             agents,
             tools,
@@ -1882,6 +1942,12 @@ impl Serialize for BundleWithoutDigest<'_> {
         }
         if !tool_plane.is_internal_public() {
             map.serialize_entry("tool_plane", tool_plane)?;
+        }
+        if let Some(v) = profile {
+            map.serialize_entry("profile", v)?;
+        }
+        if let Some(v) = services {
+            map.serialize_entry("services", v)?;
         }
         // `serde_json` uses `preserve_order` (`IndexMap`), where `Map::remove("digest")`
         // performs `swap_remove`, moving the last serialized top-level field (`cli` if
@@ -2033,6 +2099,15 @@ fn validate_decoded_catalog(
     validate_prepared_content_digests(b)?;
     native_v3_metadata(b)?;
     validate_relations(id, b.requires(), b.default_agent(), b.agents())?;
+    if let Some(p) = b.profile() {
+        validate_bundle_profile(id, p, b.agents())?;
+    }
+    if let Some(s) = &b.services {
+        validate_services(id, b.runtime())?;
+        if s.run_in == PreparedServiceRunIn::All {
+            return Err(BundleError::NonCanonicalPreparedCatalog);
+        }
+    }
     if prepared_bundle_digest(b)? != b.digest {
         return Err(BundleError::PreparedBundleDigestMismatch {
             bundle_id: id.into(),
@@ -2851,6 +2926,8 @@ mod tests {
 
         // 1. Minimal bundle (no optional fields, no cli)
         let minimal = Bundle {
+            profile: None,
+            services: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/minimal".into(),
@@ -2895,6 +2972,8 @@ mod tests {
         aliases.insert("a".into(), "harness:tool/read".into());
 
         let mut full = Bundle {
+            profile: None,
+            services: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/full".into(),

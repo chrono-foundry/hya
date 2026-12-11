@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::bundle_registry::{BundleCliCacheEntry, BundleRegistry};
+use crate::app::bundle_registry::{BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry};
 use crate::app::installed_bundle_refresh::{
     ActiveBundles, PrerequisiteFailures, UnmetPrerequisites, bundle_registry_path,
     bundle_requirements, partition_prerequisites, resolve_active_bundles, retain_satisfied,
@@ -34,6 +34,66 @@ pub(crate) struct CliContribution {
 pub(crate) struct CliResolution {
     pub(crate) active: Vec<CliContribution>,
     pub(crate) inactive: Vec<(BundleCliCacheEntry, UnmetPrerequisites)>,
+    profile_lookup: Option<ProfileLookup>,
+}
+struct ProfileLookup {
+    registry: BundleRegistry,
+    selection_override: Option<crate::bundle::BuiltinBundleSelection>,
+    current: String,
+    entries: Vec<BundleCliCacheEntry>,
+}
+
+impl CliResolution {
+    pub(crate) async fn profile_hints(
+        &self,
+        parent: &[String],
+        name: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let Some(lookup) = &self.profile_lookup else {
+            return Ok(Vec::new());
+        };
+        let config = super::config::active_config_path();
+        let matches = |entry: &BundleCliCacheEntry| {
+            entry
+                .cli
+                .iter()
+                .any(|cmd| cmd.parent == parent && cmd.name == name)
+        };
+        let profiles: BTreeSet<_> = lookup
+            .entries
+            .iter()
+            .filter(|e| matches(e))
+            .filter_map(|e| e.dedicated_profile.as_deref())
+            .filter(|profile| {
+                *profile != lookup.current
+                    && super::config::profile_path(&config, profile).is_ok_and(|p| p.is_file())
+            })
+            .collect();
+        let mut hints = Vec::new();
+        for profile in profiles {
+            let configured;
+            let selection = match &lookup.selection_override {
+                Some(selection) => selection,
+                None => {
+                    configured =
+                        super::config::configured_builtin_bundles_for_profile(&config, profile)
+                            .with_context(|| {
+                                format!("load bundle selection for profile {profile}")
+                            })?;
+                    &configured
+                }
+            };
+            let overrides = lookup.registry.profile_overrides(profile).await?;
+            let (active, _) = resolve_cli_entries(&lookup.entries, selection, profile, &overrides);
+            hints.extend(
+                active
+                    .into_iter()
+                    .filter(|e| e.dedicated_profile.as_deref() == Some(profile) && matches(e))
+                    .map(|e| (e.bundle_id.clone(), profile.to_owned())),
+            );
+        }
+        Ok(hints)
+    }
 }
 struct ReadOnlyCliHostRuntime {
     config_file: PathBuf,
@@ -57,35 +117,32 @@ pub(crate) async fn cli_resolution_for(
     if bare && bundles.is_some() {
         return Ok(CliResolution::default());
     }
-    let (sel, path) = (
-        crate::app::runtime::builtin_selection_for(bare, bundles)?,
-        bundle_registry_path(),
-    );
-    if pure || sel.is_bare() || !path.is_file() {
+    let selection_override = crate::app::runtime::selection_override(bare, bundles)?;
+    let path = bundle_registry_path();
+    let configured;
+    let selection = match &selection_override {
+        Some(selection) => selection,
+        None => {
+            configured = super::config::configured_builtin_bundles()?;
+            &configured
+        }
+    };
+    if pure || selection_override.as_ref().is_some_and(|s| s.is_bare()) || !path.is_file() {
         return Ok(CliResolution::default());
     }
     let reg = BundleRegistry::connect(&path.to_string_lossy())
         .await
         .context("open bundle registry")?;
-    let (disabled, all) = (
-        reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
+    let profile = crate::app::config::state_profile()?;
+    let (overrides, all) = (
+        reg.profile_overrides(&profile)
             .await
-            .context("read disabled bundle ids")?,
+            .context("read bundle profile overrides")?,
         reg.verified_cli_entries()
             .await
             .context("read verified bundle CLI contributions")?,
     );
-    let (enabled, off): (Vec<_>, Vec<_>) = all
-        .iter()
-        .partition(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id));
-    fn requirements(
-        e: &BundleCliCacheEntry,
-    ) -> crate::app::installed_bundle_refresh::Requirements<'_> {
-        (&e.bundle_id, e.overrides.as_deref(), &e.requires)
-    }
-    let mut blocked = PrerequisiteFailures::default();
-    blocked.add_disabled(off, requirements);
-    let (active, inactive) = partition_prerequisites(enabled, &blocked, requirements);
+    let (active, inactive) = resolve_cli_entries(&all, selection, &profile, &overrides);
     Ok(CliResolution {
         active: active
             .into_iter()
@@ -100,7 +157,36 @@ pub(crate) async fn cli_resolution_for(
             .into_iter()
             .map(|(e, unmet)| (e.clone(), unmet))
             .collect(),
+        profile_lookup: Some(ProfileLookup {
+            registry: reg,
+            selection_override,
+            current: profile,
+            entries: all,
+        }),
     })
+}
+
+fn resolve_cli_entries<'a>(
+    entries: &'a [BundleCliCacheEntry],
+    selection: &crate::bundle::BuiltinBundleSelection,
+    profile: &str,
+    overrides: &BundleProfileOverrides,
+) -> (
+    Vec<&'a BundleCliCacheEntry>,
+    Vec<(&'a BundleCliCacheEntry, UnmetPrerequisites)>,
+) {
+    let (enabled, off): (Vec<_>, Vec<_>) = entries.iter().partition(|e| {
+        selection.is_enabled(&e.bundle_id)
+            && overrides.allows(profile, &e.bundle_id, e.dedicated_profile.as_deref())
+    });
+    fn requirements(
+        e: &BundleCliCacheEntry,
+    ) -> crate::app::installed_bundle_refresh::Requirements<'_> {
+        (&e.bundle_id, e.overrides.as_deref(), &e.requires)
+    }
+    let mut blocked = PrerequisiteFailures::default();
+    blocked.add_disabled(off, requirements);
+    partition_prerequisites(enabled, &blocked, requirements)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_read_only_bundle_api_for(
@@ -259,6 +345,7 @@ fn build_read_only_scope_snapshot(
     let mut pcats = Vec::new();
     let mut blocked = active.prerequisite_failures.clone();
     if !pure {
+        let profile = super::config::state_profile()?;
         let (mut sids, mut sns) = (BTreeSet::new(), BTreeSet::new());
         for root in &trust.trusted_all_roots {
             let Ok(Some(dir)) = contained_bundle_root(root).map_err(|e| {
@@ -293,14 +380,17 @@ fn build_read_only_scope_snapshot(
                 let disabled = bundle_manifests_are_local(&d)
                     && crate::bundle::prepare::read_bundle_identity(&d)
                         .ok()
-                        .is_some_and(|(id, _)| active.disabled.contains(&id));
+                        .is_some_and(|(id, _)| active.profile_overrides.disabled.contains(&id));
                 match prepare_project_bundle_dir(&d) {
                     Ok(c) => {
                         let (id, ns) = (
                             c.bundles()[0].identity().id.clone(),
                             c.bundles()[0].namespace().to_string(),
                         );
-                        if active.disabled.contains(&id) {
+                        if !active
+                            .profile_overrides
+                            .allows_bundle(&profile, &c.bundles()[0])
+                        {
                             blocked.add_disabled([&c], |c| bundle_requirements(&c.bundles()[0]));
                         } else if !sids.contains(&id) && !sns.contains(&ns) {
                             sids.insert(id);

@@ -89,30 +89,7 @@ fn installed_template() -> &'static Path {
     &TEMPLATE
         .get_or_init(|| {
             let scratch = Scratch::new("installed-cli-template").expect("template scratch");
-            let src = scratch.0.join("src");
-            std::fs::create_dir_all(src.join("native")).expect("native dir");
-            let manifest = std::fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/cli-driver-example/bundle.yaml"),
-            )
-            .expect("read bundle.yaml")
-            .replace("crate_dir: native", &format!("library: native/{LIB}"));
-            std::fs::write(src.join("bundle.yaml"), manifest).expect("write bundle.yaml");
-            std::fs::write(
-                src.join("native").join(LIB),
-                stripped_example_bytes().expect("stripped bytes"),
-            )
-            .expect("write native lib");
-            let pkg = scratch.0.join("example.hyabundle");
-            let pack = scratch
-                .hya()
-                .arg("bundle")
-                .arg("pack")
-                .arg(&src)
-                .arg(&pkg)
-                .output()
-                .expect("bundle pack");
-            assert_success("bundle pack", &pack);
+            let pkg = pack_example(&scratch, "").expect("pack fixture");
             let install = scratch
                 .hya()
                 .args(["bundle", "install", "-y"])
@@ -120,11 +97,96 @@ fn installed_template() -> &'static Path {
                 .output()
                 .expect("bundle install");
             assert_success("bundle install", &install);
-            let _ = std::fs::remove_dir_all(&src);
             let _ = std::fs::remove_file(&pkg);
             scratch
         })
         .0
+}
+
+fn pack_example(
+    scratch: &Scratch,
+    extra_manifest: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let src = scratch.0.join("src");
+    std::fs::create_dir_all(src.join("native"))?;
+    let mut manifest = include_str!("../fixtures/cli-driver-example/bundle.yaml")
+        .replace("crate_dir: native", &format!("library: native/{LIB}"));
+    manifest.push_str(extra_manifest);
+    std::fs::write(src.join("bundle.yaml"), manifest)?;
+    std::fs::write(src.join("native").join(LIB), stripped_example_bytes()?)?;
+    let pkg = scratch.0.join("example.hyabundle");
+    let pack = scratch
+        .hya()
+        .args(["bundle", "pack"])
+        .arg(&src)
+        .arg(&pkg)
+        .output()?;
+    assert_success("bundle pack", &pack);
+    Ok(pkg)
+}
+
+#[test]
+fn server_only_bundle_services_skip_headless_cli() -> TestResult {
+    let scratch = Scratch::new("installed-cli-server-only-service")?;
+    let pkg = pack_example(
+        &scratch,
+        "services: { run_in: server }\nprofile: { name: bot }\n",
+    )?;
+    let install = scratch
+        .hya()
+        .args(["bundle", "install", "--profile-setup", "-y"])
+        .arg(&pkg)
+        .output()?;
+    assert_success("install server-only service", &install);
+
+    let loaded = scratch.0.join("bundle-loaded");
+    let started = scratch.0.join("service-started");
+    let command = || {
+        let mut cmd = with_bare(&scratch, false);
+        cmd.env("HYA_TEST_BUNDLE_LOAD_MARKER", &loaded)
+            .env("HYA_TEST_BUNDLE_SERVICE_MARKER", &started);
+        cmd
+    };
+    // Run the server first so the following CLI runs can use its descriptor cache.
+    let mut serve = command();
+    serve.args(["--profile", "bot", "server", "run", "--bind", "127.0.0.1:0"]);
+    let mut server = ForegroundServer::start(serve, "hya server listening on ", None)?;
+    crate::common::wait_until(
+        "the bundle service to start",
+        std::time::Duration::from_secs(10),
+        || started.is_file(),
+    )?;
+    assert!(server.terminate()?.success());
+    let context: serde_json::Value = serde_json::from_slice(&std::fs::read(&started)?)?;
+    assert_eq!(context["profile"], "bot");
+    assert_eq!(context["process_kind"], "HOST_PROCESS_KIND_SERVER");
+    std::fs::remove_file(&loaded)?;
+    std::fs::remove_file(&started)?;
+
+    let exec = command()
+        .args(["--profile", "bot", "exec", "hello"])
+        .output()?;
+    assert_success("headless exec", &exec);
+    assert!(
+        !loaded.exists(),
+        "exec eagerly loaded the server-only service's library"
+    );
+    assert!(!started.exists(), "exec started a server-only service");
+
+    for args in [
+        &["--profile", "bot", "example-echo", "--text", "hi", "--loud"][..],
+        &["--profile", "bot", "example-db-status"][..],
+    ] {
+        let out = command().args(args).output()?;
+        assert_success("headless bundle command", &out);
+        assert!(loaded.exists(), "the native command must load the library");
+        assert!(
+            !started.exists(),
+            "headless bundle command started a server-only service"
+        );
+        std::fs::remove_file(&loaded)?;
+    }
+    Ok(())
 }
 
 fn with_bare(scratch: &Scratch, bare: bool) -> Command {
@@ -555,7 +617,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
 
     // 1. Mount `inspect-ext` under the core `session` namespace.
     let ext_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    database: true\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis, services]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    database: true\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
     );
     install_prepared_native(
         &scratch,
@@ -603,7 +665,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 2. Shadowing a core command (`session list`) is rejected cleanly.
     let shadow_scratch = Scratch::new("installed-cli-shadow-core")?;
     let shadow_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis, services]\n{optional_interfaces}cli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
     );
     install_prepared_native(
         &shadow_scratch,
@@ -640,7 +702,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     // 3. Mounting under a leaf command (`exec`) is rejected cleanly.
     let leaf_scratch = Scratch::new("installed-cli-leaf-parent")?;
     let leaf_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis, services]\n{optional_interfaces}cli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
     );
     install_prepared_native(
         &leaf_scratch,
@@ -664,7 +726,7 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
 
     // 4. Declaring a reserved flag (`--model`) is rejected at pack/prepare time.
     let reserved_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\n{optional_interfaces}cli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis, services]\n{optional_interfaces}cli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
     let Err(err) =
         hya_backend::bundle::prepare::prepare_package(hya_backend::bundle::BundleSource::new(
@@ -1541,5 +1603,202 @@ fn bundle_round2_converges_on_pins_in_either_target_order() -> TestResult {
         }
     }
     assert_eq!(results[0], results[1]);
+    Ok(())
+}
+
+fn pack_profile_command(
+    scratch: &Scratch,
+    profile: &str,
+    parent: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let src = scratch.0.join(profile);
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join(LIB), stripped_example_bytes()?)?;
+    std::fs::write(
+        src.join("bundle.yaml"),
+        format!(
+            r#"kind: Bundle
+schema_version: 2
+identity: {{ id: local/{profile}, version: 1.0.0, publisher: local }}
+runtime: {{ kind: native, abi_version: 3, library: {LIB}, capabilities: [drivers] }}
+profile: {{ name: {profile} }}
+cli:
+  - name: bot-run
+    {parent}
+    driver: echo
+    args:
+      - {{ id: loud, short: l, long: loud, value: flag }}
+      - {{ id: print, short: p, long: print, value: flag }}
+      - {{ id: port, long: web-port, value: flag }}
+      - {{ id: host, long: allow-host, value: flag }}
+      - {{ id: kind, long: kind }}
+      - {{ id: op, long: op }}
+"#
+        ),
+    )?;
+    let pkg = scratch.0.join(format!("{profile}.hyabundle"));
+    let out = scratch
+        .hya()
+        .args(["bundle", "pack"])
+        .arg(src)
+        .arg(&pkg)
+        .output()?;
+    assert_success("pack command fixture", &out);
+    Ok(pkg)
+}
+
+#[test]
+fn bundle_profile_command_uses_leading_selectors() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-cli")?;
+    let first = pack_profile_command(&scratch, "first", "parent: []")?;
+    let second = pack_profile_command(&scratch, "second", "parent: []")?;
+    let nested = pack_profile_command(&scratch, "nested", "parent: [session]")?;
+    let install = scratch
+        .hya()
+        .args(["bundle", "install", "-y", "--profile-setup"])
+        .args([first, second, nested])
+        .output()?;
+    assert_success("install all profiles in one batch", &install);
+    let profile_dir = scratch.0.join("config/hya/profiles");
+    for profile in ["first", "second", "nested"] {
+        assert!(profile_dir.join(format!("{profile}.toml")).is_file());
+    }
+
+    let run = |args: &[&str]| scratch.hya().args(args).output();
+    let diagnostics = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = run(args)?;
+        assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+        Ok(combined_text(&out))
+    };
+    let assert_hint = |error: &str, profile: &str, command: &str| {
+        let hint = format!(
+            "`{command}` is provided by local/{profile} in profile {profile}; run `hya --profile {profile} {command} ...`"
+        );
+        assert!(error.contains(&hint), "{error}");
+    };
+
+    for args in [
+        &["--loud"][..],
+        &["-l"],
+        &["-p"],
+        &["--print"],
+        &["--web-port"],
+        &["--allow-host"],
+        &["--kind", "bundle", "--op", "install"],
+        &["--kind", "bundle", "--op", "mirror"],
+    ] {
+        let mut leading = vec!["--profile", "first", "bot-run"];
+        leading.extend_from_slice(args);
+        leading.push("--help");
+        let out = run(&leading)?;
+        assert_success("leading profile selects the bundle command", &out);
+        assert!(String::from_utf8(out.stdout)?.contains("[from: local/first]"));
+
+        let mut trailing = vec!["bot-run"];
+        trailing.extend_from_slice(args);
+        trailing.extend_from_slice(&["--profile", "first"]);
+        let error = diagnostics(&trailing)?;
+        assert_hint(&error, "first", "bot-run");
+        assert_hint(&error, "second", "bot-run");
+    }
+
+    let out = scratch
+        .hya()
+        .env("HYA_PROFILE", "second")
+        .args(["bot-run", "--help"])
+        .output()?;
+    assert_success("select the profile via the environment", &out);
+    assert!(String::from_utf8(out.stdout)?.contains("[from: local/second]"));
+    assert_hint(
+        &diagnostics(&["session", "bot-run", "--loud", "--profile=nested"])?,
+        "nested",
+        "session bot-run",
+    );
+    assert_success(
+        "mount a parent-scoped command",
+        &run(&["--profile=nested", "session", "bot-run", "--help"])?,
+    );
+    assert!(
+        diagnostics(&["--profile=first", "bot-run", "--profile=second"])?
+            .contains("place --profile before the bundle subcommand")
+    );
+
+    let alt = scratch.0.join("alt");
+    std::fs::create_dir_all(alt.join("profiles"))?;
+    std::fs::rename(
+        profile_dir.join("second.toml"),
+        alt.join("profiles/second.toml"),
+    )?;
+    let config = alt.join("config.toml");
+    std::fs::write(&config, "schema_version = 3\nprofile = \"second\"\n")?;
+    let config = config.to_str().expect("UTF-8 fixture path");
+    let equals = format!("--config={config}");
+    for flags in [&["--config", config][..], &[equals.as_str()]] {
+        let out = scratch
+            .hya()
+            .args(flags)
+            .args(["bot-run", "--help"])
+            .output()?;
+        assert_success("load the profile from the leading alternate config", &out);
+        assert!(String::from_utf8(out.stdout)?.contains("[from: local/second]"));
+        let mut trailing = vec!["bot-run", "--loud"];
+        trailing.extend_from_slice(flags);
+        assert_hint(&diagnostics(&trailing)?, "first", "bot-run");
+        trailing.extend_from_slice(&["--profile", "second"]);
+        let error = diagnostics(&trailing)?;
+        assert_hint(&error, "first", "bot-run");
+        assert!(!error.contains("in profile second"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_profile_hint_uses_the_candidate_bundle_selection() -> TestResult {
+    let scratch = Scratch::new("bundle-profile-hint-selection")?;
+    let package = pack_profile_command(&scratch, "bot", "parent: []")?;
+    let install = scratch
+        .hya()
+        .args(["bundle", "install", "-y", "--profile-setup"])
+        .arg(package)
+        .output()?;
+    assert_success("install dedicated bundle", &install);
+
+    let profiles = scratch.0.join("config/hya/profiles");
+    let bare = "[bundles.builtin]\nprofile = \"bare\"\n";
+    let full = "[bundles.builtin]\nprofile = \"full\"\n";
+    let hint = "`bot-run` is provided by local/bot in profile bot";
+    std::fs::write(profiles.join("bot.toml"), bare)?;
+    let out = scratch.hya().arg("bot-run").output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+    assert!(
+        !combined_text(&out).contains(hint),
+        "{}",
+        combined_text(&out)
+    );
+    let out = scratch
+        .hya()
+        .args(["--profile", "bot", "bot-run", "--help"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+
+    std::fs::write(profiles.join("bot.toml"), full)?;
+    std::fs::write(profiles.join("minimal.toml"), bare)?;
+    let out = scratch
+        .hya()
+        .env("HYA_PROFILE", "minimal")
+        .arg("bot-run")
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", combined_text(&out));
+    assert!(
+        combined_text(&out).contains(hint),
+        "{}",
+        combined_text(&out)
+    );
+    let out = scratch
+        .hya()
+        .env("HYA_PROFILE", "minimal")
+        .args(["--profile", "bot", "bot-run", "--help"])
+        .output()?;
+    assert_success("follow profile hint", &out);
     Ok(())
 }

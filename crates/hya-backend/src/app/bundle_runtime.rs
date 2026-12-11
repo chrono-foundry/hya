@@ -147,6 +147,8 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) preload_process: Option<Arc<ProcessProviderHost>>,
     #[cfg(unix)]
     pub(crate) defer_cached_services: bool,
+    #[cfg(unix)]
+    pub(crate) skip_services: bool,
 }
 
 #[cfg(unix)]
@@ -684,6 +686,7 @@ pub(crate) async fn prepare_source(
                 parts.official,
                 parts.preload,
                 parts.defer_cached_services,
+                parts.skip_services,
             )
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))?;

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::app::bundle_config::BundleConfigResolver;
+use crate::app::bundle_registry::BundleProfileOverrides;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
 use crate::app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
@@ -579,16 +580,15 @@ impl ProjectScopeRefresh {
                 .or(retained)
                 .map_or_else(|| dir.display().to_string(), |(i, _)| i.to_string());
             if let Some((i, ns)) = declared.or(retained)
-                && !claim_bundle(i, ns, &base.disabled, &mut ids, &mut namespaces)
+                && (ids.contains(i) || namespaces.contains(ns))
             {
                 changed |= rec.published.take().is_some();
                 *rec = BundleRecord::default();
                 continue;
             }
             let enabled = rec.published.as_ref().map(|p| {
-                !base
-                    .disabled
-                    .contains(&p.catalog.bundles()[0].identity().id)
+                base.profile_overrides
+                    .allows_bundle(self.installed.profile(), &p.catalog.bundles()[0])
             });
             let enabled_changed = rec.enabled != enabled;
             rec.enabled = enabled;
@@ -613,7 +613,7 @@ impl ProjectScopeRefresh {
                 let res = match digest {
                     Some(Err(e)) => Err(e),
                     _ => {
-                        self.prepare_bundle(dir, &base.disabled, &state.inline)
+                        self.prepare_bundle(dir, &base.profile_overrides, &state.inline)
                             .await
                     }
                 };
@@ -628,7 +628,7 @@ impl ProjectScopeRefresh {
                 }
             }
             if let Some(e) = &rec.error
-                && !base.disabled.contains(&source_id)
+                && !base.profile_overrides.disabled.contains(&source_id)
             {
                 errors.push((source_id, format!("project bundle {}: {e}", dir.display())));
             }
@@ -680,7 +680,8 @@ impl ProjectScopeRefresh {
             let (bundles, proj_cats, unsat) = compose_scope_catalog(
                 proj_iter,
                 base.installed.iter().map(Arc::as_ref),
-                &base.disabled,
+                self.installed.profile(),
+                &base.profile_overrides,
                 self.installed.builtin_selection(),
             )?;
             state
@@ -775,13 +776,13 @@ impl ProjectScopeRefresh {
     async fn prepare_bundle(
         &self,
         dir: &Path,
-        disabled: &BTreeSet<String>,
+        overrides: &super::bundle_registry::BundleProfileOverrides,
         inline: &BTreeMap<String, toml::Table>,
     ) -> Result<PublishedBundle, CoreError> {
         let catalog =
             prepare_project_bundle_dir(dir).map_err(|e| CoreError::Invalid(e.to_string()))?;
         let id = catalog.bundles()[0].identity().id.clone();
-        let enabled = !disabled.contains(&id);
+        let enabled = overrides.allows_bundle(self.installed.profile(), &catalog.bundles()[0]);
         let mut published = PublishedBundle {
             enabled,
             catalog,
@@ -903,10 +904,11 @@ fn claim_bundle(
 fn compose_scope_catalog<'a>(
     project: impl Iterator<Item = (&'a PreparedCatalog, bool)>,
     installed: impl Iterator<Item = &'a PreparedCatalog>,
-    disabled: &BTreeSet<String>,
+    profile: &str,
+    overrides: &BundleProfileOverrides,
     selection: &BuiltinBundleSelection,
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
-    let (installed, off) = partition_catalog_selection(installed, selection, disabled);
+    let (installed, off) = partition_catalog_selection(installed, selection, profile, overrides);
     let mut blocked = PrerequisiteFailures::default();
     let req = |c: &'a PreparedCatalog| bundle_requirements(&c.bundles()[0]);
     blocked.add_disabled(off, req);
@@ -914,17 +916,12 @@ fn compose_scope_catalog<'a>(
     let (project, off): (Vec<_>, Vec<_>) = project
         .filter(|_| !selection.is_bare())
         .partition(|(_, enabled)| *enabled);
-    blocked.add_disabled(
-        off.into_iter()
-            .map(|(c, _)| c)
-            .filter(|c| disabled.contains(&c.bundles()[0].identity().id)),
-        req,
-    );
+    blocked.add_disabled(off.into_iter().map(|(c, _)| c), req);
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
     let mut claim = |c: &&PreparedCatalog| {
         let b = &c.bundles()[0];
         let id = &b.identity().id;
-        !disabled.contains(id) && claim_bundle(id, b.namespace(), disabled, &mut ids, &mut nss)
+        claim_bundle(id, b.namespace(), &overrides.disabled, &mut ids, &mut nss)
     };
     let proj: Vec<_> = project
         .into_iter()

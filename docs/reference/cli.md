@@ -42,7 +42,7 @@ These flags apply only at the root and are rejected when combined with subcomman
 
 ### Shared flags
 
-Global flags work before or after subcommands. Every command enforces a strict capability mask and exits with an error instead of silently ignoring an inapplicable flag.
+Global flags work before or after core subcommands. For bundle-contributed commands, put `--config` and `--profile` before the bundle subcommand. You can also set `HYA_CONFIG` and `HYA_PROFILE`. Every command rejects flags outside its capability mask.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -315,11 +315,11 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 | Command | Description |
 | --- | --- |
-| `hya bundle install <TARGET>... [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Install one or more `.hyabundle` files, `<publisher/name[@version]>` registry targets, or `'git:<url>[?subdir=<path>]#<ref>'` sources in one batch. Add `--no-deps` to skip dependency resolution. `--sigstore` requires a single user-scope archive. |
-| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. |
+| `hya bundle install <TARGET>... [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [--profile-setup] [-y]` | Install one or more `.hyabundle` files, `<publisher/name[@version]>` registry targets, or `'git:<url>[?subdir=<path>]#<ref>'` sources in one batch. Add `--no-deps` to skip dependency resolution. `--sigstore` requires a single user-scope archive. `--profile-setup` creates missing configuration profiles declared by user-scope bundles. Interactive installs offer setup. `-y` alone prints a setup hint. |
+| `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [--profile-setup] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. |
 | `hya bundle install --claude <SOURCE> [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 | `hya bundle upgrade [<BUNDLE_ID> \| --all] [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. |
-| `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Uninstall a bundle. |
+| `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Remove a bundle. User-scope removal deletes its declared profile file only when the contents match what the manifest generates and no other installed user bundle declares that profile. Preserve the profile state directory. |
 | `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. |
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML configs in the running daemon. |
 | `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). Unmet prerequisites appear as `inactive (missing ...)` or `inactive (disabled ...)`. JSON reports `state: "inactive"` with the reason in `error`. |

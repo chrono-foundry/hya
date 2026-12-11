@@ -945,6 +945,8 @@ impl Tool for Stater {
 
 fn nested_catalog() -> Arc<AgentCatalog> {
     let bundle = Bundle {
+        profile: None,
+        services: None,
         check: None,
         format_version: 5,
         identity: BundleIdentity {

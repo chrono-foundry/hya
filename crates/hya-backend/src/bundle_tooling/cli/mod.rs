@@ -83,6 +83,9 @@ pub(crate) enum BundleCommand {
         overwrite: bool,
         #[arg(long, value_enum, default_value_t = WriteScope::User)]
         scope: WriteScope,
+        /// Create the bundle's configuration profile on user-scope installs if it is missing.
+        #[arg(long)]
+        profile_setup: bool,
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -601,6 +604,7 @@ async fn run_inner(
             overwrite,
             scope,
             yes,
+            profile_setup,
         } => {
             install::install_targets(
                 packages,
@@ -618,6 +622,7 @@ async fn run_inner(
                     scope,
                     require_official,
                     yes,
+                    profile_setup: Some(profile_setup),
                     db: &db,
                     fb,
                 },
@@ -639,6 +644,7 @@ async fn run_inner(
                     scope: WriteScope::User,
                     require_official: false,
                     yes,
+                    profile_setup: None,
                     db: &db,
                     fb,
                 },
@@ -834,18 +840,21 @@ async fn installed_record_if_exists(
     let Some(reg) = bundle_admin::existing_registry().await? else {
         return Ok(None);
     };
-    let (snap, en) = (
+    let profile = crate::app::config::state_profile()?;
+    let (snap, overrides) = (
         reg.snapshot_with_catalogs()
             .await
             .map_err(bundle_admin::store_error)?,
-        !reg.disabled_bundle_ids(&crate::app::config::state_profile()?)
-            .await?
-            .contains(id),
+        reg.profile_overrides(&profile).await?,
     );
     if let Some(row) = snap.unreadable.iter().find(|r| r.bundle_id == id) {
         bail!(
             "installed bundle {id} is unreadable{}: {}",
-            if en { "" } else { " (disabled)" },
+            if overrides.disabled.contains(id) {
+                " (disabled)"
+            } else {
+                ""
+            },
             row.error
         );
     }
@@ -853,7 +862,10 @@ async fn installed_record_if_exists(
         .bundles
         .into_iter()
         .find(|l| l.record.bundle_id == id)
-        .map(|l| (l, en)))
+        .map(|l| {
+            let en = overrides.allows_bundle(&profile, &l.prepared.bundles()[0]);
+            (l, en)
+        }))
 }
 async fn stage_claude_source(src: &Path) -> anyhow::Result<PathBuf> {
     #[derive(serde::Deserialize)]
