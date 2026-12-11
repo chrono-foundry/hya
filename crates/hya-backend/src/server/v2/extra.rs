@@ -1439,7 +1439,7 @@ pub(super) fn check_loopback(
         Ok(())
     }
 }
-fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), V2Error> {
+pub(super) fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), V2Error> {
     let peer = ext
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0)

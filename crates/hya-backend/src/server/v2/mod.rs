@@ -222,6 +222,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/relay/link" => get(ex::relay_link);
         "/v2/relay/rotate" => post(ex::relay_rotate);
     }
+    .route(core::ACP_SESSION_DEFAULTS_PATH, post(core::acp_session_defaults))
 }
 
 pub(crate) struct Json<T>(pub(crate) T);

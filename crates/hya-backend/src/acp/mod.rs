@@ -1,6 +1,9 @@
 //! ACP v1 stdio frontend to the local database's backend.
 use crate::daemon;
-use crate::server::{QuestionInfo, QuestionOption};
+use crate::server::{
+    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse, QuestionInfo,
+    QuestionOption,
+};
 use agent_client_protocol::{
     Client, ConnectTo, Error, Result, Stdio,
     schema::ProtocolVersion,
@@ -64,6 +67,9 @@ fn js<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a str> {
 }
 fn inv(m: impl Into<String>) -> Error {
     Error::invalid_params().data(m.into())
+}
+fn is_auth_required(e: &Error) -> bool {
+    e.code == Error::auth_required().code
 }
 /// A failed turn. A provider can fail without a cause, so the JSON-RPC
 /// message falls back to a generic one rather than going out empty.
@@ -140,6 +146,36 @@ async fn paginate<T, R, Fut: std::future::Future<Output = SdkRes<R>>>(
         cursor = n.next_cursor;
     }
 }
+async fn usable_models(sdk: &Sdk) -> Result<Vec<pb::ModelSummary>> {
+    let mut models = paginate(
+        |p| async move { sdk.list_models(&p).await },
+        |r| (r.models, r.page),
+    )
+    .await?;
+    models.retain(|m| {
+        matches!(
+            AuthStatus::try_from(m.auth),
+            Ok(AuthStatus::Credentialed | AuthStatus::NotApplicable)
+        )
+    });
+    Ok(models)
+}
+
+fn auth_snapshot(models: &[pb::ModelSummary], saved: Vec<String>) -> AuthStatusResponse {
+    let state = if models.is_empty() {
+        AuthState::Unauthenticated
+    } else if models
+        .iter()
+        .any(|m| m.auth == AuthStatus::Credentialed as i32)
+    {
+        AuthState::Authenticated
+    } else {
+        AuthState::NotRequired
+    };
+    // ListProviderAuth returns only sorted provider IDs, never the credentials.
+    AuthStatusResponse::new(state).accounts(saved.into_iter().map(AuthAccount::new).collect())
+}
+
 async fn next_events(
     sdk: &Sdk,
     id: &str,
@@ -147,6 +183,82 @@ async fn next_events(
 ) -> SdkRes<Option<(u64, Vec<pb::StreamEvent>)>> {
     let p = sdk.list_events(id, since).await?;
     Ok((p.next_seq > since).then_some((p.next_seq, p.events)))
+}
+
+fn defaults_http() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+/// Whether the daemon at `url` has the session-defaults route. `hya acp` also accepts
+/// daemons from before it; those answer 404 for the path.
+async fn serves_session_defaults(url: &str) -> reqwest::Result<bool> {
+    let probe = defaults_http()?
+        .get(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .send()
+        .await?;
+    Ok(probe.status() != reqwest::StatusCode::NOT_FOUND)
+}
+async fn session_defaults(
+    url: &str,
+    req: &AcpSessionDefaultsRequest,
+) -> Result<AcpSessionDefaultsResponse> {
+    let response = defaults_http()
+        .map_err(Error::into_internal_error)?
+        .post(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .json(req)
+        .send()
+        .await
+        .map_err(Error::into_internal_error)?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or_default();
+        let error = &body["error"];
+        // A missing route answers 404 without the API's error body.
+        if status == reqwest::StatusCode::NOT_FOUND && error.is_null() {
+            return Err(Error::method_not_found().data(
+                "the running hya daemon is older than this `hya acp` and does not serve `session/options`; run `hya server restart` for this database",
+            ));
+        }
+        return Err(api(SdkError::Api {
+            code: error["code"].as_str().unwrap_or_default().into(),
+            message: error["message"]
+                .as_str()
+                .map_or_else(|| status.to_string(), str::to_owned),
+        }));
+    }
+    response
+        .json::<AcpSessionDefaultsResponse>()
+        .await
+        .map_err(Error::into_internal_error)
+}
+
+async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
+    let bad = || inv("cwd must be an existing absolute directory");
+    cwd.is_absolute().then_some(()).ok_or_else(bad)?;
+    let canon = tokio::fs::canonicalize(cwd).await.map_err(|_| bad())?;
+    tokio::fs::metadata(&canon)
+        .await
+        .is_ok_and(|m| m.is_dir())
+        .then_some(())
+        .ok_or_else(bad)?;
+    crate::admin::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
+    Ok(canon)
+}
+
+fn validate_initial_options(initial: &[InitialSessionConfigOption]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for option in initial {
+        if !seen.insert(&option.config_id) {
+            return Err(inv(format!(
+                "duplicate config option `{}`",
+                option.config_id.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -160,25 +272,17 @@ struct Config(
 impl Config {
     async fn read(sdk: &Sdk, s: &pb::SessionInfo) -> Result<Self> {
         let modes = ok(sdk.list_session_permission_modes(&s.id).await)?.modes;
-        let mut models = paginate(
-            |p| async move { sdk.list_models(&p).await },
-            |r| (r.models, r.page),
-        )
-        .await?;
-        let ok_a = |a| {
-            matches!(
-                AuthStatus::try_from(a),
-                Ok(AuthStatus::Credentialed | AuthStatus::NotApplicable)
-            )
-        };
-        models.retain(|m| ok_a(m.auth));
+        let models = usable_models(sdk).await?;
         let mut c = Self(modes, models, String::new(), String::new(), String::new());
         c.follow(s);
         Ok(c)
     }
     fn follow(&mut self, s: &pb::SessionInfo) {
         self.2.clone_from(&s.permission_mode);
-        if let Some(m) = &s.model {
+        self.set_model(s.model.as_ref());
+    }
+    fn set_model(&mut self, model: Option<&pb::ModelRef>) {
+        if let Some(m) = model {
             self.3 = format!("{}/{}", m.provider_id, m.model_id);
             self.4.clone_from(&m.variant);
         }
@@ -549,7 +653,10 @@ struct Agent {
     backend: Arc<Backend>,
     model: Option<String>,
     temp: bool,
+    /// The daemon found at startup serves the session-defaults route.
+    options: bool,
     client: OnceLock<ClientCapabilities>,
+    last_auth: tokio::sync::Mutex<Option<AuthStatusResponse>>,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     shutdown: CancellationToken,
     work: TaskTracker,
@@ -565,6 +672,68 @@ impl Agent {
             .cloned()
             .ok_or_else(|| unk(&id.0))
     }
+    async fn read_auth(&self) -> Result<AuthStatusResponse> {
+        let url = self.backend.live(true).await?;
+        let sdk = Sdk::for_local_daemon(&url, "").map_err(Error::into_internal_error)?;
+        let saved = async {
+            let transport = tonic::transport::Endpoint::from_shared(url)
+                .map_err(Error::into_internal_error)?
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .connect_lazy();
+            let mut cli = pb::auth_client::AuthClient::new(transport);
+            let r = cli
+                .list_provider_auth(pb::ListProviderAuthRequest {})
+                .await
+                .map_err(Error::into_internal_error)?;
+            Ok::<_, Error>(r.into_inner().provider_ids)
+        };
+        let (models, saved) = tokio::try_join!(usable_models(&sdk), saved)?;
+        let mut status = auth_snapshot(&models, saved);
+        // An explicit offline invocation needs no credentials, even if a daemon
+        // shared with another client has credentialed models in its catalog.
+        if self.model.as_deref() == Some("hya/offline") {
+            status.state = AuthState::NotRequired;
+        }
+        Ok(status)
+    }
+    async fn auth_status(&self, rp: Responder<AuthStatusResponse>) -> Result<()> {
+        // Serialize snapshots and their reports so interleaved requests and refreshes
+        // cannot overwrite a newer status with an older one.
+        let mut last = self.last_auth.lock().await;
+        match async {
+            self.ready()?;
+            self.read_auth().await
+        }
+        .await
+        {
+            Ok(status) => {
+                rp.respond(status.clone())?;
+                *last = Some(status);
+                Ok(())
+            }
+            Err(e) => rp.respond_with_error(e),
+        }
+    }
+    async fn refresh_auth(&self, c: &Editor) {
+        let res: Result<()> = async {
+            self.ready()?;
+            let mut last = self.last_auth.lock().await;
+            let status = self.read_auth().await?;
+            if last.as_ref() != Some(&status) {
+                c.send_notification(
+                    AuthStatusUpdateNotification::new(status.state.clone())
+                        .accounts(status.accounts.clone()),
+                )?;
+                *last = Some(status);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::debug!(%e, "ACP auth status refresh failed");
+        }
+    }
     fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
         self.client
             .set(req.client_capabilities)
@@ -574,11 +743,16 @@ impl Agent {
             .delete(SessionDeleteCapabilities::new())
             .resume(SessionResumeCapabilities::new())
             .close(SessionCloseCapabilities::new())
+            .title(SessionTitleCapabilities::new())
+            .archive(SessionArchiveCapabilities::new())
+            .status(SessionStatusCapabilities::new())
+            .options(self.options.then(SessionOptionsCapabilities::new))
             .fork((!self.temp).then(SessionForkCapabilities::new));
         let p = PromptCapabilities::new().image(true).embedded_context(true);
         let m = McpCapabilities::new().http(true).sse(true);
         let caps = AgentCapabilities::new()
             .load_session(true)
+            .auth(AgentAuthCapabilities::new().status(AuthStatusCapabilities::new()))
             .prompt_capabilities(p)
             .mcp_capabilities(m)
             .session_capabilities(s);
@@ -587,7 +761,12 @@ impl Agent {
             .agent_info(info)
             .agent_capabilities(caps))
     }
-    fn prompt(&self, req: PromptRequest, rp: Responder<PromptResponse>, c: Editor) -> Result<()> {
+    fn prompt(
+        self: &Arc<Self>,
+        req: PromptRequest,
+        rp: Responder<PromptResponse>,
+        c: Editor,
+    ) -> Result<()> {
         let prep = (|| -> Result<_> {
             let s = self.session(&req.session_id)?;
             let kind = prompt_turn(req.prompt, &s.commands)?;
@@ -606,16 +785,20 @@ impl Agent {
             Ok(v) => v,
             Err(e) => return rp.respond_with_error(e),
         };
+        let agent = self.clone();
         self.work.spawn(async move {
             let rc = rp.cancellation();
             let run = async {
                 s.rebind(true, true).await?;
-                run_turn(&s, c, kind, wants, &cancel).await
+                run_turn(&s, c.clone(), kind, wants, &cancel).await
             };
             tokio::pin!(run);
             let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
+            if r.as_ref().is_err_and(is_auth_required) {
+                agent.refresh_auth(&c).await;
+            }
             let mut a = lock(&s.active);
-            let _ = rp.respond_with_result(r.map(PromptResponse::new));
+            let _ = rp.respond_with_result(r);
             a.take();
             s.idle.notify_one();
         });
@@ -629,13 +812,20 @@ impl Agent {
         existing: Option<&str>,
         fork: bool,
         do_replay: bool,
+        initial: Vec<InitialSessionConfigOption>,
         rp: Responder<R>,
         c: Editor,
         mk: impl FnOnce(String, SessionModeState, Vec<SessionConfigOption>) -> R,
     ) -> Result<()> {
+        if let Err(e) = validate_initial_options(&initial) {
+            return rp.respond_with_error(e);
+        }
         let opened = self
-            .build_session(cwd, servers, existing, fork, do_replay)
+            .build_session(cwd, servers, existing, fork, do_replay, &initial)
             .await;
+        if existing.is_none() || opened.as_ref().is_err_and(is_auth_required) {
+            self.refresh_auth(&c).await;
+        }
         let (sess, modes, opts, rep, cmds, st, stop, w) = match opened {
             Ok(v) => v,
             Err(e) => return rp.respond_with_error(e),
@@ -643,17 +833,52 @@ impl Agent {
         for u in rep {
             sess.send(&c, u)?;
         }
-        rp.respond(mk(sess.id.clone(), modes, opts))?;
+        let weak = Arc::downgrade(&sess);
+        {
+            let mut sessions = lock(&self.sessions);
+            rp.respond(mk(sess.id.clone(), modes, opts))?;
+            if let Some(p) = sessions.insert(SessionId::new(sess.id.clone()), sess.clone()) {
+                p.cancel();
+            }
+        }
         sess.send(
             &c,
             SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(cmds)),
         )?;
-        let weak = Arc::downgrade(&sess);
-        if let Some(p) = lock(&self.sessions).insert(SessionId::new(sess.id.clone()), sess) {
-            p.cancel();
-        }
         self.work.spawn(watch_run(weak, st, c, w, stop));
         Ok(())
+    }
+    async fn options(&self, req: SessionOptionsRequest) -> Result<SessionOptionsResponse> {
+        self.ready()?;
+        let canon = checked_cwd(&req.cwd).await?;
+        let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
+        let url = self.backend.live(true).await?;
+        let sdk = Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?;
+        let cfg = if let Some(id) = req.session_id {
+            let info = sok(&id.0, sdk.get_session(&id.0).await)?;
+            Config::read(&sdk, &info).await?
+        } else {
+            let req = AcpSessionDefaultsRequest {
+                workdir: dir.into(),
+                model: self.model.clone().unwrap_or_default(),
+                temp_chat: self.temp,
+            };
+            let call = session_defaults(&url, &req);
+            let (defaults, models) = tokio::try_join!(call, usable_models(&sdk))?;
+            let mut cfg = Config(
+                defaults.modes,
+                models,
+                defaults.permission_mode,
+                String::new(),
+                String::new(),
+            );
+            cfg.set_model(defaults.model.as_ref());
+            cfg
+        };
+        let (modes, opts) = cfg.views();
+        Ok(SessionOptionsResponse::new()
+            .modes(modes)
+            .config_options(opts))
     }
     #[allow(clippy::type_complexity)]
     async fn build_session(
@@ -663,6 +888,7 @@ impl Agent {
         existing: Option<&str>,
         fork: bool,
         do_replay: bool,
+        initial: &[InitialSessionConfigOption],
     ) -> Result<(
         Arc<Session>,
         SessionModeState,
@@ -677,15 +903,7 @@ impl Agent {
         if fork && self.temp {
             return Err(Error::method_not_found());
         }
-        let bad = || inv("cwd must be an existing absolute directory");
-        cwd.is_absolute().then_some(()).ok_or_else(bad)?;
-        let canon = tokio::fs::canonicalize(cwd).await.map_err(|_| bad())?;
-        tokio::fs::metadata(&canon)
-            .await
-            .is_ok_and(|m| m.is_dir())
-            .then_some(())
-            .ok_or_else(bad)?;
-        crate::admin::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
+        let canon = checked_cwd(cwd).await?;
         let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
         let url = self.backend.live(true).await?;
         let sdk = Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
@@ -704,9 +922,9 @@ impl Agent {
             }
         };
         let res = async {
-            let info = sok(&id, sdk.get_session(&id).await)?;
+            let mut info = sok(&id, sdk.get_session(&id).await)?;
+            let mut cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
-            let cfg = Config::read(&sdk, &info).await?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
             let raw = paginate(
                 |p| async move { sr.list_session_commands(ir, &p).await },
@@ -720,7 +938,7 @@ impl Agent {
                 names.push(c.name.clone());
                 cmds.push(AvailableCommand::new(c.name, c.description).input(i));
             }
-            let ((modes, opts), workdir) = (cfg.views(), PathBuf::from(info.workdir));
+            let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             if do_replay {
                 let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
@@ -754,6 +972,14 @@ impl Agent {
             } else {
                 None
             };
+            // Keep this after every fallible setup step: a request that fails changes no option.
+            for option in initial {
+                if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
+                    info = ok(sdk.update_session(req).await)?;
+                    cfg.follow(&info);
+                }
+            }
+            let (modes, opts) = cfg.views();
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
@@ -779,6 +1005,12 @@ impl Agent {
     }
     async fn list(&self, req: ListSessionsRequest) -> Result<ListSessionsResponse> {
         self.ready()?;
+        let (include_archived, archived_only) = match req.archived {
+            None | Some(SessionArchiveFilter::Exclude) => (false, false),
+            Some(SessionArchiveFilter::Include) => (true, false),
+            Some(SessionArchiveFilter::Only) => (false, true),
+            Some(_) => return Err(inv("unknown archive filter")),
+        };
         let sdk = self.backend.sdk("").await?;
         let page = pb::PageRequest {
             cursor: req.cursor.unwrap_or_default(),
@@ -788,13 +1020,22 @@ impl Agent {
             Some(c) => Some(tokio::fs::canonicalize(&c).await.unwrap_or(c)),
             None => None,
         };
-        let resp = ok(match &cwd {
+        let project_id = match &cwd {
             Some(c) => match ok(sdk.resolve_project(&c.to_string_lossy()).await)? {
-                Some(p) => sdk.list_project_sessions(&p.id, Some(page)).await,
+                Some(p) => p.id,
                 None => return Ok(ListSessionsResponse::new(Vec::new())),
             },
-            None => sdk.list_sessions(Some(page)).await,
-        })?;
+            None => String::new(),
+        };
+        let resp = ok(sdk
+            .list_sessions_request(&pb::ListSessionsRequest {
+                page: Some(page),
+                include_archived,
+                archived_only,
+                project_id,
+                ..Default::default()
+            })
+            .await)?;
         let mut out = Vec::new();
         for s in resp.sessions {
             let keep = s.parent.is_empty() && !s.ephemeral && !s.temp_chat;
@@ -806,12 +1047,60 @@ impl Agent {
                 out.push(
                     SessionInfo::new(s.id, s.workdir)
                         .title(ne(&s.title))
-                        .updated_at(ts),
+                        .updated_at(ts)
+                        .archived(s.archived),
                 );
             }
         }
         let next = resp.page.filter(|p| p.has_more).map(|p| p.next_cursor);
         Ok(ListSessionsResponse::new(out).next_cursor(next))
+    }
+    async fn set_title(&self, req: SetSessionTitleRequest) -> Result<SetSessionTitleResponse> {
+        self.ready()?;
+        let title = req.title.trim();
+        if title.is_empty() {
+            return Err(inv("title must not be empty"));
+        }
+        let id = req.session_id.0.as_ref();
+        let sdk = self.backend.sdk("").await?;
+        let info = sok(
+            id,
+            sdk.update_session(pb::UpdateSessionRequest {
+                session: id.into(),
+                title: Some(title.into()),
+                ..Default::default()
+            })
+            .await,
+        )?;
+        Ok(SetSessionTitleResponse::new(info.title))
+    }
+    async fn set_archived(&self, id: &SessionId, archived: bool) -> Result<()> {
+        self.ready()?;
+        let sdk = self.backend.sdk("").await?;
+        if archived && let Some(s) = lock(&self.sessions).remove(id) {
+            s.cancel();
+        }
+        sok(
+            &id.0,
+            sdk.update_session(pb::UpdateSessionRequest {
+                session: id.0.to_string(),
+                archived: Some(archived),
+                ..Default::default()
+            })
+            .await,
+        )?;
+        Ok(())
+    }
+    async fn session_status(&self, req: SessionStatusRequest) -> Result<SessionStatusResponse> {
+        self.ready()?;
+        if lock(&self.sessions).contains_key(&req.session_id) {
+            return Ok(SessionStatusResponse::new(SessionStatus::Open));
+        }
+        let url = self.backend.live(false).await?;
+        let sdk = Sdk::for_local_daemon(url, "").map_err(Error::into_internal_error)?;
+        let id = &req.session_id.0;
+        sok(id, sdk.get_session(id).await)?;
+        Ok(SessionStatusResponse::new(SessionStatus::Saved))
     }
     async fn configure(
         &self,
@@ -1051,7 +1340,8 @@ async fn run_turn(
     kind: pb::create_turn_request::Kind,
     wants: u8,
     cancel: &CancellationToken,
-) -> Result<StopReason> {
+) -> Result<PromptResponse> {
+    let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
     let sdk = session.sdk();
     let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(sdk.stream_session(sid, wm).await)?;
@@ -1059,7 +1349,7 @@ async fn run_turn(
     let turn = 'admit: loop {
         for delay in backoff.iter().map(Some).chain([None]) {
             if cancel.is_cancelled() {
-                return Ok(StopReason::Cancelled);
+                return cancelled();
             }
             match sdk.create_turn(sid, kind.clone()).await {
                 Ok(t) => break 'admit t,
@@ -1067,18 +1357,18 @@ async fn run_turn(
                 Err(e) => return Err(api(e)),
             }
             let Some(&ms) = delay else { break };
-            tokio::select! { () = cancel.cancelled() => return Ok(StopReason::Cancelled), () = tokio::time::sleep(Duration::from_millis(ms)) => {} }
+            tokio::select! { () = cancel.cancelled() => return cancelled(), () = tokio::time::sleep(Duration::from_millis(ms)) => {} }
         }
         backoff = &[];
         let poll = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(poll);
         loop {
-            let fr = tokio::select! { () = cancel.cancelled() => return Ok(StopReason::Cancelled), () = &mut poll => break, f = live.next() => f };
+            let fr = tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => break, f = live.next() => f };
             let Some(ev) = (match fr {
                 Some(Ok(f)) => ev_of(f),
                 _ => {
                     live = ok(sdk.stream_session(sid, seen).await)?;
-                    tokio::select! { () = cancel.cancelled() => return Ok(StopReason::Cancelled), () = &mut poll => {} }
+                    tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => {} }
                     None
                 }
             }) else {
@@ -1111,6 +1401,8 @@ async fn run_turn(
         HashSet::new(),
         FuturesUnordered::new(),
         crate::headless::Asks::new(sid.clone()),
+        None,
+        None,
     );
     let res = async {
         out.replay().await?;
@@ -1120,7 +1412,23 @@ async fn run_turn(
     if res.is_err() {
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
     }
-    res
+    res.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
+fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensRecorded) {
+    if event.message != turn {
+        return;
+    }
+    if let Some(usage) = event.usage {
+        let sum = sum.get_or_insert_with(|| Usage::new(0, 0, 0));
+        sum.input_tokens += usage.input;
+        sum.output_tokens += usage.output;
+        *sum.thought_tokens.get_or_insert(0) += usage.reasoning;
+        *sum.cached_read_tokens.get_or_insert(0) += usage.cache_read;
+        *sum.cached_write_tokens.get_or_insert(0) += usage.cache_write;
+        // `output` already includes `reasoning` (hya.v2 `TokenUsage`).
+        sum.total_tokens += usage.input + usage.cache_read + usage.cache_write + usage.output;
+    }
 }
 
 struct Output<'a>(
@@ -1134,6 +1442,8 @@ struct Output<'a>(
     HashSet<String>,
     FuturesUnordered<BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
+    Option<Usage>,
+    Option<String>, // Assistant message that owns this turn’s usage.
 );
 impl Output<'_> {
     async fn drive(
@@ -1212,8 +1522,15 @@ impl Output<'_> {
         if ev.seq != 0 && ev.seq <= self.4.last_seq {
             return Ok(());
         }
+        let own = ev.session.is_empty() || ev.session == self.0.id;
         match &ev.payload {
-            Some(P::MessageStarted(m)) if m.message == self.2 => self.3 = true,
+            Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
+            Some(P::MessageStarted(m)) if own && m.role == Role::User as i32 => self.3 = false,
+            // Turn IDs identify user messages; usage belongs to the first assistant
+            // message that follows. The kernel reuses it across tool-call rounds.
+            Some(P::MessageStarted(m)) if own && self.3 && m.role == Role::Assistant as i32 => {
+                self.11.get_or_insert_with(|| m.message.clone());
+            }
             Some(P::PermissionRequested(p)) if self.3 => {
                 if let Some(a) = &p.interaction {
                     self.ask(a.clone());
@@ -1226,7 +1543,6 @@ impl Output<'_> {
             }
             _ => {}
         }
-        let own = ev.session.is_empty() || ev.session == self.0.id;
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
@@ -1239,6 +1555,9 @@ impl Output<'_> {
             && own
             && !t.message.is_empty()
         {
+            if let Some(message) = self.11.as_deref() {
+                record_turn_usage(&mut self.10, message, t);
+            }
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
@@ -1857,6 +2176,7 @@ pub(super) async fn run(
         semver::Version::parse(ver).is_ok_and(|v| v >= semver::Version::new(0, 54, 0)),
         "ACP requires hya backend 0.54.0 or newer (found {ver}). Run `hya server restart` for this database."
     );
+    let options = serves_session_defaults(&url).await?;
     let agent = Arc::new(Agent {
         backend: Arc::new(Backend {
             spec: Some(spec),
@@ -1864,6 +2184,7 @@ pub(super) async fn run(
         }),
         model,
         temp,
+        options,
         ..Default::default()
     });
     let res = endpoint(&agent).connect_to(Stdio::new()).await;
@@ -1885,21 +2206,40 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         }};
     }
     macro_rules! open {
-        ($b:expr, $r:ident: $ty:ty, $ex:expr, $fk:expr, $re:expr, $mk:expr) => {
+        ($b:expr, $r:ident: $ty:ty, $ex:expr, $fk:expr, $re:expr, $initial:expr, $mk:expr) => {
             on!($b, a, |$r: $ty, rp, c| a
-                .open(&$r.cwd, $r.mcp_servers, $ex, $fk, $re, rp, c, $mk)
+                .open(&$r.cwd, $r.mcp_servers, $ex, $fk, $re, $initial, rp, c, $mk)
                 .await)
         };
     }
     let b = agent_client_protocol::Agent.v1().name("hya");
+    let b = on!(b, a, |_r: AuthStatusRequest, rp, _| a.auth_status(rp).await);
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r)));
-    let b = open!(b, r: NewSessionRequest, None, false, false, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
-    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: NewSessionRequest, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = on!(b, a, |r: SessionOptionsRequest, rp, _| rp
+        .respond_with_result(a.options(r).await));
     let b = on!(b, a, |r: ListSessionsRequest, rp, _| rp
         .respond_with_result(a.list(r).await));
+    let b = on!(b, a, |r: SetSessionTitleRequest, rp, _| rp
+        .respond_with_result(a.set_title(r).await));
+    let b = on!(b, a, |r: ArchiveSessionRequest, rp, _| rp
+        .respond_with_result(
+            a.set_archived(&r.session_id, true)
+                .await
+                .map(|()| ArchiveSessionResponse::new())
+        ));
+    let b = on!(b, a, |r: UnarchiveSessionRequest, rp, _| rp
+        .respond_with_result(
+            a.set_archived(&r.session_id, false)
+                .await
+                .map(|()| UnarchiveSessionResponse::new())
+        ));
+    let b = on!(b, a, |r: SessionStatusRequest, rp, _| rp
+        .respond_with_result(a.session_status(r).await));
     let b = on!(b, a, |r: DeleteSessionRequest, rp, _| {
         let res = async {
             a.ready()?;
@@ -1964,6 +2304,55 @@ mod tests {
     };
 
     #[test]
+    fn initial_options_reject_duplicates_and_decode_as_select() {
+        let request: NewSessionRequest = serde_json::from_value(json!({
+            "cwd": "/work",
+            "mcpServers": [],
+            "configOptions": [
+                {"configId": "mode", "value": "plan"},
+                {"configId": "model", "type": "select", "value": "hya/offline"}
+            ]
+        }))
+        .unwrap();
+        assert!(validate_initial_options(&request.config_options).is_ok());
+        let mode = &request.config_options[0];
+        assert_eq!(mode.value.as_value_id().unwrap().0.as_ref(), "plan");
+        let err = validate_initial_options(&[mode.clone(), mode.clone()]).unwrap_err();
+        assert_eq!(serde_json::to_value(err).unwrap()["code"], -32602);
+    }
+
+    #[test]
+    fn prompt_usage_accumulates_billed_rounds_of_its_turn() {
+        let mut sum = None;
+        for (message, factor) in [("other-turn", 100), ("", 100), ("turn", 1), ("turn", 2)] {
+            record_turn_usage(
+                &mut sum,
+                "turn",
+                &pb::TokensRecorded {
+                    message: message.into(),
+                    usage: Some(pb::TokenUsage {
+                        input: factor,
+                        output: factor * 3,
+                        reasoning: factor * 2,
+                        cache_read: factor * 4,
+                        cache_write: factor * 5,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let response = PromptResponse::new(StopReason::EndTurn).usage(sum);
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["usage"],
+            json!({
+                "totalTokens": 39, "inputTokens": 3, "outputTokens": 9,
+                "thoughtTokens": 6, "cachedReadTokens": 12, "cachedWriteTokens": 15
+            })
+        );
+    }
+
+    #[test]
     fn prompt_turn_handles_commands_images_and_updates_dedupe() {
         let cmds = ["review".to_owned()];
         let Ok(pb::create_turn_request::Kind::Command(c)) = prompt_turn(
@@ -2019,6 +2408,101 @@ mod tests {
     }
 
     #[test]
+    fn initialize_advertises_auth_status() {
+        let response = Agent::default()
+            .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["agentCapabilities"]["auth"]["status"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn session_options_need_a_daemon_with_the_defaults_route() {
+        use axum::{Json, Router, routing::post};
+
+        async fn daemon(app: Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+        let defaults = || async {
+            Json(AcpSessionDefaultsResponse {
+                permission_mode: "default".into(),
+                model: None,
+                modes: Vec::new(),
+            })
+        };
+        // A daemon from before the route answers 404 for its path.
+        let old = daemon(Router::new()).await;
+        let new = daemon(Router::new().route(ACP_SESSION_DEFAULTS_PATH, post(defaults))).await;
+        let req = AcpSessionDefaultsRequest {
+            workdir: "/w".into(),
+            model: String::new(),
+            temp_chat: false,
+        };
+        for (url, served) in [(old, false), (new, true)] {
+            assert_eq!(serves_session_defaults(&url).await.unwrap(), served);
+            let agent = Agent {
+                options: served,
+                ..Default::default()
+            };
+            let caps = agent
+                .initialize(InitializeRequest::new(ProtocolVersion::V1))
+                .unwrap();
+            let wire = serde_json::to_value(caps).unwrap();
+            let advertised = &wire["agentCapabilities"]["sessionCapabilities"]["options"];
+            assert_eq!(advertised.is_object(), served, "{wire}");
+            match session_defaults(&url, &req).await {
+                Ok(found) => assert!(served && found.permission_mode == "default"),
+                Err(e) => {
+                    assert!(!served);
+                    assert_eq!(e.code, Error::method_not_found().code);
+                    let why = e.data.unwrap().to_string();
+                    assert!(why.contains("hya server restart"), "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auth_status_reports_usable_models_and_display_only_accounts() {
+        let model = |auth: AuthStatus| pb::ModelSummary {
+            auth: auth as i32,
+            ..Default::default()
+        };
+        let local = model(AuthStatus::NotApplicable);
+        assert_eq!(
+            serde_json::to_value(auth_snapshot(&[], vec![])).unwrap(),
+            json!({"state": "unauthenticated"})
+        );
+        assert_eq!(
+            serde_json::to_value(auth_snapshot(std::slice::from_ref(&local), vec![])).unwrap(),
+            json!({"state": "not_required"})
+        );
+        assert_eq!(
+            serde_json::to_value(auth_snapshot(
+                &[local, model(AuthStatus::Credentialed)],
+                vec!["openai".into(), "other".into()],
+            ))
+            .unwrap(),
+            json!({"state": "authenticated", "accounts": [{"label": "openai"}, {"label": "other"}]})
+        );
+    }
+
+    #[test]
+    fn provider_auth_failure_is_auth_required() {
+        assert!(is_auth_required(&failed_turn(
+            "provider_auth".into(),
+            "sign in".into()
+        )));
+        assert!(!is_auth_required(&failed_turn(
+            "provider_error".into(),
+            "failed".into()
+        )));
+    }
+
+    #[test]
     fn failed_turns_always_carry_a_message() {
         let wire = |e: Error| serde_json::to_value(e).unwrap();
         let e = wire(failed_turn(String::new(), String::new()));
@@ -2029,6 +2513,173 @@ mod tests {
             e,
             json!({"code": -32011, "message": "HTTP 400", "data": {"code": "provider_error"}})
         );
+    }
+
+    #[tokio::test]
+    async fn session_management_uses_projected_title_archive_and_status() {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, Query, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::get,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let row = Arc::new(Mutex::new(pb::SessionInfo {
+            id: "session".into(),
+            workdir: "/w".into(),
+            ephemeral: true,
+            ..Default::default()
+        }));
+        let app = Router::new()
+            .route(
+                "/v2/sessions",
+                get(
+                    |State(row): State<Arc<Mutex<pb::SessionInfo>>>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        assert_eq!(q.get("page.limit").map(String::as_str), Some("100"));
+                        let row = lock(&row);
+                        let visible = if q.contains_key("archivedOnly") {
+                            row.archived
+                        } else {
+                            q.contains_key("includeArchived") || !row.archived
+                        };
+                        Json(pb::ListSessionsResponse {
+                            sessions: if visible { vec![row.clone()] } else { vec![] },
+                            ..Default::default()
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(
+                    |State(row): State<Arc<Mutex<pb::SessionInfo>>>,
+                     RoutePath(id): RoutePath<String>| async move {
+                        let row = lock(&row);
+                        if id == row.id {
+                            Json(row.clone()).into_response()
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({
+                                    "error": {"code":"session_not_found", "message":"unknown"}
+                                })),
+                            )
+                                .into_response()
+                        }
+                    },
+                )
+                .patch(
+                    |State(row): State<Arc<Mutex<pb::SessionInfo>>>,
+                     RoutePath(id): RoutePath<String>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        let mut row = lock(&row);
+                        assert_eq!(row.id, id);
+                        assert_eq!(req.session, id);
+                        if let Some(title) = req.title {
+                            row.title = title;
+                            row.ephemeral = false;
+                        }
+                        if let Some(archived) = req.archived {
+                            row.archived = archived;
+                        }
+                        Json(row.clone())
+                    },
+                ),
+            )
+            .with_state(row.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let a = Agent {
+            backend: Arc::new(Backend {
+                url: Mutex::new(url.clone()),
+                spec: None,
+            }),
+            ..Default::default()
+        };
+        a.initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .unwrap();
+        let id = SessionId::new("session");
+        let status = || a.session_status(SessionStatusRequest::new(id.clone()));
+        assert_eq!(status().await.unwrap().status, SessionStatus::Saved);
+        assert!(lock(&row).ephemeral);
+        let missing = a
+            .session_status(SessionStatusRequest::new("missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(serde_json::to_value(&missing).unwrap()["code"], -32002);
+        assert_eq!(missing.data, Some(json!({"sessionId":"missing"})));
+
+        let cancel = CancellationToken::new();
+        lock(&a.sessions).insert(
+            id.clone(),
+            Arc::new(Session {
+                backend: a.backend.clone(),
+                sdk: Mutex::new((
+                    url.clone(),
+                    Arc::new(Sdk::for_local_daemon(url, "").unwrap()),
+                )),
+                id: id.0.to_string(),
+                workdir: "/w".into(),
+                active: Mutex::new(Some(cancel.clone())),
+                idle: Arc::default(),
+                seen: AtomicU64::default(),
+                stopping: AtomicBool::default(),
+                peers: None,
+                config: Mutex::default(),
+                commands: Vec::new(),
+                _watch: CancellationToken::new().drop_guard(),
+            }),
+        );
+        assert_eq!(status().await.unwrap().status, SessionStatus::Open);
+        assert!(!cancel.is_cancelled());
+        let list = |filter: Option<SessionArchiveFilter>| {
+            a.list(ListSessionsRequest::new().archived(filter))
+        };
+        assert!(list(None).await.unwrap().sessions.is_empty());
+        let renamed = a
+            .set_title(SetSessionTitleRequest::new(id.clone(), "  Title  "))
+            .await
+            .unwrap();
+        assert_eq!(renamed.title, "Title");
+        assert_eq!(
+            a.set_title(SetSessionTitleRequest::new(id.clone(), "   "))
+                .await
+                .unwrap_err(),
+            inv("title must not be empty"),
+        );
+        let listed = list(None).await.unwrap().sessions;
+        assert_eq!(listed[0].title.as_deref(), Some("Title"));
+        assert_eq!(listed[0].archived, Some(false));
+        a.set_archived(&id, true).await.unwrap();
+        assert!(cancel.is_cancelled());
+        assert_eq!(status().await.unwrap().status, SessionStatus::Saved);
+        assert!(list(None).await.unwrap().sessions.is_empty());
+        assert!(
+            list(Some(SessionArchiveFilter::Exclude))
+                .await
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        for filter in [SessionArchiveFilter::Include, SessionArchiveFilter::Only] {
+            assert_eq!(
+                list(Some(filter)).await.unwrap().sessions[0].archived,
+                Some(true)
+            );
+        }
+        a.set_archived(&id, false).await.unwrap();
+        assert_eq!(list(None).await.unwrap().sessions[0].archived, Some(false));
+        assert!(
+            list(Some(SessionArchiveFilter::Only))
+                .await
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        server.abort();
     }
 
     #[tokio::test]

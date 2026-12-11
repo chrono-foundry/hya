@@ -45,7 +45,7 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 
 ## What works inside the editor
 
-- **Shared session history:** Your editor's history menu lists Hya sessions from the current folder. Reopen any chat to replay its full transcript, reasoning, tool calls, and todo plan—or start a task in Zed and pick it up in your terminal with `hya -c`.
+- **Shared session history:** Your editor's history menu lists Hya sessions from the current folder. Reopen a chat to replay its transcript, reasoning, tool calls, and todo plan—or start a task in Zed and pick it up in your terminal with `hya -c`. Clients that expose renaming and archiving can change the shared session title or hide a session from the default list without deleting it.
 - **Live streaming & inline diffs:** Replies, reasoning thoughts, tool calls, file edit diffs, todo checklist updates, and context-window usage stream live as Hya works.
 - **Mode, model & effort menus:** Switch permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), active models, and reasoning effort levels right from the editor's dropdowns.
 - **Files, screenshots, `/commands` & MCP:** Mention files, paste or drop images, run Hya `/commands` and [Skills](skills-commands-and-mcp.md) from the editor's slash menu, and bring along any stdio or HTTP/SSE MCP servers configured in your editor.
@@ -87,6 +87,49 @@ Hya executes reads, edits, and shell commands inside its daemon and applies your
 - **Closing a tab is safe:** Closing an editor tab cancels any active turn and stops session-scoped stdio MCP servers, while leaving your background server and saved conversation intact.
 - **Concurrent prompts wait cleanly:** If you send a message from Zed while the same session is finishing a turn in your terminal, `hya acp` waits a moment and runs your prompt next in line.
 - **Survives `hya update` and `hya server restart`:** Both replace the background daemon with one on a new port. A running `hya acp` follows it on the next request (or starts a daemon, as at launch, if none is running), open sessions keep receiving updates, and the next prompt reattaches the session's editor MCP servers—no editor or orchestrator restart needed. A prompt that was running when the daemon stopped ends with an error; send the next one to continue. The `hya acp` process itself keeps the version it started with until the editor relaunches it.
+
+## ACP capabilities for client authors
+
+Hya advertises the following capabilities in `initialize`. Whether they appear as
+controls in your editor depends on your ACP client.
+
+| Capability | Methods and behavior |
+| --- | --- |
+| `sessionCapabilities.title` | `session/set_title` takes `sessionId` and `title`, and returns the stored `title`. The change is shared with the TUI, appears in `session/list`, and is sent as a `session_info_update` in `session/update`. |
+| `sessionCapabilities.archive` (unstable) | `session/archive` and `session/unarchive` take `sessionId` and toggle whether the session is archived. `session/list` reports each result's `archived` flag. Set `archived` to `"exclude"` (the default), `"include"` (both), or `"only"` (archived sessions only). |
+| `sessionCapabilities.status` (unstable) | `session/status` takes `sessionId` and returns `status: "open"` if the session is attached in this `hya acp` process, or `status: "saved"` if the daemon knows it but it is not attached here. An unknown ID returns `-32002` with the `sessionId`. The lookup does not attach or modify the session. |
+| `sessionCapabilities.options` (unstable) | `session/options` takes an absolute `cwd` and optional `sessionId` and returns `configOptions` without creating, loading, or changing a session. Omit `sessionId` to preview options for a new session. Hya advertises this capability only when the running daemon supports it; a daemon started by an older Hya answers `-32601` until you run `hya server restart`. |
+| `agentCapabilities.auth.status` | `auth/status` returns `state` and may include `accounts`, a display-only list of saved accounts with no keys or tokens. Hya checks again on `session/new` and after `auth_required` failures, sending `auth/status_update` if the reported status changes. |
+
+Auth state is `authenticated` if a usable model has credentials, `not_required`
+if usable models exist and none require credentials (for example, with
+`hya --model hya/offline acp`), or `unauthenticated` if no models are usable.
+
+Clients can also set initial options in `session/new`, `session/load`,
+`session/resume`, and `session/fork`. Use the IDs and values returned by
+`session/options` to populate the `configOptions` request array. After it sets
+up the session, Hya applies the entries in order, like
+`session/set_config_option`, and then returns the resulting `configOptions`. A
+malformed entry or a duplicate `configId` returns `-32602` and changes nothing.
+For example, if these values are offered, a `session/new` request can send:
+
+```json
+{
+  "cwd": "/home/alex/project",
+  "mcpServers": [],
+  "configOptions": [
+    { "configId": "mode", "type": "select", "value": "plan" },
+    { "configId": "model", "type": "select", "value": "hya/offline" }
+  ]
+}
+```
+
+The `session/prompt` response can include `usage` (an unstable ACP field). It
+reports counts for that turn, not the whole conversation: `inputTokens`,
+`outputTokens`, `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens`.
+`outputTokens` counts all generated tokens and already includes `thoughtTokens`.
+`totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
+Unstable ACP interfaces may change upstream.
 
 ## Quick troubleshooting
 
