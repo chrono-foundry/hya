@@ -126,7 +126,8 @@ pub(crate) fn resolve_active_bundles_from(
     profile: &str,
     profile_overrides: BundleProfileOverrides,
 ) -> ActiveBundles {
-    let (enabled, off) = partition_catalog_selection(all.iter(), selection, profile, &profile_overrides);
+    let (enabled, off) =
+        partition_catalog_selection(all.iter(), selection, profile, &profile_overrides);
     let mut prerequisite_failures = PrerequisiteFailures::default();
     prerequisite_failures.add_disabled(off, |c| bundle_requirements(&c.bundles()[0]));
     let (kept, unsatisfied) = retain_satisfied(enabled, &mut prerequisite_failures);

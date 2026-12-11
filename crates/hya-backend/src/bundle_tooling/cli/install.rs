@@ -1007,6 +1007,7 @@ struct RegistryClaim {
     id: String,
     namespace: String,
     overrides: Option<String>,
+    profile: Option<String>,
     version: Version,
 }
 
@@ -1024,6 +1025,7 @@ impl AcquiredBundle {
                     id: required.bundle_id.clone(),
                     namespace: b.namespace().to_owned(),
                     overrides: b.overrides().map(str::to_owned),
+                    profile: b.profile().map(|profile| profile.name.clone()),
                     version: b.identity().version.parse()?,
                 });
             }
@@ -1032,6 +1034,7 @@ impl AcquiredBundle {
             id: meta.id.clone(),
             namespace: meta.namespace.clone(),
             overrides: meta.overrides.clone(),
+            profile: meta.profile.as_ref().map(|profile| profile.name.clone()),
             version: meta.version.parse()?,
         })
     }
@@ -1713,14 +1716,6 @@ pub(super) async fn install_targets(
         .iter()
         .map(|(pkg, _)| &pkg.prepared.bundles()[0])
         .collect();
-    let disabled = if !t.no_deps
-        && o.scope == WriteScope::Project
-        && let Some(reg) = &reg
-    {
-        reg.disabled_bundle_ids(&state_profile()?).await?
-    } else {
-        BTreeSet::new()
-    };
     // Project overlays can only reuse bundles from the user catalog that its
     // own scope can satisfy. Disabled bundles still count for installation.
     let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {
@@ -1766,6 +1761,11 @@ pub(super) async fn install_targets(
     let mut acquired: Vec<_> = selected.into_iter().zip(fetched).collect();
     let mut used = BTreeSet::new();
     if !t.no_deps {
+        let profile = state_profile()?;
+        let profile_overrides = match &reg {
+            Some(reg) if o.scope == WriteScope::Project => reg.profile_overrides(&profile).await?,
+            _ => Default::default(),
+        };
         let claims = acquired
             .iter()
             .map(|(_, item)| item.registry_claim(&installed))
@@ -1797,7 +1797,7 @@ pub(super) async fn install_targets(
                 && claims.iter().any(|c| {
                     let shadows_user = o.scope == WriteScope::Project && scope == WriteScope::User;
                     let claims_namespace = if shadows_user {
-                        !disabled.contains(&c.id)
+                        profile_overrides.allows(&profile, &c.id, c.profile.as_deref())
                     } else {
                         o.policy == NamespaceInstallPolicy::OverwriteConflicts
                     };
@@ -1814,7 +1814,7 @@ pub(super) async fn install_targets(
             }
             ids.insert(id.as_str());
             namespaces.insert((scope.as_str(), ns));
-            if scope == WriteScope::Project && !disabled.contains(id) {
+            if scope == WriteScope::Project && profile_overrides.allows_bundle(&profile, bundle) {
                 project_shadows.insert(ns);
             }
             if roots.iter().any(|spec: &BundleSpec| spec.id == *id)

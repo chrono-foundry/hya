@@ -916,10 +916,7 @@ fn compose_scope_catalog<'a>(
     let (project, off): (Vec<_>, Vec<_>) = project
         .filter(|_| !selection.is_bare())
         .partition(|(_, enabled)| *enabled);
-    blocked.add_disabled(
-        off.into_iter().map(|(c, _)| c),
-        req,
-    );
+    blocked.add_disabled(off.into_iter().map(|(c, _)| c), req);
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
     let mut claim = |c: &&PreparedCatalog| {
         let b = &c.bundles()[0];
