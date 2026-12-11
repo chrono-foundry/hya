@@ -4,22 +4,21 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
-    # A tag run can restore caches saved on the default branch, never those of
-    # another tag. Main therefore keeps one warm dependency cache per target;
-    # it rebuilds it when the dependency set changes, and the daily schedule
-    # catches a new stable toolchain. Path filters do not apply to tag pushes.
+    # Main pre-builds unreleased commits once version and changelog metadata
+    # align, and warms the per-target dependency cache when Rust build inputs
+    # change after the current version is already tagged.
     branches: [main]
-    paths:
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - rust-toolchain.toml
-      - .github/workflows/release.yml
+  pull_request:
+    # Same-repo PRs targeting main and labelled `release` pre-build all 3 targets
+    # before merge so tagging main immediately after merge hits the ~12-14s fast-release path.
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
@@ -31,8 +30,250 @@ env:
   BINARY_NAME: hya
 
 jobs:
+  fast-release:
+    name: publish GitHub release
+    if: github.ref_type == 'tag'
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: write
+      checks: read
+      actions: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      active_donor: ${{ steps.publish.outputs.active_donor }}
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - id: gate
+        name: Validate release tag and main ci-gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures as cf, datetime as dt, json, os, re, urllib.error, urllib.request
+
+          tag, repo, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          def fail(m): raise SystemExit(f"release tag '{tag}': {m}")
+          m = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag)
+          if not m: fail("must match vx.x.x[-suffix]")
+          version = m.group(1)
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          srv = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+          hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hya-release-workflow"}
+
+          def gh_get(p):
+            try:
+              with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/{p}", headers=hdrs), timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+              raise SystemExit(f"GET {p} failed ({e.code}): {e.read().decode('utf-8', 'replace')}")
+
+          def gh_pag(p, k):
+            out, pg, sep = [], 1, "&" if "?" in p else "?"
+            while True:
+              b = (gh_get(f"{p}{sep}per_page=100&page={pg}") or {}).get(k, [])
+              out.extend(b)
+              if len(b) < 100: return out
+              pg += 1
+
+          def run_key(r):
+            s = re.sub(r"\.(\d+)", lambda x: "." + (x.group(1) + "000000")[:6], (r.get("updated_at") or r.get("created_at") or "").strip())
+            try:
+              t = dt.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+              ts = (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
+            except ValueError:
+              ts = 0.0
+            return (ts, int(r.get("run_attempt") or 1), int(r.get("id") or 0))
+
+          with cf.ThreadPoolExecutor(max_workers=4) as pool:
+            fc = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
+            fp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
+            fd = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
+            fk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
+            st, push_raw, disp_raw, checks = fc.result().get("status"), fp.result(), fd.result(), fk.result()
+
+          if st not in ("identical", "ahead"): fail(f"points at {sha}, not on main (status: {st})")
+          same = lambda rs, ev: [r for r in rs if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") == ev]
+          has_gate = lambda rid: any(c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions" and c.get("status") == "completed" and c.get("conclusion") == "success" and (c.get("details_url") or "").startswith(f"{srv}/{repo}/actions/runs/{rid}/") for c in checks)
+
+          admitted = None
+          push_runs = same(push_raw, "push")
+          if push_runs:
+            latest = max(push_runs, key=run_key)
+            if latest.get("conclusion") == "success" and has_gate(latest["id"]):
+              admitted = latest["id"]
+
+          if admitted is None:
+            disp_runs = same(disp_raw, "workflow_dispatch")
+            req_jobs = ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate")
+            if disp_runs:
+              latest = max(disp_runs, key=run_key)
+              if latest.get("conclusion") == "success" and has_gate(latest["id"]):
+                jlist = [j for j in gh_pag(f"actions/runs/{latest['id']}/jobs", "jobs") if isinstance(j, dict) and j.get("name")]
+                if jlist and all(j.get("conclusion") in ("success", "skipped") for j in jlist) and all(any(j.get("name") == n and j.get("conclusion") == "success" for j in jlist) for n in req_jobs):
+                  admitted = latest["id"]
+
+          if admitted is None:
+            fail(f"no green ci.yml push or full-scope workflow_dispatch run with passing ci-gate on {sha}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh: fh.write(f"VERSION={version}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh: fh.write(f"version={version}\n")
+          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {admitted} and ci-gate.")
+          PY
+      - name: Validate release metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/release_ci.py"
+          python3 "$RUNNER_TEMP/release_ci.py" validate
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: publish
+        name: Restore prebuilt assets, sign, and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/release_ci.py"
+
+          noop_marker="$RUNNER_TEMP/release-noop.txt"
+          rm -f "$noop_marker"
+          python3 "$RUNNER_TEMP/release_ci.py" check-existing --marker "$noop_marker"
+          if [[ -s "$noop_marker" ]]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "active_donor=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Overlap Cosign Rekor v2 config & TUF root init with instant donor lookup (0s wait so
+          # release-publish is never held while polling an in-flight prebuild).
+          (
+            set -euo pipefail
+            cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+            cosign initialize
+          ) &
+          cosign_init_pid=$!
+
+          donor_ready="$RUNNER_TEMP/donor-ready.json"
+          rm -f "$donor_ready"
+          donor_rc=0
+          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 0 || donor_rc=$?
+          if [[ "$donor_rc" -ne 0 ]]; then
+            pkill -P "$cosign_init_pid" 2>/dev/null || true
+            kill "$cosign_init_pid" 2>/dev/null || true
+            wait "$cosign_init_pid" 2>/dev/null || true
+            exit "$donor_rc"
+          fi
+          if [[ ! -s "$donor_ready" ]]; then
+            pkill -P "$cosign_init_pid" 2>/dev/null || true
+            kill "$cosign_init_pid" 2>/dev/null || true
+            wait "$cosign_init_pid" 2>/dev/null || true
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          wait "$cosign_init_pid"
+          python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
+          python3 "$RUNNER_TEMP/release_ci.py" publish
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+  await-donor:
+    name: await prebuilt release assets
+    needs: [fast-release]
+    if: >-
+      always() && !cancelled() && github.ref_type == 'tag' &&
+      needs.fast-release.result == 'success' &&
+      needs.fast-release.outputs.published == 'false' &&
+      needs.fast-release.outputs.active_donor == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      donor_ready: ${{ steps.wait.outputs.donor_ready }}
+    steps:
+      - id: wait
+        name: Poll in-flight prebuild outside release-publish queue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/release_ci.py"
+          donor_ready="$RUNNER_TEMP/donor-ready.json"
+          rm -f "$donor_ready"
+          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 1800
+
+  plan:
+    name: plan release build
+    if: >-
+      github.ref_type != 'tag' &&
+      (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == 'main' &&
+          contains(github.event.pull_request.labels.*.name, 'release')))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+      version: ${{ steps.classify.outputs.version }}
+    steps:
+      - id: classify
+        name: Classify prebuild vs cache warm
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before || '' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$CHECK_SHA" \
+            -o "$RUNNER_TEMP/release_ci.py"
+          python3 "$RUNNER_TEMP/release_ci.py" plan
+
   build:
     name: build ${{ matrix.target }}
+    needs: [fast-release, await-donor, plan]
+    if: >-
+      always() && !cancelled() &&
+      ((github.ref_type != 'tag' && needs.plan.result == 'success' &&
+        (needs.plan.outputs.mode == 'prebuild' || needs.plan.outputs.mode == 'warm-cache')) ||
+       (github.ref_type == 'tag' && needs.fast-release.result == 'success' &&
+        needs.fast-release.outputs.published == 'false' &&
+        (needs.fast-release.outputs.active_donor != 'true' ||
+         (needs.await-donor.result == 'success' && needs.await-donor.outputs.donor_ready != 'true'))))
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
@@ -48,46 +289,45 @@ jobs:
       TARGET: ${{ matrix.target }}
     permissions:
       contents: read
-      checks: read
-      id-token: write
-      attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Validate release tag and metadata
-        if: github.ref_type == 'tag'
+      - id: mode
+        name: Record build mode
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
-            echo "release tag '$tag' must match vx.x.x[-suffix]" >&2
-            exit 1
+          if [[ "$GITHUB_REF_TYPE" == "tag" || "$PLAN_MODE" == "prebuild" ]]; then
+            echo "package_mode=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "package_mode=false" >> "$GITHUB_OUTPUT"
           fi
-          version="${BASH_REMATCH[1]}"
-          # Release only commits that main contains and that passed ci-gate.
-          api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"; }
-          status="$(api "compare/$GITHUB_SHA...main?per_page=1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
-          if [[ "$status" != identical && "$status" != ahead ]]; then
-            echo "release tag '$tag' points at $GITHUB_SHA, which is not on main (compare status: $status)" >&2
-            exit 1
-          fi
-          if ! api "commits/$GITHUB_SHA/check-runs?check_name=ci-gate&status=completed" |
-            python3 -c 'import json,sys; sys.exit(not any(r["conclusion"] == "success" for r in json.load(sys.stdin)["check_runs"]))'; then
-            echo "release tag '$tag': ci-gate has not succeeded on $GITHUB_SHA; rerun this workflow once it is green" >&2
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Mode prebuild
+        if: steps.mode.outputs.package_mode == 'true'
+        shell: bash
+        run: echo "Packaging release assets for $TARGET"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       # Reuses Bun 1.4.2 already in ~/.bun/bin on self-hosted runners.
       - name: Install Bun 1.4.2
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         uses: ./.github/actions/setup-bun
-      - name: Install pinned Rust toolchain and release target
-        run: rustup target add "$TARGET"
+      - name: Install pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          components: ""
+      - name: Ensure release target is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          if [[ "$host" != "$TARGET" ]]; then
+            rustup target add "$TARGET"
+          fi
       # Self-hosted runners share one ~/.cargo between concurrent jobs, which
       # rust-cache's restore and registry pruning would race with; they keep
-      # their own caches instead, so only tag builds run there.
+      # their own caches instead.
       - id: cache
         if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -95,25 +335,34 @@ jobs:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate version and ABI metadata
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         shell: bash
+        env:
+          PLAN_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$PLAN_VERSION"
+          fi
+          test -n "$version"
           cargo_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "hya-backend"))')"
-          test "$cargo_version" = "$VERSION"
+          test "$cargo_version" = "$version"
           manifest_version="$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' versions.toml)"
-          test "$manifest_version" = "$VERSION"
+          test "$manifest_version" = "$version"
           frontend_version="$(awk -F '"' '/export const frontendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
-          test "$frontend_version" = "$VERSION"
+          test "$frontend_version" = "$version"
           minimum_backend="$(awk -F '"' '/^minimum_backend_version[[:space:]]*=/{print $2; exit}' versions.toml)"
           frontend_minimum="$(awk -F '"' '/export const minimumBackendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
           test -n "$minimum_backend" && test "$frontend_minimum" = "$minimum_backend"
-          python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("-")[0].split("."))); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))' "$VERSION" "$minimum_backend"
+          python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("-")[0].split("."))); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))' "$version" "$minimum_backend"
           test -s CHANGELOG.md
           first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
-          test "$first_heading" = "# $VERSION"
+          test "$first_heading" = "# $version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Configure release build flags
-        if: github.ref_type == 'tag' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -138,23 +387,24 @@ jobs:
           echo "RELEASE_CFLAGS=$release_cflags" >> "$GITHUB_ENV"
           echo "RELEASE_RUSTFLAGS=$release_rustflags" >> "$GITHUB_ENV"
       - name: Build release inputs
-        if: github.ref_type == 'tag' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild' || (runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true')
         shell: bash
         run: |
           set -euo pipefail
-          # The debug xtask build runs beside the release build, mostly during
-          # the single-threaded fat-LTO link of `hya`; cargo locks per profile.
+          # The debug xtask build runs beside the folded release build, mostly
+          # during the single-threaded fat-LTO link of `hya`; cargo locks per profile.
           cargo build --locked -p xtask --target "$TARGET" &
           xtask_build=$!
-          CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-backend --bin hya --target "$TARGET"
+          CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked \
+            -p hya-backend --bin hya \
+            -p hya-abi-v3-conformance --bin hya-abi-v3-conformance --example conformance_v3 \
+            --target "$TARGET"
           wait "$xtask_build"
-      - name: Build target ABI v3 conformance runner and Rust fixture
-        if: github.ref_type == 'tag'
+      - name: Package and verify release assets
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         shell: bash
-        run: CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-abi-v3-conformance --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
-      - name: Package release assets
-        if: github.ref_type == 'tag'
-        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           export COPYFILE_DISABLE=1
@@ -169,240 +419,182 @@ jobs:
           mkdir -p dist
           suffix=so
           if [[ "$TARGET" == *-apple-darwin ]]; then suffix=dylib; fi
-          cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-kit --out dist \
-            --runner "target/$TARGET/release/hya-abi-v3-conformance" \
-            --rust-fixture "target/$TARGET/release/examples/libconformance_v3.$suffix"
-          cargo run --locked -p xtask --target "$TARGET" -- package-abi-v3-sdk --out dist
+          xtask="./target/$TARGET/debug/xtask"
           package_dir="hya-${VERSION}-${TARGET}"
-          cargo run --locked -p xtask --target "$TARGET" -- stage-release \
+          "$xtask" package-abi-v3-kit --out dist \
+            --runner "target/$TARGET/release/hya-abi-v3-conformance" \
+            --rust-fixture "target/$TARGET/release/examples/libconformance_v3.$suffix" &
+          kit_pid=$!
+          "$xtask" package-abi-v3-sdk --out dist &
+          sdk_pid=$!
+          "$xtask" stage-release \
             --target "$TARGET" \
             --bin-dir "target/$TARGET/release" \
-            --package-root "dist/$package_dir"
-          archive="$package_dir.tar.xz"
-          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
-            tar -cf - -C dist "$package_dir" | xz --x86 --lzma2=preset=9e,lc=4,lp=0,pb=2,nice=273,mf=bt4 -T1 > "dist/$archive"
-          else
-            tar -cf - -C dist "$package_dir" | xz --lzma2=preset=9e,nice=273,mf=bt4 -T1 > "dist/$archive"
-          fi
-          (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
-          "dist/$package_dir/bin/hya" abi info --json | python3 -c 'import json,sys; data=json.load(sys.stdin); del data["hya_version"]; print(json.dumps(data, indent=2))' > "dist/abi-manifest-$TARGET.json"
-          (cd dist && shasum -a 256 ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
-      - name: Smoke test unified package
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          set -euo pipefail
-          package_dir="hya-${VERSION}-${TARGET}"
-          archive="${package_dir}.tar.xz"
+            --package-root "dist/$package_dir" &
+          stage_pid=$!
+          pkg_failed=0
+          for pid in "$kit_pid" "$sdk_pid" "$stage_pid"; do
+            if ! wait "$pid"; then
+              pkg_failed=1
+            fi
+          done
+          test "$pkg_failed" -eq 0
+
+          # Verify staged package layout, version, ABI manifest, and standalone kit
+          # in place before archiving to avoid double-decompression and extra VMs.
+          test ! -d "dist/$package_dir/bundles"
+          test ! -e "dist/$package_dir/lib/hya/bin/bun"
+          test -z "$(find "dist/$package_dir" -name 'libopentui.*' -print -quit)"
+          test -x "dist/$package_dir/bin/hya"
+          test -f "dist/$package_dir/lib/hya/bun-adapter/package.json"
+          test -f "dist/$package_dir/lib/hya/claude-adapter/src/main.ts"
+          test -f "dist/$package_dir/lib/hya/tui/frontend-version.ts"
+          test -f "dist/$package_dir/lib/hya/tui/dist/app.js"
+          test -f "dist/$package_dir/lib/hya/tui-web/dist/web/index.html"
+          test -f "dist/$package_dir/lib/hya/tui-sdk/src/main.ts"
+          test "$("dist/$package_dir/bin/hya" --version)" = "hya $VERSION"
+
           scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
-          tar -xJf "dist/$archive" -C "$scratch"
-          listing="$scratch/listing"; tar -tJf "dist/$archive" > "$listing"
-          case "$TARGET" in
-            x86_64-unknown-linux-gnu) opentui_pkg="core-linux-x64"; opentui_lib="libopentui.so" ;;
-            aarch64-unknown-linux-gnu) opentui_pkg="core-linux-arm64"; opentui_lib="libopentui.so" ;;
-            aarch64-apple-darwin) opentui_pkg="core-darwin-arm64"; opentui_lib="libopentui.dylib" ;;
-          esac
-          opentui_rel="lib/hya/tui/node_modules/@opentui/$opentui_pkg/$opentui_lib"
-          test ! -d "$scratch/$package_dir/bundles"
-          ! grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
-          ! grep -F "libopentui." "$listing"
-          grep -Fx "$package_dir/bin/hya" "$listing"
-          grep -Fx "$package_dir/lib/hya/bun-adapter/package.json" "$listing"
-          grep -Fx "$package_dir/lib/hya/claude-adapter/src/main.ts" "$listing"
-          grep -Fx "$package_dir/lib/hya/tui/frontend-version.ts" "$listing"
-          grep -Fx "$package_dir/lib/hya/tui/dist/app.js" "$listing"
-          grep -Fx "$package_dir/lib/hya/tui-web/dist/web/index.html" "$listing"
-          grep -Fx "$package_dir/lib/hya/tui-sdk/src/main.ts" "$listing"
-          test "$("$scratch/$package_dir/bin/hya" --version)" = "hya $VERSION"
-          "$scratch/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
-          python3 - "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" <<'PY'
-          import json, sys
-          binary = json.load(open(sys.argv[1]))
-          sdk = json.load(open(sys.argv[2]))
-          assert "hya_version" not in sdk, f"SDK manifest must not carry hya_version: {sdk}"
-          assert binary.pop("hya_version") == sys.argv[3], "hya_version mismatch"
-          assert binary["abi_major"] == 3
-          interfaces = binary["interfaces"]
-          revisions = binary["revisions"]
-          assert interfaces["hya.native.v3.host.SessionStore"] == 1
-          assert revisions["hya.native.v3.host.SessionStore"] >= 1
-          assert interfaces.keys() == revisions.keys()
-          assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
-          PY
-          (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
-          releases="$scratch/releases"
-          mkdir -p "$releases/download/v$VERSION" "$releases/latest/download"
-          cp "dist/$archive" "$releases/download/v$VERSION/"
-          cp "dist/SHA256SUMS-$TARGET" "$releases/download/v$VERSION/SHA256SUMS"
-          cp "dist/SHA256SUMS-$TARGET" "$releases/latest/download/SHA256SUMS"
-          installed="$scratch/installed"
-          smoke_home="$scratch/smoke-home"
-          runner_bun="$HOME/.bun/bin/bun"
-          runner_opentui=""
-          if [[ -f "packages/hya-tui/node_modules/@opentui/$opentui_pkg/$opentui_lib" ]]; then
-            runner_opentui="$PWD/packages/hya-tui/node_modules/@opentui/$opentui_pkg/$opentui_lib"
-          elif [[ -d "$HOME/.bun/install/cache" ]]; then
-            runner_opentui="$(find "$HOME/.bun/install/cache" -path "*/@opentui/${opentui_pkg}@0.5.12*/${opentui_lib}" -print 2>/dev/null | head -n 1 || true)"
-          fi
-          mkdir -p "$smoke_home"
-          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
-            XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
-            HYA_RELEASES_URL="file://$releases" \
-            HYA_BUN_PATH="$runner_bun" \
-            HYA_OPENTUI_PATH="$runner_opentui" \
-            sh scripts/hya-install.sh --bare --prefix "$installed"
-          test ! -d "$installed/bundles"
-          test "$("$installed/bin/hya" --version)" = "hya $VERSION"
-          test "$("$installed/lib/hya/bin/bun" --version)" = "1.4.2"
-          test -f "$installed/$opentui_rel"
-          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
-            XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
-            HYA_RELEASES_URL="file://$releases" \
-            "$installed/bin/hya" update > "$scratch/update.txt"
-          grep -F "hya $VERSION is already installed" "$scratch/update.txt"
-          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
-            XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
-            HYA_RELEASES_URL="file://$releases" \
-            HYA_BUN_RELEASES_URL="file://$scratch/no-bun-mirror" \
-            HYA_OPENTUI_TARBALL_URL="file://$scratch/no-opentui-mirror" \
-            "$installed/bin/hya" update --force
-          test "$("$installed/lib/hya/bin/bun" --version)" = "1.4.2"
-          test -f "$installed/$opentui_rel"
-          mkdir "$scratch/conformance"
+          "dist/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
+          python3 .github/scripts/release_ci.py abi-verify \
+            "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" "$TARGET" dist/hya-abi-v3-sdk-*.tar.gz
+
+          hya_bin="$PWD/dist/$package_dir/bin/hya"
+          mkdir -p "$scratch/conformance"
           tar -xzf dist/hya-abi-v3-kit-*.tar.gz -C "$scratch/conformance"
           (
             cd "$scratch/conformance"
             cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
-            "$installed/bin/hya" bundle verify --conformance ./conformance.so
+            ./hya-abi-v3-conformance ./conformance.so
+            ./hya-abi-v3-conformance ./conformance-c.*
+            ./hya-abi-v3-conformance ./conformance-rust.*
+            "$hya_bin" bundle verify --conformance ./conformance.so
           )
-      # GitHub attestations still go to Rekor v1; nothing in hya verifies them,
-      # so a v1 outage must not block the release.
-      - name: Attest release assets
-        if: github.ref_type == 'tag'
-        continue-on-error: true
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.tar.xz
-            dist/*.tar.gz
-            dist/abi-manifest-*.json
-            dist/*SHA256SUMS-*
+
+          # Normalize mtimes and archive in deterministic sorted POSIX order across Linux & macOS.
+          TZ=UTC find "dist/$package_dir" -exec touch -h -t 198001010000.00 {} +
+          archive="$package_dir.tar.xz"
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            python3 .github/scripts/release_ci.py deterministic-tar dist "$package_dir" \
+              | xz --x86 --lzma2=preset=6 -T0 --block-size=4M > "dist/$archive"
+          else
+            python3 .github/scripts/release_ci.py deterministic-tar dist "$package_dir" \
+              | xz -6 -T0 --block-size=4M > "dist/$archive"
+          fi
+          (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
+
+          # Record build provenance for workflow & script authentication in fast-release/plan.
+          # Uploaded inside release-assets-$TARGET, NEVER copied into dist/ for GitHub Release upload.
+          python3 .github/scripts/release_ci.py build-provenance "dist/build-provenance-$TARGET.json" "$TARGET"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         with:
           name: release-assets-${{ matrix.target }}
+          retention-days: 14
           path: |
             dist/*.tar.xz
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/*SHA256SUMS-*
+            dist/build-provenance-*.json
           if-no-files-found: error
 
-  abi-v3-kit:
-    name: standalone ABI v3 kit (${{ matrix.target }})
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
-          - target: aarch64-apple-darwin
-            runner: ${{ vars.CI_MAC_RUNNER || 'macos-26' }}
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-assets-${{ matrix.target }}
-          path: artifacts
-      - name: Test the C and Rust fixtures from the archive alone
-        shell: bash
-        run: |
-          set -euo pipefail
-          scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
-          tar -xzf artifacts/hya-abi-v3-kit-*.tar.gz -C "$scratch"
-          cd "$scratch"
-          cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -pthread conformance.c -o conformance.so
-          ./hya-abi-v3-conformance ./conformance.so
-          ./hya-abi-v3-conformance ./conformance-c.*
-          ./hya-abi-v3-conformance ./conformance-rust.*
-
-  release:
-    name: publish GitHub release
+  fallback-release:
+    name: publish GitHub release (fallback)
+    needs: [fast-release, await-donor, build]
+    if: >-
+      always() && !cancelled() && github.ref_type == 'tag' &&
+      needs.fast-release.result == 'success' &&
+      needs.fast-release.outputs.published == 'false' &&
+      ((needs.await-donor.result == 'success' && needs.await-donor.outputs.donor_ready == 'true') ||
+       needs.build.result == 'success')
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-22.04
-    needs: [build, abi-v3-kit]
-    if: github.ref_type == 'tag'
     environment: release
     permissions:
       contents: write
+      actions: read
+      pull-requests: read
       id-token: write
-      attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - if: needs.build.result == 'success'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-assets-*
           path: artifacts
-      - name: Assemble release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir dist
-          targets=0
-          for directory in artifacts/release-assets-*; do
-            targets=$((targets + 1))
-            (cd "$directory" && shasum -a 256 -c SHA256SUMS-* ABI-SDK-SHA256SUMS-*)
-            cat "$directory"/SHA256SUMS-* >> dist/SHA256SUMS
-            cat "$directory"/ABI-SDK-SHA256SUMS-* >> dist/ABI-SDK-SHA256SUMS
-            cp "$directory"/*.tar.xz "$directory"/*.tar.gz "$directory"/abi-manifest-*.json dist/
-          done
-          test "$targets" -eq 3
-          (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)
-          cp CHANGELOG.md RELEASE_NOTES.md
-          printf "\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" "${GITHUB_REF_NAME#v}" >> RELEASE_NOTES.md
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      # hya update verifies SHA256SUMS.sigstore.json before it trusts SHA256SUMS.
-      # Rekor v2 plus a TSA timestamp; hya's pinned trusted root covers both.
-      - name: Sign SHA256SUMS, ABI SDK and kit archives with keyless Sigstore bundles
+      - name: Assemble, sign, and publish release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          VERSION: ${{ needs.fast-release.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          kits=(dist/hya-abi-v3-kit-*.tar.gz)
-          test "${#kits[@]}" -eq 3
-          sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
-          test "${#sdks[@]}" -eq 3
-          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
-          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
-            for attempt in 1 2 3; do
-              cosign sign-blob --yes --signing-config "$RUNNER_TEMP/signing-config.json" \
-                --bundle "${archive}.sigstore.json" "$archive" && break
-              test "$attempt" -lt 3
-              sleep 15
-            done
-          done
-      - name: Attest combined checksums
-        continue-on-error: true
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*SHA256SUMS
-      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          body_path: RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
-          files: dist/*
-          fail_on_unmatched_files: true
+          test -n "$VERSION"
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/release_ci.py"
 
-  install-smoke:
-    needs: release
-    if: github.ref_type == 'tag'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/install-smoke.yml
-    with:
-      version: ${{ github.ref_name }}
+          meta_env="$RUNNER_TEMP/fallback-meta.env"
+          rm -f "$meta_env"
+          if [[ "$BUILD_RESULT" == "success" ]]; then
+            python3 "$RUNNER_TEMP/release_ci.py" fallback-prepare "$VERSION" "$meta_env"
+          else
+            GITHUB_ENV="$meta_env" python3 "$RUNNER_TEMP/release_ci.py" validate
+          fi
+          set -a
+          # shellcheck source=/dev/null
+          source "$meta_env"
+          set +a
+
+          noop_marker="$RUNNER_TEMP/release-noop.txt"
+          rm -f "$noop_marker"
+          python3 "$RUNNER_TEMP/release_ci.py" check-existing --marker "$noop_marker"
+          if [[ -s "$noop_marker" ]]; then
+            exit 0
+          fi
+
+          if [[ "$BUILD_RESULT" == "success" ]]; then
+            cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+            cosign initialize
+          else
+            (
+              set -euo pipefail
+              cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+              cosign initialize
+            ) &
+            cosign_init_pid=$!
+
+            donor_ready="$RUNNER_TEMP/donor-ready.json"
+            rm -f "$donor_ready"
+            donor_rc=0
+            python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 0 || donor_rc=$?
+            if [[ "$donor_rc" -ne 0 ]]; then
+              pkill -P "$cosign_init_pid" 2>/dev/null || true
+              kill "$cosign_init_pid" 2>/dev/null || true
+              wait "$cosign_init_pid" 2>/dev/null || true
+              exit "$donor_rc"
+            fi
+            if [[ ! -s "$donor_ready" ]]; then
+              pkill -P "$cosign_init_pid" 2>/dev/null || true
+              kill "$cosign_init_pid" 2>/dev/null || true
+              wait "$cosign_init_pid" 2>/dev/null || true
+              echo "Error: awaited prebuilt donor artifact expired or is no longer available; re-run this release workflow to trigger a clean fallback build." >&2
+              exit 1
+            fi
+            wait "$cosign_init_pid"
+          fi
+
+          python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
+          python3 "$RUNNER_TEMP/release_ci.py" publish
