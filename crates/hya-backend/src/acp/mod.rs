@@ -1,5 +1,6 @@
 //! ACP v1 stdio frontend to the local database's backend.
 use crate::daemon;
+use crate::server::{QuestionInfo, QuestionOption};
 use agent_client_protocol::{
     Client, ConnectTo, Error, Result, Stdio,
     schema::ProtocolVersion,
@@ -38,7 +39,7 @@ use acp::*;
 use pb::{
     ApprovalScope as ASc, AuthStatus, FinishReason, InteractionType,
     PermissionGroupDecision as PGD, Role, TodoStatus, ToolExecutionState as TES, TurnState,
-    stream_event::Payload as P,
+    respond_interaction_request::Response as R, stream_event::Payload as P,
 };
 
 type Editor = ConnectionTo<Client>;
@@ -1299,7 +1300,6 @@ impl Output<'_> {
 }
 
 async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) -> Result<()> {
-    use pb::respond_interaction_request::Response as R;
     let resp = if ask.r#type == InteractionType::Permission as i32 {
         let p = serde_json::to_value(&ask.payload).unwrap_or_default();
         let mut title = ask.title.clone();
@@ -1394,49 +1394,8 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
                 persist: sel.as_ref() == "always",
             })
         }
-    } else if elicit
-        // The form elicits one answer; an ask with more questions is rejected.
-        && serde_json::to_value(&ask.payload).unwrap_or_default()["questions"]
-            .as_array()
-            .is_none_or(|qs| qs.len() <= 1)
-    {
-        let mut fld = StringPropertySchema::new().title(&*ask.title);
-        if !ask.detail.is_empty() {
-            fld = fld.description(&*ask.detail);
-        }
-        if !ask.options.is_empty() {
-            fld = fld.enum_values(ask.options.clone());
-        }
-        let msg = if ask.detail.is_empty() {
-            ask.title.clone()
-        } else {
-            format!("{}\n\n{}", ask.title, ask.detail)
-        };
-        let form = ElicitationFormMode::new(
-            ElicitationSessionScope::new(s.id.clone()),
-            ElicitationSchema::new().property("answer", fld, true),
-        );
-        let ans = c
-            .send_request(CreateElicitationRequest::new(form, msg))
-            .block_task()
-            .await
-            .ok()
-            .and_then(|r| match r.action {
-                ElicitationAction::Accept(a) => match a.content?.remove("answer")? {
-                    ElicitationContentValue::String(x) => Some(x),
-                    _ => None,
-                },
-                _ => None,
-            });
-        R::Question(pb::QuestionResponse {
-            rejected: ans.is_none(),
-            answer: ans.unwrap_or_default(),
-        })
     } else {
-        R::Question(pb::QuestionResponse {
-            rejected: true,
-            ..Default::default()
-        })
+        question_response(&s.id, &c, elicit, &ask).await?
     };
     let r = match resp {
         R::PermissionGroup(g) => s.sdk().respond_permission_group(&ask, g).await,
@@ -1447,6 +1406,191 @@ async fn answer_ask(s: &Session, c: Editor, elicit: bool, ask: pb::Interaction) 
         Err(SdkError::Api { code, .. }) if code == "not_found" => Ok(()),
         Err(e) => Err(api(e)),
     }
+}
+
+async fn question_response(
+    session: &str,
+    editor: &Editor,
+    elicit: bool,
+    ask: &pb::Interaction,
+) -> Result<R> {
+    let mut payload = serde_json::to_value(&ask.payload).map_err(Error::into_internal_error)?;
+    let questions: Vec<QuestionInfo> = if let Some(questions) = payload.get_mut("questions") {
+        serde_json::from_value(questions.take()).map_err(Error::into_internal_error)?
+    } else {
+        vec![QuestionInfo {
+            question: ask.title.clone(),
+            header: ask.detail.clone(),
+            options: ask
+                .options
+                .iter()
+                .map(|label| QuestionOption {
+                    label: label.clone(),
+                    description: String::new(),
+                })
+                .collect(),
+            multiple: None,
+            custom: None,
+            default: None,
+        }]
+    };
+    let answers = if elicit {
+        form_answers(session, editor, &ask.title, &questions).await
+    } else if questions
+        .iter()
+        .all(|q| !q.options.is_empty() && q.multiple != Some(true))
+    {
+        choose_answers(session, editor, &ask.id, &questions).await
+    } else {
+        return Ok(R::Question(pb::QuestionResponse {
+            rejected: true,
+            unsupported_reason: "ACP client does not advertise `elicitation.form`, which is required to display free-text or multi-select questions".into(),
+            ..Default::default()
+        }));
+    };
+    Ok(match answers {
+        Some(answers) => R::QuestionBatch(pb::QuestionBatchResponse { answers }),
+        None => R::Question(pb::QuestionResponse {
+            rejected: true,
+            ..Default::default()
+        }),
+    })
+}
+
+async fn form_answers(
+    session: &str,
+    editor: &Editor,
+    title: &str,
+    questions: &[QuestionInfo],
+) -> Option<Vec<pb::QuestionAnswer>> {
+    let mut schema = ElicitationSchema::new();
+    for (i, q) in questions.iter().enumerate() {
+        let key = format!("q{i}");
+        let mut description = q.header.clone();
+        for option in &q.options {
+            if !option.description.is_empty() {
+                let _ = write!(description, "\n{}: {}", option.label, option.description);
+            }
+        }
+        let description = ne(description.trim());
+        let custom = q.custom == Some(true);
+        if q.options.is_empty() {
+            let field = StringPropertySchema::new()
+                .title(q.question.clone())
+                .description(description)
+                .default_value(q.default.clone());
+            schema = schema.property(key, field, q.default.is_none());
+        } else {
+            let labels = q.options.iter().map(|o| o.label.clone()).collect();
+            if q.multiple == Some(true) {
+                let field = MultiSelectPropertySchema::new(labels)
+                    .title(q.question.clone())
+                    .description(description);
+                schema = schema.property(key, field, !custom);
+            } else {
+                let field = StringPropertySchema::new()
+                    .title(q.question.clone())
+                    .description(description)
+                    .enum_values(labels);
+                schema = schema.property(key, field, !custom);
+            }
+            if custom {
+                let field =
+                    StringPropertySchema::new().title(format!("{} (other / custom)", q.question));
+                schema = schema.property(format!("q{i}_custom"), field, false);
+            }
+        }
+    }
+    let form = ElicitationFormMode::new(ElicitationSessionScope::new(session.to_owned()), schema);
+    let message = if questions.len() == 1 {
+        title.to_owned()
+    } else {
+        "Answer the agent's questions".into()
+    };
+    let response = editor
+        .send_request(CreateElicitationRequest::new(form, message))
+        .block_task()
+        .await;
+    match response.map(|r| r.action) {
+        Ok(ElicitationAction::Accept(a)) => {
+            let mut content = a.content.unwrap_or_default();
+            questions
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    use ElicitationContentValue::{String as Text, StringArray};
+                    let key = format!("q{i}");
+                    let custom = !q.options.is_empty() && q.custom == Some(true);
+                    let labels = match content.remove(&format!("{key}_custom")) {
+                        Some(Text(text)) if custom && !text.is_empty() => vec![text],
+                        _ => match content.remove(&key) {
+                            Some(StringArray(labels)) if q.multiple == Some(true) => labels,
+                            Some(Text(text)) if !text.is_empty() => vec![text],
+                            None | Some(Text(_)) if q.options.is_empty() => Vec::new(),
+                            None if q.multiple == Some(true) => Vec::new(),
+                            _ => return None,
+                        },
+                    };
+                    Some(pb::QuestionAnswer { labels })
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+async fn choose_answers(
+    session: &str,
+    editor: &Editor,
+    request: &str,
+    questions: &[QuestionInfo],
+) -> Option<Vec<pb::QuestionAnswer>> {
+    let mut answers = Vec::with_capacity(questions.len());
+    for (i, q) in questions.iter().enumerate() {
+        let mut options: Vec<_> = q
+            .options
+            .iter()
+            .enumerate()
+            .map(|(j, o)| {
+                PermissionOption::new(
+                    format!("opt_{j}"),
+                    o.label.clone(),
+                    PermissionOptionKind::AllowOnce,
+                )
+            })
+            .collect();
+        options.push(PermissionOption::new(
+            "cancel",
+            "Cancel",
+            PermissionOptionKind::RejectOnce,
+        ));
+        let call = ToolCallUpdate::new(
+            format!("{request}:q{i}"),
+            ToolCallUpdateFields::new().title(q.question.clone()),
+        );
+        let response = editor
+            .send_request(RequestPermissionRequest::new(
+                session.to_owned(),
+                call,
+                options,
+            ))
+            .block_task()
+            .await
+            .ok()?;
+        let RequestPermissionOutcome::Selected(selected) = response.outcome else {
+            return None;
+        };
+        let index = selected
+            .option_id
+            .0
+            .strip_prefix("opt_")?
+            .parse::<usize>()
+            .ok()?;
+        answers.push(pb::QuestionAnswer {
+            labels: vec![q.options.get(index)?.label.clone()],
+        });
+    }
+    Some(answers)
 }
 
 struct Updates(PathBuf, HashMap<String, usize>, HashMap<String, i32>);
@@ -1915,3 +2059,6 @@ mod tests {
         let _ = task.await;
     }
 }
+
+#[cfg(test)]
+mod question_tests;

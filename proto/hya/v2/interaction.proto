@@ -84,7 +84,8 @@ message Interaction {
   // For a question request: `questions`, every question of the request in
   // order, each with `question`, `header`, `options` (`label`,
   // `description`), `multiple` when true, and `custom` (whether a custom
-  // answer is accepted) when known. Omitted `custom` means option-only
+  // answer is accepted) when known. Free-text questions may include a
+  // `default` string. Omitted `custom` means option-only
   // when options are listed, and free text when there are no options.
   // `title`, `detail` and `options` above describe only the first question.
   google.protobuf.Struct payload = 7;
@@ -140,6 +141,9 @@ message QuestionResponse {
   string answer = 1;
   // Reject the whole request instead of answering it.
   bool rejected = 2;
+  // Explain why the client cannot present the question request. Valid only
+  // when `rejected` is true and `answer` is empty. The tool receives this error.
+  string unsupported_reason = 4;
 }
 
 // Answer a question request in full. Invalid responses leave it pending.

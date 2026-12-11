@@ -20,7 +20,8 @@ use hya_backend::provider::{
 use hya_backend::server::router;
 use hya_backend::store::{SavedPermission, SessionStore};
 use hya_backend::tool::interaction::{
-    QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
+    InteractionError, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt,
+    QuestionRequest,
 };
 use hya_backend::tool::permission::{
     Action, AskRequest, Decision, GrantScope, Invocation, Mode, RememberScope, Resource,
@@ -72,7 +73,7 @@ fn select_question(
     session: SessionId,
 ) -> (
     QuestionRequest,
-    oneshot::Receiver<Vec<hya_backend::tool::interaction::QuestionAnswer>>,
+    oneshot::Receiver<Result<Vec<QuestionAnswer>, InteractionError>>,
 ) {
     let info = QuestionInfo {
         question: "Which branch?".into(),
@@ -359,7 +360,7 @@ async fn multi_question_asks_take_one_answer_per_question() {
     assert_eq!(r["applied"], true);
     use hya_backend::tool::interaction::QuestionAnswer as A;
     assert_eq!(
-        asker.await.unwrap(),
+        asker.await.unwrap().unwrap(),
         vec![A::Selected(1), A::FreeText("ship it".into())]
     );
 }
@@ -408,7 +409,7 @@ async fn v2_interactions_grpc_applies_all_batch_answers() {
         .unwrap();
     assert!(response.into_inner().applied);
     assert_eq!(
-        asker.await.unwrap(),
+        asker.await.unwrap().unwrap(),
         vec![A::Selected(1), A::FreeText("ship it".into())]
     );
 }
@@ -438,6 +439,8 @@ async fn invalid_question_responses_leave_the_ask_pending() {
         json!({"questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main", "main"]}]}}),
         json!({"question": {"rejected": true}, "questionBatch": {"answers": [{"labels": ["dev"]}, {"labels": ["main"]}]}}),
         json!({"question": {"rejected": true, "answer": "dev"}}),
+        json!({"question": {"answer": "dev", "unsupportedReason": "missing forms"}}),
+        json!({"question": {"rejected": true, "answer": "dev", "unsupportedReason": "missing forms"}}),
     ] {
         assert_bad(post(&app, &uri, invalid).await);
         assert!(matches!(
@@ -456,7 +459,7 @@ async fn invalid_question_responses_leave_the_ask_pending() {
     .await;
     assert_eq!(r["applied"], true);
     assert_eq!(
-        asker.await.unwrap(),
+        asker.await.unwrap().unwrap(),
         vec![A::Selected(1), A::SelectedMany(vec![1, 0])]
     );
 }

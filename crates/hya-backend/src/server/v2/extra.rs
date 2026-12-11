@@ -143,8 +143,19 @@ pub(super) async fn respond_interaction(
                             "cannot combine `rejected` with `answer`",
                         ));
                     }
-                    st.question_requests.reject(s, &id).await?
+                    if q.unsupported_reason.is_empty() {
+                        st.question_requests.reject(s, &id).await?
+                    } else {
+                        st.question_requests
+                            .fail_unsupported(s, &id, q.unsupported_reason)
+                            .await?
+                    }
                 } else {
+                    if !q.unsupported_reason.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "`unsupportedReason` requires `rejected`",
+                        ));
+                    }
                     st.question_requests
                         .reply(s, &id, vec![vec![q.answer]])
                         .await?
