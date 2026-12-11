@@ -1463,9 +1463,12 @@ async fn form_answers(
     title: &str,
     questions: &[QuestionInfo],
 ) -> Option<Vec<pb::QuestionAnswer>> {
+    // ACP v1 serializes properties in key order.
+    let width = questions.len().saturating_sub(1).to_string().len();
+    let question_key = |i| format!("q{i:0width$}");
     let mut schema = ElicitationSchema::new();
     for (i, q) in questions.iter().enumerate() {
-        let key = format!("q{i}");
+        let key = question_key(i);
         let mut description = q.header.clone();
         for option in &q.options {
             if !option.description.is_empty() {
@@ -1486,18 +1489,18 @@ async fn form_answers(
                 let field = MultiSelectPropertySchema::new(labels)
                     .title(q.question.clone())
                     .description(description);
-                schema = schema.property(key, field, !custom);
+                schema = schema.property(key.clone(), field, !custom);
             } else {
                 let field = StringPropertySchema::new()
                     .title(q.question.clone())
                     .description(description)
                     .enum_values(labels);
-                schema = schema.property(key, field, !custom);
+                schema = schema.property(key.clone(), field, !custom);
             }
             if custom {
                 let field =
                     StringPropertySchema::new().title(format!("{} (other / custom)", q.question));
-                schema = schema.property(format!("q{i}_custom"), field, false);
+                schema = schema.property(format!("{key}_custom"), field, false);
             }
         }
     }
@@ -1519,18 +1522,34 @@ async fn form_answers(
                 .enumerate()
                 .map(|(i, q)| {
                     use ElicitationContentValue::{String as Text, StringArray};
-                    let key = format!("q{i}");
-                    let custom = !q.options.is_empty() && q.custom == Some(true);
-                    let labels = match content.remove(&format!("{key}_custom")) {
-                        Some(Text(text)) if custom && !text.is_empty() => vec![text],
-                        _ => match content.remove(&key) {
-                            Some(StringArray(labels)) if q.multiple == Some(true) => labels,
-                            Some(Text(text)) if !text.is_empty() => vec![text],
-                            None | Some(Text(_)) if q.options.is_empty() => Vec::new(),
-                            None if q.multiple == Some(true) => Vec::new(),
-                            _ => return None,
-                        },
+                    let key = question_key(i);
+                    let select = !q.options.is_empty();
+                    if select
+                        && q.custom == Some(true)
+                        && let Some(Text(text)) = content.remove(&format!("{key}_custom"))
+                        && let Some(text) = ne(text.trim())
+                    {
+                        return Some(pb::QuestionAnswer { labels: vec![text] });
+                    }
+                    let multiple = select && q.multiple == Some(true);
+                    let labels = match content.remove(&key) {
+                        Some(StringArray(mut labels)) if multiple => {
+                            let mut seen = HashSet::new();
+                            labels.retain(|label| seen.insert(label.clone()));
+                            labels
+                        }
+                        Some(Text(text)) if !text.is_empty() => vec![text],
+                        None | Some(Text(_)) if !select => Vec::new(),
+                        None if multiple => Vec::new(),
+                        _ => return None,
                     };
+                    if select
+                        && labels
+                            .iter()
+                            .any(|label| !q.options.iter().any(|o| o.label == *label))
+                    {
+                        return None;
+                    }
                     Some(pb::QuestionAnswer { labels })
                 })
                 .collect()

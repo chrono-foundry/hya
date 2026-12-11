@@ -308,3 +308,109 @@ async fn acp_question_batch_reports_missing_form_capability() {
         "ACP client does not advertise `elicitation.form`, which is required to display free-text or multi-select questions"
     );
 }
+
+#[tokio::test]
+async fn acp_form_deduplicates_multi_select_answers_in_selection_order() {
+    let (requests, outcome) = ask(
+        vec![select("Pick several?", true, false)],
+        json!({"elicitation": {"form": {}}}),
+        |_| json!({"action": "accept", "content": {"q0": ["B", "A", "B"]}}),
+    )
+    .await;
+    assert_eq!(requests, 1);
+    assert_eq!(outcome["status"], "completed", "{outcome}");
+    assert_eq!(
+        outcome["content"][0]["content"]["text"],
+        "[SelectedMany([1, 0])]"
+    );
+}
+
+#[tokio::test]
+async fn acp_form_rejects_out_of_enum_answers_without_aborting_the_prompt() {
+    for (multiple, custom, answer) in [
+        (false, false, json!("unknown")),
+        (true, false, json!(["B", "unknown"])),
+        (true, true, json!(["unknown"])),
+        (false, true, json!("unknown")),
+    ] {
+        let (requests, outcome) = ask(
+            vec![select("Pick?", multiple, custom)],
+            json!({"elicitation": {"form": {}}}),
+            |_| json!({"action": "accept", "content": {"q0": answer}}),
+        )
+        .await;
+        assert_eq!(requests, 1);
+        assert_eq!(outcome["status"], "failed", "{outcome}");
+        assert_eq!(outcome["content"][0]["content"]["text"], "cancelled");
+    }
+}
+
+#[tokio::test]
+async fn acp_large_form_keeps_questions_and_custom_fields_in_order() {
+    let questions = (0..11)
+        .map(|i| select(&format!("Question {i}?"), false, true))
+        .collect();
+    let (requests, outcome) = ask(questions, json!({"elicitation": {"form": {}}}), |frame| {
+        let properties = frame["params"]["requestedSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        let actual: Vec<_> = properties
+            .iter()
+            .map(|(key, field)| (key.clone(), field["title"].as_str().unwrap().to_owned()))
+            .collect();
+        let expected: Vec<_> = (0..11)
+            .flat_map(|i| {
+                [
+                    (format!("q{i:02}"), format!("Question {i}?")),
+                    (
+                        format!("q{i:02}_custom"),
+                        format!("Question {i}? (other / custom)"),
+                    ),
+                ]
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        let mut content: serde_json::Map<_, _> =
+            (0..11).map(|i| (format!("q{i:02}"), json!("A"))).collect();
+        content.insert("q01_custom".into(), json!("other"));
+        content.insert("q10".into(), json!("B"));
+        json!({"action": "accept", "content": content})
+    })
+    .await;
+    assert_eq!(requests, 1);
+    assert_eq!(outcome["status"], "completed", "{outcome}");
+    let mut expected = vec![QuestionAnswer::Selected(0); 11];
+    expected[1] = QuestionAnswer::FreeText("other".into());
+    expected[10] = QuestionAnswer::Selected(1);
+    assert_eq!(
+        outcome["content"][0]["content"]["text"],
+        format!("{expected:?}")
+    );
+}
+
+#[tokio::test]
+async fn acp_form_trims_custom_answers_and_ignores_blank_text() {
+    for (content, status, text) in [
+        (
+            json!({"q0": "B", "q0_custom": " \t "}),
+            "completed",
+            "[Selected(1)]",
+        ),
+        (json!({"q0_custom": "   "}), "failed", "cancelled"),
+        (
+            json!({"q0": "B", "q0_custom": "  other  "}),
+            "completed",
+            r#"[FreeText("other")]"#,
+        ),
+    ] {
+        let (requests, outcome) = ask(
+            vec![select("Pick?", false, true)],
+            json!({"elicitation": {"form": {}}}),
+            |_| json!({"action": "accept", "content": content}),
+        )
+        .await;
+        assert_eq!(requests, 1);
+        assert_eq!(outcome["status"], status, "{outcome}");
+        assert_eq!(outcome["content"][0]["content"]["text"], text);
+    }
+}

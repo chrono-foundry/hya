@@ -55,8 +55,12 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 When your ACP client advertises `elicitation.form` during initialization, Hya sends
 one `elicitation/create` form per request, even when the agent asks several questions
 at once. The form supports free text, single-choice and multi-select questions,
-and a separate custom text field when the agent allows another answer. Entering
-custom text takes precedence over any choices selected for that question.
+and a separate custom text field when the agent allows another answer. Hya trims
+custom text before using it. Blank custom fields leave selected choices in place.
+
+Form fields use zero-based keys such as `q0` and `q0_custom`. For batches of
+11 or more questions, Hya pads the indices to keep each question beside its
+custom field. An 11-question batch starts with `q00` and `q00_custom`.
 
 Clients without form support receive one `session/request_permission` chooser per
 single-choice question. The chooser offers the declared options and a Cancel
