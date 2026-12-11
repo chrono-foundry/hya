@@ -304,11 +304,15 @@ rejects the approval with feedback so the agent can continue its turn.
 From `Hook` revision `3`, `PermissionAskInput` (also nested in `PermissionApproveInput`)
 names the tool call that needs the permission in `call` (`call_id`, `tool`, and `arguments`).
 `arguments` references a `MEDIA_JSON` attachment holding the call's effective input, after
-`tool.execute.before` rewrites. It is untrusted model output. Inputs larger than 64 KiB are
-not attached: `arguments` is absent and `tool_input_truncated` is set. `call` is absent for
-permission checks outside a tool call. `TURN` and `SESSION` decisions are reused only for the
-same action, resource, tool and input, whatever the `call_id`, and never when the input was
-truncated. `OBSERVE` rows on these points receive only `action` and `resource`.
+`tool.execute.before` rewrites. A nested tool call (Code Mode or `ToolHost.CallNested`) is
+named by its own call. For a subagent run a call starts (`task` action), `arguments` holds the
+run request instead (`agent`, `prompt`, `description`, `model`, `effort`, `timeout_secs`),
+because one call can start several runs. Treat `arguments` as untrusted model output. Inputs
+larger than 64 KiB are not attached: `arguments` is absent and `tool_input_truncated` is set.
+`call` is absent for permission checks outside a tool call. `TURN` and `SESSION` decisions are
+reused only for the same action, resource, tool and input, whatever the `call_id`, and never
+when the input was truncated. `OBSERVE` rows on these points receive only `action` and
+`resource`.
 
 ### 5. Custom Model Providers, OAuth & Context Rewrites
 

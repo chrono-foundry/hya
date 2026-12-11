@@ -25,8 +25,8 @@ use crate::engine::store_bridge::ToolResultBatch;
 use crate::provider::ReasoningEffort;
 use crate::tool::effects::{Candidate, EffectClass, Exclusivity, ToolCallEffects};
 use crate::tool::{
-    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
-    ToolError, ToolNamespace, ToolOperation, ToolPermission,
+    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, PermissionToolCall,
+    Resource, ToolCtx, ToolError, ToolNamespace, ToolOperation, ToolPermission,
 };
 
 type ResolveEffects = Box<dyn Fn() -> ToolCallEffects + Send + Sync>;
@@ -434,10 +434,17 @@ impl TurnNestedTools {
             .resolve_spawn(self.agent.name.as_str(), target)
             .map_err(|e| ToolError::Other(e.to_string()))?;
         let sid = def.stable_id.to_owned();
+        // The run request, not the caller's input: one call can start several runs.
+        let call = PermissionToolCall {
+            call_id: self.base.operation.source_tool_call_id(),
+            tool: self.caller.clone(),
+            input: serde_json::to_value(&req).map_err(|e| ToolError::Other(e.to_string()))?,
+        };
         self.perm(self.activation_hooks.as_ref())
             .await
             .map_err(core_err)?
             .plane()
+            .for_tool_call(self.message, Arc::new(call))
             .assert(Action::Task, Resource::Agent(sid.clone()))
             .await?;
         self.validate().await.map_err(core_err)?;
