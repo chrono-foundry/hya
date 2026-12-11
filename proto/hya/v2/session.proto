@@ -56,11 +56,6 @@ service Session {
   // hya.http: POST /v2/sessions/{session}/compact
   rpc CompactSession(CompactSessionRequest) returns (CompactSessionResponse);
 
-  // Produce a summary message for a session (titles, handoffs).
-  //
-  // hya.http: POST /v2/sessions/{session}/summarize
-  rpc SummarizeSession(SummarizeSessionRequest) returns (SummarizeSessionResponse);
-
   // Re-record a session's initial context at its next turn: the
   // environment, the `AGENTS.md` files, and the directory skill index it
   // recorded at its first turn (`InitialContextRecorded`) are discarded
@@ -366,19 +361,9 @@ message CompactSessionResponse {
   // Watermark the context was compacted up to.
   uint64 compacted_until_seq = 1;
   // Compaction strategy that ran, the same name the recorded
-  // `CompactionApplied.strategy` carries. A manual compaction is always
-  // `local_summarizer`.
+  // `CompactionApplied.strategy` carries: `rewrite` for a host fold, or
+  // `native` when a bundle rewriter folded the context.
   string strategy = 2;
-}
-
-message SummarizeSessionRequest {
-  // Session identifier to summarize.
-  string session = 1;
-}
-
-message SummarizeSessionResponse {
-  // Id of the generated summary message.
-  string summary_message = 1;
 }
 
 message RefreshSessionContextRequest {

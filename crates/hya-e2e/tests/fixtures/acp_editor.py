@@ -202,13 +202,14 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db, version=1, *flags, env=None, model=None):
+async def launch(binary, db, version=1, *flags, env=None, model=None, compaction=False):
     model_flags = ("--model", model) if model else ()
     proc = await asyncio.create_subprocess_exec(binary, "--db", db, *model_flags, "acp", *flags,
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                env=env)
+                                                env=env, limit=1024 * 1024)
     editor = Editor(proc)
-    req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
+    client = {"session": {"compaction": {}}} if compaction else {}
+    req = editor.request("initialize", protocolVersion=version, clientCapabilities=client)
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
     capabilities = result["agentCapabilities"]
@@ -468,6 +469,157 @@ async def auth_status(binary, base_url):
             await hya(offline_db, "server", "stop")
 
 
+async def compaction_updates(binary):
+    """Observe a real manual and automatic rewrite through ACP stdio."""
+    started, release = threading.Event(), threading.Event()
+    block = threading.Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            summarizing = "Return only the requested handoff" in json.dumps(req["messages"])
+            if summarizing and block.is_set():
+                started.set()
+                assert release.wait(12), "fixture did not unblock the model"
+            text = "FIXTURE_HANDOFF" if summarizing else "FIXTURE_REPLY"
+            chunk = json.dumps({"choices": [{"delta": {"role": "assistant", "content": text},
+                                               "finish_reason": None}]})
+            body = (f"data: {chunk}\n\n"
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass  # The cancelled rewrite closes its provider connection.
+
+        def log_message(self, format, *args):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="acp-compaction-") as tmp, \
+         ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        root = Path(tmp)
+        env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
+                   XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+                   XDG_CACHE_HOME=str(root / "cache"))
+        cfg = root / "config" / "hya"
+        cfg.mkdir(parents=True)
+        cwd = Path.cwd()
+        (cfg / "config.toml").write_text('schema_version = 3\ndefault_model = "fake/model"\n')
+        (cfg / "permissions.toml").write_text(
+            f'schema_version = 1\n[projects.{json.dumps(str(cwd))}]\ntrust = "all"\n')
+        (cfg / "models.toml").write_text(
+            'schema_version = 1\n[providers.fake]\nkind = "openai-compatible"\n'
+            f'base_url = "http://127.0.0.1:{model.server_address[1]}/v1"\n'
+            'api_key = "fixture"\n[[providers.fake.models]]\nid = "model"\n'
+            'limit = { context = 32768 }\n')
+        db = root / "compaction.db"
+        editors = []
+        long_prompt = "context pressure: " + "enough distinct words for the context " * 4300
+
+        def updates_only(updates):
+            return [u for u in updates if u["sessionUpdate"] == "compaction_update"]
+
+        def prompt(editor, session, text):
+            return editor.request("session/prompt", sessionId=session, prompt=[{"type": "text", "text": text}])
+
+        async def turn(editor, session, text):
+            updates = []
+            result = await editor.response(prompt(editor, session, text), updates)
+            assert result.get("result", {}).get("stopReason") == "end_turn", result
+            return updates_only(updates)
+
+        def lifecycle(updates, final):
+            assert [u["status"] for u in updates] == ["in_progress", final], updates
+            assert updates[0]["compactionId"] == updates[1]["compactionId"], updates
+            if final == "completed":
+                assert "FIXTURE_HANDOFF" in json.dumps(updates[1]["summary"]), updates
+
+        async def seeded(editor):
+            session = (await editor.new(cwd, []))["result"]["sessionId"]
+            for text in ("first seed", "second seed"):
+                assert not await turn(editor, session, text)
+            return session
+
+        try:
+            a = await launch(binary, db, env=env, compaction=True)
+            editors.append(a)
+            manual = await seeded(a)
+            live_manual = await turn(a, manual, "/compact")
+            lifecycle(live_manual, "completed")
+            await a.result("session/close", sessionId=manual)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=manual, cwd=str(cwd), mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(manual)
+            replay = updates_only(updates)
+            assert [u["status"] for u in replay] == ["completed"], replay
+            assert replay[0]["compactionId"].startswith("msg_"), replay
+            assert replay[0]["summary"] == live_manual[1]["summary"], (replay, live_manual)
+
+            auto = await seeded(a)
+            lifecycle(await turn(a, auto, long_prompt), "completed")
+            fresh = (await a.new(cwd, []))["result"]["sessionId"]
+            lifecycle(await turn(a, fresh, long_prompt), "cancelled")
+            await a.result("session/close", sessionId=fresh)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=fresh, cwd=str(cwd), mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(fresh)
+            assert not updates_only(updates), updates
+
+            interrupted = await seeded(a)
+            block.set()
+            req = prompt(a, interrupted, long_prompt)
+            updates = []
+            while not updates:
+                frame = await a.read()
+                assert frame.get("method") == "session/update", frame
+                updates = updates_only([frame["params"]["update"]])
+            assert updates[0]["status"] == "in_progress", updates
+            assert await asyncio.to_thread(started.wait, 6), "summarizer never began"
+            a.send(method="session/cancel", params={"sessionId": interrupted})
+            cancelled = await a.response(req, updates)
+            assert cancelled.get("result", {}).get("stopReason") == "cancelled", cancelled
+            lifecycle(updates_only(updates), "cancelled")
+            release.set()
+            block.clear()
+            await a.result("session/close", sessionId=interrupted)
+            updates = []
+            loaded = await a.response(a.request("session/load", sessionId=interrupted, cwd=str(cwd),
+                                                mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await a.commands(interrupted)
+            assert not updates_only(updates), updates
+            await a.result("session/close", sessionId=manual)
+
+            b = await launch(binary, db, env=env)
+            editors.append(b)
+            silent = await seeded(b)
+            assert not await turn(b, silent, "/compact")
+            silent_auto = await seeded(b)
+            assert not await turn(b, silent_auto, long_prompt)
+            updates = []
+            loaded = await b.response(b.request("session/load", sessionId=manual, cwd=str(cwd),
+                                                mcpServers=[]), updates)
+            assert "result" in loaded, loaded
+            await b.commands(manual)
+            assert not updates_only(updates), updates
+        finally:
+            release.set()
+            for editor in editors:
+                if editor.proc.returncode is None:
+                    editor.proc.stdin.close()
+                    assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+            stop = await asyncio.create_subprocess_exec(binary, "--db", db, "server", "stop", env=env)
+            await asyncio.wait_for(stop.wait(), 6)
+            model.shutdown()
+
+
 async def editor_main(binary, db, base_url):
     a = await launch(binary, db)
     b = await launch(binary, db)
@@ -516,6 +668,7 @@ async def editor_main(binary, db, base_url):
         await reopen(binary, db, first)
         await temp_chat(binary, db)
         await auth_status(binary, base_url)
+        await compaction_updates(binary)
     finally:
         for editor in (a, b):
             if editor.proc.returncode is None:
@@ -526,5 +679,7 @@ async def editor_main(binary, db, base_url):
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--compaction":
+        asyncio.run(compaction_updates(sys.argv[2]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

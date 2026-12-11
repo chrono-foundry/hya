@@ -307,6 +307,18 @@ impl Sdk {
         Ok(self.1.wait_turn(id, turn, to.as_millis()).await?)
     }
 
+    pub async fn compact_session(&self, id: &str) -> SRes<pb::CompactSessionResponse> {
+        let path = format!("/v2/sessions/{}/compact", enc(id));
+        let body = pb::CompactSessionRequest {
+            session: id.into(),
+            ..Default::default()
+        };
+        Ok(self
+            .1
+            .send(Method::POST, &path, None, Some(&body), true)
+            .await?)
+    }
+
     pub async fn bootstrap(&self) -> SRes<pb::Bootstrap> {
         Ok(self.1.get("/v2/bootstrap", self.dq().as_deref()).await?)
     }

@@ -503,8 +503,13 @@ export class FakeBackend {
         this.sessions.push(forked); this.messages.set(forked.id, structuredClone(list.slice(0, cut < 0 ? list.length : cut)))
         return jsonResponse({ session: forked, ...(promptText ? { promptText } : {}) })
       }
-      if (tail === "compact" && method === "POST") { const seq = this.nextSeq(); this.emitSession(id, { seq, compactionApplied: { untilSeq: seq, strategy: "rewrite", foldedCount: 2, manual: true } }); return jsonResponse({ compactedUntilSeq: seq, strategy: "rewrite" }) }
-      if (tail === "summarize" && method === "POST") return jsonResponse({ summaryMessage: "msg_sum" })
+      if (tail === "compact" && method === "POST") {
+        this.emitSession(id, { seq: "0", compactionProgress: { active: true, manual: true } })
+        const seq = this.nextSeq()
+        this.emitSession(id, { seq, compactionApplied: { untilSeq: seq, strategy: "rewrite", foldedCount: 2, manual: true } })
+        this.emitSession(id, { seq: "0", compactionProgress: { active: false, manual: true } })
+        return jsonResponse({ compactedUntilSeq: seq, strategy: "rewrite" })
+      }
       if (tail === "refresh-context" && method === "POST") return jsonResponse({ pending: true })
     }
 

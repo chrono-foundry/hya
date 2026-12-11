@@ -454,6 +454,7 @@ async fn cancellable<T>(
 pub fn event_kind(event: &p::Event) -> &'static str {
     macro_rules! ek { ($($v:ident => $s:literal),+ $(,)?) => { match event { $(p::Event::$v { .. } => $s,)+ } }; }
     ek! {
+        CompactionProgress => "compaction_progress",
         SessionCreated => "session_created", InitialContextRecorded => "initial_context_recorded",
         InitialContextInvalidated => "initial_context_invalidated", SessionAgentModelOverrideSet => "session_agent_model_override_set",
         SessionPermissionModeSet => "session_permission_mode_set", SessionTitled => "session_titled",

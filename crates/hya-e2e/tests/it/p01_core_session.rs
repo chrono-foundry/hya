@@ -1,7 +1,7 @@
 //! T0.1, T1.2–T1.5, T1.9, T1.11–T1.15, T1.24 — core session journey:
 //! - backend boot, AGENTS.md guidance, background session titling (once),
 //! - multi-round tool loop (`write`, `read`, `edit`, `bash`, `todo`, `webfetch`, `skill`),
-//! - multi-session listing/resume, `/v2/sessions/{id}/messages`, `/compact`, `/summarize`,
+//! - multi-session listing/resume, `/v2/sessions/{id}/messages`, `CompactSession` (`/compact`),
 //! - daemon `serve stop`/`serve start` interrupted-turn & permission-cancel restore + DB URI rejection,
 //! - `hya exec --bare` todo, stdin `-`, `--json` JSONL stream, and `tail-session` parity,
 //! - a direct shell turn (`ShellTurn`) runs `bash` without asking and records its tool append,
@@ -47,6 +47,97 @@ async fn core_session_tools_skills_context_and_bare_exec() {
     core_session_tools_skills_and_context().await;
     bare_exec_todo_stdin_json_and_tail_session().await;
     core_refuses_shell_turns_without_a_bundle().await;
+}
+
+#[tokio::test]
+async fn compaction_progress_reaches_ancestor_without_entering_list_events() {
+    let env = E2eEnvBuilder::new().build().await.unwrap();
+    let parent = env.create_session().await.unwrap();
+    let child = env.create_child_session(parent, "hya-bare").await.unwrap();
+    env.fake.push_scripts([text_step("short reply")]).unwrap();
+    env.prompt(child, "short prompt").await.unwrap();
+
+    let client = reqwest::Client::new();
+    let root = format!("{}/v2/sessions", env.backend.url);
+    let (direct, ancestor) = tokio::try_join!(
+        client.get(format!("{root}/{child}/events/stream")).send(),
+        client
+            .get(format!(
+                "{root}/{parent}/events/stream?includeDescendants=true"
+            ))
+            .send(),
+    )
+    .unwrap();
+    let request = client
+        .post(format!("{root}/{child}/compact"))
+        .json(&json!({}));
+    let (direct, ancestor, result) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            manual_progress(direct),
+            manual_progress(ancestor),
+            request.send()
+        )
+    })
+    .await
+    .expect("compaction and both streams");
+    let result = result.unwrap();
+    assert!(
+        result.status().is_success(),
+        "manual compaction: {}",
+        result.status()
+    );
+    let expected = [(child.to_string(), true), (child.to_string(), false)];
+    assert_eq!(direct, expected);
+    assert_eq!(ancestor, expected);
+
+    let history = env
+        .get_json(&format!("/v2/sessions/{child}/events"))
+        .await
+        .unwrap();
+    let events = history["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.get("compactionProgress").is_none())
+    );
+    let removed = client
+        .post(format!("{root}/{child}/summarize"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+async fn manual_progress(mut response: reqwest::Response) -> Vec<(String, bool)> {
+    assert!(response.status().is_success());
+    let mut data = Vec::new();
+    let mut frames = Vec::new();
+    while frames.len() < 2 {
+        let chunk = response
+            .chunk()
+            .await
+            .unwrap()
+            .expect("compaction progress frame");
+        data.extend_from_slice(&chunk);
+        while let Some(end) = data.windows(2).position(|bytes| bytes == b"\n\n") {
+            let frame: Vec<_> = data.drain(..end + 2).collect();
+            let Some(json) = frame.strip_prefix(b"data: ") else {
+                continue;
+            };
+            let frame: pb::StreamFrame = serde_json::from_slice(json).unwrap();
+            let Some(pb::stream_frame::Frame::Event(event)) = frame.frame else {
+                continue;
+            };
+            if let Some(pb::stream_event::Payload::CompactionProgress(progress)) = event.payload {
+                assert_eq!(event.seq, 0);
+                assert!(progress.manual);
+                frames.push((event.session, progress.active));
+            }
+        }
+    }
+    frames
 }
 
 async fn core_session_tools_skills_and_context() {

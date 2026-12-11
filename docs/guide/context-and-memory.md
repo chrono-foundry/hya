@@ -50,11 +50,13 @@ You don't need to throw away a session when the `ctx` bar fills up. Whenever a c
 2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
 3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your most recent prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Hya keeps the newest prompts that fit within the user-message section's 48,000-character limit, which includes headings, separators, and the omission notice. A prompt longer than 8,000 characters keeps its start and end. Every raw message and tool call remains saved in your local session log.
 
-## Manual `/compact` & `/summarize`
+The TUI status area shows **Compacting context…** while automatic or manual compaction runs.
+
+## Manual `/compact`
 
 Wrapping up one milestone and starting a related follow-up in the same chat? You can tidy the context window anytime without waiting for the 80% threshold:
 
-- **`/compact`** (or **`/summarize`**) folds earlier turns immediately while keeping your prompts, active todos, and recent context intact.
+- **`/compact`** (alias **`/summarize`**) folds earlier turns immediately while keeping your prompts, active todos, and recent context intact. The TUI refreshes the transcript when the command finishes.
 - **`/new`** starts a clean slate when you are switching to a completely unrelated topic.
 
 ### Optional context tuning

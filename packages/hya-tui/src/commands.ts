@@ -297,6 +297,20 @@ const simpleActions: [string, string, (a: AppActions) => void | Promise<void>][]
   ["/quit", "Alias for /exit", (a) => a.quit("archive")],
 ]
 
+const compactSession = async ({ store, client, actions }: CommandContext) => {
+  const s = store.state.selected
+  if (!s) throw new Error("Usage: /compact in a session")
+  let r: Awaited<ReturnType<HyaClient["compactSession"]>>
+  try {
+    r = await client.compactSession(s.id)
+  } finally {
+    if (store.state.selected?.id === s.id && store.state.compacting?.manual) store.set("compacting", undefined)
+  }
+  if (store.state.selected?.id !== s.id) return
+  store.set("status", `Compacted · ${r.strategy ? strategyText(r.strategy) : "done"}`)
+  await actions.refreshMessages()
+}
+
 export const nativeCommandSpecs = (): CommandSpec[] => [
   ...simpleActions.map(([n, d, fn]) => cmd(n, d, ({ actions }) => fn(actions))),
   ...reloadTargetCommands(),
@@ -319,8 +333,8 @@ export const nativeCommandSpecs = (): CommandSpec[] => [
   cmd("/think", "Set the thinking effort (alias of /effort)", (c, { args }) => args[0] ? selectEffort(c, args[0]) : openEffortPicker(c), effHint, ({ current, head }) => matchValues(head, current, efforts)),
   cmd("/agent", "Open the Agents view (primary, subagent, and system agents: select, model, effort), or switch to one directly; with no session the choice is remembered for the next one", async (c, { args }) => args[0] ? selectAgent(c, args[0]) : c.actions.openAgents(), "[name]", w1((c) => c.agents)),
   cmd("/rename", "Rename the current session", async ({ store, client }, { argumentsText }) => { const s = store.state.selected, title = argumentsText.trim(); if (!s || !title) throw new Error("Usage: /rename <title> in a session"); store.syncSession(await client.updateSession(s.id, { title })); store.set("status", `Renamed to ${title}`) }, "<title>"),
-  cmd("/compact", "Compact the session's context now", async ({ store, client }) => { const s = store.state.selected; if (!s) throw new Error("Usage: /compact in a session"); store.set("status", "Compacting…"); const r = await client.compactSession(s.id); store.set("status", `Compacted · ${r.strategy ? strategyText(r.strategy) : "done"}`) }),
-  cmd("/summarize", "Remove earlier context now (the route's native compaction where it has one); your messages and the todo list are kept", async ({ store, client, actions }) => { const s = store.state.selected; if (!s) throw new Error("Usage: /summarize in a session"); store.set("status", "Summarizing…"); await client.summarizeSession(s.id); store.set("status", "Summarized"); await actions.refreshMessages() }),
+  cmd("/compact", "Compact the session's context now", compactSession),
+  cmd("/summarize", "Alias for /compact", compactSession),
   cmd("/todos", "Show the session's todo list", async ({ store, client }) => { const s = store.state.selected; if (!s) throw new Error("Usage: /todos in a session"); store.set("view", "todos"); store.set("todos", await client.getSessionTodo(s.id)) }),
   cmd("/jobs", "Show the session's background jobs", async ({ store, client }) => { const s = store.state.selected; if (!s) throw new Error("Usage: /jobs in a session"); store.set("view", "jobs"); const info = await client.getSession(s.id).catch(() => undefined); if (info?.jobs) store.set("jobs", info.jobs) }),
   cmd("/status", "Show connection, backend version, directory, session, agent, model, permission mode, and WebUI", ({ store, client }) => { const s = store.state.selected, web = store.state.web; store.set("statusText", [`Server      ${store.state.serverLabel ? `${store.state.serverLabel} · via ${client.baseUrl}` : client.baseUrl}`, `Version     ${store.state.serverVersion || "unknown"}`, `Directory   ${client.directory}`, `Session     ${s ? (s.title || s.id) : "none"}`, ...(s?.forkedFrom ? [`Forked      ${forkSourceText(s.forkedFrom, store.state.sessions)!.replace(/^forked /, "")}`] : []), `Agent       ${s?.agent ?? "none"}`, `Model       ${s ? (modelReference(s) || "default") : "none"}`, `Thinking    ${s ? thinkingEffortLabel(s) : "default"}`, `Mode        ${canonicalMode(effectiveMode(store.state))}`, `Backend     ${backendText(store.state.backend, store.state.serverPid)}`, ...(web ? [`WebUI       ${web.url ? web.url.replace(/\/$/, "") : `unavailable: ${web.error ?? ""} · hya --port <N>`}`] : [])].join("\n")); store.set("view", "status") }),

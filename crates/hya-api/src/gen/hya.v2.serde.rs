@@ -1272,6 +1272,7 @@ crate::protojson::impl_oneof_msg!(
         ("partDeleted" | "part_deleted") => PartDeleted(plain),
         ("sessionGrantChanged" | "session_grant_changed") => SessionGrantChanged(plain),
         ("jobUpdated" | "job_updated") => JobUpdated(plain),
+        ("compactionProgress" | "compaction_progress") => CompactionProgress(plain),
     }
 );
 crate::protojson::impl_de_msg!(
@@ -1484,6 +1485,14 @@ crate::protojson::impl_de_msg!(
         (message, "message", plain),
         (usage, "usage", opt_plain),
         (model, "model", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CompactionProgress,
+    fields: [
+        (active, "active", plain),
+        (manual, "manual", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2055,20 +2064,6 @@ crate::protojson::impl_de_msg!(
     fields: [
         (compacted_until_seq, "compactedUntilSeq" | "compacted_until_seq", num),
         (strategy, "strategy", plain),
-    ]
-);
-crate::protojson::impl_de_msg!(
-    deny_unknown: true,
-    SummarizeSessionRequest,
-    fields: [
-        (session, "session", plain),
-    ]
-);
-crate::protojson::impl_de_msg!(
-    deny_unknown: true,
-    SummarizeSessionResponse,
-    fields: [
-        (summary_message, "summaryMessage" | "summary_message", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

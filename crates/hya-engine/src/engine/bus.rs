@@ -42,11 +42,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn is_live_delta(env: &Envelope) -> bool {
+fn is_live_only(env: &Envelope) -> bool {
     env.seq.0 == 0
         && matches!(
             env.event,
-            Event::TextDelta { .. } | Event::ReasoningDelta { .. } | Event::ToolInputDelta { .. }
+            Event::TextDelta { .. }
+                | Event::ReasoningDelta { .. }
+                | Event::ToolInputDelta { .. }
+                | Event::CompactionProgress { .. }
         )
 }
 
@@ -75,7 +78,7 @@ struct EventBusInner {
     stream: OnceLock<broadcast::Sender<Envelope>>,
     stream_arc: OnceLock<broadcast::Sender<Arc<BusEvent>>>,
     root_list_arc: OnceLock<broadcast::Sender<Arc<BusEvent>>>,
-    sessions: RwLock<HashMap<SessionId, broadcast::Sender<Arc<BusEvent>>>>,
+    sessions: RwLock<SessionStreams>,
     has_sessions: AtomicBool,
     activities: OnceLock<Mutex<Vec<Weak<SessionActivityObserver>>>>,
     filtered: OnceLock<ArcSwap<Vec<FilteredFeed>>>,
@@ -120,38 +123,48 @@ impl EventBus {
                     .filter(|tx| tx.receiver_count() > 0)
             })
             .flatten();
-        let session_tx = if self.inner.has_sessions.load(Ordering::Acquire) {
-            env.event.session().and_then(|sid| {
-                self.inner
-                    .sessions
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&sid)
-                    .filter(|tx| tx.receiver_count() > 0)
-                    .cloned()
+        let sessions = self.inner.has_sessions.load(Ordering::Acquire).then(|| {
+            self.inner
+                .sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        let session = env.event.session();
+        let compaction = matches!(env.event, Event::CompactionProgress { .. });
+        let mut session_txs = sessions
+            .iter()
+            .flat_map(|map| {
+                let own = session.and_then(|id| map.get(&(id, false)));
+                let exact = session
+                    .filter(|_| !compaction)
+                    .and_then(|id| map.get(&(id, true)));
+                let progress = compaction
+                    .then(|| map.iter())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|((_, include_progress), tx)| include_progress.then_some(tx));
+                own.into_iter().chain(exact).chain(progress)
             })
-        } else {
-            None
-        };
-        let live_delta = is_live_delta(&env);
-        let want_tx = (!live_delta)
+            .filter(|tx| tx.receiver_count() > 0)
+            .peekable();
+        let want_tx = (!is_live_only(&env))
             .then(|| self.inner.tx.get().filter(|tx| tx.receiver_count() > 0))
             .flatten();
         let want_stream = self.inner.stream.get().filter(|tx| tx.receiver_count() > 0);
 
         let need_arc =
-            want_stream_arc.is_some() || want_root_list.is_some() || session_tx.is_some();
+            want_stream_arc.is_some() || want_root_list.is_some() || session_txs.peek().is_some();
         let need_val = want_tx.is_some() || want_stream.is_some();
         if need_arc {
-            let send_arc = |arc: Arc<BusEvent>| {
+            let mut send_arc = |arc: Arc<BusEvent>| {
                 if let Some(tx) = want_stream_arc {
                     let _ = tx.send(Arc::clone(&arc));
                 }
                 if let Some(tx) = want_root_list {
                     let _ = tx.send(Arc::clone(&arc));
                 }
-                if let Some(tx) = session_tx {
-                    let _ = tx.send(arc);
+                for tx in session_txs.by_ref() {
+                    let _ = tx.send(Arc::clone(&arc));
                 }
             };
             if !need_val {
@@ -217,6 +230,21 @@ impl EventBus {
         self.sub(&self.inner.root_list_arc)
     }
     pub fn subscribe_session_arc(&self, session: SessionId) -> broadcast::Receiver<Arc<BusEvent>> {
+        self.subscribe_session_inner(session, false)
+    }
+    /// Session events plus live compaction frames. The caller filters compaction
+    /// from other sessions using its ancestor scope.
+    pub fn subscribe_session_with_compaction_arc(
+        &self,
+        session: SessionId,
+    ) -> broadcast::Receiver<Arc<BusEvent>> {
+        self.subscribe_session_inner(session, true)
+    }
+    fn subscribe_session_inner(
+        &self,
+        session: SessionId,
+        include_progress: bool,
+    ) -> broadcast::Receiver<Arc<BusEvent>> {
         let mut map = self
             .inner
             .sessions
@@ -225,7 +253,7 @@ impl EventBus {
         map.retain(|_, tx| tx.receiver_count() > 0);
         let cap = self.inner.capacity.clamp(1, MAX_SESSION_BUS_CAPACITY);
         let rx = map
-            .entry(session)
+            .entry((session, include_progress))
             .or_insert_with(|| broadcast::channel(cap).0)
             .subscribe();
         self.inner.has_sessions.store(true, Ordering::Release);
@@ -244,6 +272,8 @@ impl Default for EventBus {
         Self::new(DEFAULT_BUS_CAPACITY)
     }
 }
+
+type SessionStreams = HashMap<(SessionId, bool), broadcast::Sender<Arc<BusEvent>>>;
 
 #[cfg(test)]
 mod tests {

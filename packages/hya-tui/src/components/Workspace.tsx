@@ -414,7 +414,7 @@ export function PaneWorkspace() {
   const minimum = (node: PaneNode, dir: LayoutDirection): number => {
     if (node.type === "split") { const vals = node.children.map((c) => minimum(c.node, dir)), n = node.direction === dir ? vals.reduce((a, b) => a + b, 0) : Math.max(...vals); return dir === "row" && paneLeaves(node).every((p) => ["sessions", "todos", "context"].includes(p.kind)) ? Math.max(sidebarMinColumns, n) : n }
     if (dir === "row") return ["sessions", "todos", "context"].includes(node.kind) ? sidebarMinColumns : paneDefinitions[node.kind].minColumns
-    if (node.kind === "activity") return turnActive(store.state) && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
+    if (node.kind === "activity") return store.state.compacting || (turnActive(store.state) && (Boolean(store.state.selected) || store.state.interactions.length > 0)) ? 1 : 0
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
     void store.state.secretEntry
     return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerStatusRows() + composerDockRows()

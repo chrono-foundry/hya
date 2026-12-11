@@ -428,6 +428,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   function applyEvent(ev: StreamEvent) {
     if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
     const eff = store.applyEvent(ev, { deferCursor: true })
+    if (ev.compactionProgress) return
     if (ev.extensionEvent) { if (eff.durable || !ev.seq) extensionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
     if (eff.changed) scheduleFlush(true)
     const fp = eff.foldedPartMessage, folded = fp !== undefined && !store.isProjectedFinished(fp), delta = ev.partAppended || ev.partReplaced || (!eff.durable && (ev.partStarted || ev.partCompleted)) || folded, ask = ev.permissionRequested || ev.questionRequested || ev.interactionResolved || ev.todoUpdated, asked = ev.permissionRequested?.interaction ?? ev.questionRequested?.interaction
@@ -445,7 +446,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     turns.observe(eff)
   }
   const gapFill = async (sid: string) => { const evs = await client.listEventsSince(sid, store.fold.lastSeq); if (store.state.selected?.id !== sid) return; for (const ev of evs) applyEvent(ev); store.setMessages(sid, store.state.messages) }
-  const stopSessionStream = () => { streamAbort?.abort(); streamAbort = undefined; quietRefresh.cancel(); quietRefreshDue = false; activeTools.clear() }
+  const stopSessionStream = () => { streamAbort?.abort(); streamAbort = undefined; store.set("compacting", undefined); quietRefresh.cancel(); quietRefreshDue = false; activeTools.clear() }
   function startStream(sid: string) {
     stopSessionStream(); const ac = new AbortController(); streamAbort = ac; let conns = 0, ready!: () => void; streamReady = new Promise((r) => (ready = r))
     const onSessionFrame = (frame: StreamFrame): void | Promise<void> => {

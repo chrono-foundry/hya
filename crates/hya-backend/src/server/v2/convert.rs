@@ -533,6 +533,12 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             code: code.clone(),
             error_message: text.clone(),
         }),
+        Event::CompactionProgress { active, manual, .. } => {
+            P::CompactionProgress(pb::CompactionProgress {
+                active: *active,
+                manual: *manual,
+            })
+        }
         Event::ContextCompacted {
             strategy,
             message,
@@ -919,7 +925,17 @@ fn bus_event_allowed_sync(
         return Some(false);
     }
     match scope {
-        StreamScope::Session { session, .. } => Some(env.event.session() == Some(session)),
+        StreamScope::Session {
+            session,
+            descendants,
+        } => {
+            let own_event = env.event.session() == Some(session);
+            if !own_event && descendants && matches!(env.event, Event::CompactionProgress { .. }) {
+                None
+            } else {
+                Some(own_event)
+            }
+        }
         StreamScope::Global {
             interactions_only: false,
         } => Some(true),
@@ -1042,7 +1058,7 @@ fn sse(
                                 }
                                 let allowed = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
                                     Some(ok) => ok,
-                                    None => is_root_list_event(&s.st, &env.event).await,
+                                    None => bus_event_allowed_async(&s.st, s.scope, &env.event).await,
                                 };
                                 if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
                                     buf.extend_from_slice(bytes);
@@ -1106,7 +1122,9 @@ fn sse(
                             let allowed =
                                 match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
                                     Some(ok) => ok,
-                                    None => is_root_list_event(&s.st, &env.event).await,
+                                    None => {
+                                        bus_event_allowed_async(&s.st, s.scope, &env.event).await
+                                    }
                                 };
                             if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
                                 buf.extend_from_slice(bytes);
@@ -1168,6 +1186,13 @@ impl SubState {
     ) -> Self {
         let g = matches!(scope, StreamScope::Global { .. });
         let bus = match scope {
+            StreamScope::Session {
+                session,
+                descendants: true,
+            } => st
+                .engine
+                .bus()
+                .subscribe_session_with_compaction_arc(session),
             StreamScope::Session { session, .. } => st.engine.bus().subscribe_session_arc(session),
             StreamScope::Global {
                 interactions_only: true,
@@ -1265,7 +1290,7 @@ pub(crate) fn frame_stream(
                         }
                         let ok = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
                             Some(v) => v,
-                            None => is_root_list_event(&s.st, &env.event).await,
+                            None => bus_event_allowed_async(&s.st, s.scope, &env.event).await,
                         };
                         if ok { stream_event(env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
                     }
@@ -1279,6 +1304,18 @@ pub(crate) fn frame_stream(
             }
         }
     })
+}
+
+async fn bus_event_allowed_async(st: &ServerState, scope: StreamScope, ev: &Event) -> bool {
+    match scope {
+        StreamScope::Session { session, .. } => {
+            let Some(source) = ev.session() else {
+                return false;
+            };
+            is_same_or_descendant(st, source, session).await
+        }
+        StreamScope::Global { .. } => is_root_list_event(st, ev).await,
+    }
 }
 
 async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
@@ -1310,12 +1347,13 @@ async fn matches_interaction(st: &ServerState, scope: StreamScope, ev: &PendingE
         PendingEvent::Resolved { session, .. } => *session,
         PendingEvent::SessionGrantChanged(c) => Some(c.session),
     };
-    let Some(mut cur) = ev_s else { return true };
+    let Some(source) = ev_s else { return true };
+    source == target || (descendants && is_same_or_descendant(st, source, target).await)
+}
+
+async fn is_same_or_descendant(st: &ServerState, mut cur: SessionId, target: SessionId) -> bool {
     if cur == target {
         return true;
-    }
-    if !descendants {
-        return false;
     }
     for _ in 0..32 {
         let Some(Some(parent)) = st.frames.resolve_parent(st, cur).await else {
@@ -1414,6 +1452,44 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
 mod tests {
     use super::*;
     use hya_native_v3_wire::domain::EventSeq;
+
+    #[test]
+    fn compaction_progress_sse_is_live_only() -> anyhow::Result<()> {
+        let session = SessionId::new();
+        for active in [true, false] {
+            let event = Envelope {
+                seq: EventSeq(0),
+                ts_millis: 0,
+                event: Event::CompactionProgress {
+                    session,
+                    active,
+                    manual: true,
+                },
+            };
+            let bytes = encode_envelope_sse(&event)
+                .ok_or_else(|| anyhow::anyhow!("missing progress SSE"))?;
+            let json = bytes
+                .strip_prefix(b"data: ")
+                .ok_or_else(|| anyhow::anyhow!("missing SSE prefix"))?;
+            let body: J = serde_json::from_slice(json)?;
+            assert_eq!(body["event"]["session"], session.to_string());
+            assert!(body["event"].get("seq").is_none());
+            assert!(body["event"].get("compactionProgress").is_some());
+            let decoded: pb::StreamFrame = serde_json::from_slice(json)?;
+            let Some(SF::Event(event)) = decoded.frame else {
+                anyhow::bail!("expected event");
+            };
+            assert_eq!(event.seq, 0);
+            assert_eq!(
+                event.payload,
+                Some(P::CompactionProgress(pb::CompactionProgress {
+                    active,
+                    manual: true
+                }))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn fast_part_appended_sse_matches_protojson_fallback() {

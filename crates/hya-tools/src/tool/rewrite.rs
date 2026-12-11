@@ -79,8 +79,8 @@ pub trait ModelHost: Send + Sync {
     }
 }
 pub trait CompactionHooks: Send + Sync {
-    fn before<'a>(&'a self, s: SessionId, tokens: usize) -> BoxFuture<'a, ()>;
-    fn after<'a>(&'a self, s: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()>;
+    fn before<'a>(&'a self, s: SessionId, tokens: usize, manual: bool) -> BoxFuture<'a, ()>;
+    fn after<'a>(&'a self, s: SessionId, summary_tokens: usize, manual: bool) -> BoxFuture<'a, ()>;
 }
 pub trait Rewriter: Send + Sync {
     fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>>;

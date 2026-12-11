@@ -75,7 +75,7 @@ async fn run_rewrite(
     let fired = force || pressure.is_some_and(Pressure::over);
     if fired && let Some(h) = cx.hooks {
         let used = pressure.map_or(0, |p| usize::try_from(p.used).unwrap_or(usize::MAX));
-        h.before(cx.session, used).await;
+        h.before(cx.session, used, force).await;
     }
     let mut reread: Option<Arc<Projection>> = None;
     let mut ext_changed = false;
@@ -120,7 +120,8 @@ async fn run_rewrite(
                 .as_deref()
                 .map_or(0, |a| new_marker_tokens(cx.projection, a))
         };
-        h.after(cx.session, tokens.unwrap_or_else(marker)).await;
+        h.after(cx.session, tokens.unwrap_or_else(marker), force)
+            .await;
     }
     if tokens.is_some() || ext_changed {
         return Ok(true);
@@ -778,12 +779,12 @@ mod tests {
     #[derive(Default)]
     struct HookLog(Mutex<Vec<&'static str>>);
     impl CompactionHooks for HookLog {
-        fn before<'a>(&'a self, _: SessionId, _: usize) -> BoxFuture<'a, ()> {
+        fn before<'a>(&'a self, _: SessionId, _: usize, _: bool) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 self.0.lock().unwrap().push("before");
             })
         }
-        fn after<'a>(&'a self, _: SessionId, _: usize) -> BoxFuture<'a, ()> {
+        fn after<'a>(&'a self, _: SessionId, _: usize, _: bool) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 self.0.lock().unwrap().push("after");
             })
@@ -791,34 +792,41 @@ mod tests {
     }
 
     fn seed_two_turns(session: SessionId, log: &MemLog) -> (MessageId, MessageId) {
+        seed_two_turns_with(session, |event| log.push(event))
+    }
+
+    fn seed_two_turns_with(
+        session: SessionId,
+        mut push: impl FnMut(Event),
+    ) -> (MessageId, MessageId) {
         let (u1, p1) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: u1,
             role: Role::User,
             agent: None,
             model: None,
         });
-        log.push(Event::TextStart {
+        push(Event::TextStart {
             session,
             message: u1,
             part: p1,
         });
-        log.push(Event::TextDelta {
+        push(Event::TextDelta {
             session,
             message: u1,
             part: p1,
             delta: "first request ".repeat(80),
         });
         let (a1, rp) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: a1,
             role: Role::Assistant,
             agent: None,
             model: None,
         });
-        log.push(Event::ToolCallRequested {
+        push(Event::ToolCallRequested {
             session,
             message: a1,
             part: rp,
@@ -827,7 +835,7 @@ mod tests {
             input: json!({"path": "src/a.rs"}),
             provider_data: None,
         });
-        log.push(Event::ToolResult {
+        push(Event::ToolResult {
             session,
             message: a1,
             part: rp,
@@ -837,33 +845,33 @@ mod tests {
             authorization: None,
         });
         let (u2, p2) = (MessageId::new(), PartId::new());
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: u2,
             role: Role::User,
             agent: None,
             model: None,
         });
-        log.push(Event::TextStart {
+        push(Event::TextStart {
             session,
             message: u2,
             part: p2,
         });
-        log.push(Event::TextDelta {
+        push(Event::TextDelta {
             session,
             message: u2,
             part: p2,
             delta: "second request".into(),
         });
         let a2 = MessageId::new();
-        log.push(Event::MessageStarted {
+        push(Event::MessageStarted {
             session,
             message: a2,
             role: Role::Assistant,
             agent: None,
             model: None,
         });
-        log.push(Event::TodosUpdated {
+        push(Event::TodosUpdated {
             session,
             todos: vec![TodoItem {
                 id: "1".into(),
@@ -872,6 +880,214 @@ mod tests {
             }],
         });
         (u1, a2)
+    }
+
+    struct StoredLog<'a>(&'a crate::engine::SessionEngine);
+    impl SessionLog for StoredLog<'_> {
+        fn projection<'a>(
+            &'a self,
+            session: SessionId,
+        ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+            Box::pin(async move { Ok(self.0.read_projection_shared(session).await.unwrap()) })
+        }
+
+        fn append<'a>(
+            &'a self,
+            session: SessionId,
+            events: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            Box::pin(async move {
+                let rows = self.0.store().append_events(session, events).await.unwrap();
+                self.0.publish_envelopes(rows);
+                Ok(())
+            })
+        }
+    }
+
+    struct NativeRewriter;
+    impl Rewriter for NativeRewriter {
+        fn before_round<'a>(
+            &'a self,
+            cx: RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            self.rewrite_now(cx)
+        }
+
+        fn rewrite_now<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async move {
+                assert!(cx.hooks.is_none());
+                let messages = cx.transcript.messages(cx.projection).await?;
+                let summary = cx
+                    .models
+                    .unwrap()
+                    .compact_window(cx.model, &messages)
+                    .await?;
+                let plan = plan_rewrite(cx.projection, cx.message, Initiator::Harness, true)
+                    .unwrap()
+                    .unwrap();
+                let (mut events, _, _) = build_events(
+                    cx.session,
+                    Initiator::Harness,
+                    cx.pressure,
+                    &plan,
+                    summary.as_deref().map(|text| (false, text)),
+                    None,
+                );
+                for event in &mut events {
+                    if let Event::ContextCompacted { strategy, .. } = event {
+                        *strategy = CompactionStrategy::Native;
+                    }
+                }
+                cx.log.append(cx.session, events).await?;
+                Ok(true)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_progress_is_live_and_brackets_automatic_manual_and_native_rewrites() {
+        use crate::engine::engine::read_in_code_tests::engine;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let engine = engine().await;
+        let log = StoredLog(&engine);
+        let model = ModelRef::new("p/m");
+        let transcript = MemTranscript(model.clone());
+        let summarizer = FakeSummarizer(Some("fake summary".into()));
+        for (manual, native, empty) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let session = SessionId::new();
+            let mut events = vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new("main"),
+                model: model.clone(),
+                workdir: "/w".into(),
+                project: None,
+                kind: Default::default(),
+            }];
+            let message = if empty {
+                let message = MessageId::new();
+                events.push(Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    agent: None,
+                    model: None,
+                });
+                message
+            } else {
+                seed_two_turns_with(session, |e| events.push(e)).1
+            };
+            let seed_count = events.len();
+            log.append(session, events).await.unwrap();
+            let proj = log.projection(session).await.unwrap();
+            let cx = RewriteCtx {
+                session,
+                message,
+                model: &model,
+                projection: &proj,
+                window: Some(ModelWindow {
+                    max_context: 100,
+                    usage_reporting: false,
+                    reasoning_replay: ReasoningReplayPolicy::None,
+                    sends_tool_images: false,
+                }),
+                pressure: None,
+                overhead_tokens: 0,
+                token_accounting: TokenAccountingMode::Estimate,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&summarizer),
+                hooks: Some(&engine),
+                todo_offered: false,
+                workdir: Path::new("/w"),
+            };
+            let mut stream = engine.bus().subscribe_session_arc(session);
+            let mut durable = engine.bus().subscribe();
+            let bundle: Vec<Arc<dyn Rewriter>> = if native {
+                vec![Arc::new(NativeRewriter)]
+            } else {
+                Vec::new()
+            };
+            let changed = if manual {
+                rewrite_now(cx, &bundle).await
+            } else {
+                before_round(cx, &bundle).await
+            };
+            assert_eq!(changed.unwrap(), !empty);
+
+            let mut seen = Vec::new();
+            while let Ok(row) = stream.try_recv() {
+                match row.envelope.event {
+                    Event::CompactionProgress {
+                        session: sid,
+                        active,
+                        manual: actual,
+                    } => {
+                        assert_eq!(sid, session);
+                        assert_eq!(actual, manual);
+                        assert_eq!(row.envelope.seq, EventSeq(0));
+                        seen.push(if active { "start" } else { "end" });
+                    }
+                    Event::ContextCompacted { strategy, .. } => {
+                        assert_eq!(
+                            strategy,
+                            if native {
+                                CompactionStrategy::Native
+                            } else {
+                                CompactionStrategy::Rewrite
+                            }
+                        );
+                        assert_ne!(row.envelope.seq, EventSeq(0));
+                        seen.push("applied");
+                    }
+                    _ => {}
+                }
+            }
+            let expected: &[_] = if empty {
+                &["start", "end"]
+            } else {
+                &["start", "applied", "end"]
+            };
+            assert_eq!(seen, expected);
+            let mut durable_count = 0;
+            loop {
+                match durable.try_recv() {
+                    Ok(row) => {
+                        assert_ne!(row.seq, EventSeq(0));
+                        assert!(!matches!(row.event, Event::CompactionProgress { .. }));
+                        durable_count += 1;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(err) => panic!("reading durable bus: {err}"),
+                }
+            }
+            let rows = engine.replay(session).await.unwrap();
+            assert_eq!(rows.len(), seed_count + durable_count);
+            assert!(
+                rows.iter()
+                    .all(|row| !matches!(row.event, Event::CompactionProgress { .. }))
+            );
+            let after = log.projection(session).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&*after).unwrap(),
+                serde_json::to_value(Projection::from_events(&rows)).unwrap()
+            );
+            if empty {
+                assert_eq!(after.last_seq, proj.last_seq);
+            } else {
+                let marker = compacted_messages(&after).first().unwrap();
+                assert_eq!(
+                    extract_prior_summary(marker).as_deref(),
+                    Some("fake summary")
+                );
+            }
+        }
     }
 
     #[tokio::test]

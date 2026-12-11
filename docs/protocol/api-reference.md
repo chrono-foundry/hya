@@ -783,7 +783,6 @@ every turn, message, and projection read hangs off a session id.
 | `DeleteSession` | `DELETE /v2/sessions/{session}` | `hya.v2.Session.DeleteSession` | `DeleteSessionRequest` | `DeleteSessionResponse` |
 | `ForkSession` | `POST /v2/sessions/{session}/fork` | `hya.v2.Session.ForkSession` | `ForkSessionRequest` | `ForkSessionResponse` |
 | `CompactSession` | `POST /v2/sessions/{session}/compact` | `hya.v2.Session.CompactSession` | `CompactSessionRequest` | `CompactSessionResponse` |
-| `SummarizeSession` | `POST /v2/sessions/{session}/summarize` | `hya.v2.Session.SummarizeSession` | `SummarizeSessionRequest` | `SummarizeSessionResponse` |
 | `RefreshSessionContext` | `POST /v2/sessions/{session}/refresh-context` | `hya.v2.Session.RefreshSessionContext` | `RefreshSessionContextRequest` | `RefreshSessionContextResponse` |
 | `RevertSession` | `POST /v2/sessions/{session}/revert` | `hya.v2.Session.RevertSession` | `RevertSessionRequest` | `RevertSessionResponse` |
 
@@ -828,11 +827,6 @@ visible messages (never those hidden by a pending revert): all of them
 ### `Session.CompactSession`
 
 Compact a session's context using the configured method ladder.
-
-
-### `Session.SummarizeSession`
-
-Produce a summary message for a session (titles, handoffs).
 
 
 ### `Session.RefreshSessionContext`
@@ -1691,7 +1685,7 @@ Pagination outcome attached to every paginated response.
 |---|---|---|
 | `session` (1) | `string` | Session identifier to stream. |
 | `since_seq` (2) | `uint64` | Skip durable events with `seq` at or below this watermark. Live-only frames (`seq = 0`) are always delivered. No history is replayed. |
-| `include_descendants` (3) | `bool` | Also deliver the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every descendant session (subagents at any depth). Such a frame's `session` names the descendant that asked, not the streamed session. Durable events stay per session. |
+| `include_descendants` (3) | `bool` | Also deliver live interaction and compaction progress frames of every descendant session (subagents at any depth). Such a frame's `session` names the originating descendant. Durable events stay per session. |
 
 ### `StreamGlobalEventsRequest`
 
@@ -1721,7 +1715,7 @@ Typed lag signal replacing the legacy SSE `resync` event name.
 
 ### `StreamEvent`
 
-One curated projected event from the event log.
+One curated projected event or live-only notification.
 
 | Field | Type | Description |
 |---|---|---|
@@ -1754,6 +1748,7 @@ One curated projected event from the event log.
 | `part_deleted` (27) | `oneof `payload`: PartDeleted` | A part was removed from a message (durable): a part deleted through `DeleteMessagePart`, or a part of a failed bare round attempt that is retried. Drop the part with this id from the message. |
 | `session_grant_changed` (28) | `oneof `payload`: SessionGrantChanged` | A process-local session grant changed (live-only). |
 | `job_updated` (29) | `oneof `payload`: JobUpdated` | A background job started, ended, or had its completion notice delivered (durable). Merge it into the job with the same id in `SessionInfo.jobs`, or append it when the id is new. |
+| `compaction_progress` (30) | `oneof `payload`: CompactionProgress` | A compaction started or ended (live-only). |
 
 ### `JobUpdated`
 
@@ -1987,6 +1982,17 @@ session, which carry no `message`.
 | `usage` (2) | `TokenUsage` | Usage of this one call (not a message sum). |
 | `model` (3) | `string` | Model that served the call (`provider/model`). |
 
+### `CompactionProgress`
+
+Live-only compaction progress (`seq` is 0); never returned by `ListEvents`.
+Delivered on the session stream and on ancestor streams with
+`include_descendants`. Pair frames in order within each session.
+
+| Field | Type | Description |
+|---|---|---|
+| `active` (1) | `bool` | True when compaction starts, false when it ends. |
+| `manual` (2) | `bool` | True for a manually requested compaction. |
+
 ### `CompactionApplied`
 
 A compaction folded part of the context behind a summary. Emitted by the
@@ -1995,7 +2001,7 @@ automatic mid-turn strategies and by a manual `CompactSession`.
 | Field | Type | Description |
 |---|---|---|
 | `until_seq` (1) | `uint64` | Sequence of this compaction record. |
-| `strategy` (2) | `string` | Strategy that fired: `native`, `local_summarizer`, `snap_compact`, `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`). |
+| `strategy` (2) | `string` | Strategy recorded by the host: `rewrite` for a host fold, or `native` when a bundle rewriter folded the context. Older records may carry other strategy names. |
 | `message` (3) | `string` | System message carrying the summary (the transcript divider). |
 | `folded_count` (4) | `uint32` | Number of messages folded behind the summary. |
 | `manual` (5) | `bool` | Whether a client asked for it (`CompactSession`) rather than the context crossing its threshold. |
@@ -3301,21 +3307,7 @@ components.
 | Field | Type | Description |
 |---|---|---|
 | `compacted_until_seq` (1) | `uint64` | Watermark the context was compacted up to. |
-| `strategy` (2) | `string` | Compaction strategy that ran, the same name the recorded `CompactionApplied.strategy` carries. A manual compaction is always `local_summarizer`. |
-
-### `SummarizeSessionRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `session` (1) | `string` | Session identifier to summarize. |
-
-### `SummarizeSessionResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `summary_message` (1) | `string` | Id of the generated summary message. |
+| `strategy` (2) | `string` | Compaction strategy that ran, the same name the recorded `CompactionApplied.strategy` carries: `rewrite` for a host fold, or `native` when a bundle rewriter folded the context. |
 
 ### `RefreshSessionContextRequest`
 

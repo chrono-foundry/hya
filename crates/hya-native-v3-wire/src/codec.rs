@@ -923,6 +923,7 @@ macro_rules! event_codec {
                 $(p::Event::$ev { .. } => Payload::$ev(w::Empty {}),)*
                 $(p::Event::$av { .. } => return attached_event_atts(atts, $ak, value),)*
                 $(p::Event::$dv { $($f,)* .. } => Payload::$dv(event_codec!(@mk atts, $dv $($wt)?; $($f),*)),)*
+                p::Event::CompactionProgress { .. } => return Err(invalid("compaction progress is host-only")),
                 p::Event::SessionArchived { archived, .. } => Payload::SessionArchived(w::SessionArchived { archived_number: archived.to_string() }),
                 p::Event::Error { code, message, failed_message, .. } => Payload::Error(w::EventError { code: code.clone(), message: message.clone(), failed_message: failed_message.to_wire(atts)? }),
             };

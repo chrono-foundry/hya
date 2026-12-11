@@ -367,6 +367,11 @@ impl SessionEngine {
         self.publish_to_observers(env, chains);
     }
     pub(crate) fn publish_envelope(&self, env: Envelope) {
+        if matches!(env.event, Event::CompactionProgress { .. }) {
+            // Host clients only: this frame has no native event representation.
+            self.bus.publish(env);
+            return;
+        }
         self.record_mode_if_set(&env);
         let chains = self.observer_chains(env.event.session(), env.seq == EventSeq(0));
         self.publish_to_observers(env, chains);

@@ -161,6 +161,7 @@ impl NativeRewriter {
             cx,
             token,
             bundle: &self.peer.bundle,
+            manual,
             data: tokio::sync::Mutex::new(RewriteData::default()),
         };
         let claimed = loop {
@@ -184,7 +185,7 @@ impl NativeRewriter {
         if changed {
             cx.log.append(cx.session, data.events).await?;
             if let (Some(h), Some(t)) = (cx.hooks, data.after_tokens) {
-                h.after(cx.session, t).await;
+                h.after(cx.session, t, manual).await;
             }
         }
         Ok(changed)
@@ -195,6 +196,7 @@ struct RewriteState<'a> {
     cx: RewriteCtx<'a>,
     token: u64,
     bundle: &'a str,
+    manual: bool,
     data: tokio::sync::Mutex<RewriteData>,
 }
 #[derive(Default)]
@@ -365,7 +367,7 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
         }
         before_compaction(input: h::BeforeCompactionRequest) -> w::Empty {
             self.check_session(&input.message.session)?;
-            if let Some(h) = self.cx.hooks { h.before(self.cx.session, input.message.tokens as usize).await; }
+            if let Some(h) = self.cx.hooks { h.before(self.cx.session, input.message.tokens as usize, self.manual).await; }
             Ok(Packet::default())
         }
         after_compaction(input: h::AfterCompactionRequest) -> w::Empty {

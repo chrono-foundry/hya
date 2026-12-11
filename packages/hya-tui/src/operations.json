@@ -95,7 +95,6 @@
   {"method":"DELETE","path":"/v2/sessions/{session}/messages/{message}/parts/{part}","operationId":"Messages.DeleteMessagePart","streaming":false},
   {"method":"POST","path":"/v2/sessions/{session}/refresh-context","operationId":"Session.RefreshSessionContext","streaming":false},
   {"method":"POST","path":"/v2/sessions/{session}/revert","operationId":"Session.RevertSession","streaming":false},
-  {"method":"POST","path":"/v2/sessions/{session}/summarize","operationId":"Session.SummarizeSession","streaming":false},
   {"method":"GET","path":"/v2/sessions/{session}/todo","operationId":"Messages.GetSessionTodo","streaming":false},
   {"method":"POST","path":"/v2/sessions/{session}/turns","operationId":"Turn.CreateTurn","streaming":false},
   {"method":"GET","path":"/v2/sessions/{session}/turns/{turn}","operationId":"Turn.GetTurn","streaming":false},

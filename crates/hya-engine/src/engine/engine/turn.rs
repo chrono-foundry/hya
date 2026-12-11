@@ -478,8 +478,8 @@ pub(super) mod rewrite_host {
     use futures::StreamExt as _;
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{
-        ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
-        SessionId,
+        ActorClaim, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, Part,
+        PartId, Projection, SessionId, now_millis,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -538,6 +538,7 @@ pub(super) mod rewrite_host {
     pub(in crate::engine::engine) struct TurnLog<'a> {
         pub(in crate::engine::engine) engine: &'a SessionEngine,
         pub(in crate::engine::engine) actor_claim: Option<&'a ActorClaim>,
+        pub(in crate::engine::engine) cancel: Option<&'a CancellationToken>,
         pub(in crate::engine::engine) errors: &'a HostErrors,
     }
     impl SessionLog for TurnLog<'_> {
@@ -559,6 +560,11 @@ pub(super) mod rewrite_host {
             evs: Vec<Event>,
         ) -> BoxFuture<'a, Result<(), ToolError>> {
             Box::pin(async move {
+                // A cancelled summarizer can return no summary; do not persist the
+                // fallback compaction (or a bundle's staged rewrite) for that turn.
+                if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(self.errors.record(CoreError::Cancelled));
+                }
                 self.engine
                     .emit_batch_for_actor(self.actor_claim, s, evs)
                     .await
@@ -568,8 +574,22 @@ pub(super) mod rewrite_host {
     }
 
     impl CompactionHooks for SessionEngine {
-        fn before<'a>(&'a self, session: SessionId, tokens: usize) -> BoxFuture<'a, ()> {
+        fn before<'a>(
+            &'a self,
+            session: SessionId,
+            tokens: usize,
+            manual: bool,
+        ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
+                self.publish_envelope(Envelope {
+                    seq: EventSeq(0),
+                    ts_millis: now_millis(),
+                    event: Event::CompactionProgress {
+                        session,
+                        active: true,
+                        manual,
+                    },
+                });
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_before(NativeCompactionBeforeInput {
                         session,
@@ -580,8 +600,22 @@ pub(super) mod rewrite_host {
                 }
             })
         }
-        fn after<'a>(&'a self, session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()> {
+        fn after<'a>(
+            &'a self,
+            session: SessionId,
+            summary_tokens: usize,
+            manual: bool,
+        ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
+                self.publish_envelope(Envelope {
+                    seq: EventSeq(0),
+                    ts_millis: now_millis(),
+                    event: Event::CompactionProgress {
+                        session,
+                        active: false,
+                        manual,
+                    },
+                });
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_after(NativeCompactionAfterInput {
                         session,
@@ -3267,6 +3301,7 @@ impl Harness for EngineHarness<'_> {
             let log = rewrite_host::TurnLog {
                 engine: &self.engine,
                 actor_claim: self.claim(),
+                cancel: Some(&self.cancel),
                 errors: &errors,
             };
             let transcript = rewrite_host::TurnTranscript {
