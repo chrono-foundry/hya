@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
@@ -33,9 +33,6 @@ jobs:
   fast-release:
     name: publish GitHub release
     if: github.ref_type == 'tag'
-    concurrency:
-      group: release-publish
-      cancel-in-progress: false
     runs-on: ubuntu-22.04
     environment: release
     permissions:
@@ -47,7 +44,81 @@ jobs:
     outputs:
       published: ${{ steps.publish.outputs.published }}
     steps:
-      - name: Validate release tag and metadata
+      - name: Validate release tag and main ci-gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures, json, os, re, urllib.error, urllib.request
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
+              raise SystemExit(f"release tag '{tag}' must match vx.x.x[-suffix]")
+
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "hya-release-workflow",
+          }
+
+          def gh_get(path):
+              req = urllib.request.Request(f"{api}/repos/{repo}/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", errors="replace")
+                  raise SystemExit(f"GitHub API GET {path} failed ({exc.code}): {detail}")
+
+          paths = {
+              "compare": f"compare/{sha}...main?per_page=1",
+              "ci_runs": f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+              "checks": f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+          }
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              res = {k: fut.result() for k, fut in {k: pool.submit(gh_get, p) for k, p in paths.items()}.items()}
+
+          status = res["compare"].get("status")
+          if status not in ("identical", "ahead"):
+              raise SystemExit(f"release tag '{tag}' points at {sha}, which is not on main (compare status: {status})")
+
+          ci_runs = [
+              r for r in res["ci_runs"].get("workflow_runs", [])
+              if (r.get("head_repository") or {}).get("full_name") == repo
+              and r.get("head_sha") == sha
+              and r.get("status") == "completed"
+              and r.get("event") in ("push", "workflow_dispatch")
+          ]
+          if not ci_runs:
+              raise SystemExit(f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run found on {sha}")
+
+          latest = max(ci_runs, key=lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0))
+          latest_id = latest.get("id")
+          if not isinstance(latest_id, int) or latest.get("conclusion") != "success":
+              raise SystemExit(f"release tag '{tag}': latest canonical ci.yml run {latest_id} on {sha} concluded '{latest.get('conclusion')}'")
+
+          prefix = f"{server}/{repo}/actions/runs/{latest_id}/"
+          ok = any(
+              r.get("name") == "ci-gate"
+              and (r.get("app") or {}).get("slug") == "github-actions"
+              and r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+              and (r.get("details_url") or "").startswith(prefix)
+              for r in res["checks"].get("check_runs", [])
+          )
+          if not ok:
+              raise SystemExit(f"release tag '{tag}': no green github-actions ci-gate check-run bound to latest canonical ci.yml run {latest_id} on {sha}")
+
+          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {latest_id} and ci-gate.")
+          PY
+      - name: Validate release metadata
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -390,16 +461,88 @@ jobs:
       needs.fast-release.result == 'success' &&
       needs.fast-release.outputs.published == 'false' &&
       needs.build.result == 'success'
-    concurrency:
-      group: release-publish
-      cancel-in-progress: false
     runs-on: ubuntu-22.04
     environment: release
     permissions:
       contents: write
       checks: read
+      actions: read
       id-token: write
     steps:
+      - name: Validate release tag and main ci-gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures, json, os, re, urllib.error, urllib.request
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
+              raise SystemExit(f"release tag '{tag}' must match vx.x.x[-suffix]")
+
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "hya-release-workflow",
+          }
+
+          def gh_get(path):
+              req = urllib.request.Request(f"{api}/repos/{repo}/{path}", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", errors="replace")
+                  raise SystemExit(f"GitHub API GET {path} failed ({exc.code}): {detail}")
+
+          paths = {
+              "compare": f"compare/{sha}...main?per_page=1",
+              "ci_runs": f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+              "checks": f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+          }
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              res = {k: fut.result() for k, fut in {k: pool.submit(gh_get, p) for k, p in paths.items()}.items()}
+
+          status = res["compare"].get("status")
+          if status not in ("identical", "ahead"):
+              raise SystemExit(f"release tag '{tag}' points at {sha}, which is not on main (compare status: {status})")
+
+          ci_runs = [
+              r for r in res["ci_runs"].get("workflow_runs", [])
+              if (r.get("head_repository") or {}).get("full_name") == repo
+              and r.get("head_sha") == sha
+              and r.get("status") == "completed"
+              and r.get("event") in ("push", "workflow_dispatch")
+          ]
+          if not ci_runs:
+              raise SystemExit(f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run found on {sha}")
+
+          latest = max(ci_runs, key=lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0))
+          latest_id = latest.get("id")
+          if not isinstance(latest_id, int) or latest.get("conclusion") != "success":
+              raise SystemExit(f"release tag '{tag}': latest canonical ci.yml run {latest_id} on {sha} concluded '{latest.get('conclusion')}'")
+
+          prefix = f"{server}/{repo}/actions/runs/{latest_id}/"
+          ok = any(
+              r.get("name") == "ci-gate"
+              and (r.get("app") or {}).get("slug") == "github-actions"
+              and r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+              and (r.get("details_url") or "").startswith(prefix)
+              for r in res["checks"].get("check_runs", [])
+          )
+          if not ok:
+              raise SystemExit(f"release tag '{tag}': no green github-actions ci-gate check-run bound to latest canonical ci.yml run {latest_id} on {sha}")
+
+          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {latest_id} and ci-gate.")
+          PY
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-assets-*

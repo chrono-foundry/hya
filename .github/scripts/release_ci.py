@@ -46,6 +46,8 @@ TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$")
 FULCIO_OID_PREFIX = (1, 3, 6, 1, 4, 1, 57264, 1)
 FULCIO_ISSUER_EXPECTED = "https://token.actions.githubusercontent.com"
 FULCIO_RUNNER_EXPECTED = "github-hosted"
+OFFICIAL_REPO = "chrono-foundry/hya"
+OFFICIAL_OWNER_ID = "338064108"  # Matches OfficialPolicy in crates/hya-store/src/bundle_trust/mod.rs
 DETERMINISTIC_MTIME = 315532800  # 1980-01-01T00:00:00Z
 
 
@@ -502,7 +504,7 @@ def parse_fulcio_extensions(cert_der: bytes) -> dict[int, str]:
         if len(oid) != len(FULCIO_OID_PREFIX) + 1 or oid[:-1] != FULCIO_OID_PREFIX:
             continue
         suffix = oid[-1]
-        if suffix not in (1, 8, 9, 11, 12, 14, 17):
+        if suffix not in (1, 8, 9, 11, 12, 13, 14, 17):
             continue
         if suffix in fulcio:
             raise ValueError(f"duplicate Fulcio extension .{suffix}")
@@ -525,11 +527,32 @@ def _der_to_pem(cert_der: bytes) -> bytes:
     return f"-----BEGIN CERTIFICATE-----\n{b64}-----END CERTIFICATE-----\n".encode("ascii")
 
 
+def resolve_expected_owner_id(
+    client: GitHubClient | None,
+    repo: str,
+    env_owner_id: str | None = None,
+) -> str:
+    """Resolve expected GitHub repository owner ID for Fulcio OID .1.17 parity with OfficialPolicy."""
+    if repo == OFFICIAL_REPO:
+        return OFFICIAL_OWNER_ID
+    candidate = (env_owner_id if env_owner_id is not None else os.environ.get("GITHUB_REPOSITORY_OWNER_ID", "")).strip()
+    if candidate and candidate.isdigit():
+        return candidate
+    if client is not None:
+        repo_meta = client.get("", full_url=client.api_base)
+        owner_id = (repo_meta.get("owner") or {}).get("id") if isinstance(repo_meta, dict) else None
+        if owner_id is not None and str(owner_id).isdigit():
+            return str(owner_id)
+    raise RuntimeError(f"cannot resolve expected repository owner ID for {repo!r}")
+
+
 def verify_sigstore_bundle(
     bundle_bytes: bytes,
     *,
     repo: str,
     tag: str,
+    expected_sha: str,
+    expected_owner_id: str | None = None,
     blob_bytes: bytes | None = None,
     expected_digest_hex: str | None = None,
     server_url: str = "https://github.com",
@@ -541,15 +564,27 @@ def verify_sigstore_bundle(
     Checks:
       1. Bundle is JSON with `messageSignature` (DSSE rejected) and non-empty `tlogEntries`.
       2. `messageSignature.messageDigest` is SHA2_256 and equals SHA-256 of the blob.
-      3. Leaf X.509 certificate Fulcio OIDs match `repo`, `refs/tags/<tag>`,
-         `release.yml@refs/tags/<tag>`, `github-hosted`, and GitHub Actions OIDC issuer.
+      3. Leaf X.509 certificate Fulcio OIDs match `repo` (.1.12), `expected_owner_id` (.1.17),
+         `expected_sha` (.1.13), `refs/tags/<tag>` (.1.14), `release.yml@refs/tags/<tag>` (.1.9),
+         `github-hosted` (.1.11), and GitHub Actions OIDC issuer (.1.8).
       4. `openssl` cryptographically verifies `messageSignature.signature` with the leaf
          certificate's public key over the exact blob / SHA-256 digest.
       5. If a CA bundle is provided (or `HYA_SIGSTORE_CA_BUNDLE` is set), verifies the leaf
          certificate chains to that CA.
       6. If `cosign` is available (and `blob_bytes` is provided), verifies the bundle with
-         `cosign verify-blob` against Sigstore's trusted root + Rekor v1/v2 + TSA.
+         `cosign verify-blob` against Sigstore's trusted root + Rekor v1/v2 + TSA (authenticating
+         the exact leaf certificate whose .1.13 and .1.17 extensions were checked in step 3).
     """
+    if not isinstance(expected_sha, str) or not HEX40_RE.match(expected_sha):
+        return False, f"invalid expected_sha {expected_sha!r}"
+    if expected_owner_id is None:
+        if repo == OFFICIAL_REPO:
+            expected_owner_id = OFFICIAL_OWNER_ID
+        else:
+            return False, f"expected_owner_id is required for non-official repository {repo!r}"
+    if not isinstance(expected_owner_id, str) or not expected_owner_id.isdigit():
+        return False, f"invalid expected_owner_id {expected_owner_id!r}"
+
     if blob_bytes is None and expected_digest_hex is None:
         return False, "neither blob_bytes nor expected_digest_hex provided"
 
@@ -633,10 +668,15 @@ def verify_sigstore_bundle(
 
     if exts.get(8) != FULCIO_ISSUER_EXPECTED:
         return False, f"unexpected Fulcio OIDC issuer v2 {exts.get(8)!r}"
+    if exts.get(17) != expected_owner_id:
+        return False, f"unexpected Fulcio source repository owner ID (.1.17) {exts.get(17)!r} != {expected_owner_id!r}"
     if exts.get(12) != expected_repo_uri:
         return False, f"unexpected Fulcio source repo URI {exts.get(12)!r} != {expected_repo_uri!r}"
     if exts.get(9) != expected_signer:
         return False, f"unexpected Fulcio build signer URI {exts.get(9)!r} != {expected_signer!r}"
+    cert_sha = exts.get(13)
+    if not isinstance(cert_sha, str) or not HEX40_RE.match(cert_sha) or cert_sha.lower() != expected_sha.lower():
+        return False, f"unexpected Fulcio source repository digest (.1.13) {cert_sha!r} != {expected_sha.lower()!r}"
     if exts.get(14) != expected_ref:
         return False, f"unexpected Fulcio source ref {exts.get(14)!r} != {expected_ref!r}"
     if exts.get(11) != FULCIO_RUNNER_EXPECTED:
@@ -788,6 +828,7 @@ def verify_existing_public_release(
     version: str,
     abi_version: str,
     sdk_version: str,
+    expected_owner_id: str | None = None,
     server_url: str = "https://github.com",
     ca_bundle_path: str | None = None,
     use_cosign: bool | None = None,
@@ -795,13 +836,28 @@ def verify_existing_public_release(
     """Self-contained cryptographic health check of an existing public release.
 
     Raises TagVerificationError if a public release exists but the live git tag
-    was deleted or moved away from `expected_sha` (fail-closed per Finding 6).
+    was deleted or moved away from `expected_sha` (fail-closed).
     """
     if not release or release.get("draft") is not False:
         return False, "no public release exists"
 
+    # (0) Resolve expected GitHub repository owner ID (.1.17) before verifying bundles.
+    try:
+        resolved_owner_id = (
+            expected_owner_id
+            if expected_owner_id is not None
+            else resolve_expected_owner_id(client, client.repo)
+        )
+    except (RuntimeError, urllib.error.URLError) as exc:
+        return False, f"failed to resolve expected repository owner ID: {exc}"
+
     # (1) Verify live git tag still peels to expected_sha (fail closed on retraction/movement).
-    verify_live_tag_sha(client, tag, expected_sha)
+    try:
+        verify_live_tag_sha(client, tag, expected_sha)
+    except (RuntimeError, urllib.error.URLError) as exc:
+        if isinstance(exc, TagVerificationError):
+            raise
+        return False, f"failed to verify live git tag: {exc}"
 
     # (2) Verify all 21 expected asset filenames exist with state == uploaded, size > 0,
     #     and valid sha256:<hex> digests on all 14 non-signature assets.
@@ -902,6 +958,8 @@ def verify_existing_public_release(
             downloaded[sig_name],
             repo=client.repo,
             tag=tag,
+            expected_sha=expected_sha,
+            expected_owner_id=resolved_owner_id,
             blob_bytes=downloaded[target_name],
             expected_digest_hex=asset_digests[target_name],
             server_url=server_url,
@@ -935,6 +993,38 @@ def pr_base_matches_main_repo(pr: dict[str, Any], repo: str) -> bool:
     return bool(repo_url) and repo_url.endswith(f"/repos/{repo}")
 
 
+def resolve_authoritative_pr_base_sha(run: dict[str, Any], repo: str) -> str | None:
+    """Return the single unambiguous authoritative PR base.sha from `run['pull_requests']`.
+
+    Never falls back to `/commits/<head_sha>/pulls`; empty or ambiguous `run['pull_requests']`
+    returns `None` (clean donor miss).
+    """
+    head_sha = run.get("head_sha") or ""
+    if not HEX40_RE.match(head_sha):
+        return None
+
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list) or not prs:
+        return None
+
+    matching_base_shas: list[str] = []
+    for pr in prs:
+        if not isinstance(pr, dict) or not pr_base_matches_main_repo(pr, repo):
+            continue
+        pr_head_sha = (pr.get("head") or {}).get("sha")
+        if pr_head_sha:
+            if pr_head_sha != head_sha:
+                continue
+        base_sha = (pr.get("base") or {}).get("sha")
+        if not isinstance(base_sha, str) or not HEX40_RE.match(base_sha):
+            return None
+        matching_base_shas.append(base_sha.lower())
+
+    if len(matching_base_shas) != 1:
+        return None
+    return matching_base_shas[0]
+
+
 def is_allowed_donor_run(run: dict[str, Any], repo: str, current_run_id: int) -> bool:
     if run.get("id") == current_run_id:
         return False
@@ -947,57 +1037,12 @@ def is_allowed_donor_run(run: dict[str, Any], repo: str, current_run_id: int) ->
     if event == "pull_request":
         if not head_branch or TAG_BRANCH_RE.match(head_branch):
             return False
-        prs = run.get("pull_requests") or []
-        if prs and not any(pr_base_matches_main_repo(pr, repo) for pr in prs):
-            return False
-        return True
+        return resolve_authoritative_pr_base_sha(run, repo) is not None
     return False
 
 
-def resolve_authoritative_pr_base_shas(
-    client: GitHubClient,
-    run: dict[str, Any],
-    commits_pulls_cache: dict[str, list[dict[str, Any]]],
-) -> set[str]:
-    """Independently obtain authoritative PR base SHA(s) from GitHub API metadata."""
-    head_sha = run.get("head_sha") or ""
-    if not HEX40_RE.match(head_sha):
-        return set()
-
-    # (1) Check run["pull_requests"] first.
-    from_run: set[str] = set()
-    for pr in run.get("pull_requests") or []:
-        if not isinstance(pr, dict) or not pr_base_matches_main_repo(pr, client.repo):
-            continue
-        pr_head_sha = (pr.get("head") or {}).get("sha")
-        if pr_head_sha and pr_head_sha != head_sha:
-            continue
-        base_sha = (pr.get("base") or {}).get("sha")
-        if isinstance(base_sha, str) and HEX40_RE.match(base_sha):
-            from_run.add(base_sha)
-    if from_run:
-        return from_run
-
-    # (2) Fall back to GET /repos/$REPO/commits/<head_sha>/pulls (e.g. after PR merge clears run.pull_requests).
-    if head_sha not in commits_pulls_cache:
-        data = client.get(f"commits/{head_sha}/pulls", optional=True)
-        commits_pulls_cache[head_sha] = data if isinstance(data, list) else []
-
-    from_api: set[str] = set()
-    for pr in commits_pulls_cache[head_sha]:
-        if not isinstance(pr, dict) or not pr_base_matches_main_repo(pr, client.repo):
-            continue
-        pr_head_sha = (pr.get("head") or {}).get("sha")
-        if pr_head_sha != head_sha:
-            continue
-        base_sha = (pr.get("base") or {}).get("sha")
-        if isinstance(base_sha, str) and HEX40_RE.match(base_sha):
-            from_api.add(base_sha)
-    return from_api
-
-
 class DonorMetadataCache:
-    """Per-run cache for donor tree SHAs, PR base SHAs, ancestry, and recipe digests."""
+    """Per-run cache for donor tree SHAs, ancestry, and recipe digests."""
 
     def __init__(
         self,
@@ -1013,7 +1058,6 @@ class DonorMetadataCache:
         self.wf_sha256_cache: dict[str, str | None] = {anchor_sha: anchor_wf_sha256}
         self.script_sha256_cache: dict[str, str | None] = {anchor_sha: anchor_script_sha256}
         self.base_on_main_cache: dict[str, bool] = {}
-        self.commits_pulls_cache: dict[str, list[dict[str, Any]]] = {}
 
     def populate_trees(self, shas: list[str | None]) -> None:
         unknown = [s for s in dict.fromkeys(shas) if s and s not in self.tree_cache]
@@ -1067,13 +1111,14 @@ def verify_provenance_records(
     cache: DonorMetadataCache,
 ) -> tuple[bool, str]:
     event = run.get("event")
-    auth_base_shas: set[str] | None = None
+    auth_base_sha: str | None = None
     if event == "pull_request":
-        auth_base_shas = resolve_authoritative_pr_base_shas(
-            cache.client, run, cache.commits_pulls_cache
-        )
-        if not auth_base_shas:
-            return False, f"pull_request donor run {run.get('id')} has no independent GitHub API base.sha on main"
+        auth_base_sha = resolve_authoritative_pr_base_sha(run, cache.client.repo)
+        if not auth_base_sha:
+            return (
+                False,
+                f"pull_request donor run {run.get('id')} lacks an unambiguous run.pull_requests base.sha on main",
+            )
 
     for target, prov in provs:
         if not isinstance(prov, dict):
@@ -1092,11 +1137,11 @@ def verify_provenance_records(
             pr_base_sha = prov.get("pr_base_sha")
             if not isinstance(pr_base_sha, str) or not HEX40_RE.match(pr_base_sha):
                 return False, f"build-provenance-{target}.json invalid pr_base_sha {pr_base_sha!r}"
-            assert auth_base_shas is not None
-            if pr_base_sha not in auth_base_shas:
+            assert auth_base_sha is not None
+            if pr_base_sha.lower() != auth_base_sha:
                 return (
                     False,
-                    f"build-provenance-{target}.json pr_base_sha {pr_base_sha[:12]} not in authoritative GitHub API base SHAs",
+                    f"build-provenance-{target}.json pr_base_sha {pr_base_sha[:12]} != authoritative run.pull_requests base.sha {auth_base_sha[:12]}",
                 )
             if not cache.is_commit_on_main(pr_base_sha):
                 return False, f"pull_request base {pr_base_sha[:12]} is not on main"
@@ -1202,7 +1247,7 @@ def cmd_validate(_args: argparse.Namespace) -> int:
         key=lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0),
     )
     latest_ci_run_id = latest_ci_run.get("id")
-    if latest_ci_run.get("conclusion") != "success":
+    if not isinstance(latest_ci_run_id, int) or latest_ci_run.get("conclusion") != "success":
         raise SystemExit(
             f"release tag '{tag}': latest canonical ci.yml run {latest_ci_run_id} on {sha} "
             f"concluded with '{latest_ci_run.get('conclusion')}' (expected 'success')"
@@ -1211,9 +1256,9 @@ def cmd_validate(_args: argparse.Namespace) -> int:
     expected_details_prefix = f"{server_url}/{client.repo}/actions/runs/{latest_ci_run_id}/"
     check_runs = results["checks"].get("check_runs", [])
     matching_gate = any(
-        r.get("name", "ci-gate") == "ci-gate"
+        r.get("name") == "ci-gate"
         and (r.get("app") or {}).get("slug") == "github-actions"
-        and r.get("status", "completed") == "completed"
+        and r.get("status") == "completed"
         and r.get("conclusion") == "success"
         and (r.get("details_url") or "").startswith(expected_details_prefix)
         for r in check_runs
@@ -1283,6 +1328,55 @@ def cmd_validate(_args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def classify_existing_release(
+    client: GitHubClient,
+    existing: dict[str, Any] | None,
+    *,
+    tag: str,
+    expected_sha: str,
+    version: str,
+    abi_version: str,
+    sdk_version: str,
+    server_url: str = "https://github.com",
+    expected_owner_id: str | None = None,
+    ca_bundle_path: str | None = None,
+    use_cosign: bool | None = None,
+) -> tuple[str, str]:
+    """Classify an existing release lookup into NOT_FOUND, HEALTHY, or UNHEALTHY.
+
+    - NOT_FOUND: no release exists (404) or only an unpublished draft (`draft == True`) exists.
+    - HEALTHY: existing public (`draft == False`) release passes live peeled tag check,
+      all 21 assets, manifest digests, and all 7 Sigstore bundle verifications (.1.13 + .1.17).
+    - UNHEALTHY: existing public (`draft == False`) release failed any verification check
+      or encountered an indeterminate HTTP/cosign/tag error (MUST fail closed with 0 mutations).
+    """
+    if existing is None or existing.get("draft") is True:
+        return "NOT_FOUND", "no published release exists"
+    if existing.get("draft") is not False:
+        return "UNHEALTHY", f"indeterminate draft state {existing.get('draft')!r}"
+
+    try:
+        healthy, reason = verify_existing_public_release(
+            client,
+            existing,
+            tag=tag,
+            expected_sha=expected_sha,
+            version=version,
+            abi_version=abi_version,
+            sdk_version=sdk_version,
+            expected_owner_id=expected_owner_id,
+            server_url=server_url,
+            ca_bundle_path=ca_bundle_path,
+            use_cosign=use_cosign,
+        )
+    except (TagVerificationError, RuntimeError, urllib.error.URLError) as exc:
+        return "UNHEALTHY", str(exc)
+
+    if healthy:
+        return "HEALTHY", "ok"
+    return "UNHEALTHY", reason
+
+
 def cmd_check_existing(args: argparse.Namespace) -> int:
     client = client_from_env()
     tag = os.environ["GITHUB_REF_NAME"]
@@ -1293,25 +1387,24 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
 
     quoted_tag = urllib.parse.quote(tag, safe="")
-    existing = client.get(f"releases/tags/{quoted_tag}", allow_404=True)
-    if not existing or existing.get("draft") is not False:
-        return 0
-
     try:
-        healthy, reason = verify_existing_public_release(
-            client,
-            existing,
-            tag=tag,
-            expected_sha=sha,
-            version=version,
-            abi_version=abi_version,
-            sdk_version=sdk_version,
-            server_url=server_url,
-        )
-    except TagVerificationError as exc:
-        raise SystemExit(f"Fail-closed tag verification error: {exc}")
+        existing = client.get(f"releases/tags/{quoted_tag}", allow_404=True)
+    except (RuntimeError, urllib.error.URLError) as exc:
+        raise SystemExit(f"Fail-closed error querying existing release {tag}: {exc}")
 
-    if healthy:
+    state, reason = classify_existing_release(
+        client,
+        existing,
+        tag=tag,
+        expected_sha=sha,
+        version=version,
+        abi_version=abi_version,
+        sdk_version=sdk_version,
+        server_url=server_url,
+    )
+    if state == "NOT_FOUND":
+        return 0
+    if state == "HEALTHY":
         if args.marker:
             with open(args.marker, "w", encoding="utf-8") as fh:
                 fh.write("noop=true\n")
@@ -1319,13 +1412,12 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
             f"Release {tag} is already published and cryptographically verified "
             "(all 21 assets and 7 Sigstore bundles valid); skipping signing and upload (idempotent no-op)."
         )
-    else:
-        print(
-            f"Existing public release {tag} failed health verification ({reason}); "
-            "proceeding with safe repair.",
-            flush=True,
-        )
-    return 0
+        return 0
+
+    raise SystemExit(
+        f"Existing public release {tag} failed verification ({reason}); "
+        "failing closed to avoid mutating an already-published release."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1358,11 +1450,13 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
     rejected_active_ids: set[int] = set()
 
     def download_and_verify_donor(run: dict[str, Any], artifacts_map: dict[str, str]) -> tuple[bool, str]:
-        # Pre-check independent PR base SHA before downloading zip archives.
+        # Pre-check authoritative PR base SHA from run.pull_requests before downloading zip archives.
         if run.get("event") == "pull_request":
-            auth_bases = resolve_authoritative_pr_base_shas(client, run, cache.commits_pulls_cache)
-            if not auth_bases:
-                return False, f"pull_request donor run {run.get('id')} has no independent GitHub API base.sha on main"
+            if resolve_authoritative_pr_base_sha(run, client.repo) is None:
+                return (
+                    False,
+                    f"pull_request donor run {run.get('id')} lacks an unambiguous run.pull_requests base.sha on main",
+                )
 
         shutil.rmtree("artifacts", ignore_errors=True)
         shutil.rmtree("dist", ignore_errors=True)
@@ -1628,42 +1722,41 @@ def cmd_sign(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: publish (atomic draft publish + safe repair + live tag guard)
+# Subcommand: publish (atomic draft publish + fail-closed public guard + latest reconciliation)
 # ---------------------------------------------------------------------------
 
 
-def _find_existing_release_fast(
-    client: GitHubClient, tag: str
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Locate existing release for `tag` without full-repo pagination on fresh tags.
+def list_all_releases(client: GitHubClient) -> list[dict[str, Any]]:
+    """Paginate ALL `/repos/$REPO/releases?per_page=100` pages until exhausted."""
+    all_releases: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = client.get(f"releases?per_page=100&page={page}") or []
+        all_releases.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return all_releases
 
-    Returns (existing_release, cached_page1_releases).
-    """
+
+def _find_existing_release(client: GitHubClient, tag: str) -> dict[str, Any] | None:
+    """Locate existing public or draft release for `tag`."""
     quoted_tag = urllib.parse.quote(tag, safe="")
     pub = client.get(f"releases/tags/{quoted_tag}", allow_404=True)
     if isinstance(pub, dict) and pub.get("id"):
-        return pub, []
+        return pub
 
-    page1 = client.get("releases?per_page=30&page=1") or []
-    matches = [r for r in page1 if r.get("tag_name") == tag]
-    if matches:
-        non_draft = next((r for r in matches if r.get("draft") is False), None)
-        return (non_draft or matches[0]), page1
-
-    # Paginate further ONLY if page 1 is full AND contains drafts (drafts live at the top).
-    if len(page1) == 30 and any(r.get("draft") for r in page1):
-        page = 2
-        while True:
-            batch = client.get(f"releases?per_page=30&page={page}") or []
-            matches = [r for r in batch if r.get("tag_name") == tag]
-            if matches:
-                non_draft = next((r for r in matches if r.get("draft") is False), None)
-                return (non_draft or matches[0]), page1
-            if len(batch) < 30 or not any(r.get("draft") for r in batch):
-                break
-            page += 1
-
-    return None, page1
+    page = 1
+    while True:
+        batch = client.get(f"releases?per_page=100&page={page}") or []
+        matches = [r for r in batch if r.get("tag_name") == tag]
+        if matches:
+            non_draft = next((r for r in matches if r.get("draft") is False), None)
+            return non_draft or matches[0]
+        if len(batch) < 100 or not any(r.get("draft") for r in batch):
+            break
+        page += 1
+    return None
 
 
 def _has_higher_stable_in_list(releases: list[dict[str, Any]], tag: str, cur_ver: tuple[int, ...]) -> bool:
@@ -1679,50 +1772,60 @@ def _has_higher_stable_in_list(releases: list[dict[str, Any]], tag: str, cur_ver
     return False
 
 
-def compute_should_make_latest_fast(
-    client: GitHubClient,
-    tag: str,
-    version: str,
-    cached_page1: list[dict[str, Any]],
-) -> bool:
-    """Compute semver-aware `make_latest` right before PATCH (holding release-publish lock).
+def find_highest_stable_release(releases: list[dict[str, Any]]) -> dict[str, Any] | None:
+    best_ver: tuple[int, int, int] | None = None
+    best_rel: dict[str, Any] | None = None
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        m = STABLE_TAG_RE.match(rel.get("tag_name") or "")
+        if not m:
+            continue
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if best_ver is None or ver > best_ver:
+            best_ver = ver
+            best_rel = rel
+    return best_rel
 
-    Uses O(1) `GET /releases/latest` on the normal path; falls back to full pagination
-    only when `releases/latest` is 404 or anomalous.
-    """
+
+def compute_should_make_latest(client: GitHubClient, tag: str, version: str) -> bool:
+    """Compute semver-aware `make_latest` by paginating ALL `/releases?per_page=100` pages."""
     if "-" in version:
         return False
     cur_match = STABLE_TAG_RE.match(tag)
     if not cur_match:
         return False
     cur_ver = tuple(int(p) for p in cur_match.groups())
+    all_releases = list_all_releases(client)
+    return not _has_higher_stable_in_list(all_releases, tag, cur_ver)
 
-    latest = client.get("releases/latest", allow_404=True)
-    if isinstance(latest, dict) and not latest.get("draft") and not latest.get("prerelease"):
-        latest_tag = latest.get("tag_name") or ""
-        if latest_tag and latest_tag != tag:
-            m = STABLE_TAG_RE.match(latest_tag)
-            if m:
-                latest_ver = tuple(int(p) for p in m.groups())
-                if latest_ver > cur_ver:
-                    return False
-                # latest_ver < cur_ver: also check recent releases page 1 in case
-                # a higher stable release exists without being flagged as `latest`.
-                recent = cached_page1 if cached_page1 else (client.get("releases?per_page=30&page=1") or [])
-                if _has_higher_stable_in_list(recent, tag, cur_ver):
-                    return False
-                return True
 
-    # Fallback when /releases/latest is 404, points to `tag` itself, or has non-semver tag.
-    page = 1
-    while True:
-        batch = client.get(f"releases?per_page=100&page={page}") or []
-        if _has_higher_stable_in_list(batch, tag, cur_ver):
-            return False
-        if len(batch) < 100:
-            break
-        page += 1
-    return True
+def reconcile_latest_release(client: GitHubClient) -> dict[str, Any] | None:
+    """Post-publish linearizable reconciliation of GitHub's `latest` release pointer.
+
+    After `PATCH draft: false` completes, re-read all `/releases?per_page=100` pages plus
+    `GET /releases/latest` and ensure the highest published stable semver release is marked
+    `latest`. Whichever concurrent stable publisher finishes `PATCH draft: false` last sees
+    all concurrent releases public and converges `latest` to the highest semver release.
+    """
+    all_releases = list_all_releases(client)
+    current_latest = client.get("releases/latest", allow_404=True)
+    highest = find_highest_stable_release(all_releases)
+    if highest is None:
+        return None
+    current_latest_id = current_latest.get("id") if isinstance(current_latest, dict) else None
+    if current_latest_id != highest.get("id"):
+        client.request(
+            "PATCH",
+            f"releases/{highest['id']}",
+            payload={"make_latest": "true"},
+        )
+        print(
+            f"Reconciled latest release pointer to {highest.get('tag_name')} "
+            f"(id={highest['id']}, previous_latest_id={current_latest_id})"
+        )
+        return highest
+    return None
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -1739,6 +1842,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
     sig_names = [s for s, _ in sig_pairs]
+    owned_asset_names = set(data_files) | set(sig_names)
 
     def local_meta_for(files: list[str]) -> dict[str, tuple[int, str]]:
         meta: dict[str, tuple[int, str]] = {}
@@ -1752,40 +1856,39 @@ def cmd_publish(args: argparse.Namespace) -> int:
     data_meta = local_meta_for(data_files)
     sig_meta = local_meta_for(sig_names)
 
-    # Single lookup of existing release for this tag.
-    existing, cached_page1 = _find_existing_release_fast(client, tag)
+    # Lookup existing release and enforce 3-state guard BEFORE any mutation.
+    try:
+        existing = _find_existing_release(client, tag)
+    except (RuntimeError, urllib.error.URLError) as exc:
+        raise SystemExit(f"Fail-closed error querying existing release {tag}: {exc}")
 
-    if existing is not None and existing.get("draft") is False:
-        try:
-            healthy, reason = verify_existing_public_release(
-                client,
-                existing,
-                tag=tag,
-                expected_sha=sha,
-                version=version,
-                abi_version=abi_version,
-                sdk_version=sdk_version,
-                server_url=server_url,
-            )
-        except TagVerificationError as exc:
-            raise SystemExit(f"Fail-closed tag verification error: {exc}")
-        if healthy:
-            print(
-                f"Release {tag} is already published and cryptographically verified "
-                "(all 21 assets and 7 Sigstore bundles valid; idempotent no-op)."
-            )
-            return 0
+    rel_state, reason = classify_existing_release(
+        client,
+        existing,
+        tag=tag,
+        expected_sha=sha,
+        version=version,
+        abi_version=abi_version,
+        sdk_version=sdk_version,
+        server_url=server_url,
+    )
+    if rel_state == "HEALTHY":
         print(
-            f"Existing public release {tag} failed health verification ({reason}); "
-            "executing safe repair (delete all signatures -> update data -> upload fresh signatures).",
-            flush=True,
+            f"Release {tag} is already published and cryptographically verified "
+            "(all 21 assets and 7 Sigstore bundles valid; idempotent no-op)."
+        )
+        return 0
+    if rel_state != "NOT_FOUND":
+        raise SystemExit(
+            f"Existing public release {tag} failed verification ({reason}); "
+            "refusing to delete or mutate assets on an already-published release (fail-closed)."
         )
 
     is_prerelease = "-" in version
     with open(notes_path, "r", encoding="utf-8") as fh:
         release_notes = fh.read()
 
-    # Finding 6: verify live git tag existence & peeled commit SHA BEFORE creating/mutating release.
+    # Verify live git tag existence & peeled commit SHA BEFORE creating/mutating release.
     try:
         verify_live_tag_sha(client, tag, sha)
     except TagVerificationError as exc:
@@ -1812,7 +1915,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
         release = existing
 
     release_id = release["id"]
-    is_draft = bool(release.get("draft", False))
+    if release.get("draft") is not True:
+        raise SystemExit(f"Refusing to mutate non-draft release {release_id} for {tag} (fail-closed).")
 
     def cleanup_created_draft() -> None:
         if created_draft:
@@ -1829,22 +1933,27 @@ def cmd_publish(args: argparse.Namespace) -> int:
     )
     existing_grouped = assets_by_name(release)
 
-    def delete_assets(assets: list[dict[str, Any]]) -> None:
+    def delete_owned_assets(assets: list[dict[str, Any]]) -> None:
         for asset in assets:
+            aname = asset.get("name")
+            if aname not in owned_asset_names:
+                raise RuntimeError(f"Refusing to delete non-owned draft asset {aname!r}")
             aid = asset.get("id")
             if aid is not None:
                 client.request("DELETE", f"releases/assets/{aid}", allow_404=True)
 
     def upload_one_asset(name: str, initial_stale: list[dict[str, Any]]) -> Any:
+        if name not in owned_asset_names:
+            raise RuntimeError(f"Refusing to upload non-owned asset {name!r}")
         path = os.path.join(dist_dir, name)
         with open(path, "rb") as fh:
             payload = fh.read()
         ctype = content_type_for(name)
         target_url = f"{upload_base}?name={urllib.parse.quote(name, safe='')}"
-        stale = list(initial_stale)
+        stale = [a for a in initial_stale if a.get("name") == name]
         for attempt in range(1, 4):
             if stale:
-                delete_assets(stale)
+                delete_owned_assets(stale)
                 stale = []
             try:
                 return client.request(
@@ -1860,22 +1969,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     raise SystemExit(f"Failed to upload release asset {name} after 3 attempts: {exc}")
                 time.sleep(retry_sleep)
                 refreshed = client.get(f"releases/{release_id}")
+                if refreshed.get("draft") is not True:
+                    raise SystemExit(f"Refusing to continue mutating release {release_id}: no longer draft")
                 stale = assets_by_name(refreshed).get(name, [])
 
-    # Finding 2 Safe Repair: when repairing an existing public release, delete ALL existing
-    # `.sigstore.json` assets FIRST before touching any data/checksum asset, so new data B can
-    # never sit alongside stale signature A if interrupted mid-repair.
-    if not is_draft:
-        stale_sig_assets: list[dict[str, Any]] = []
-        for asset_name, entries in existing_grouped.items():
-            if asset_name in sig_names or asset_name.endswith(".sigstore.json"):
-                stale_sig_assets.extend(entries)
-        if stale_sig_assets:
-            delete_assets(stale_sig_assets)
-            for sname in sig_names:
-                existing_grouped[sname] = []
-
-    # Phase 1: upload missing/mismatched deterministic data assets FIRST.
+    # Phase 1: upload missing/mismatched deterministic data assets (strictly within the 14 owned names).
     data_to_upload: list[tuple[str, list[dict[str, Any]]]] = []
     for name in data_files:
         size, digest = data_meta[name]
@@ -1895,15 +1993,17 @@ def cmd_publish(args: argparse.Namespace) -> int:
             for fut in futs:
                 fut.result()
 
-    # Phase 2: upload ALL 7 fresh `.sigstore.json` bundles LAST (after data assets succeed).
+    # Phase 2: upload ALL 7 fresh `.sigstore.json` bundles LAST (strictly within the 7 owned names).
     sigs_to_upload = [(sig_name, existing_grouped.get(sig_name, [])) for sig_name in sig_names]
     with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
         futs = [pool.submit(upload_one_asset, name, stale) for name, stale in sigs_to_upload]
         for fut in futs:
             fut.result()
 
-    # Phase 3: re-fetch release and verify all 21 expected assets before publishing.
+    # Phase 3: re-fetch draft release and verify all 21 owned assets before publishing.
     verified = client.get(f"releases/{release_id}")
+    if verified.get("draft") is not True:
+        raise SystemExit(f"Refusing to publish release {release_id} for {tag}: no longer draft")
     verified_grouped = assets_by_name(verified)
     for name, (size, digest) in data_meta.items():
         entries = verified_grouped.get(name, [])
@@ -1931,7 +2031,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 f"size={a.get('size')}!={size}, digest={a.get('digest')}!={digest}"
             )
 
-    # Finding 6: re-verify live git tag right before final PATCH draft: false.
+    # Re-verify live git tag right before final PATCH draft: false.
     # If tag was deleted or moved, delete any draft created by this run and fail closed.
     try:
         verify_live_tag_sha(client, tag, sha)
@@ -1939,9 +2039,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
         cleanup_created_draft()
         raise SystemExit(f"Aborting final publish (draft cleaned up={created_draft}): {exc}")
 
-    # Finding 5 & 7: compute semver-aware `make_latest` right before PATCH while holding
-    # the `release-publish` concurrency lock.
-    should_make_latest = compute_should_make_latest_fast(client, tag, version, cached_page1)
+    # Compute semver-aware `make_latest` across ALL `/releases?per_page=100` pages right before PATCH.
+    should_make_latest = compute_should_make_latest(client, tag, version)
 
     # Phase 4: atomically publish release with semver-aware make_latest.
     published = client.request(
@@ -1960,6 +2059,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"Atomic publish failed for {tag}: response draft={published.get('draft') if published else None}"
         )
+
+    # Phase 5: linearizable post-publish `latest` reconciliation for concurrent stable tags.
+    if not is_prerelease:
+        reconcile_latest_release(client)
+
     print(
         f"Published release {tag} (id={release_id}, prerelease={is_prerelease}, "
         f"make_latest={should_make_latest}, assets=21)"
@@ -2022,8 +2126,7 @@ def cmd_plan(_args: argparse.Namespace) -> int:
         cache: DonorMetadataCache,
     ) -> bool:
         if run.get("event") == "pull_request":
-            auth_bases = resolve_authoritative_pr_base_shas(client, run, cache.commits_pulls_cache)
-            if not auth_bases:
+            if resolve_authoritative_pr_base_sha(run, client.repo) is None:
                 return False
 
         def read_prov(target: str) -> tuple[str, Any]:
