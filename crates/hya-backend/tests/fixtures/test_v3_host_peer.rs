@@ -248,6 +248,11 @@ async fn serve(
                         min_revision: 1,
                         ..Default::default()
                     },
+                    hs::InterfaceRequirement {
+                        interface: "hya.native.v3.host.Interactions".into(),
+                        min_revision: 1,
+                        ..Default::default()
+                    },
                 ],
                 conduits: [
                     ("hooks", w::DeliveryClass::LosslessOrdered),
@@ -706,7 +711,7 @@ async fn serve(
                     observer.pause.store(true, Ordering::SeqCst);
                     Response::ok(Vec::new())
                 }
-                11 | 12 => {
+                11 | 12 | 22 => {
                     if method == 11 {
                         let peer = OBSERVERS
                             .lock()
@@ -720,7 +725,28 @@ async fn serve(
                         let count = session.parse::<usize>().unwrap();
                         loop {
                             let changed = observer.changed.notified();
-                            if observer.records.lock().unwrap().len() >= count {
+                            let seen = {
+                                let records = observer.records.lock().unwrap();
+                                if method == 22 {
+                                    records
+                                        .iter()
+                                        .filter(|record| {
+                                            Encoded::<AttachmentData> {
+                                                message: (*record).clone(),
+                                                attachments: vec![],
+                                            }
+                                            .decode::<stream::HookObservation>(encoding)
+                                            .unwrap()
+                                            .message
+                                            .hook_point_id
+                                            .starts_with("interaction.")
+                                        })
+                                        .count()
+                                } else {
+                                    records.len()
+                                }
+                            };
+                            if seen >= count {
                                 break;
                             }
                             changed.await;
@@ -1118,6 +1144,7 @@ fn hook_registration() -> hs::Registration {
         match point {
             P::EventObserve => row.event_kinds = vec!["todos_updated".into()],
             P::ToolVisibility => row.agents = vec!["eligible".into()],
+            P::PermissionAsk => row.agents = vec!["build".into(), "worker".into()],
             P::ChatParams => {
                 row.chat_fields = Some(w::FieldMask {
                     paths: vec!["system".into()],
@@ -1132,12 +1159,19 @@ fn hook_registration() -> hs::Registration {
         "session.idle",
         "session.error",
         "provider.attempt",
+        "interaction.requested",
+        "interaction.resolved",
         "provider.select_account",
         "test/host-peer:custom",
     ] {
         let intercept = point.contains(':') || point == "provider.select_account";
         interests.push(b::HookInterest {
             hook_point_id: point.into(),
+            agents: if point.starts_with("interaction.") {
+                vec!["worker".into()]
+            } else {
+                Vec::new()
+            },
             mode: if intercept {
                 HookMode::Intercept
             } else {
@@ -1202,12 +1236,20 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
                     changed.await;
                 }
             }
+            if ask.resource.as_ref().and_then(|r| r.identifier.as_deref()) == Some("echo defer") {
+                reply.message.outcome = Some(Outcome::PermissionAsk(w::PermissionOutcome {
+                    expires_after: Some(1500),
+                    ..Default::default()
+                }));
+                return reply.encode(encoding).into();
+            }
             reply.message.decision_scope = if ask.action.as_ref().unwrap().name == "edit" {
                 b::DecisionScope::Session
             } else {
                 b::DecisionScope::Turn
             } as i32;
             Some(Outcome::PermissionAsk(w::PermissionOutcome {
+                expires_after: None,
                 decision: w::PermissionDecision::AllowOnce as i32,
                 feedback: None,
             }))
@@ -1225,10 +1267,11 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
                 tools: input.candidate_tools.clone(),
             }))
         }
-        Input::TurnAdmit(_) => {
+        Input::TurnAdmit(input) => {
             let mut probes = HOOKS.lock().unwrap();
+            let root_ready = probes.get(&input.root_session).is_some_and(|p| p.ready);
             let active = probes.entry(session.into()).or_default();
-            if active.ready || active.staging_target.is_some() {
+            if active.ready || root_ready || active.staging_target.is_some() {
                 Some(Outcome::TurnAdmit(b::TurnAdmitOutcome {
                     decision: Some(b::turn_admit_outcome::Decision::Admit(w::Empty {})),
                 }))
@@ -1393,6 +1436,7 @@ async fn intercept(mut req: Request<'_>, observer: &Observer) -> Response {
             );
             reply.message.decision_scope = b::DecisionScope::Session as i32;
             Some(Outcome::PermissionApprove(w::PermissionOutcome {
+                expires_after: None,
                 decision: w::PermissionDecision::Reject as i32,
                 feedback: Some("rejected by v3".into()),
             }))

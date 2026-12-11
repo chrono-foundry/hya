@@ -85,6 +85,8 @@ pub struct PermissionRules {
     pub rules: Vec<Rule>,
 }
 pub struct AskRequest {
+    /// Requested duration for the pending approval, if one was supplied.
+    pub expires_after: Option<std::time::Duration>,
     pub id: PermissionRequestId,
     pub session: Option<SessionId>,
     pub message_id: Option<MessageId>,
@@ -112,6 +114,9 @@ pub struct PermissionPlane {
     own_call: bool,
     pub(crate) interceptor: Option<Arc<dyn PermissionInterceptor>>,
 }
+
+/// An intercept decision, or a deferral with an optional expiry.
+pub type AskOutcome = (Option<Decision>, Option<std::time::Duration>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -331,6 +336,15 @@ pub trait PermissionInterceptor: Send + Sync {
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>>;
+    /// Intercept or defer, optionally setting an expiry on a deferred request.
+    fn intercept_with_expiry<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        action: Action,
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, AskOutcome> {
+        Box::pin(async move { (self.intercept(session, action, resource).await, None) })
+    }
 }
 
 impl PolicyBackend {
@@ -448,6 +462,26 @@ impl PermissionInterceptor for ChainInterceptor {
                 Some(d) => Some(d),
                 None => self.1.intercept(s, a, r).await,
             }
+        })
+    }
+    fn intercept_with_expiry<'a>(
+        &'a self,
+        s: Option<SessionId>,
+        a: Action,
+        r: &'a Resource,
+    ) -> BoxFuture<'a, AskOutcome> {
+        Box::pin(async move {
+            let (decision, first) = self.0.intercept_with_expiry(s, a.clone(), r).await;
+            if decision.is_some() {
+                return (decision, None);
+            }
+            let (decision, second) = self.1.intercept_with_expiry(s, a, r).await;
+            let expires_after = first
+                .into_iter()
+                .chain(second)
+                .filter(|duration| !duration.is_zero())
+                .min();
+            (decision, expires_after)
         })
     }
 }
@@ -628,15 +662,23 @@ impl PermissionPlane {
             }
         }
     }
+    async fn intercept_check(&self, action: Action, resource: &Resource) -> AskOutcome {
+        match &self.interceptor {
+            Some(i) => {
+                i.intercept_with_expiry(self.session, action, resource)
+                    .await
+            }
+            None => (None, None),
+        }
+    }
     async fn intercept_or_ask(
         &self,
         a: Action,
         r: Resource,
         rem: RememberScope,
     ) -> Result<(), PermissionError> {
-        if let Some(i) = &self.interceptor
-            && let Some(d) = i.intercept(self.session, a.clone(), &r).await
-        {
+        let (decision, expires_after) = self.intercept_check(a.clone(), &r).await;
+        if let Some(d) = decision {
             return self.apply_decision(a, r, d);
         }
         let (reply, rx) = oneshot::channel();
@@ -648,6 +690,7 @@ impl PermissionPlane {
             action: a.clone(),
             resource: r.clone(),
             remember: rem,
+            expires_after,
             reply,
         };
         self.asks

@@ -1143,6 +1143,7 @@ struct SubState {
     scope: StreamScope,
     since_seq: u64,
     _watching: Option<WatchGuard>,
+    _interaction_client: Option<super::super::pending::InteractionClient>,
     closed: Pin<Box<dyn Future<Output = ()> + Send>>,
     bus: Receiver<Arc<BusEvent>>,
     perms: Receiver<PendingEvent>,
@@ -1172,7 +1173,15 @@ impl SubState {
                 interactions_only: false,
             } => st.engine.bus().subscribe_stream_arc(),
         };
+        let interaction_client = match scope {
+            StreamScope::Global { .. } => None,
+            StreamScope::Session {
+                session,
+                descendants,
+            } => Some(st.permission_requests.attach_client(session, descendants)),
+        };
         Self {
+            _interaction_client: interaction_client,
             closed: Box::pin(st.streams.closed()),
             bus,
             perms: st.permission_requests.subscribe(),
@@ -1390,7 +1399,7 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
                 P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
             )
         }
-        PendingEvent::Resolved { session, id } => (
+        PendingEvent::Resolved { session, id, .. } => (
             opt_str(session.as_ref()),
             P::InteractionResolved(pb::InteractionResolved { request: id }),
         ),

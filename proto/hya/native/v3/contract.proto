@@ -287,6 +287,8 @@ enum PermissionDecision {
 message PermissionOutcome {
   PermissionDecision decision = 1;
   optional string feedback = 2;
+  // For permission.ask defer only: milliseconds until expiry. Zero means no deadline.
+  optional uint64 expires_after = 3;
 }
 
 enum HttpMethod {

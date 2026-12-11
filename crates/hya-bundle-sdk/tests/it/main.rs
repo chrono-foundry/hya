@@ -605,3 +605,61 @@ async fn provider_accounts_and_hook_helpers_match_wire_contract() {
     assert_eq!(probed.http_status, Some(200));
     assert_eq!(probed.latency_ms, 42);
 }
+
+#[tokio::test]
+async fn interactions_and_hook_helpers_match_wire_contract() {
+    use hya_bundle_sdk::{interaction_requested_interest, interaction_resolved_interest};
+    use hya_native_v3_wire::{dispatch::host::interactions, wire as w};
+
+    for (interest, point) in [
+        (
+            interaction_requested_interest("inbox"),
+            "interaction.requested",
+        ),
+        (
+            interaction_resolved_interest("inbox"),
+            "interaction.resolved",
+        ),
+    ] {
+        assert_eq!(interest.point, w::bundle::HookPoint::Unspecified as i32);
+        assert_eq!(interest.mode, w::bundle::HookMode::Observe as i32);
+        assert_eq!(interest.hook_point_id, point);
+        assert_eq!(interest.observe_conduit, "inbox");
+    }
+    assert_eq!(interactions::ID, 15);
+    let host = TestHost::new("example/inbox");
+    host.script(
+        interactions::LIST_INTERACTIONS,
+        Ok(Packet::new(h::ListInteractionsResponse {
+            interactions: vec![h::PendingInteraction {
+                id: "question-1".into(),
+                ..Default::default()
+            }],
+        })),
+    )
+    .unwrap();
+    host.script(
+        interactions::RESPOND_INTERACTION,
+        Ok(Packet::new(w::Empty {})),
+    )
+    .unwrap();
+    let ctx = host.context();
+    let client = ctx.host();
+    let list = client
+        .list_interactions(Some("session".into()))
+        .await
+        .unwrap();
+    assert_eq!(list.interactions[0].id, "question-1");
+    client
+        .respond_interaction(h::RespondInteractionRequest {
+            id: list.interactions[0].id.clone(),
+            reply: Some(h::respond_interaction_request::Reply::Question(
+                h::InteractionQuestionAnswers {
+                    answers: vec![],
+                    rejected: true,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+}

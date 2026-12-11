@@ -81,6 +81,34 @@ pub fn provider_attempt_interest(observe_conduit: impl Into<String>) -> wire::bu
     }
 }
 
+/// Observe a pending permission or question as it becomes visible.
+pub const HOOK_POINT_INTERACTION_REQUESTED: &str = "interaction.requested";
+
+/// Observe a pending permission or question leaving the queue.
+pub const HOOK_POINT_INTERACTION_RESOLVED: &str = "interaction.resolved";
+
+/// Subscribe to newly visible pending interactions on this observation conduit.
+#[must_use]
+pub fn interaction_requested_interest(conduit: impl Into<String>) -> wire::bundle::HookInterest {
+    interaction_interest(HOOK_POINT_INTERACTION_REQUESTED, conduit.into())
+}
+
+/// Subscribe to resolved pending interactions on this observation conduit.
+#[must_use]
+pub fn interaction_resolved_interest(conduit: impl Into<String>) -> wire::bundle::HookInterest {
+    interaction_interest(HOOK_POINT_INTERACTION_RESOLVED, conduit.into())
+}
+
+fn interaction_interest(point: &str, observe_conduit: String) -> wire::bundle::HookInterest {
+    wire::bundle::HookInterest {
+        point: wire::bundle::HookPoint::Unspecified as i32,
+        mode: wire::bundle::HookMode::Observe as i32,
+        hook_point_id: point.into(),
+        observe_conduit,
+        ..Default::default()
+    }
+}
+
 /// Build a `ProviderAccountSelectOutcome` indicating that no eligible account
 /// remains in the bundle's pool (so the host must skip the default active
 /// account and fall through to Tier-2 model fallback).
@@ -259,6 +287,32 @@ impl HostRuntime<'_> {
         .await
         .map(|p| p.message)
     }
+    /// List the bundle's pending interactions, optionally limited to one session.
+    pub async fn list_interactions(
+        &self,
+        session: Option<String>,
+    ) -> Res<wire::host::ListInteractionsResponse> {
+        self.call(
+            dispatch::host::interactions::LIST_INTERACTIONS,
+            Packet::new(wire::host::ListInteractionsRequest { session }),
+        )
+        .await
+        .map(|packet| packet.message)
+    }
+
+    /// Answer or reject a permission or question in the bundle's interaction scope.
+    pub async fn respond_interaction(
+        &self,
+        reply: wire::host::RespondInteractionRequest,
+    ) -> Res<()> {
+        self.call(
+            dispatch::host::interactions::RESPOND_INTERACTION,
+            Packet::new(reply),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Release one or more unused prepared event grants and other host handles.
     pub fn release_handles(&self, handles: &[u64]) {
         match self.0.1 {

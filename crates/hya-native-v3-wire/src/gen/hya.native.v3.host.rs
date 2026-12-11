@@ -2554,6 +2554,108 @@ pub struct ProbeAccountResponse {
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     pub error: ::core::option::Option<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListInteractionsRequest {
+    #[prost(string, optional, tag = "1")]
+    #[serde(rename = "session", skip_serializing_if = "Option::is_none")]
+    pub session: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListInteractionsResponse {
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "interactions", skip_serializing_if = "Vec::is_empty")]
+    pub interactions: ::prost::alloc::vec::Vec<PendingInteraction>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PendingInteraction {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub session: ::prost::alloc::string::String,
+    #[prost(oneof = "pending_interaction::Kind", tags = "3, 4")]
+    pub kind: ::core::option::Option<pending_interaction::Kind>,
+}
+/// Nested message and enum types in `PendingInteraction`.
+pub mod pending_interaction {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Kind {
+        #[prost(message, tag = "3")]
+        Permission(super::PendingPermission),
+        #[prost(message, tag = "4")]
+        Question(super::PendingQuestion),
+    }
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PendingPermission {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "action", skip_serializing_if = "String::is_empty")]
+    pub action: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "resource", skip_serializing_if = "String::is_empty")]
+    pub resource: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    #[serde(rename = "always", skip_serializing_if = "Vec::is_empty")]
+    pub always: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "4")]
+    #[serde(rename = "tool", skip_serializing_if = "Option::is_none")]
+    pub tool: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    #[serde(rename = "toolInputJson", skip_serializing_if = "Option::is_none")]
+    pub tool_input_json: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "6")]
+    #[serde(
+        rename = "followerCount",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub follower_count: u32,
+    #[prost(string, optional, tag = "7")]
+    #[serde(rename = "groupJson", skip_serializing_if = "Option::is_none")]
+    pub group_json: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PendingQuestion {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "questionsJson", skip_serializing_if = "String::is_empty")]
+    pub questions_json: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RespondInteractionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(oneof = "respond_interaction_request::Reply", tags = "2, 3")]
+    pub reply: ::core::option::Option<respond_interaction_request::Reply>,
+}
+/// Nested message and enum types in `RespondInteractionRequest`.
+pub mod respond_interaction_request {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Reply {
+        #[prost(message, tag = "2")]
+        Permission(super::super::PermissionOutcome),
+        #[prost(message, tag = "3")]
+        Question(super::InteractionQuestionAnswers),
+    }
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InteractionQuestionAnswers {
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "answers", skip_serializing_if = "Vec::is_empty")]
+    pub answers: ::prost::alloc::vec::Vec<InteractionQuestionAnswer>,
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "rejected", skip_serializing_if = "crate::protojson::is_default")]
+    pub rejected: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InteractionQuestionAnswer {
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "labels", skip_serializing_if = "Vec::is_empty")]
+    pub labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum TurnStart {

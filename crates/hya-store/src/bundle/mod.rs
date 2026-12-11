@@ -147,6 +147,8 @@ const HOOK_EVENTS: &[&str] = &[
     "chat.params",
     "permission.ask",
     "permission.approve",
+    "interaction.requested",
+    "interaction.resolved",
     "compaction.before",
     "compaction.after",
     "session.start",

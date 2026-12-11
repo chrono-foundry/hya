@@ -1491,3 +1491,75 @@ crate::protojson::impl_de_msg!(
         (error, "error", opt_plain),
     ]
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListInteractionsRequest,
+    fields: [
+        (session, "session", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListInteractionsResponse,
+    fields: [
+        (interactions, "interactions", plain),
+    ]
+);
+crate::protojson::impl_oneof_msg!(
+    deny_unknown: false,
+    PendingInteraction,
+    fields: [
+        (id, "id", string),
+        (session, "session", string),
+    ],
+    oneof: kind => pending_interaction::Kind {
+        ("permission") => Permission(plain),
+        ("question") => Question(plain),
+    }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PendingPermission,
+    fields: [
+        (action, "action", plain),
+        (resource, "resource", plain),
+        (always, "always", plain),
+        (tool, "tool", opt_plain),
+        (tool_input_json, "toolInputJson" | "tool_input_json", opt_plain),
+        (follower_count, "followerCount" | "follower_count", num),
+        (group_json, "groupJson" | "group_json", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PendingQuestion,
+    fields: [
+        (questions_json, "questionsJson" | "questions_json", plain),
+    ]
+);
+crate::protojson::impl_oneof_msg!(
+    deny_unknown: false,
+    RespondInteractionRequest,
+    fields: [
+        (id, "id", string),
+    ],
+    oneof: reply => respond_interaction_request::Reply {
+        ("permission") => Permission(plain),
+        ("question") => Question(plain),
+    }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    InteractionQuestionAnswers,
+    fields: [
+        (answers, "answers", plain),
+        (rejected, "rejected", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    InteractionQuestionAnswer,
+    fields: [
+        (labels, "labels", plain),
+    ]
+);

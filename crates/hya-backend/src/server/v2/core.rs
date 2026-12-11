@@ -966,6 +966,7 @@ pub(super) async fn create_session(
             },
             temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
             ephemeral,
+            None,
         )
         .await?;
     if temp_chat || ephemeral {
@@ -1949,7 +1950,14 @@ pub(super) async fn fork_session(
     st.engine.set_title(target, title).await?;
     if let Some(mut meta) = proj.session.metadata.clone() {
         if let Some(obj) = meta.as_object_mut() {
+            use hya_native_v3_wire::domain::projection::{
+                INTERACTION_METADATA_KEY, INTERACTION_STARTERS_KEY,
+            };
             obj.remove(TEMP_CHAT);
+            obj.remove(INTERACTION_STARTERS_KEY);
+            if let Some(original) = obj.remove(INTERACTION_METADATA_KEY) {
+                meta = original;
+            }
         }
         if meta.as_object().is_none_or(|o| !o.is_empty()) {
             st.engine.set_metadata(target, meta).await?;

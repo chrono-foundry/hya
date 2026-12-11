@@ -1486,3 +1486,55 @@ message ProbeAccountResponse {
   uint64 latency_ms = 3;
   optional string error = 4;
 }
+
+// Pending interactions in sessions this bundle started or serves.
+service Interactions {
+  option (hya.native.v3.interface_id) = 15;
+  rpc ListInteractions(ListInteractionsRequest) returns (ListInteractionsResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+  rpc RespondInteraction(RespondInteractionRequest) returns (Empty) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message ListInteractionsRequest {
+  optional string session = 1;
+}
+message ListInteractionsResponse {
+  repeated PendingInteraction interactions = 1;
+}
+message PendingInteraction {
+  string id = 1;
+  string session = 2;
+  oneof kind {
+    PendingPermission permission = 3;
+    PendingQuestion question = 4;
+  }
+}
+message PendingPermission {
+  string action = 1;
+  string resource = 2;
+  repeated string always = 3;
+  optional string tool = 4;
+  optional string tool_input_json = 5;
+  uint32 follower_count = 6;
+  optional string group_json = 7;
+}
+message PendingQuestion {
+  string questions_json = 1;
+}
+message RespondInteractionRequest {
+  string id = 1;
+  oneof reply {
+    PermissionOutcome permission = 2;
+    InteractionQuestionAnswers question = 3;
+  }
+}
+message InteractionQuestionAnswers {
+  repeated InteractionQuestionAnswer answers = 1;
+  bool rejected = 2;
+}
+message InteractionQuestionAnswer {
+  repeated string labels = 1;
+}

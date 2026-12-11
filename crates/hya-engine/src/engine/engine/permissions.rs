@@ -11,8 +11,8 @@ use crate::tool::permission_batch::{
     ApprovalScope, BatchSnapshot, CallApproval, CallConsent, GrantId, GroupedAsk, ScopedGrant,
 };
 use crate::tool::{
-    Action, Decision, GrantScope, Invocation, Mode, PermissionInterceptor, PermissionModel,
-    PermissionPlane, ProjectScope, Resource,
+    Action, AskOutcome, Decision, GrantScope, Invocation, Mode, PermissionInterceptor,
+    PermissionModel, PermissionPlane, ProjectScope, Resource,
 };
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
@@ -135,9 +135,10 @@ impl ToolPermission {
         (
             g,
             p.append_interceptor(self.approver.clone())
-                .prepend_interceptor(Arc::new(LivePermissionAsk(Arc::clone(
-                    &self.approver.policy,
-                )))),
+                .prepend_interceptor(Arc::new(LivePermissionAsk(
+                    Arc::clone(&self.approver.policy),
+                    self.approver.agent.clone(),
+                ))),
             s,
         )
     }
@@ -325,12 +326,13 @@ impl SessionPermissions {
 }
 
 /// A recorded mode this release cannot parse runs as `default`.
-struct LivePermissionAsk(SessionPolicyCell);
+struct LivePermissionAsk(SessionPolicyCell, AgentName);
 impl LivePermissionAsk {
     fn interceptor(&self) -> Option<crate::engine::bundle_hooks::BundlePermissionInterceptor> {
         Some(
             crate::engine::bundle_hooks::BundlePermissionInterceptor::new(
                 rlock(&self.0).ask_hooks.clone()?,
+                self.1.to_string(),
             ),
         )
     }
@@ -346,6 +348,19 @@ impl PermissionInterceptor for LivePermissionAsk {
         r: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
         Box::pin(async move { self.interceptor()?.intercept(s, a, r).await })
+    }
+    fn intercept_with_expiry<'a>(
+        &'a self,
+        s: Option<SessionId>,
+        a: Action,
+        r: &'a Resource,
+    ) -> BoxFuture<'a, AskOutcome> {
+        Box::pin(async move {
+            match self.interceptor() {
+                Some(i) => i.intercept_with_expiry(s, a, r).await,
+                None => (None, None),
+            }
+        })
     }
 }
 

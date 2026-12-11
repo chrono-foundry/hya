@@ -222,6 +222,19 @@ impl SessionEngine {
             |b| b.stateful_native_hook_chain(),
         )
     }
+    pub async fn observe_pending_interaction(
+        &self,
+        session: SessionId,
+        point: &str,
+        payload: &serde_json::Value,
+    ) {
+        if let Some(chain) = self.session_hook_dispatcher(session) {
+            chain
+                .observe_pending_interaction(session, point, payload)
+                .await;
+        }
+    }
+
     pub(super) fn idle_hooks(&self, s: SessionId) -> HookChain {
         let (g, n) = (self.global_hooks(), self.session_native_hook_chain(s));
         HookChain::concat([Some(&g), n.as_deref()].into_iter().flatten())

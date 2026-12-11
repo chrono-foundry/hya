@@ -1110,6 +1110,7 @@ impl ServerEngine {
                 .with_permission_requests(asks),
         )
         .build();
+        self.built.app_host_runtime.attach_interactions(&state);
         Ok(ServerRuntime {
             built: self.built,
             state,

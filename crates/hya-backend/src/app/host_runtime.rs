@@ -1,5 +1,12 @@
 //! App-layer [`HostRuntime`] implementation for native bundles.
 
+use crate::server::pending::{
+    InteractionSnapshot, PendingEvent, PermissionReply, PermissionRequestView, PermissionRequests,
+    QuestionRequestView, QuestionRequests,
+};
+use hya_native_v3_wire::domain::projection::INTERACTION_STARTERS_KEY;
+use hya_native_v3_wire::{wire::PermissionDecision, wire::host as h};
+
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::future::Future;
@@ -25,7 +32,7 @@ use hya_native_v3_wire::domain::{
     MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
     SessionId, SessionKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -74,6 +81,7 @@ pub(crate) struct AppHostRuntime {
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
+    interactions: OnceLock<InteractionQueues>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_kinds::ProviderKinds>>>,
     #[cfg(unix)]
@@ -81,6 +89,71 @@ pub(crate) struct AppHostRuntime {
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
+}
+
+struct InteractionQueues {
+    permissions: PermissionRequests,
+    questions: QuestionRequests,
+    control: Option<Arc<dyn crate::server::PermissionsControl>>,
+    catalog_updates: tokio::sync::broadcast::Sender<Value>,
+    metadata_epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn permission_interaction(v: PermissionRequestView) -> Option<h::PendingInteraction> {
+    Some(h::PendingInteraction {
+        id: v.id,
+        session: v.session?.to_string(),
+        kind: Some(h::pending_interaction::Kind::Permission(
+            h::PendingPermission {
+                action: v.action,
+                resource: v.resource,
+                always: v.always,
+                tool: v.tool.as_ref().map(|t| t.name.clone()),
+                tool_input_json: v.tool.map(|t| t.input.to_string()),
+                follower_count: v.follower_count,
+                group_json: v.group.map(|g| json!(g).to_string()),
+            },
+        )),
+    })
+}
+
+fn question_interaction(v: QuestionRequestView) -> h::PendingInteraction {
+    h::PendingInteraction {
+        id: v.id,
+        session: v.session.to_string(),
+        kind: Some(h::pending_interaction::Kind::Question(h::PendingQuestion {
+            questions_json: json!(v.questions).to_string(),
+        })),
+    }
+}
+
+fn interaction_observation(snapshot: InteractionSnapshot) -> Option<(SessionId, Value)> {
+    match snapshot {
+        InteractionSnapshot::Permission(p) => {
+            let p = *p;
+            let session = p.session?;
+            let mut payload = json!({
+                "id": p.id, "session": session, "type": "permission",
+                "action": p.action, "resource": p.resource, "always": p.always,
+                "follower_count": p.follower_count,
+            });
+            if let Some(tool) = p.tool {
+                payload["tool"] = json!(tool.name);
+                payload["input"] = tool.input;
+            }
+            if let Some(group) = p.group {
+                payload["group"] = json!(group);
+            }
+            Some((session, payload))
+        }
+        InteractionSnapshot::Question(q) => Some((
+            q.session,
+            json!({
+                "id": q.id, "session": q.session, "type": "question",
+                "questions": q.questions, "follower_count": 0,
+            }),
+        )),
+    }
 }
 
 struct HostContextFuture<F> {
@@ -244,6 +317,91 @@ async fn open_model_rx(
 }
 
 impl AppHostRuntime {
+    pub(crate) fn attach_interactions(self: &Arc<Self>, state: &crate::server::AppState) {
+        let st = &**state;
+        let _ = self.interactions.set(InteractionQueues {
+            permissions: st.permission_requests.clone(),
+            questions: st.question_requests.clone(),
+            control: st.permissions_control.clone(),
+            catalog_updates: st.catalog_updates.clone(),
+            metadata_epoch: st.metadata_epoch.clone(),
+        });
+        for mut rx in [
+            st.permission_requests.subscribe(),
+            st.question_requests.subscribe(),
+        ] {
+            let host = Arc::downgrade(self);
+            state.handlers.spawn(async move {
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    let (point, snapshot) = match rx.recv().await {
+                        Ok(PendingEvent::PermissionRequested(v)) => (
+                            "interaction.requested",
+                            InteractionSnapshot::Permission(Box::new(v)),
+                        ),
+                        Ok(PendingEvent::QuestionRequested(v)) => {
+                            ("interaction.requested", InteractionSnapshot::Question(v))
+                        }
+                        Ok(PendingEvent::Resolved {
+                            snapshot: Some(v), ..
+                        }) => ("interaction.resolved", v),
+                        Ok(_) => continue,
+                        Err(RecvError::Lagged(dropped)) => {
+                            tracing::warn!(dropped, "interaction observation receiver lagged");
+                            continue;
+                        }
+                        Err(RecvError::Closed) => break,
+                    };
+                    let Some(host) = host.upgrade() else {
+                        break;
+                    };
+                    if let Some((session, payload)) = interaction_observation(snapshot)
+                        && let Ok(engine) = host.engine()
+                    {
+                        engine
+                            .observe_pending_interaction(session, point, &payload)
+                            .await;
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) async fn interaction_scope(
+        &self,
+        bundle: &str,
+        session: SessionId,
+    ) -> Option<Option<AgentName>> {
+        let engine = self.engine().ok()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut current = Some(session);
+        let mut active_agent = None;
+        while let Some(id) = current.filter(|id| seen.insert(*id)) {
+            let meta = self.session_metadata(id).await.ok().flatten()?;
+            if id == session {
+                active_agent.clone_from(&meta.agent);
+            }
+            if meta
+                .metadata
+                .get(INTERACTION_STARTERS_KEY)
+                .and_then(Value::as_array)
+                .is_some_and(|starters| starters.iter().any(|b| b.as_str() == Some(bundle)))
+            {
+                return Some(active_agent);
+            }
+            if let Some(agent) = meta.agent.as_ref()
+                && let Ok(binding) = engine.acquire_session_catalog(id).await
+                && binding
+                    .resolve_agent(agent.as_str())
+                    .is_some_and(|d| d.origin.bundle_id() == Some(bundle))
+            {
+                return Some(active_agent);
+            }
+            current = meta.parent;
+        }
+        None
+    }
+
     pub fn new(
         store: SessionStore,
         owner_run_id: OwnerRunId,
@@ -262,6 +420,7 @@ impl AppHostRuntime {
             categories,
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
+            interactions: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
             provider_kinds: OnceLock::new(),
             #[cfg(unix)]
@@ -535,9 +694,82 @@ impl AppHostRuntime {
         Ok((spec, roster, res))
     }
 
+    async fn spawn_session_inner(
+        &self,
+        req: TurnSpawnRequest,
+        starter: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let engine = self.engine()?;
+        let pm = match req.parent {
+            Some(p) => self.session_metadata(p).await.ok().flatten(),
+            None => None,
+        };
+        let wd = req
+            .workdir
+            .or_else(|| {
+                pm.as_ref()
+                    .and_then(|m| m.workdir.as_ref())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| self.default_agent.workdir.clone());
+        let model = req
+            .model
+            .or_else(|| pm.as_ref().and_then(|m| m.model.clone()))
+            .unwrap_or_else(|| self.default_agent.model.clone());
+        let child = engine
+            .create_with_options(
+                None,
+                CreateSession {
+                    parent: req.parent,
+                    agent: req.agent.clone(),
+                    model: model.clone(),
+                    workdir: wd.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                },
+                req.metadata,
+                false,
+                starter,
+            )
+            .await
+            .map_err(map_core)?;
+        let b = engine
+            .bind_session_runtime(req.parent.unwrap_or(child), &wd)
+            .await
+            .map_err(map_core)?;
+        engine
+            .capture_session_bundle_hooks(child, &b, req.agent.as_str())
+            .await;
+        engine
+            .admit_user_prompt_with_binding(None, child, req.prompt, &b, req.agent.as_str())
+            .await
+            .map_err(map_core)?;
+        let spec = AgentSpec {
+            name: req.agent,
+            model,
+            system_prompt: self.default_agent.system_prompt.clone(),
+            workdir: wd,
+            reasoning: self.default_agent.reasoning,
+        };
+        engine
+            .run_bound_turn(child, &spec, b, cancel, None)
+            .await
+            .map_err(map_core)?;
+        let proj = engine
+            .read_projection_shared(child)
+            .await
+            .map_err(map_core)?;
+        Ok(extract_turn_outcome(child, &proj))
+    }
+
     async fn run_turn_inner(
         &self,
         req: TurnStartRequest,
+        starter: Option<&str>,
         admission: Option<Arc<dyn TurnAdmission>>,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
@@ -646,15 +878,55 @@ impl AppHostRuntime {
                 .map(|m| m.id)
         };
         let adm_err: Arc<Mutex<Option<HostError>>> = Arc::default();
+        let starter = starter
+            .filter(|bundle| {
+                meta.as_ref().is_none_or(|m| {
+                    !m.metadata
+                        .get(INTERACTION_STARTERS_KEY)
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(*bundle)))
+                })
+            })
+            .map(str::to_owned);
+        if admission.is_none()
+            && lease.is_some()
+            && let Some(bundle) = &starter
+        {
+            engine
+                .emit_for_actor(
+                    req.actor_claim.as_ref(),
+                    session,
+                    Event::InteractionStarterRecorded {
+                        session,
+                        bundle: bundle.clone(),
+                    },
+                )
+                .await
+                .map_err(map_core)?;
+        }
         let driven_adm = admission.map(|adm| {
             let slot = Arc::clone(&adm_err);
+            let engine = engine.clone();
+            let claim = req.actor_claim;
             let cb: DrivenTurnAdmission = Box::new(move || {
                 Box::pin(async move {
-                    adm.admit().await.map_err(|e| {
+                    let prompt = adm.admit().await.map_err(|e| {
                         let m = e.to_string();
                         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
                         CoreError::Invalid(m)
-                    })
+                    })?;
+                    if prompt.is_some()
+                        && let Some(bundle) = starter
+                    {
+                        engine
+                            .emit_for_actor(
+                                claim.as_ref(),
+                                session,
+                                Event::InteractionStarterRecorded { session, bundle },
+                            )
+                            .await?;
+                    }
+                    Ok(prompt)
                 })
             });
             cb
@@ -858,23 +1130,64 @@ impl HostRuntime for AppHostRuntime {
             if let Some(f) = lease_fence(lease) { self.fenced_sidecars.release(&f).await; }
             Ok(())
         }
-        run_turn(req: TurnStartRequest, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, cancel).await }
-        run_turn_with_admission(req: TurnStartRequest, adm: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(adm), cancel).await }
+        run_turn(req: TurnStartRequest, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, None, cancel).await }
+        run_turn_with_admission(req: TurnStartRequest, adm: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, Some(adm), cancel).await }
         stop_fenced_sidecar(claim: ActorClaim) -> () { self.fenced_sidecars.release_checked(&claim).await.map_err(map_core) }
-        spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome {
-            if cancel.is_cancelled() { return Err(HostError::Cancelled); }
-            let engine = self.engine()?;
-            let pm = match req.parent { Some(p) => self.session_metadata(p).await.ok().flatten(), None => None };
-            let wd = req.workdir.or_else(|| pm.as_ref().and_then(|m| m.workdir.as_ref()).map(PathBuf::from)).unwrap_or_else(|| self.default_agent.workdir.clone());
-            let model = req.model.or_else(|| pm.as_ref().and_then(|m| m.model.clone())).unwrap_or_else(|| self.default_agent.model.clone());
-            let child = engine.create(CreateSession { parent: req.parent, agent: req.agent.clone(), model: model.clone(), workdir: wd.to_string_lossy().into_owned(), project: None, kind: SessionKind::Project }).await.map_err(map_core)?;
-            let b = engine.bind_session_runtime(req.parent.unwrap_or(child), &wd).await.map_err(map_core)?;
-            engine.capture_session_bundle_hooks(child, &b, req.agent.as_str()).await;
-            engine.admit_user_prompt_with_binding(None, child, req.prompt, &b, req.agent.as_str()).await.map_err(map_core)?;
-            let spec = AgentSpec { name: req.agent, model, system_prompt: self.default_agent.system_prompt.clone(), workdir: wd, reasoning: self.default_agent.reasoning };
-            engine.run_bound_turn(child, &spec, b, cancel, None).await.map_err(map_core)?;
-            let proj = engine.read_projection_shared(child).await.map_err(map_core)?;
-            Ok(extract_turn_outcome(child, &proj))
+        spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, None, cancel).await }
+        spawn_bundle_session_and_run(bundle: &'a str, req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome { self.spawn_session_inner(req, Some(bundle), cancel).await }
+        run_bundle_turn(bundle: &'a str, req: TurnStartRequest, adm: Option<Arc<dyn TurnAdmission>>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(bundle), adm, cancel).await }
+        list_interactions(bundle: &'a str, session: Option<SessionId>) -> Vec<h::PendingInteraction> {
+            let Some(queues) = self.interactions.get() else { return Ok(Vec::new()); };
+            let all = queues.permissions.list().await.into_iter().filter_map(permission_interaction)
+                .chain(queues.questions.list().await.into_iter().map(question_interaction));
+            let mut visible = Vec::new();
+            let mut scopes = std::collections::HashMap::new();
+            for interaction in all {
+                let Ok(id) = interaction.session.parse() else { continue; };
+                if session.is_some_and(|s| s != id) { continue; }
+                let allowed = match scopes.get(&id) { Some(allowed) => *allowed, None => {
+                    let allowed = self.interaction_scope(bundle, id).await.is_some();
+                    scopes.insert(id, allowed);
+                    allowed
+                } };
+                if allowed { visible.push(interaction); }
+            }
+            Ok(visible)
+        }
+        respond_interaction(bundle: &'a str, request: h::RespondInteractionRequest) -> () {
+            use h::respond_interaction_request::Reply;
+            let queues = self.interactions.get().ok_or_else(|| HostError::Unavailable("pending interactions unavailable".into()))?;
+            let not_found = || HostError::NotFound("pending interaction".into());
+            let reply = request.reply.ok_or_else(|| bad("missing interaction reply"))?;
+            let session = match reply {
+                Reply::Permission(_) => queues.permissions.session_for(&request.id).await,
+                Reply::Question(_) => queues.questions.session_for(&request.id).await,
+            }.ok_or_else(not_found)?;
+            self.interaction_scope(bundle, session).await.ok_or_else(not_found)?;
+            let taken = match reply {
+                Reply::Permission(p) => {
+                    let reply = match PermissionDecision::try_from(p.decision) {
+                        Ok(PermissionDecision::AllowOnce) => PermissionReply::Once,
+                        Ok(PermissionDecision::AllowAlways) => PermissionReply::Always,
+                        Ok(PermissionDecision::Reject) => PermissionReply::Reject,
+                        _ => return Err(bad("expected once, always or reject")),
+                    };
+                    let taken = queues.permissions.reply(session, &request.id, reply, p.feedback, queues.control.as_deref()).await
+                        .map_err(|e| bad(e.message))?;
+                    if taken && matches!(reply, PermissionReply::Always) && queues.control.is_some() {
+                        queues.metadata_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        crate::server::publish_catalog_updated(&queues.catalog_updates, None);
+                    }
+                    Ok(taken)
+                }
+                Reply::Question(q) if q.rejected => {
+                    if !q.answers.is_empty() { return Err(bad("a rejected question cannot contain answers")); }
+                    queues.questions.reject(session, &request.id).await
+                }
+                Reply::Question(q) => queues.questions.reply(session, &request.id, q.answers.into_iter().map(|a| a.labels).collect()).await,
+            }.map_err(|e| bad(e.message))?;
+            if !taken { return Err(not_found()); }
+            Ok(())
         }
         user_text(session: SessionId, text: String) -> String { self.engine()?.user_text_for(session, text).await.map_err(map_core) }
         complete(req: ModelCallRequest, cancel: CancellationToken) -> ModelCallResponse {

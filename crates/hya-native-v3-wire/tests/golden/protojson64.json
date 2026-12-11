@@ -25,6 +25,9 @@
   "hya.native.v3.Message": {
     "lastStepStart": "18446744073709551615"
   },
+  "hya.native.v3.PermissionOutcome": {
+    "expiresAfter": "18446744073709551615"
+  },
   "hya.native.v3.PreparedEventCapability": {
     "token": "18446744073709551615"
   },

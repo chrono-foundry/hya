@@ -741,11 +741,9 @@ impl CallApproval {
                 continue;
             }
             let Some(key) = c.key.as_ref() else { continue };
-            if let Some(i) = &plane.interceptor
-                && let Some(d) = i
-                    .intercept(plane.session, c.action.clone(), &c.resource)
-                    .await
-            {
+            let (decision, expires_after) =
+                plane.intercept_check(c.action.clone(), &c.resource).await;
+            if let Some(d) = decision {
                 accept(
                     c,
                     if d == Decision::AllowAlways {
@@ -759,6 +757,8 @@ impl CallApproval {
             }
             if let Some(idx) = asks.iter().position(|a| a.key == *key) {
                 waiting[idx].0.push(c.clone());
+                let expiry = &mut asks[idx].request.expires_after;
+                *expiry = expiry.iter().copied().chain(expires_after).min();
                 continue;
             }
             let ((reply, rx), direct) = (oneshot::channel(), Arc::new(AtomicBool::new(false)));
@@ -776,6 +776,7 @@ impl CallApproval {
                         pattern: c.resource.pattern(),
                         scope: plane.grant_scope(),
                     },
+                    expires_after,
                     reply,
                 },
             });

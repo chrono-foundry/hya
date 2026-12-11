@@ -264,6 +264,7 @@ crate::protojson::impl_de_msg!(
     fields: [
         (decision, "decision", enum(crate::wire::PermissionDecision)),
         (feedback, "feedback", opt_plain),
+        (expires_after, "expiresAfter" | "expires_after", opt_num),
     ]
 );
 crate::protojson::impl_de_msg!(

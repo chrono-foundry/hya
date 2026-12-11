@@ -17,7 +17,22 @@ use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{MessageUsage, SessionUsage};
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
-pub const PROJECTION_REDUCER_VERSION: u32 = 22;
+pub const PROJECTION_REDUCER_VERSION: u32 = 23;
+
+/// Host-managed bundle lineage, populated by `InteractionStarterRecorded`.
+pub const INTERACTION_STARTERS_KEY: &str = "hya.interaction_starters";
+/// Original scalar or array metadata when combined with bundle lineage.
+pub const INTERACTION_METADATA_KEY: &str = "hya.interaction_metadata";
+
+fn metadata_with_starters(metadata: Value, starters: Vec<Value>) -> Value {
+    let mut object = match metadata {
+        Value::Object(map) => map,
+        Value::Null => serde_json::Map::new(),
+        value => serde_json::Map::from_iter([(INTERACTION_METADATA_KEY.into(), value)]),
+    };
+    object.insert(INTERACTION_STARTERS_KEY.into(), Value::Array(starters));
+    Value::Object(object)
+}
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -507,7 +522,36 @@ impl Projection {
                 (self.session.title, self.session.ephemeral) = (Some(title.clone()), false)
             }
             E::SessionMetadataSet { metadata, .. } => {
-                self.session.metadata = Some(metadata.clone())
+                let mut metadata = metadata.clone();
+                if let Some(obj) = metadata.as_object_mut() {
+                    // Old logs may contain values written before these keys were reserved.
+                    obj.remove(INTERACTION_STARTERS_KEY);
+                    obj.remove(INTERACTION_METADATA_KEY);
+                }
+                self.session.metadata = Some(
+                    match self
+                        .session
+                        .metadata
+                        .as_ref()
+                        .and_then(|value| value.get(INTERACTION_STARTERS_KEY))
+                        .and_then(Value::as_array)
+                    {
+                        Some(starters) => metadata_with_starters(metadata, starters.clone()),
+                        None => metadata,
+                    },
+                );
+            }
+            E::InteractionStarterRecorded { bundle, .. } => {
+                let metadata = self.session.metadata.take().unwrap_or(Value::Null);
+                let mut starters = metadata
+                    .get(INTERACTION_STARTERS_KEY)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !starters.iter().any(|id| id.as_str() == Some(bundle)) {
+                    starters.push(Value::String(bundle.clone()));
+                }
+                self.session.metadata = Some(metadata_with_starters(metadata, starters));
             }
             E::SessionArchived { archived, .. } => {
                 (self.session.archived, self.session.ephemeral) = (Some(archived.clone()), false)
