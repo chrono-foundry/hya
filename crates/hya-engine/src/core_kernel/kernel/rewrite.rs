@@ -253,8 +253,9 @@ fn plan_rewrite<'a>(
     }))
 }
 async fn summarize(cx: &RewriteCtx<'_>, plan: &Plan<'_>, spent: &mut Vec<Event>) -> Option<String> {
-    let (text, tokens) = cx
-        .models?
+    let models = cx.models?;
+    let price = models.model_cost(cx.model);
+    let (text, tokens) = models
         .summarize_window(cx.model, SUM_SYS, &format_summarizer_prompt(plan))
         .await
         .ok()?;
@@ -266,6 +267,7 @@ async fn summarize(cx: &RewriteCtx<'_>, plan: &Plan<'_>, spent: &mut Vec<Event>)
             model: cx.model.clone(),
             purpose: UsagePurpose::Compaction,
             tokens,
+            cost: price.and_then(|p| p.usd_for(tokens)),
         });
     }
     text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
@@ -1227,6 +1229,7 @@ mod tests {
                 message: Some(message),
                 step: None,
                 model: model.clone(),
+                cost: None,
                 purpose: UsagePurpose::Turn,
                 tokens,
             });
@@ -1347,6 +1350,7 @@ mod tests {
                 message: Some(message),
                 step: None,
                 model: model.clone(),
+                cost: None,
                 purpose: UsagePurpose::Turn,
                 tokens: usage(input),
             });
@@ -1476,6 +1480,7 @@ mod tests {
                 message: Some(a2),
                 step: None,
                 model: model.clone(),
+                cost: None,
                 purpose: UsagePurpose::Turn,
                 tokens: TokenUsage {
                     input: 8_500,
@@ -1562,6 +1567,7 @@ mod tests {
                     message: Some(message),
                     step: None,
                     model: model.clone(),
+                    cost: None,
                     purpose: UsagePurpose::Turn,
                     tokens: TokenUsage {
                         input,

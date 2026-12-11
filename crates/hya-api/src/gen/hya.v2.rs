@@ -4862,7 +4862,8 @@ pub struct StreamSessionEventsRequest {
     /// Also deliver the live interaction frames (`permissionRequested`,
     /// `questionRequested`, `interactionResolved`) of every descendant session
     /// (subagents at any depth). Such a frame's `session` names the descendant
-    /// that asked, not the streamed session. Durable events stay per session.
+    /// that asked, not the streamed session. Also deliver SessionCostChanged
+    /// when a descendant records usage. Durable events stay per session.
     #[prost(bool, tag = "3")]
     #[serde(
         rename = "includeDescendants",
@@ -4957,7 +4958,7 @@ pub struct StreamEvent {
     /// Event payload; exactly one kind is set.
     #[prost(
         oneof = "stream_event::Payload",
-        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub payload: ::core::option::Option<stream_event::Payload>,
 }
@@ -5071,8 +5072,16 @@ pub mod stream_event {
         /// `SessionInfo.jobs`, or append it when the id is new.
         #[prost(message, tag = "29")]
         JobUpdated(super::JobUpdated),
+        /// A descendant recorded usage. On scoped streams with include_descendants,
+        /// this live-only notice (seq 0) names the watched ancestor. Re-read its
+        /// SessionInfo for the current descendant-inclusive cost.
+        #[prost(message, tag = "30")]
+        SessionCostChanged(super::SessionCostChanged),
     }
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SessionCostChanged {}
 /// A background job changed. A start carries every field of the job; an end
 /// carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
 /// carries `id` and `notified`. Fields left unset did not change.
@@ -5506,6 +5515,11 @@ pub struct TokensRecorded {
     #[prost(string, tag = "3")]
     #[serde(rename = "model", skip_serializing_if = "String::is_empty")]
     pub model: ::prost::alloc::string::String,
+    /// USD charged for this call, using the price resolved at record time.
+    /// Unset when the price is unknown; zero is an explicitly known cost.
+    #[prost(double, optional, tag = "4")]
+    #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost: ::core::option::Option<f64>,
 }
 /// A compaction folded part of the context behind a summary. Emitted by the
 /// automatic mid-turn strategies and by a manual `CompactSession`.
@@ -7609,6 +7623,29 @@ pub struct SessionInfo {
     #[prost(message, repeated, tag = "26")]
     #[serde(rename = "jobs", skip_serializing_if = "Vec::is_empty")]
     pub jobs: ::prost::alloc::vec::Vec<BackgroundJob>,
+    /// Cost of this session's own calls, including title and summarizer calls.
+    /// Unset until there is at least one priced call.
+    #[prost(message, optional, tag = "27")]
+    #[serde(rename = "ownCost", skip_serializing_if = "Option::is_none")]
+    pub own_cost: ::core::option::Option<SessionCost>,
+    /// Cost of this session and its descendants at every depth.
+    /// Unset until there is at least one priced call in the tree.
+    #[prost(message, optional, tag = "28")]
+    #[serde(rename = "totalCost", skip_serializing_if = "Option::is_none")]
+    pub total_cost: ::core::option::Option<SessionCost>,
+}
+/// A sum of the known record-time costs of provider calls.
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SessionCost {
+    /// Amount in USD. Zero is a known cost, not an unknown price.
+    #[prost(double, tag = "1")]
+    #[serde(rename = "amount", skip_serializing_if = "crate::protojson::is_default")]
+    pub amount: f64,
+    /// True when the sum excludes one or more calls with no recorded cost.
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "partial", skip_serializing_if = "crate::protojson::is_default")]
+    pub partial: bool,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]

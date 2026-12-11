@@ -1691,7 +1691,7 @@ Pagination outcome attached to every paginated response.
 |---|---|---|
 | `session` (1) | `string` | Session identifier to stream. |
 | `since_seq` (2) | `uint64` | Skip durable events with `seq` at or below this watermark. Live-only frames (`seq = 0`) are always delivered. No history is replayed. |
-| `include_descendants` (3) | `bool` | Also deliver the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every descendant session (subagents at any depth). Such a frame's `session` names the descendant that asked, not the streamed session. Durable events stay per session. |
+| `include_descendants` (3) | `bool` | Also deliver the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every descendant session (subagents at any depth). Such a frame's `session` names the descendant that asked, not the streamed session. Also deliver SessionCostChanged when a descendant records usage. Durable events stay per session. |
 
 ### `StreamGlobalEventsRequest`
 
@@ -1754,6 +1754,7 @@ One curated projected event from the event log.
 | `part_deleted` (27) | `oneof `payload`: PartDeleted` | A part was removed from a message (durable): a part deleted through `DeleteMessagePart`, or a part of a failed bare round attempt that is retried. Drop the part with this id from the message. |
 | `session_grant_changed` (28) | `oneof `payload`: SessionGrantChanged` | A process-local session grant changed (live-only). |
 | `job_updated` (29) | `oneof `payload`: JobUpdated` | A background job started, ended, or had its completion notice delivered (durable). Merge it into the job with the same id in `SessionInfo.jobs`, or append it when the id is new. |
+| `session_cost_changed` (30) | `oneof `payload`: SessionCostChanged` | A descendant recorded usage. On scoped streams with include_descendants, this live-only notice (seq 0) names the watched ancestor. Re-read its SessionInfo for the current descendant-inclusive cost. |
 
 ### `JobUpdated`
 
@@ -1986,6 +1987,7 @@ session, which carry no `message`.
 | `message` (1) | `string` | Assistant message the round belongs to; empty for a side call. |
 | `usage` (2) | `TokenUsage` | Usage of this one call (not a message sum). |
 | `model` (3) | `string` | Model that served the call (`provider/model`). |
+| `cost` (4) | `optional double` | USD charged for this call, using the price resolved at record time. Unset when the price is unknown; zero is an explicitly known cost. |
 
 ### `CompactionApplied`
 
@@ -3161,6 +3163,17 @@ Projection summary of one session.
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
 | `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 | `jobs` (26) | `repeated BackgroundJob` | Background jobs the core `bash` tool started in this session with `background: true`, oldest first, running and finished. |
+| `own_cost` (27) | `SessionCost` | Cost of this session's own calls, including title and summarizer calls. Unset until there is at least one priced call. |
+| `total_cost` (28) | `SessionCost` | Cost of this session and its descendants at every depth. Unset until there is at least one priced call in the tree. |
+
+### `SessionCost`
+
+A sum of the known record-time costs of provider calls.
+
+| Field | Type | Description |
+|---|---|---|
+| `amount` (1) | `double` | Amount in USD. Zero is a known cost, not an unknown price. |
+| `partial` (2) | `bool` | True when the sum excludes one or more calls with no recorded cost. |
 
 ### `ForkSource`
 

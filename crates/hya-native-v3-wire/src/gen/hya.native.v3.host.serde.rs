@@ -102,6 +102,7 @@ crate::protojson::impl_de_msg!(
         (forked_from, "forkedFrom" | "forked_from", opt_plain),
         (forked_before, "forkedBefore" | "forked_before", opt_plain),
         (agent_model_overrides, "agentModelOverrides" | "agent_model_overrides", plain),
+        (cost, "cost", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -110,6 +111,14 @@ crate::protojson::impl_de_msg!(
     fields: [
         (items, "items", plain),
         (last_id, "lastId" | "last_id", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RecordedCost,
+    fields: [
+        (amount, "amount", opt_num),
+        (partial, "partial", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -158,6 +167,7 @@ crate::protojson::impl_de_msg!(
         (file_changes, "fileChanges" | "file_changes", plain),
         (error, "error", opt_plain),
         (message_body, "messageBody" | "message_body", opt_plain),
+        (cost, "cost", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(

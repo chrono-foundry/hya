@@ -204,6 +204,24 @@ pub async fn collect_batches(
     stream: BatchEventStream,
     cancel: &CancellationToken,
 ) -> Result<Round, Failure> {
+    collect_priced_batches(
+        emit, complete, session, message, step, model, stream, cancel, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_priced_batches(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: BatchEventStream,
+    cancel: &CancellationToken,
+    price: Option<crate::provider::ModelCost>,
+) -> Result<Round, Failure> {
     let mut b = State::default();
     let mut res = drain(emit, complete, (session, message), stream, &mut b, cancel).await;
     if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
@@ -214,6 +232,7 @@ pub async fn collect_batches(
             model: model.clone(),
             purpose: UsagePurpose::Turn,
             tokens,
+            cost: price.and_then(|p| p.usd_for(tokens)),
         };
         match (&res, emit.emit(session, vec![ev]).await) {
             (Ok(()), Err(e)) => res = Err(e),

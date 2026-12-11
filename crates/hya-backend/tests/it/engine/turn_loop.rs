@@ -1157,6 +1157,7 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
                 finish: Some(FinishReason::Stop),
                 tokens: None,
                 usage: None,
+                cost: Default::default(),
                 context_seq: 0,
                 files: Vec::new(),
                 agents: Vec::new(),

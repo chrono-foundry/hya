@@ -89,6 +89,7 @@ async fn append_timestamp_and_reconnect_resume_sessions_and_hysec_usage() {
                         message: None,
                         step: None,
                         model: ModelRef::new(model),
+                        cost: None,
                         purpose,
                         tokens: TokenUsage {
                             input: 100,

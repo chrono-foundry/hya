@@ -867,6 +867,7 @@ enum UsageOutcome {
 
 struct UsageProvider {
     claimed: &'static str,
+    price: Option<hya_backend::provider::ModelCost>,
     outcomes: Mutex<VecDeque<UsageOutcome>>,
 }
 
@@ -874,6 +875,7 @@ impl UsageProvider {
     fn new(claimed: &'static str, outcomes: Vec<UsageOutcome>) -> Self {
         Self {
             claimed,
+            price: None,
             outcomes: Mutex::new(outcomes.into()),
         }
     }
@@ -890,6 +892,7 @@ impl Provider for UsageProvider {
             streaming_tool_calls: true,
             usage_reporting: true,
             max_context: 200_000,
+            cost: self.price,
             ..Capabilities::default()
         })
     }
@@ -1322,10 +1325,12 @@ async fn compaction_summarizer_usage_is_recorded() {
     let (turn, summary) = (sample_usage(100, 20, None), sample_usage(70, 15, Some(5)));
     let (_dir, engine, session, agent) = usage_fixture(
         |_| {
-            vec![UsageProvider::new(
+            let mut provider = UsageProvider::new(
                 "model-a",
                 vec![UsageOutcome::Text(turn), UsageOutcome::Text(summary)],
-            )]
+            );
+            provider.price = hya_backend::provider::ModelCost::checked(10., 20., None, None);
+            vec![provider]
         },
         None,
     )
@@ -1346,11 +1351,135 @@ async fn compaction_summarizer_usage_is_recorded() {
         )),
         "{records:?}"
     );
+    let summary_cost = engine
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|envelope| match envelope.event {
+            Event::UsageRecorded {
+                purpose: UsagePurpose::Compaction,
+                cost,
+                ..
+            } => cost,
+            _ => None,
+        })
+        .expect("priced summarizer event");
+    assert!((summary_cost - 0.001_05).abs() < 1e-12);
     let proj = engine.read_projection(session).await.unwrap();
     assert_eq!(
         proj.session.usage.by_purpose[&UsagePurpose::Compaction].output,
         15
     );
+}
+
+#[tokio::test]
+async fn recorded_cost_survives_route_price_changes_and_includes_descendants() {
+    use hya_native_v3_wire::domain::{CostTotal, Projection, SessionKind};
+    let usage = sample_usage(1_000, 200, Some(180));
+    let new_provider = |input| {
+        let mut provider = UsageProvider::new("model-a", vec![UsageOutcome::Text(usage)]);
+        provider.price = hya_backend::provider::ModelCost::checked(input, 20., Some(2.), Some(3.));
+        provider
+    };
+    let (_dir, engine, root, agent) = usage_fixture(|_| vec![new_provider(10.)], None).await;
+    engine
+        .run_turn(root, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    let first = engine.read_projection(root).await.unwrap();
+    let amount = 0.014_012;
+    let assert_amount = |actual: Option<f64>, expected: f64| {
+        assert!(
+            (actual.unwrap() - expected).abs() < 1e-12,
+            "{actual:?} != {expected}"
+        );
+    };
+    assert_amount(first.session.cost.amount, amount);
+    assert!(!first.session.cost.partial);
+    assert_amount(first.session.messages.last().unwrap().cost.amount, amount);
+
+    let router = Arc::new(ProviderRouter::new().with(Arc::new(new_provider(50.))));
+    engine.publish_provider_catalog(
+        router,
+        Arc::new(engine.provider_snapshot().catalog().clone()),
+    );
+    let replayed = Projection::from_events(&engine.replay(root).await.unwrap());
+    assert_eq!(replayed.session.cost, first.session.cost);
+    assert_eq!(
+        replayed.session.messages.last().unwrap().cost,
+        first.session.cost
+    );
+
+    let (child, grandchild, sibling) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (session, parent, cost) in [
+        (child, Some(root), Some(1.)),
+        (grandchild, Some(child), None),
+        (sibling, None, Some(10.)),
+    ] {
+        engine
+            .store()
+            .append_event(
+                session,
+                &Event::SessionCreated {
+                    session,
+                    parent,
+                    agent: "build".into(),
+                    model: "model-a".into(),
+                    workdir: "/tmp".into(),
+                    project: None,
+                    kind: SessionKind::Project,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .store()
+            .append_event(
+                session,
+                &Event::UsageRecorded {
+                    session,
+                    message: None,
+                    step: None,
+                    model: "model-a".into(),
+                    purpose: UsagePurpose::Title,
+                    tokens: usage,
+                    cost,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        engine
+            .read_projection(grandchild)
+            .await
+            .unwrap()
+            .session
+            .cost,
+        CostTotal {
+            amount: None,
+            partial: true
+        }
+    );
+    let total = engine.session_total_cost(&first).await.unwrap();
+    assert_amount(total.amount, amount + 1.);
+    assert!(total.partial);
+    assert_eq!(
+        engine.read_projection(root).await.unwrap().session.cost,
+        first.session.cost
+    );
+
+    engine
+        .admit_user_prompt(root, "another turn".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(root, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    let replayed = Projection::from_events(&engine.replay(root).await.unwrap());
+    assert_amount(replayed.session.cost.amount, amount * 2. + 0.04);
 }
 
 async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
@@ -1397,6 +1526,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     message: None,
                     step: None,
                     model: ModelRef::new(model),
+                    cost: None,
                     purpose: UsagePurpose::Turn,
                     tokens,
                 },

@@ -182,6 +182,9 @@ pub trait Harness: ToolGate {
     fn collected<'a>(&'a mut self, round: &'a Round) -> Res<'a>;
     fn before_end<'a>(&'a mut self) -> Res<'a, bool>;
     fn done(&self) -> bool;
+    fn served_price(&mut self, _model: &ModelRef) -> Option<crate::provider::ModelCost> {
+        None
+    }
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
     fn compact_max_context(&self) -> u32;
@@ -394,8 +397,9 @@ pub async fn drive(
                         view: Some(view_ref.clone()),
                     };
                     emit.emit(session, vec![ev]).await?;
-                    match round::collect_batches(
-                        emit, complete, session, message, step, &served, stream, cancel,
+                    let price = harness.served_price(&served);
+                    match round::collect_priced_batches(
+                        emit, complete, session, message, step, &served, stream, cancel, price,
                     )
                     .await
                     {

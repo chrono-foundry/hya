@@ -1111,6 +1111,7 @@ async fn run_turn(
         HashSet::new(),
         FuturesUnordered::new(),
         crate::headless::Asks::new(sid.clone()),
+        None,
     );
     let res = async {
         out.replay().await?;
@@ -1134,6 +1135,7 @@ struct Output<'a>(
     HashSet<String>,
     FuturesUnordered<BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
+    Option<UsageUpdate>,
 );
 impl Output<'_> {
     async fn drive(
@@ -1154,7 +1156,7 @@ impl Output<'_> {
                     Some(r) = self.8.next(), if !self.8.is_empty() => r?,
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
-                        Some(Some(e)) => self.event(e)?,
+                        Some(Some(e)) => self.event(e).await?,
                         Some(None) => { self.resync(); self.replay().await?; }
                         None => { self.resync(); reconn = true; }
                     }
@@ -1164,6 +1166,17 @@ impl Output<'_> {
                 TurnState::try_from(info.state)
             {
                 self.replay().await?;
+                // A side call or descendant may have recorded cost after the latest
+                // context update. Refresh from the projection, not the event stream.
+                if let Some(mut usage) = self.10.take()
+                    && let Ok(session) = sdk.get_session(&sid).await
+                {
+                    let cost = session.total_cost.map(|c| Cost::new(c.amount, "USD"));
+                    if usage.cost != cost {
+                        usage.cost = cost;
+                        self.0.send(&self.1, SessionUpdate::UsageUpdate(usage))?;
+                    }
+                }
                 if cancelling || cancel.is_cancelled() || info.state == TurnState::Cancelled as i32
                 {
                     return Ok(StopReason::Cancelled);
@@ -1202,13 +1215,13 @@ impl Output<'_> {
             ok(next_events(&self.0.sdk(), &self.0.id, self.4.last_seq).await)?
         {
             for ev in evs {
-                self.event(ev)?;
+                self.event(ev).await?;
             }
             self.4.last_seq = next;
         }
         Ok(())
     }
-    fn event(&mut self, ev: pb::StreamEvent) -> Result<()> {
+    async fn event(&mut self, ev: pb::StreamEvent) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.4.last_seq {
             return Ok(());
         }
@@ -1242,10 +1255,17 @@ impl Output<'_> {
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
                 let used = u.input + u.cache_read + u.cache_write + u.output;
-                self.0.send(
-                    &self.1,
-                    SessionUpdate::UsageUpdate(UsageUpdate::new(used, sz)),
-                )?;
+                let cost = self
+                    .0
+                    .sdk()
+                    .get_session(&self.0.id)
+                    .await
+                    .ok()
+                    .and_then(|s| s.total_cost)
+                    .map(|c| Cost::new(c.amount, "USD"));
+                let usage = UsageUpdate::new(used, sz).cost(cost);
+                self.10 = Some(usage.clone());
+                self.0.send(&self.1, SessionUpdate::UsageUpdate(usage))?;
             }
         }
         let frame = pb::StreamFrame {

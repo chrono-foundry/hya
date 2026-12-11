@@ -345,7 +345,8 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `catalog.models_dev` | `bool` | `true` | Sync model metadata from `models.dev`. |
-| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours before background catalog refresh. |
+| `catalog.litellm` | `bool` | `true` | Use the LiteLLM price catalog as a last fallback. Set to `false` to disable it. |
+| `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs. |
 | `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
 | `providers.<id>.kind` | `string` | Preset default | Protocol codec (`anthropic`, `openai`, `google`, `grok`, etc.). Required for custom provider IDs. |
 | `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs. |
@@ -368,6 +369,7 @@ schema_version = 1
 
 [catalog]
 models_dev = true
+litellm = true
 refresh_ttl_hours = 24
 discover_local = true
 
@@ -395,6 +397,16 @@ headers = { "X-Team" = "platform" }
 compat = { reasoning_field = "reasoning_content", max_tokens_field = "max_completion_tokens" }
 retry = { max_attempts = 5, backoff_base_ms = 400 }
 ```
+
+Model prices are in USD per million tokens. Hya checks these sources in order:
+
+1. The model's `cost = { ... }` in `models.toml`.
+2. The provider's `/models` discovery response.
+3. The synced [models.dev](https://models.dev/) registry.
+4. The offline model registry bundled with Hya.
+5. The [LiteLLM price catalog](https://models.litellm.ai/), if `catalog.litellm` is enabled.
+
+A `cost = { ... }` on any model, including a built-in provider's model, overrides every fetched price. LiteLLM is only used when none of the earlier sources has a price. Its lookup matches the provider ID (not the protocol `kind`) and tries the provider-qualified model ID before the bare model ID. It only uses base-tier rates; tiered, batch, flex, and priority rates are ignored.
 
 Detailed per-model token limits, reasoning variants, modalities, and USD/1M token costs:
 

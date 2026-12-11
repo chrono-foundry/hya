@@ -603,6 +603,13 @@ pub(super) mod rewrite_host {
     }
 
     impl ModelHost for TurnModels<'_> {
+        fn model_cost(&self, model: &ModelRef) -> Option<crate::provider::ModelCost> {
+            match self.resolved {
+                Some((c, r)) if c == model => r?.capabilities().cost,
+                _ => self.router.route(model)?.capabilities().cost,
+            }
+        }
+
         fn compact_window<'a>(
             &'a self,
             model: &'a ModelRef,
@@ -3676,6 +3683,10 @@ impl Harness for EngineHarness<'_> {
     fn compact_max_context(&self) -> u32 {
         self.engine.compact_max_context
     }
+    fn served_price(&mut self, model: &ModelRef) -> Option<crate::provider::ModelCost> {
+        self.routes.resolve(model)?.capabilities().cost
+    }
+
     fn served_route(&self, m: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)> {
         self.routes
             .resolved

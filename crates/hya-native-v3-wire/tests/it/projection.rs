@@ -114,6 +114,7 @@ fn projection_replay_live_cursor_timestamps_and_attribution() {
             message: Some(m1),
             step: Some(0),
             model: ModelRef::new("fake/fallback"),
+            cost: None,
             purpose: UsagePurpose::Turn,
             tokens: TokenUsage {
                 input: 1,
@@ -803,6 +804,7 @@ fn projection_usage_and_errors() {
                 message: Some(msg),
                 step: Some(0),
                 model: "m1".into(),
+                cost: Some(0.025),
                 purpose: UsagePurpose::Turn,
                 tokens: known(20, 4),
             },
@@ -814,6 +816,7 @@ fn projection_usage_and_errors() {
                 message: None,
                 step: None,
                 model: "m2".into(),
+                cost: None,
                 purpose: UsagePurpose::Title,
                 tokens: known(5, 0),
             },
@@ -849,6 +852,10 @@ fn projection_usage_and_errors() {
         ),
     ]);
     assert_eq!(p.session.usage.total().output, 25);
+    assert_eq!(p.session.messages[0].cost.amount, Some(0.025));
+    assert!(!p.session.messages[0].cost.partial);
+    assert_eq!(p.session.cost.amount, Some(0.025));
+    assert!(p.session.cost.partial);
     assert_eq!(p.session.usage.by_purpose[&UsagePurpose::Turn].rounds, 1);
     assert_eq!(p.session.usage.by_purpose[&UsagePurpose::Title].rounds, 1);
     assert_eq!(

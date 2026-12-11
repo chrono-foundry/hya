@@ -109,7 +109,7 @@ export const forkSourceText = (src: ForkSource | undefined, sessions: readonly S
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
   // Full ProtoJSON session snapshots omit busy when it is false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
@@ -302,6 +302,12 @@ const cnt = (v: string | number | undefined) => Number(v ?? 0) || 0
 export const formatTokens = (v: string | number) => { const n = cnt(v); return n < 1000 ? String(n) : n < 100_000 ? `${(Math.floor(n / 100) / 10).toFixed(1).replace(/\.0$/, "")}k` : n < 1_000_000 ? `${Math.floor(n / 1000)}k` : `${(Math.floor(n / 100_000) / 10).toFixed(1).replace(/\.0$/, "")}M` }
 export const promptTokens = (u: TokenUsage | undefined) => cnt(u?.input) + cnt(u?.cacheRead) + cnt(u?.cacheWrite)
 export const sessionTokens = (u: TokenUsage | undefined) => { const t = promptTokens(u) + cnt(u?.output); return t > 0 ? t : undefined }
+export function sessionCostText(cost: SessionInfo["totalCost"]): string | undefined {
+  if (!cost) return undefined
+  const amount = cost.amount ?? 0
+  const usd = amount > 0 && amount < 0.000001 ? "<$0.000001" : `$${amount.toFixed(amount > 0 && amount < 0.01 ? 6 : 2).replace(/(\.\d{2}.*?)0+$/, "$1")}`
+  return `${usd}${cost.partial ? " (partial)" : ""}`
+}
 export function contextUsage(s: Pick<AppState, "liveRound" | "mergedTranscript" | "models"> & Partial<Pick<AppState, "messages">>) {
   let round = s.liveRound
   if (!round) {
@@ -341,7 +347,11 @@ export function statusPart(s: AppState, id: StatusSegment, env: Record<string, s
   const ses = s.selected
   if (id === "model") return !ses ? undefined : { id, text: ses.model?.modelId ? (ses.effectiveEffort && ses.effectiveEffort !== "default" ? `${ses.model.modelId} · ${ses.effectiveEffort}` : ses.model.modelId) : "default model", tone: "fg" }
   if (id === "mode") { const m = modeDisplay(effectiveMode(s), s.permissionModes); return { id, text: m.text, tone: m.tone === "error" ? "error" : m.tone === "accent" ? "accent" : "muted" } }
-  if (id === "ctx") { const u = ses ? contextUsage(s) : undefined; return u ? { id, text: `ctx ${contextBar(u.percent)} ${u.percent}%`, tone: u.percent >= contextAlarmPercent ? "error" : u.percent >= contextWarnPercent ? "warning" : "muted" } : undefined }
+  if (id === "ctx") {
+    const u = ses ? contextUsage(s) : undefined, cost = sessionCostText(ses?.totalCost)
+    if (!u && !cost) return undefined
+    return { id, text: [u && `ctx ${contextBar(u.percent)} ${u.percent}%`, cost].filter(Boolean).join(separator), tone: u && u.percent >= contextAlarmPercent ? "error" : u && u.percent >= contextWarnPercent ? "warning" : "muted" }
+  }
   if (id === "connection") return s.backendStopped ? { id, text: "backend stopped", tone: "error" } : s.connected || !s.ready ? undefined : { id, text: "reconnecting", tone: "warning" }
   if (id === "agent") return ses?.agent ? { id, text: ses.agent, tone: "muted" } : undefined
   if (id === "cwd") { const p = s.projects.find((r) => r.id === s.activeProjectId); return p?.name ? { id, text: p.name, tone: "muted" } : ses?.workdir ? { id, text: truncateStart(tildeHome(ses.workdir, env), 24), tone: "muted" } : undefined }

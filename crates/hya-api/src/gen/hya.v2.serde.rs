@@ -1272,7 +1272,14 @@ crate::protojson::impl_oneof_msg!(
         ("partDeleted" | "part_deleted") => PartDeleted(plain),
         ("sessionGrantChanged" | "session_grant_changed") => SessionGrantChanged(plain),
         ("jobUpdated" | "job_updated") => JobUpdated(plain),
+        ("sessionCostChanged" | "session_cost_changed") => SessionCostChanged(plain),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SessionCostChanged,
+    fields: [
+    ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
@@ -1484,6 +1491,7 @@ crate::protojson::impl_de_msg!(
         (message, "message", plain),
         (usage, "usage", opt_plain),
         (model, "model", plain),
+        (cost, "cost", opt_num),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -1929,6 +1937,16 @@ crate::protojson::impl_de_msg!(
         (temp_chat, "tempChat" | "temp_chat", plain),
         (bundles_outdated, "bundlesOutdated" | "bundles_outdated", plain),
         (jobs, "jobs", plain),
+        (own_cost, "ownCost" | "own_cost", opt_plain),
+        (total_cost, "totalCost" | "total_cost", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SessionCost,
+    fields: [
+        (amount, "amount", num),
+        (partial, "partial", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

@@ -93,7 +93,8 @@ message StreamSessionEventsRequest {
   // Also deliver the live interaction frames (`permissionRequested`,
   // `questionRequested`, `interactionResolved`) of every descendant session
   // (subagents at any depth). Such a frame's `session` names the descendant
-  // that asked, not the streamed session. Durable events stay per session.
+  // that asked, not the streamed session. Also deliver SessionCostChanged
+  // when a descendant records usage. Durable events stay per session.
   bool include_descendants = 3;
 }
 
@@ -228,8 +229,14 @@ message StreamEvent {
     // delivered (durable). Merge it into the job with the same id in
     // `SessionInfo.jobs`, or append it when the id is new.
     JobUpdated job_updated = 29;
+    // A descendant recorded usage. On scoped streams with include_descendants,
+    // this live-only notice (seq 0) names the watched ancestor. Re-read its
+    // SessionInfo for the current descendant-inclusive cost.
+    SessionCostChanged session_cost_changed = 30;
   }
 }
+
+message SessionCostChanged {}
 
 // A background job changed. A start carries every field of the job; an end
 // carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
@@ -483,6 +490,9 @@ message TokensRecorded {
   TokenUsage usage = 2;
   // Model that served the call (`provider/model`).
   string model = 3;
+  // USD charged for this call, using the price resolved at record time.
+  // Unset when the price is unknown; zero is an explicitly known cost.
+  optional double cost = 4;
 }
 
 // A compaction folded part of the context behind a summary. Emitted by the

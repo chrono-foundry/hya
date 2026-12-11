@@ -11,6 +11,14 @@ use crate::domain::model::ModelRef;
 pub const UNATTRIBUTED_MODEL: &str = "unattributed";
 
 pub_struct! {
+    /// Recorded USD total. Unpriced calls contribute no amount and make it partial.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    CostTotal {
+        /// Sum of priced calls, absent if none were priced.
+        #[serde(default, skip_serializing_if = "Option::is_none")] amount: Option<f64>,
+        /// Whether at least one call was unpriced.
+        #[serde(default)] partial: bool,
+    };
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
     UsageTotals { input: u64, cache_read: u64, cache_write: u64, output: u64, reasoning: u64, reasoning_unknown_output: u64, rounds: u64 };
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +30,30 @@ pub_struct! {
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     MessageUsage { model: ModelRef, tokens: TokenUsage, rounds: u32, #[serde(default)] last_round: TokenUsage };
+}
+
+impl CostTotal {
+    /// True if there were neither priced nor unpriced calls.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.amount.is_none() && !self.partial
+    }
+
+    /// Add the recorded amount of a single call.
+    pub fn record(&mut self, amount: Option<f64>) {
+        self.merge(Self {
+            amount,
+            partial: amount.is_none(),
+        });
+    }
+
+    /// Combine independently folded totals without treating unknown prices as zero.
+    pub fn merge(&mut self, other: Self) {
+        if let Some(amount) = other.amount {
+            self.amount = Some(self.amount.unwrap_or_default() + amount);
+        }
+        self.partial |= other.partial;
+    }
 }
 
 impl OutputSplit {

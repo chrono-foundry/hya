@@ -240,6 +240,9 @@ pub struct ProjectionView {
         ::prost::alloc::string::String,
         super::ModelRef,
     >,
+    #[prost(message, optional, tag = "18")]
+    #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost: ::core::option::Option<RecordedCost>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -254,6 +257,17 @@ pub struct TodoView {
         serialize_with = "crate::protojson::ser_str"
     )]
     pub last_id: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordedCost {
+    /// USD
+    #[prost(double, optional, tag = "1")]
+    #[serde(rename = "amount", skip_serializing_if = "Option::is_none")]
+    pub amount: ::core::option::Option<f64>,
+    #[prost(bool, tag = "2")]
+    #[serde(rename = "partial", skip_serializing_if = "crate::protojson::is_default")]
+    pub partial: bool,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -396,6 +410,9 @@ pub struct ProjectedMessage {
     #[prost(message, optional, tag = "12")]
     #[serde(rename = "messageBody", skip_serializing_if = "Option::is_none")]
     pub message_body: ::core::option::Option<super::AttachmentRef>,
+    #[prost(message, optional, tag = "13")]
+    #[serde(rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost: ::core::option::Option<RecordedCost>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

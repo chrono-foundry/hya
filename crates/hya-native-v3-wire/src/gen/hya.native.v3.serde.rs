@@ -704,6 +704,7 @@ crate::protojson::impl_de_msg!(
         (model, "model", opt_plain),
         (purpose, "purpose", enum(crate::wire::UsagePurpose)),
         (tokens, "tokens", opt_plain),
+        (cost, "cost", opt_num),
     ]
 );
 crate::protojson::impl_de_msg!(

@@ -183,6 +183,7 @@ timeout_ms = 20000
             r#"
 schema_version = 1
 [catalog]
+litellm = false
 refresh_ttl_hours = 48
 [providers.anthropic]
 models = ["claude", { id = "custom", reasoning = false }]

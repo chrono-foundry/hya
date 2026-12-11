@@ -373,8 +373,44 @@ async def editor_main(binary, db):
                 await editor.proc.wait()
 
 
+async def usage_cost(binary, db, parent):
+    """A priced parent reports both calls; an unpriced session omits cost."""
+    from math import isclose
+
+    editor = await launch(binary, db)
+    try:
+        cwd = Path.cwd()
+        resumed = await editor.response(editor.request("session/resume", sessionId=parent,
+                                                       cwd=str(cwd), mcpServers=[]))
+        assert "result" in resumed, resumed
+        await editor.commands(parent)
+        unknown = (await editor.new(cwd, []))["result"]["sessionId"]
+        for session, marker in ((parent, "PRICED"), (unknown, "UNKNOWN")):
+            updates = []
+            done = await editor.response(editor.prompt(session, marker), updates)
+            assert done["result"]["stopReason"] == "end_turn", done
+            assert marker == "".join(u["content"]["text"] for u in updates
+                                     if u["sessionUpdate"] == "agent_message_chunk"), updates
+            usage = [u for u in updates if u["sessionUpdate"] == "usage_update"]
+            assert usage and usage[-1]["used"] == 240 and usage[-1]["size"] == 8192, updates
+            if session == parent:
+                cost = usage[-1]["cost"]
+                # 300 input and 60 output tokens including the child, at $2/$5 per million.
+                assert cost["currency"] == "USD" and isclose(cost["amount"], 0.0009), cost
+            else:
+                assert all("cost" not in u for u in usage), usage
+        editor.proc.stdin.close()
+        assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+            await editor.proc.wait()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--usage":
+        asyncio.run(usage_cost(*sys.argv[2:]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

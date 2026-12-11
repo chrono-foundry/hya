@@ -1,0 +1,62 @@
+{
+  "openai/hya-fixture-base": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.00000125,
+    "output_cost_per_token": 0.00001,
+    "cache_read_input_token_cost": 0.000000125,
+    "cache_creation_input_token_cost": 0.0000025,
+    "input_cost_per_token_above_200k_tokens": 0.000003,
+    "output_cost_per_token_batches": 0.000005,
+    "output_cost_per_token_flex": 0.000005,
+    "output_cost_per_token_priority": 0.00002
+  },
+  "hya-fixture-base": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.000002,
+    "output_cost_per_token": 0.000004
+  },
+  "hya-fixture-bare": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.000002,
+    "cache_creation_input_token_cost": -1.0
+  },
+  "openai/hya-fixture-mismatch": {
+    "litellm_provider": "anthropic",
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.000002
+  },
+  "hya-fixture-mismatch": {
+    "litellm_provider": "anthropic",
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.000002
+  },
+  "hya-fixture-invalid": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 1e307,
+    "output_cost_per_token": 0.000002
+  },
+  "hya-fixture-non-base-only": {
+    "litellm_provider": "openai",
+    "input_cost_per_token_flex": 0.000001,
+    "output_cost_per_token_priority": 0.000002
+  },
+  "hya-fixture-synced": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.000002,
+    "cache_read_input_token_cost": 0.00000025
+  },
+  "gpt-5": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.000002,
+    "output_cost_per_token": 0.000004,
+    "cache_creation_input_token_cost": 0.00000025
+  },
+  "hya-fixture-override": {
+    "litellm_provider": "openai",
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.000002,
+    "cache_read_input_token_cost": 0.00000025
+  }
+}

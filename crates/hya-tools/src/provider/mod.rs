@@ -451,6 +451,17 @@ pub mod compat {
     }
 
     impl ModelCost {
+        /// Cost of normalized token usage in USD. Output already includes reasoning.
+        #[must_use]
+        #[allow(clippy::cast_precision_loss)]
+        pub fn usd_for(self, tokens: hya_native_v3_wire::domain::TokenUsage) -> Option<f64> {
+            let cost = (tokens.input as f64 / 1e6) * self.input
+                + (tokens.output as f64 / 1e6) * self.output
+                + (tokens.cache_read as f64 / 1e6) * self.cache_read.unwrap_or(self.input)
+                + (tokens.cache_write as f64 / 1e6) * self.cache_write.unwrap_or(self.input);
+            (cost.is_finite() && cost >= 0.0).then_some(cost)
+        }
+
         /// Cost from untrusted prices: only finite, non-negative prices are kept,
         /// and there is no cost without valid input and output prices.
         pub fn checked(
