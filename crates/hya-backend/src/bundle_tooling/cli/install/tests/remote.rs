@@ -389,7 +389,7 @@ async fn check_skipped_namespace_owner(cwd: &Path, standalone: &Value) {
     );
 }
 
-async fn check_project_prefix_refresh(root: &Path, project: &Path, url: &str) {
+async fn check_project_failed_batch(root: &Path, project: &Path, url: &str) {
     use crate::bundle_tooling::project_install::find_project_bundle;
 
     let first = release(root, "project-prefix", "1.0.0", &[], false);
@@ -424,7 +424,7 @@ async fn check_project_prefix_refresh(root: &Path, project: &Path, url: &str) {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("exit status: 7"), "{error:#}");
-    assert!(find_project_bundle(project, "acme/project-prefix").is_ok());
+    assert!(find_project_bundle(project, "acme/project-prefix").is_err());
     assert!(find_project_bundle(project, "acme/project-fail").is_err());
 }
 
@@ -517,20 +517,8 @@ async fn remote_registry_cli_lifecycle() {
                 let cwd = cwd.clone();
                 move |axum::Json(request): axum::Json<Value>| async move {
                     if request["directory"] == json!(cwd) {
-                        let installed = admin::project_bundle(
-                            &cwd.join(".hya/bundles"),
-                            "acme/project-prefix",
-                        )
-                        .unwrap();
                         project_refreshes.fetch_add(1, Ordering::Relaxed);
-                        return axum::Json(json!({
-                            "scope": "project",
-                            "bundles": [{
-                                "id": installed.bundle_id(),
-                                "preparedDigest": installed.bundle().digest(),
-                            }],
-                        }))
-                        .into_response();
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                     let attempt = refreshes.fetch_add(1, Ordering::Relaxed);
                     if attempt == 0 {
@@ -614,7 +602,15 @@ async fn remote_registry_cli_lifecycle() {
     );
 
     let secondary = cwd.join("secondary");
-    let federated = release(&secondary, "federated", "1.0.0", &["acme/leaf"], false);
+    let fresh = release(&root, "federated-fresh", "1.0.0", &[], false);
+    bundle(&root, "federated-fresh", &[fresh], "local");
+    let federated = release(
+        &secondary,
+        "federated",
+        "1.0.0",
+        &["acme/leaf", "acme/federated-fresh"],
+        false,
+    );
     bundle(&secondary, "federated", &[federated], "local");
     let secondary_url = reqwest::Url::from_directory_path(&secondary).unwrap();
     cli(&["registry", "add", "secondary", secondary_url.as_str()])
@@ -629,11 +625,18 @@ async fn remote_registry_cli_lifecycle() {
             .is_ok()
     );
     assert!(
-        crate::bundle_tooling::project_install::find_project_bundle(&project, "acme/leaf").is_ok()
+        crate::bundle_tooling::project_install::find_project_bundle(&project, "acme/leaf").is_err()
+    );
+    assert!(
+        crate::bundle_tooling::project_install::find_project_bundle(
+            &project,
+            "acme/federated-fresh"
+        )
+        .is_ok()
     );
     cli(&["registry", "remove", "secondary"]).await.unwrap();
-    Box::pin(check_project_prefix_refresh(&root, &project, &url)).await;
-    assert_eq!(project_refreshes.load(Ordering::Relaxed), 1);
+    Box::pin(check_project_failed_batch(&root, &project, &url)).await;
+    assert_eq!(project_refreshes.load(Ordering::Relaxed), 0);
 
     let target = ArtifactTarget::current().unwrap();
     #[cfg(unix)]

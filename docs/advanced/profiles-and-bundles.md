@@ -128,6 +128,16 @@ hya bundle upgrade --all -y
 hya bundle remove acme/weather -y
 ```
 
+One install can mix local archives, Git sources, and registry IDs. This command installs an archive and a registry target together.
+
+```sh
+hya bundle install -y ./acme-review-pack-1.0.0.hyabundle hya/network
+```
+
+Hya resolves each target's `requires` from the batch, installed bundles, and the configured registries. A compatible installed bundle that declares `overrides` for the required ID also satisfies it. With `--require-official`, a reused prerequisite needs verified official provenance. Project installs can use prerequisites installed in either project or user scope. Hya verifies the batch and runs its self-checks before installing it. If a required bundle cannot be found, installation fails before writing any bundles.
+
+Use `--no-deps` to install only the requested targets, including a converted Claude plugin or Git source. A distribution profile always resolves its dependencies. Installed prerequisites disabled in the active configuration profile stay disabled. Hya warns when an installed bundle's prerequisites keep it from loading. `hya bundle list` and `hya bundle info` show `inactive (missing ...)` or `inactive (disabled ...)`. Install the missing bundle or run `hya bundle enable <BUNDLE_ID>` in the active profile. If you call an inactive bundle's CLI command, Hya names the bundle and its unmet prerequisites. `hya doctor` reports inactive bundles in its bundle check.
+
 Installing, upgrading, enabling, or disabling a bundle hot-reloads into a running local daemon automatically (or run `hya bundle refresh` / `/reload-bundles` after editing project-scoped bundle files on disk).
 
 Installed bundles are shared by every profile, but `enable` and `disable` apply to one profile: the active one, or the one `--profile` names. A user-scope install, upgrade, or remove, from the CLI or the API, refreshes the running default-database server of every profile in the active config directory (servers on a custom `--db` or profiles under another `--config` are outside that set). When you first run a hya with per-profile disables, each bundle you had disabled stays disabled in the default profile and in every profile that exists at that moment, and the next `hya bundle` command that reads the installed bundles (such as `list`, `enable`, or `install`) prints which ones, once. Earlier hya releases keep opening the bundle registry, but they still see the old global disables.

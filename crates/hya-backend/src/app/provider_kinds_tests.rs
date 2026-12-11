@@ -43,6 +43,7 @@ fn process_bundle(name: &str, py: &str) -> PreparedCatalog {
 #[tokio::test]
 async fn failing_provider_bundle_is_skipped_and_marked_unavailable() {
     let active = ActiveBundles {
+        unsatisfied: Vec::new(),
         installed: vec![
             process_bundle("good-prov", GOOD_PY),
             process_bundle("bad-prov", CRASH_PY),

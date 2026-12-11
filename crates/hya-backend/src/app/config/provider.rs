@@ -2613,6 +2613,7 @@ assets:
         ))
         .unwrap();
         let active = ActiveBundles {
+            unsatisfied: Vec::new(),
             installed: vec![prepared],
             disabled: Default::default(),
             unreadable: Vec::new(),

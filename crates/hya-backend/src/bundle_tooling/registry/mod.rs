@@ -92,8 +92,28 @@ pub(crate) struct SelectedBundle {
     pub version: RegistryBundleVersion,
     pub artifact: Option<RegistryArtifact>,
 }
+pub(crate) struct PrerequisiteProvider {
+    pub(crate) version: Version,
+    pub(crate) installed_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedInstall {
+    pub(crate) bundles: Vec<SelectedBundle>,
+    pub(crate) installed_prerequisites: BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ResolveOptions {
+    pub(crate) provided: BTreeMap<String, Vec<PrerequisiteProvider>>,
+    pub(crate) requires: Vec<(String, BundleSpec)>,
+    pub(crate) no_deps: bool,
+}
+
 struct ResolveState<'a> {
     clients: &'a [RegistryClient],
+    roots: BTreeSet<&'a str>,
+    options: &'a ResolveOptions,
     target: &'a ArtifactTarget,
     from_source: bool,
     pins: BTreeMap<String, Version>,
@@ -102,6 +122,7 @@ struct ResolveState<'a> {
     prefetch_errors: BTreeMap<String, anyhow::Error>,
     nodes: BTreeMap<String, bool>,
     out: Vec<SelectedBundle>,
+    installed_prerequisites: BTreeSet<String>,
 }
 
 reg_doc! {
@@ -885,6 +906,17 @@ impl SelectedBundle {
 }
 
 impl ResolveState<'_> {
+    fn provider(&self, id: &str, pin: Option<&Version>) -> Option<&PrerequisiteProvider> {
+        if self.roots.contains(id) {
+            return None;
+        }
+        self.options
+            .provided
+            .get(id)?
+            .iter()
+            .find(|p| pin.is_none_or(|pin| *pin == p.version))
+    }
+
     async fn prefetch(&mut self, roots: &[BundleSpec]) {
         let mut visited = BTreeSet::new();
         let mut frontier = Vec::new();
@@ -892,6 +924,13 @@ impl ResolveState<'_> {
         for r in roots {
             if visited.insert(r.id.clone()) {
                 frontier.push(r.id.clone());
+            }
+        }
+        for (_, dep) in &self.options.requires {
+            if self.provider(&dep.id, spec_pins.get(&dep.id)).is_none()
+                && visited.insert(dep.id.clone())
+            {
+                frontier.push(dep.id.clone());
             }
         }
         while !frontier.is_empty() {
@@ -927,6 +966,9 @@ impl ResolveState<'_> {
                     }
                 }
             }
+            if self.options.no_deps {
+                break;
+            }
             let mut next_frontier = Vec::new();
             for id in frontier {
                 let Some((_, man)) = self.manifests.get(&id) else {
@@ -942,7 +984,9 @@ impl ResolveState<'_> {
                         continue;
                     };
                     let _ = add_pin(&mut spec_pins, &dep);
-                    if visited.insert(dep.id.clone()) {
+                    if self.provider(&dep.id, spec_pins.get(&dep.id)).is_none()
+                        && visited.insert(dep.id.clone())
+                    {
                         next_frontier.push(dep.id);
                     }
                 }
@@ -952,6 +996,14 @@ impl ResolveState<'_> {
     }
     fn visit<'a>(&'a mut self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            if let Some(provider) =
+                self.provider(id, self.observed.get(id).or_else(|| self.pins.get(id)))
+            {
+                if let Some(id) = provider.installed_id.clone() {
+                    self.installed_prerequisites.insert(id);
+                }
+                return Ok(());
+            }
             if let Some(&done) = self.nodes.get(id) {
                 ensure!(done, "cyclic registry dependency at {id}");
                 return Ok(());
@@ -971,16 +1023,20 @@ impl ResolveState<'_> {
                 self.target,
                 self.from_source,
             )?;
-            let deps: Vec<BundleSpec> = ver
-                .requires
-                .iter()
-                .map(|s| s.parse())
-                .collect::<anyhow::Result<_>>()?;
-            for d in &deps {
-                add_pin(&mut self.observed, d)?;
-            }
-            for d in deps {
-                self.visit(&d.id).await?;
+            if !self.options.no_deps {
+                let deps: Vec<BundleSpec> = ver
+                    .requires
+                    .iter()
+                    .map(|s| s.parse())
+                    .collect::<anyhow::Result<_>>()?;
+                for d in &deps {
+                    add_pin(&mut self.observed, d)?;
+                }
+                for d in deps {
+                    if let Err(error) = self.visit(&d.id).await {
+                        return Err(requirement_error(error, id, &d));
+                    }
+                }
             }
             self.nodes.insert(id.into(), true);
             self.out.push(SelectedBundle {
@@ -1443,18 +1499,34 @@ pub(crate) async fn find_profile(
     }
     bail!("profile {name:?} not found")
 }
+fn requirement_error(error: anyhow::Error, owner: &str, dependency: &BundleSpec) -> anyhow::Error {
+    if error.chain().count() == 1
+        && matches!(error.downcast_ref(), Some(RegistryError::BundleNotFound(_)))
+    {
+        let mut requirement = dependency.id.clone();
+        if let Some(version) = &dependency.version {
+            requirement.push_str(&format!("@{version}"));
+        }
+        error.context(format!("{owner} requires {requirement}"))
+    } else {
+        error
+    }
+}
 pub(crate) async fn resolve_selected(
     clients: &[RegistryClient],
     roots: &[BundleSpec],
     target: &ArtifactTarget,
     from_source: bool,
-) -> anyhow::Result<Vec<SelectedBundle>> {
+    options: ResolveOptions,
+) -> anyhow::Result<ResolvedInstall> {
     let mut root_pins = BTreeMap::new();
     for r in roots {
         add_pin(&mut root_pins, r)?;
     }
     let mut st = ResolveState {
         clients,
+        roots: roots.iter().map(|r| r.id.as_str()).collect(),
+        options: &options,
         target,
         from_source,
         pins: root_pins.clone(),
@@ -1463,6 +1535,7 @@ pub(crate) async fn resolve_selected(
         prefetch_errors: BTreeMap::new(),
         nodes: BTreeMap::new(),
         out: Vec::new(),
+        installed_prerequisites: BTreeSet::new(),
     };
     let mut seen = BTreeSet::new();
     loop {
@@ -1472,18 +1545,27 @@ pub(crate) async fn resolve_selected(
         );
         st.nodes.clear();
         st.out.clear();
+        st.installed_prerequisites.clear();
         st.observed.clone_from(&root_pins);
         st.prefetch(roots).await;
         let res: anyhow::Result<()> = async {
             for r in roots {
                 st.visit(&r.id).await?;
             }
+            for (owner, dep) in &options.requires {
+                st.visit(&dep.id)
+                    .await
+                    .map_err(|error| requirement_error(error, owner, dep))?;
+            }
             Ok(())
         }
         .await;
         if st.pins == st.observed {
             res?;
-            return Ok(st.out);
+            return Ok(ResolvedInstall {
+                bundles: st.out,
+                installed_prerequisites: st.installed_prerequisites,
+            });
         }
         std::mem::swap(&mut st.pins, &mut st.observed);
     }
@@ -1502,7 +1584,14 @@ pub(crate) async fn mirror_profile(
         .iter()
         .map(|s| s.parse())
         .collect::<anyhow::Result<_>>()?;
-    let resolved = resolve_selected(std::slice::from_ref(client), &roots, target, false).await?;
+    let resolved = resolve_selected(
+        std::slice::from_ref(client),
+        &roots,
+        target,
+        false,
+        ResolveOptions::default(),
+    )
+    .await?;
     let mut index = client.index().await?;
     let par = out
         .parent()
@@ -1513,7 +1602,7 @@ pub(crate) async fn mirror_profile(
     let root = staged.path();
     std::fs::create_dir_all(root.join("v2/artifacts"))?;
     let mut versions = BTreeMap::new();
-    for mut b in resolved {
+    for mut b in resolved.bundles {
         let mut art = b.prebuilt()?.clone();
         let dl = client
             .download(&b.manifest.id, &b.manifest.trust_tier, &art, false)
@@ -2460,10 +2549,17 @@ mod tests {
         .unwrap();
         let target = ArtifactTarget::current().unwrap();
         let roots: Vec<BundleSpec> = vec!["acme/a".parse().unwrap()];
-        let resolved = resolve_selected(std::slice::from_ref(&client), &roots, &target, false)
-            .await
-            .unwrap();
+        let resolved = resolve_selected(
+            std::slice::from_ref(&client),
+            &roots,
+            &target,
+            false,
+            ResolveOptions::default(),
+        )
+        .await
+        .unwrap();
         let summary: Vec<(&str, &str)> = resolved
+            .bundles
             .iter()
             .map(|b| (b.manifest.id.as_str(), b.version.version.as_str()))
             .collect();
@@ -2477,9 +2573,15 @@ mod tests {
             ]
         );
         let cyc_roots: Vec<BundleSpec> = vec!["acme/cyc1".parse().unwrap()];
-        let err = resolve_selected(&[client], &cyc_roots, &target, false)
-            .await
-            .unwrap_err();
+        let err = resolve_selected(
+            &[client],
+            &cyc_roots,
+            &target,
+            false,
+            ResolveOptions::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("cyclic registry dependency"),
             "{err}"

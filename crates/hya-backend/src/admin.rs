@@ -1169,18 +1169,33 @@ pub(crate) async fn cmd_doctor(
             } else {
                 "installed"
             };
-            match crate::app::cli_contributions_for(
-                flags.bare,
-                flags.bundles.as_deref(),
-                flags.pure,
-            )
-            .await
+            match crate::app::cli_resolution_for(flags.bare, flags.bundles.as_deref(), flags.pure)
+                .await
             {
-                Ok(cs) => (
-                    true,
-                    format!("{mode} bundle mode, {} CLI contribution(s)", cs.len()),
-                    None,
-                ),
+                Ok(resolution) => {
+                    let mut detail = format!(
+                        "{mode} bundle mode, {} CLI contribution(s)",
+                        resolution.active.len()
+                    );
+                    let hint = if resolution.inactive.is_empty() {
+                        None
+                    } else {
+                        let reasons = resolution
+                            .inactive
+                            .iter()
+                            .map(|(entry, unmet)| format!("{}: {unmet}", entry.bundle_id))
+                            .collect::<Vec<_>>();
+                        detail.push_str(&format!(
+                            "; {} inactive bundle(s) ({})",
+                            reasons.len(),
+                            reasons.join(", ")
+                        ));
+                        Some(
+                            "run `hya bundle list` or `hya bundle install` to resolve missing prerequisites",
+                        )
+                    };
+                    (true, detail, hint)
+                }
                 Err(e) => (
                     false,
                     format!("bundle CLI resolution failed: {e}"),

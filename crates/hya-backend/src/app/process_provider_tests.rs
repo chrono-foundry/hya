@@ -261,6 +261,7 @@ assets:
             .replace("== \"fixture-token\"", "is None"),
     );
     let active = ActiveBundles {
+        unsatisfied: Vec::new(),
         installed: vec![prepared.clone(), other],
         disabled: Default::default(),
         unreadable: Vec::new(),
@@ -613,6 +614,7 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
+        unsatisfied: Vec::new(),
         installed: vec![prepared],
         disabled: Default::default(),
         unreadable: Vec::new(),
@@ -946,6 +948,7 @@ assets:
     ))
     .unwrap();
     let active = ActiveBundles {
+        unsatisfied: Vec::new(),
         installed: vec![prepared],
         disabled: Default::default(),
         unreadable: Vec::new(),

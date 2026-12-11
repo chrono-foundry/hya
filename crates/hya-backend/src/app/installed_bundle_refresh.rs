@@ -14,9 +14,7 @@ use crate::app::bundle_runtime::{
 use crate::app::file_changes::FileIdentity;
 use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
 use crate::app::{ProviderManager, lock_unpoison};
-use crate::bundle::{
-    BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites,
-};
+use crate::bundle::{BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
 use crate::engine::{
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
@@ -35,6 +33,7 @@ pub(crate) struct ActiveBundles {
     pub(crate) installed: Vec<PreparedCatalog>,
     pub(crate) disabled: BTreeSet<String>,
     pub(crate) unreadable: Vec<(String, String)>,
+    pub(crate) unsatisfied: Unsatisfied,
     pub(crate) preloaded: Option<PreloadedRegistry>,
 }
 pub(crate) struct InstalledCatalogs {
@@ -129,8 +128,10 @@ pub(crate) fn resolve_active_bundles_from(
             selection.is_enabled(id) && !disabled.contains(id)
         })
         .collect();
+    let (kept, unsatisfied) = retain_satisfied(enabled);
     ActiveBundles {
-        installed: retain_satisfied(enabled).0.into_iter().cloned().collect(),
+        installed: kept.into_iter().cloned().collect(),
+        unsatisfied,
         disabled,
         unreadable: Vec::new(),
         preloaded: None,
@@ -148,35 +149,106 @@ pub(crate) fn known_bundle_tools<'a>(
         .collect()
 }
 
-pub(crate) fn retain_satisfied(
-    mut catalogs: Vec<&PreparedCatalog>,
-) -> (Vec<&PreparedCatalog>, Unsatisfied) {
-    let mut warnings = Vec::new();
-    loop {
-        let present: BTreeSet<_> = catalogs
-            .iter()
-            .flat_map(|c| {
-                let b = &c.bundles()[0];
-                [Some(b.identity().id.as_str()), b.overrides()]
-            })
-            .flatten()
-            .collect();
-        let before = catalogs.len();
-        catalogs.retain(|c| {
-            let missing = missing_prerequisites(&[&c.bundles()[0]], &present);
-            let Some((id, req)) = missing.first() else {
-                return true;
-            };
-            let msg = format!(
-                "bundle `{id}` requires bundle `{req}`, which is not enabled; `{id}` is not loaded"
-            );
-            warnings.push(((*id).to_string(), msg));
-            false
-        });
-        if catalogs.len() == before {
-            return (catalogs, warnings);
+pub(crate) fn bundle_requirements(bundle: &Bundle) -> (&str, Option<&str>, &[String]) {
+    (&bundle.identity().id, bundle.overrides(), bundle.requires())
+}
+
+pub(crate) struct UnmetPrerequisites {
+    pub(crate) missing: Vec<String>,
+    pub(crate) disabled: Vec<String>,
+}
+
+impl std::fmt::Display for UnmetPrerequisites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.missing.is_empty() {
+            write!(f, "missing {}", self.missing.join(", "))?;
         }
+        if !self.disabled.is_empty() {
+            if !self.missing.is_empty() {
+                write!(f, "; ")?;
+            }
+            write!(f, "disabled {}", self.disabled.join(", "))?;
+        }
+        Ok(())
     }
+}
+
+pub(crate) fn partition_prerequisites<'a, T>(
+    mut enabled: Vec<&'a T>,
+    disabled: impl IntoIterator<Item = &'a T>,
+    requirements: impl Fn(&'a T) -> (&'a str, Option<&'a str>, &'a [String]),
+) -> (Vec<&'a T>, Vec<(&'a T, UnmetPrerequisites)>) {
+    let providers = |entry| {
+        let (id, overrides, _) = requirements(entry);
+        [Some(id), overrides]
+            .into_iter()
+            .flatten()
+            .map(move |key| (key, id))
+    };
+    let disabled: BTreeMap<_, _> = disabled.into_iter().flat_map(providers).collect();
+    let mut removed = Vec::new();
+    let present = loop {
+        let present: BTreeSet<_> = enabled
+            .iter()
+            .flat_map(|&e| providers(e).map(|(k, _)| k))
+            .collect();
+        let before = enabled.len();
+        enabled.retain(|&entry| {
+            if requirements(entry)
+                .2
+                .iter()
+                .all(|r| present.contains(r.as_str()))
+            {
+                true
+            } else {
+                removed.push(entry);
+                false
+            }
+        });
+        if enabled.len() == before {
+            break present;
+        }
+    };
+    let unmet = removed
+        .into_iter()
+        .map(|entry| {
+            let (mut missing, mut off) = (BTreeSet::new(), BTreeSet::new());
+            let (id, overrides, requires) = requirements(entry);
+            for req in requires.iter().map(String::as_str) {
+                if present.contains(req) || req == id || Some(req) == overrides {
+                    continue;
+                }
+                if let Some(provider) = disabled.get(req) {
+                    off.insert((*provider).to_owned());
+                } else {
+                    missing.insert(req.to_owned());
+                }
+            }
+            (
+                entry,
+                UnmetPrerequisites {
+                    missing: missing.into_iter().collect(),
+                    disabled: off.into_iter().collect(),
+                },
+            )
+        })
+        .collect();
+    (enabled, unmet)
+}
+
+pub(crate) fn retain_satisfied(
+    catalogs: Vec<&PreparedCatalog>,
+) -> (Vec<&PreparedCatalog>, Unsatisfied) {
+    let (kept, unmet) =
+        partition_prerequisites(catalogs, [], |c| bundle_requirements(&c.bundles()[0]));
+    let warnings = unmet
+        .into_iter()
+        .map(|(c, unmet)| {
+            let id = &c.bundles()[0].identity().id;
+            (id.clone(), format!("bundle `{id}` is not loaded: {unmet}"))
+        })
+        .collect();
+    (kept, warnings)
 }
 
 pub(crate) fn bundle_registry_path() -> PathBuf {

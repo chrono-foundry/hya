@@ -56,8 +56,11 @@ pub(crate) enum RegistryCommand {
 pub(crate) enum BundleCommand {
     Install {
         #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
-        package: Option<PathBuf>,
-        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["package", "profile", "registry"])]
+        packages: Vec<PathBuf>,
+        /// Install only the requested targets.
+        #[arg(long, conflicts_with = "profile")]
+        no_deps: bool,
+        #[arg(long, value_name = "SOURCE", conflicts_with = "profile")]
         claude: Option<PathBuf>,
         #[arg(long)]
         profile: Option<String>,
@@ -72,7 +75,7 @@ pub(crate) enum BundleCommand {
         #[arg(
             long,
             value_name = "PATH",
-            requires = "package",
+            requires = "packages",
             conflicts_with = "claude"
         )]
         sigstore: Option<PathBuf>,
@@ -586,7 +589,8 @@ async fn run_inner(
     use crate::bundle_tooling::registry as reg;
     match cmd {
         BundleCommand::Install {
-            package,
+            packages,
+            no_deps,
             claude,
             profile,
             registry,
@@ -598,53 +602,27 @@ async fn run_inner(
             scope,
             yes,
         } => {
-            let opts = install::RegOpts {
-                policy: policy(overwrite),
-                scope,
-                require_official,
-                yes,
-                db: &db,
-                fb,
-            };
-            let ts = package.as_deref().and_then(Path::to_str);
-            if let Some(git) = ts.filter(|v| v.starts_with("git:")) {
-                check(sigstore.is_none(), "--sigstore requires a local .hyabundle")?;
-                check(
-                    !require_official,
-                    "--require-official requires a registry archive",
-                )?;
-                return install::install_git(git, registry.as_deref(), auto_toolchain, &opts).await;
-            }
-            let remote = ts
-                .filter(|t| {
-                    registry.is_some() || (!t.ends_with(".hyabundle") && !Path::new(t).exists())
-                })
-                .and_then(|t| t.parse::<reg::BundleSpec>().ok());
-            if profile.is_some() || remote.is_some() || registry.is_some() {
-                check(sigstore.is_none(), "--sigstore requires a local .hyabundle")?;
-                check(
-                    profile.is_some() || remote.is_some(),
-                    "expected a bundle ID or --profile",
-                )?;
-                return install::reg_install(
-                    remote,
-                    profile.as_deref(),
-                    registry.as_deref(),
+            install::install_targets(
+                packages,
+                install::TargetOpts {
+                    claude,
+                    profile,
+                    registry,
+                    sigstore,
                     from_source,
                     auto_toolchain,
-                    &opts,
-                )
-                .await;
-            }
-            check(
-                !from_source && !auto_toolchain,
-                "source build flags require a registry or Git source",
-            )?;
-            check(
-                !require_official,
-                "--require-official requires a registry archive",
-            )?;
-            install::install_dispatch(package, claude, sigstore, &opts).await
+                    no_deps,
+                },
+                &install::RegOpts {
+                    policy: policy(overwrite),
+                    scope,
+                    require_official,
+                    yes,
+                    db: &db,
+                    fb,
+                },
+            )
+            .await
         }
         BundleCommand::Registry(c) => install::reg_manage(c).await,
         BundleCommand::Upgrade {
@@ -743,7 +721,7 @@ async fn run_inner(
             if target.ends_with(".hyabundle") && Path::new(&target).is_file() {
                 return install::info_file(Path::new(&target), json);
             }
-            match install::info(&target, scope, json).await {
+            match install::info(&target, scope, sel, json).await {
                 Err(e)
                     if scope == ReadScope::All
                         && reg::qualified_id(&target).is_ok()

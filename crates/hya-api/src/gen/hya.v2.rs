@@ -1073,8 +1073,8 @@ pub struct BundleSummary {
     #[prost(string, tag = "5")]
     #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
     pub kind: ::prost::alloc::string::String,
-    /// `active`, `shadowed` (a same-id bundle of a higher scope wins: project
-    /// over user over first-party), `disabled`, or `unreadable`.
+    /// `active`, `shadowed` (a bundle in a higher scope claims the id or namespace),
+    /// `disabled`, `inactive` (unmet prerequisites), or `unreadable`.
     #[prost(string, tag = "6")]
     #[serde(rename = "state", skip_serializing_if = "String::is_empty")]
     pub state: ::prost::alloc::string::String,
@@ -1094,7 +1094,7 @@ pub struct BundleSummary {
     #[prost(string, tag = "10")]
     #[serde(rename = "preparedDigest", skip_serializing_if = "String::is_empty")]
     pub prepared_digest: ::prost::alloc::string::String,
-    /// Why it is unreadable; empty otherwise.
+    /// Why the bundle is unreadable or inactive. Empty otherwise.
     #[prost(string, tag = "11")]
     #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
     pub error: ::prost::alloc::string::String,

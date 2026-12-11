@@ -45,6 +45,22 @@ describe("HyaClient, SSE, and API parsing", () => {
     }
   })
 
+  test("workspace file requests resume when the bundle becomes active", async () => {
+    let state = "inactive", fileRequests = 0
+    const client = new HyaClient("http://127.0.0.1:4096", "/work", async (input) => {
+      if (new URL(String(input)).pathname === "/v2/bundles") return Response.json({ bundles: [{ id: "hya/workspace-files", enabled: true, state }] })
+      fileRequests++
+      return state === "active" ? Response.json({ paths: ["AGENTS.md"] }) : Response.json({ error: { code: "bundle_api_not_found", message: "inactive" } }, { status: 404 })
+    })
+    expect(await client.findFiles("*", 10)).toEqual([])
+    await client.listBundles()
+    expect(await client.findFiles("*", 10)).toEqual([])
+    expect(fileRequests).toBe(1)
+    state = "active"
+    await client.listBundles()
+    expect(await client.findFiles("*", 10)).toEqual(["AGENTS.md"])
+  })
+
   test("SseDecoder reassembles chunked frames, ignores comments, and parses data lines", () => {
     const dec = new SseDecoder()
     expect(dec.push(': keepalive\n\nevent: delta\ndata: {"event":{"seq":"1","type":"A"}}\n\n')).toHaveLength(1)

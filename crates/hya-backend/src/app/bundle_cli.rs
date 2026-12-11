@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::app::bundle_registry::{BundleCliCacheEntry, BundleRegistry};
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, bundle_registry_path, resolve_active_bundles, retain_satisfied,
+    ActiveBundles, UnmetPrerequisites, bundle_registry_path, partition_prerequisites,
+    resolve_active_bundles, retain_satisfied,
 };
 use crate::app::project_bundles::{
     bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
@@ -29,6 +30,11 @@ pub(crate) struct CliContribution {
     pub bundle: String,
     pub command: CliCommand,
 }
+#[derive(Default)]
+pub(crate) struct CliResolution {
+    pub(crate) active: Vec<CliContribution>,
+    pub(crate) inactive: Vec<(BundleCliCacheEntry, UnmetPrerequisites)>,
+}
 struct ReadOnlyCliHostRuntime {
     config_file: PathBuf,
     runtime_context: Option<HostRuntimeContext>,
@@ -40,15 +46,23 @@ pub(crate) async fn cli_contributions_for(
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<Vec<CliContribution>> {
+    Ok(cli_resolution_for(bare, bundles, pure).await?.active)
+}
+
+pub(crate) async fn cli_resolution_for(
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<CliResolution> {
     if bare && bundles.is_some() {
-        return Ok(Vec::new());
+        return Ok(CliResolution::default());
     }
     let (sel, path) = (
         crate::app::runtime::builtin_selection_for(bare, bundles)?,
         bundle_registry_path(),
     );
     if pure || sel.is_bare() || !path.is_file() {
-        return Ok(Vec::new());
+        return Ok(CliResolution::default());
     }
     let reg = BundleRegistry::connect(&path.to_string_lossy())
         .await
@@ -61,31 +75,27 @@ pub(crate) async fn cli_contributions_for(
             .await
             .context("read verified bundle CLI contributions")?,
     );
-    let mut entries: Vec<&BundleCliCacheEntry> = all
+    let (enabled, off): (Vec<_>, Vec<_>) = all
         .iter()
-        .filter(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id))
-        .collect();
-    loop {
-        let present: BTreeSet<&str> = entries
-            .iter()
-            .flat_map(|e| [Some(e.bundle_id.as_str()), e.overrides.as_deref()])
-            .flatten()
-            .collect();
-        let before = entries.len();
-        entries.retain(|e| e.requires.iter().all(|r| present.contains(r.as_str())));
-        if entries.len() == before {
-            break;
-        }
-    }
-    Ok(entries
-        .into_iter()
-        .flat_map(|e| {
-            e.cli.iter().map(|c| CliContribution {
-                bundle: e.bundle_id.clone(),
-                command: c.clone(),
+        .partition(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id));
+    let (active, inactive) = partition_prerequisites(enabled, off, |e| {
+        (&e.bundle_id, e.overrides.as_deref(), &e.requires)
+    });
+    Ok(CliResolution {
+        active: active
+            .into_iter()
+            .flat_map(|e| {
+                e.cli.iter().map(|c| CliContribution {
+                    bundle: e.bundle_id.clone(),
+                    command: c.clone(),
+                })
             })
-        })
-        .collect())
+            .collect(),
+        inactive: inactive
+            .into_iter()
+            .map(|(e, unmet)| (e.clone(), unmet))
+            .collect(),
+    })
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_read_only_bundle_api_for(
@@ -222,6 +232,12 @@ fn build_read_only_scope_snapshot(
         .iter()
         .map(|(id, e)| format!("installed bundle {id}: {e}"))
         .collect();
+    diags.extend(
+        active
+            .unsatisfied
+            .iter()
+            .map(|(_, warning)| warning.clone()),
+    );
     let perms =
         crate::app::config::PermissionsStore::open(crate::app::config::active_permissions_path()?)?
             .snapshot();

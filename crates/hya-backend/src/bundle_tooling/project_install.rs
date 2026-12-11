@@ -1,9 +1,9 @@
 //! Project-scope bundle installs under `.hya/bundles`.
 
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::bundle_config::{BUNDLE_CONFIG_FILE_NAME, is_bundle_config_entry};
 use crate::app::bundle_registry::{
@@ -115,159 +115,205 @@ pub fn plan_project_install(
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
 ) -> Result<ProjectInstallPlan, ProjectBundleError> {
-    for f in files {
-        let p = f.path();
-        if p.is_empty()
-            || p.starts_with('/')
-            || p.contains('\\')
-            || p.split('/').any(|s| matches!(s, "" | "." | ".."))
-        {
-            return Err(BundleError::InvalidSourcePath {
-                source_name: "project-install".into(),
-                path: p.into(),
-            }
-            .into());
-        }
-    }
-    let mut incoming = prepare_one(
-        PathBuf::new(),
-        BundleSource::new("project-install", without_config(files)),
-    )?;
-    let id = incoming.bundle_id().to_string();
-    check_reserved_agents(incoming.bundle(), reserved)?;
-    let inst: Vec<_> = try_project_bundles(dir)?
+    let mut plans = plan_project_batch(dir, &[files], reserved, policy)?;
+    Ok(plans.remove(0))
+}
+
+pub(crate) fn plan_project_batch(
+    dir: &Path,
+    packages: &[&[SourceFile]],
+    reserved: &[&str],
+    policy: NamespaceInstallPolicy,
+) -> Result<Vec<ProjectInstallPlan>, ProjectBundleError> {
+    let mut installed: Vec<_> = try_project_bundles(dir)?
         .into_iter()
         .filter_map(Result::ok)
         .collect();
-    let plan = plan_install(
-        inst.iter().map(|b| (b.bundle(), b.prepared().digest())),
-        incoming.bundle(),
-        incoming.prepared().digest(),
-        policy,
-        InstallScope::Project,
-    )?;
-    let target = match inst.iter().find(|b| b.bundle_id() == id) {
-        Some(b) => b.dir().to_path_buf(),
-        None => {
-            let t = dir.join(id.replace('/', "__"));
-            if fs::symlink_metadata(&t).is_ok() {
-                return Err(ProjectBundleError::DirectoryOccupied {
-                    path: t,
-                    bundle_id: id,
-                });
+    let mut plans = Vec::with_capacity(packages.len());
+    let mut requested = BTreeSet::new();
+    for files in packages {
+        for f in *files {
+            let p = f.path();
+            if p.is_empty()
+                || p.starts_with('/')
+                || p.contains('\\')
+                || p.split('/').any(|s| matches!(s, "" | "." | ".."))
+            {
+                return Err(BundleError::InvalidSourcePath {
+                    source_name: "project-install".into(),
+                    path: p.into(),
+                }
+                .into());
             }
-            t
         }
-    };
-    validate_install_catalog(
-        inst.iter().map(ProjectBundle::bundle),
-        Some(&id),
-        &plan.displaced,
-        Some(incoming.bundle()),
+        let mut incoming = prepare_one(
+            PathBuf::new(),
+            BundleSource::new("project-install", without_config(files)),
+        )?;
+        let id = incoming.bundle_id().to_string();
+        if !requested.insert(id.clone()) {
+            return Err(BundleRegistryError::BundleRegistryData(format!(
+                "batch installs {id} more than once"
+            ))
+            .into());
+        }
+        check_reserved_agents(incoming.bundle(), reserved)?;
+        let plan = plan_install(
+            installed
+                .iter()
+                .map(|b| (b.bundle(), b.prepared().digest())),
+            incoming.bundle(),
+            incoming.prepared().digest(),
+            policy,
+            InstallScope::Project,
+        )?;
+        if let Some(displaced) = plan.displaced.iter().find(|id| requested.contains(*id)) {
+            return Err(BundleRegistryError::BundleRegistryData(format!(
+                "bundle {id} would displace requested bundle {displaced}"
+            ))
+            .into());
+        }
+        let target = match installed.iter().find(|b| b.bundle_id() == id) {
+            Some(b) => b.dir().to_path_buf(),
+            None => {
+                let path = dir.join(id.replace('/', "__"));
+                if fs::symlink_metadata(&path).is_ok() || installed.iter().any(|b| b.dir() == path)
+                {
+                    return Err(ProjectBundleError::DirectoryOccupied {
+                        path,
+                        bundle_id: id,
+                    });
+                }
+                path
+            }
+        };
+        let displaced = installed
+            .iter()
+            .filter(|b| plan.displaced.iter().any(|d| d == b.bundle_id()))
+            .cloned()
+            .collect();
+        incoming.dir.clone_from(&target);
+        installed
+            .retain(|b| b.bundle_id() != id && !plan.displaced.iter().any(|d| d == b.bundle_id()));
+        installed.push(incoming.clone());
+        plans.push(ProjectInstallPlan {
+            incoming,
+            target,
+            action: plan.action,
+            displaced,
+            cleanup_warnings: Vec::new(),
+        });
+    }
+    validate_install_catalog(installed.iter().map(ProjectBundle::bundle), None, &[], None)?;
+    Ok(plans)
+}
+
+fn lock_installs(dir: &Path) -> Result<File, ProjectBundleError> {
+    let path = dir.join(".bundle-install.lock");
+    let lock = pio(
+        &path,
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path),
     )?;
-    let displaced = inst
-        .into_iter()
-        .filter(|b| plan.displaced.iter().any(|d| d == b.bundle_id()))
-        .collect();
-    incoming.dir.clone_from(&target);
-    Ok(ProjectInstallPlan {
-        incoming,
-        target,
-        action: plan.action,
-        displaced,
-        cleanup_warnings: Vec::new(),
-    })
+    pio(&path, lock.lock())?;
+    Ok(lock)
 }
-fn scratch(parent: &Path, lbl: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    parent.join(format!(
-        ".bundle-{lbl}-{}-{ns}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
+
 pub fn install_project_bundle(
     dir: &Path,
     files: Vec<SourceFile>,
     reserved: &[&str],
     policy: NamespaceInstallPolicy,
 ) -> Result<ProjectInstallPlan, ProjectBundleError> {
-    let mut plan = plan_project_install(dir, &files, reserved, policy)?;
-    if plan.action == BundleInstallAction::Unchanged {
-        return Ok(plan);
-    }
+    let mut plans = install_project_batch(dir, &[&files], reserved, policy)?;
+    Ok(plans.remove(0))
+}
+
+pub(crate) fn install_project_batch(
+    dir: &Path,
+    packages: &[&[SourceFile]],
+    reserved: &[&str],
+    policy: NamespaceInstallPolicy,
+) -> Result<Vec<ProjectInstallPlan>, ProjectBundleError> {
     pio(dir, fs::create_dir_all(dir))?;
-    let (parent, staging) = (
-        dir.parent().unwrap_or(dir),
-        scratch(dir.parent().unwrap_or(dir), "staging"),
-    );
-    let staged: Result<(), ProjectBundleError> = (|| {
-        for f in without_config(&files) {
-            let p = staging.join(f.path());
-            if let Some(par) = p.parent() {
-                pio(par, fs::create_dir_all(par))?;
+    let _lock = lock_installs(dir)?;
+    let mut plans = plan_project_batch(dir, packages, reserved, policy)?;
+    let parent = dir.parent().unwrap_or(dir);
+    let staging = pio(
+        parent,
+        tempfile::Builder::new()
+            .prefix(".bundle-install-")
+            .tempdir_in(parent),
+    )?;
+    let mut staged = Vec::new();
+    let mut paths_to_move = Vec::new();
+    for (i, (plan, files)) in plans.iter().zip(packages).enumerate() {
+        if plan.action == BundleInstallAction::Unchanged {
+            continue;
+        }
+        let source = staging.path().join(format!("incoming-{i}"));
+        for f in without_config(files) {
+            let path = source.join(f.path());
+            if let Some(parent) = path.parent() {
+                pio(parent, fs::create_dir_all(parent))?;
             }
-            pio(&p, fs::write(&p, f.bytes()))?;
+            pio(&path, fs::write(&path, f.bytes()))?;
         }
         let cfg = plan.target.join(BUNDLE_CONFIG_FILE_NAME);
         if cfg.is_file() {
-            pio(&cfg, fs::copy(&cfg, staging.join(BUNDLE_CONFIG_FILE_NAME)))?;
+            pio(&cfg, fs::copy(&cfg, source.join(BUNDLE_CONFIG_FILE_NAME)))?;
         }
-        Ok(())
-    })();
-    if let Err(e) = staged {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
+        paths_to_move.extend(plan.displaced.iter().map(ProjectBundle::dir));
+        if plan.target.exists() {
+            paths_to_move.push(&plan.target);
+        }
+        staged.push((source, &plan.target));
     }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let rollback = |p: &Path, e: &std::io::Error, moved: &[(PathBuf, PathBuf)]| {
-        let errs: Vec<_> = moved
+
+    // All files are staged before moving anything. Roll back each successful rename
+    // in reverse order if publishing any member fails.
+    let mut moves = Vec::new();
+    let result = (|| {
+        for (i, original) in paths_to_move.into_iter().enumerate() {
+            let backup = staging.path().join(format!("backup-{i}"));
+            pio(original, fs::rename(original, &backup))?;
+            moves.push((original.to_path_buf(), backup));
+        }
+        for (source, target) in staged {
+            pio(target, fs::rename(&source, target))?;
+            moves.push((source, target.clone()));
+        }
+        Ok::<_, ProjectBundleError>(())
+    })();
+    if let Err(error) = result {
+        let failed: Vec<_> = moves
             .iter()
             .rev()
-            .filter_map(|(o, b)| {
-                fs::rename(b, o)
+            .filter_map(|(from, to)| {
+                fs::rename(to, from)
                     .err()
-                    .map(|r| format!("restore {}: {r}", o.display()))
+                    .map(|e| format!("restore {}: {e}", from.display()))
             })
             .collect();
-        let _ = fs::remove_dir_all(&staging);
-        ProjectBundleError::Io {
-            path: p.into(),
-            detail: if errs.is_empty() {
-                e.to_string()
-            } else {
-                format!("{e} (rollback: {})", errs.join("; "))
-            },
+        if failed.is_empty() {
+            return Err(error);
         }
-    };
-    let mut swap: Vec<_> = plan
-        .displaced
-        .iter()
-        .map(|b| (b.dir().to_path_buf(), "displaced"))
-        .collect();
-    if plan.target.exists() {
-        swap.push((plan.target.clone(), "replaced"));
+        let path = staging.keep();
+        return Err(ProjectBundleError::Io {
+            detail: format!("{error}; rollback failed: {}", failed.join("; ")),
+            path,
+        });
     }
-    for (orig, lbl) in swap {
-        let bak = scratch(parent, lbl);
-        if let Err(e) = fs::rename(&orig, &bak) {
-            return Err(rollback(&orig, &e, &moved));
-        }
-        moved.push((orig, bak));
+    let path = staging.path().to_path_buf();
+    if let Err(error) = staging.close() {
+        plans[0]
+            .cleanup_warnings
+            .push(format!("remove {}: {error}", path.display()));
     }
-    if let Err(e) = fs::rename(&staging, &plan.target) {
-        return Err(rollback(&plan.target, &e, &moved));
-    }
-    for (_, bak) in &moved {
-        if let Err(e) = fs::remove_dir_all(bak) {
-            plan.cleanup_warnings
-                .push(format!("remove {}: {e}", bak.display()));
-        }
-    }
-    Ok(plan)
+    Ok(plans)
 }
 pub(crate) fn find_project_bundle(
     dir: &Path,
@@ -285,6 +331,7 @@ pub(crate) fn find_project_bundle(
         })
 }
 pub fn remove_project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, ProjectBundleError> {
+    let _lock = dir.is_dir().then(|| lock_installs(dir)).transpose()?;
     let b = find_project_bundle(dir, id)?;
     pio(b.dir(), fs::remove_dir_all(b.dir()))?;
     Ok(b)

@@ -315,14 +315,14 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 | Command | Description |
 | --- | --- |
-| `hya bundle install <TARGET> [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Install a `.hyabundle` file, `<publisher/name[@version]>`, or `'git:<url>[?subdir=<path>]#<ref>'` with dependency resolution and verification. |
+| `hya bundle install <TARGET>... [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [--sigstore <PATH>] [--require-official] [--from-source] [--auto-toolchain] [-y]` | Install one or more `.hyabundle` files, `<publisher/name[@version]>` registry targets, or `'git:<url>[?subdir=<path>]#<ref>'` sources in one batch. Add `--no-deps` to skip dependency resolution. `--sigstore` requires a single user-scope archive. |
 | `hya bundle install --profile <NAME> [--registry <NAME>] [--scope user\|project] [--overwrite] [--require-official] [-y]` | Install a named bundle profile (`default`, `minimal`, `providers`, `tui`). After `install` or `mirror`, `--profile` names this registry distribution; give the configuration profile before `bundle` (`hya --profile auto bundle install ...`) or through `HYA_PROFILE`. |
-| `hya bundle install --claude <SOURCE> [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
+| `hya bundle install --claude <SOURCE> [--no-deps] [--registry <NAME>] [--scope user\|project] [--overwrite] [-y]` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 | `hya bundle upgrade [<BUNDLE_ID> \| --all] [--registry <NAME>] [-y]` | Upgrade one or all user-installed bundles to compatible newer releases. |
 | `hya bundle remove [--scope user\|project] [-y] <BUNDLE_ID>` | Uninstall a bundle. |
 | `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable an installed bundle in the active configuration profile (`--profile <NAME>` picks another) without removing it. |
 | `hya bundle refresh` | Reload edited project bundles and bundle TOML configs in the running daemon. |
-| `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). |
+| `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). Unmet prerequisites appear as `inactive (missing ...)` or `inactive (disabled ...)`. JSON reports `state: "inactive"` with the reason in `error`. |
 | `hya bundle info [--scope ...] [--registry <NAME_OR_URL>] [--json] <TARGET>` | Show manifest details and `trust_tier` for an installed bundle, `.hyabundle` archive, or remote ID. |
 | `hya bundle search [--scope ...] [--remote] [--installed] [--registry <NAME_OR_URL>] [--json] <QUERY>` | Search local or remote bundles, agents, skills, and tools (pass `""` with `--remote` to list all). |
 | `hya bundle schema [--scope ...] [--json] <TARGET>` | List custom URI schemes (`schemas:`) declared by a bundle. |
@@ -336,7 +336,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 | Command | Description |
 | --- | --- |
-| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). |
+| `hya doctor [--json]` | Check `config.toml`, `auth.json` permissions, `--db` / daemon health, enabled bundles, and Bun/TUI assets (exits `1` on failure). Inactive bundles and their reasons appear in the bundle check without failing it. |
 | `hya abi info [--json]` | Report host `hya_version`, `target`, `abi_semver`, `abi_major` (`3`), and Native ABI v3 interface IDs, revisions, and lifecycle status. |
 | `hya completions <bash\|zsh\|fish\|powershell>` | Print shell completions generated dynamically from core and enabled bundle commands. |
 | `hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [--auto-toolchain] [-y]]` | Verify and install a host release update, pre-staging compatible native bundle replacements and restarting running daemons atomically while preserving each daemon's launch profile/config precedence. Without `--db`, restarts the running default-database daemon of every profile under the active config directory; pass `--db <PATH>` to target a custom database. |

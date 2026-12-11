@@ -1,6 +1,10 @@
 //! Bundle administration shared by `hya bundle` and server routes.
 
-use std::collections::BTreeSet;
+use crate::app::installed_bundle_refresh::{
+    UnmetPrerequisites, bundle_requirements, partition_prerequisites,
+};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write as _;
 #[cfg(unix)]
@@ -34,14 +38,9 @@ pub(crate) enum SelfCheck {
     None,
     Passed(String),
 }
-pub(crate) enum InstallTarget<'a> {
-    User(&'a BundleRegistry),
-    Project(&'a Path),
-}
 pub(crate) struct Installed {
     pub action: BundleInstallAction,
-    pub generation: Option<u64>,
-    pub path: Option<PathBuf>,
+    pub generation: u64,
 }
 pub(crate) enum Removed {
     User { generation: u64 },
@@ -423,8 +422,7 @@ fn outcome_to_installed(out: BundleInstallOutcome) -> Installed {
     };
     Installed {
         action,
-        generation: Some(g),
-        path: None,
+        generation: g,
     }
 }
 pub(crate) async fn install_user_batch(
@@ -457,42 +455,6 @@ pub(crate) async fn install_user_batch(
         .into_iter()
         .map(outcome_to_installed)
         .collect())
-}
-pub(crate) async fn install_with_provenance(
-    public: PublicPackageInspection,
-    policy: NamespaceInstallPolicy,
-    target: InstallTarget<'_>,
-    mut prov: Option<BundleInstallProvenance>,
-) -> Result<Installed, BundleControlError> {
-    match target {
-        InstallTarget::User(reg) => {
-            if let (Some(p), Some(arch_dir)) = (prov.as_mut(), reg.archive_cache_dir()) {
-                p.externalize_into(arch_dir);
-            }
-            let verified = verified_install_candidate(&public)?;
-            drop(public);
-            let mut outcomes = reg
-                .install_batch_verified(&reserved_agent_ids(), policy, vec![(verified, prov)])
-                .await
-                .map_err(store_error)?;
-            let out = outcomes
-                .pop()
-                .ok_or_else(|| failure("install batch returned no outcome"))?;
-            Ok(outcome_to_installed(out))
-        }
-        InstallTarget::Project(dir) => {
-            if prov.is_some() {
-                return Err(invalid("Sigstore provenance requires a user-scope install"));
-            }
-            let plan = install_project_bundle(dir, public.files, &reserved_agent_ids(), policy)
-                .map_err(project_error)?;
-            Ok(Installed {
-                action: plan.action,
-                generation: None,
-                path: Some(plan.target),
-            })
-        }
-    }
 }
 pub(crate) async fn remove(
     id: &str,
@@ -541,6 +503,19 @@ pub(crate) async fn listings(
     project_dir: Option<&Path>,
     sel: Option<&BuiltinBundleSelection>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
+    Ok(inventory(profile, project_dir, sel).await?.listings)
+}
+
+pub(crate) struct BundleInventory {
+    pub(crate) listings: Vec<BundleListing>,
+    pub(crate) inactive: BTreeMap<(String, String), UnmetPrerequisites>,
+}
+
+pub(crate) async fn inventory(
+    profile: &str,
+    project_dir: Option<&Path>,
+    sel: Option<&BuiltinBundleSelection>,
+) -> Result<BundleInventory, BundleControlError> {
     let def_sel;
     let sel = match sel {
         Some(s) => s,
@@ -561,22 +536,35 @@ pub(crate) async fn listings(
         None => (BTreeSet::new(), Vec::new(), Vec::new()),
     };
     let (mut hi_ids, mut hi_ns, mut rows) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
-    for entry in project_dir.map(project_bundles).unwrap_or_default() {
+    let (mut candidates, mut off) = (Vec::new(), Vec::new());
+    let mut user_candidates = Vec::new();
+    let mut project = project_dir.map(project_bundles).unwrap_or_default();
+    project.sort_by_cached_key(|entry| match entry {
+        Ok(b) => b.dir().to_path_buf(),
+        Err(u) => u.dir.clone(),
+    });
+    for entry in &project {
         match entry {
             Ok(b) => {
-                let (id, en) = (
-                    b.bundle_id().to_string(),
-                    !sel.is_bare() && !disabled.contains(b.bundle_id()),
-                );
-                if en {
+                let id = b.bundle_id();
+                let ns = b.bundle().namespace();
+                let en = !sel.is_bare() && !disabled.contains(id);
+                let state = if !en {
+                    off.push((rows.len(), b.bundle()));
+                    "disabled"
+                } else if hi_ids.contains(id) || hi_ns.contains(ns) {
+                    "shadowed"
+                } else {
                     hi_ids.insert(id);
-                    hi_ns.insert(b.bundle().namespace().to_string());
-                }
+                    hi_ns.insert(ns);
+                    candidates.push((rows.len(), b.bundle()));
+                    "active"
+                };
                 rows.push(make_listing(
                     b.prepared(),
                     b.bundle(),
                     SCOPE_PROJECT,
-                    if en { "active" } else { "disabled" },
+                    state,
                     en,
                 ));
             }
@@ -610,21 +598,45 @@ pub(crate) async fn listings(
     }
     for prep in &installed {
         let (b, id) = (&prep.bundles()[0], &prep.bundles()[0].identity().id);
-        let (en, sh) = (
-            sel.is_enabled(id) && !disabled.contains(id),
-            hi_ids.contains(id) || hi_ns.contains(b.namespace()),
-        );
-        rows.push(make_listing(
-            prep,
-            b,
-            SCOPE_USER,
-            match (en, sh) {
-                (false, _) => "disabled",
-                (true, true) => "shadowed",
-                (true, false) => "active",
-            },
-            en,
-        ));
+        let en = sel.is_enabled(id) && !disabled.contains(id);
+        let state = if !en {
+            off.push((rows.len(), b));
+            "disabled"
+        } else {
+            user_candidates.push((rows.len(), b));
+            if hi_ids.contains(id.as_str()) || hi_ns.contains(b.namespace()) {
+                "shadowed"
+            } else {
+                "active"
+            }
+        };
+        rows.push(make_listing(prep, b, SCOPE_USER, state, en));
+    }
+    // Project scopes overlay the published user catalog. A user bundle must
+    // first satisfy its requirements in user scope before it can be overlaid.
+    let (user_kept, user_unmet) = partition_prerequisites(
+        user_candidates.iter().collect(),
+        off.iter().filter(|(i, _)| rows[*i].scope == SCOPE_USER),
+        |(_, b)| bundle_requirements(b),
+    );
+    let scoped = candidates
+        .iter()
+        .chain(
+            user_kept
+                .into_iter()
+                .filter(|(i, _)| rows[*i].state == "active"),
+        )
+        .collect();
+    let (_, unmet) = partition_prerequisites(scoped, &off, |(_, b)| bundle_requirements(b));
+    let mut inactive = BTreeMap::new();
+    for ((idx, _), reasons) in user_unmet.into_iter().chain(unmet) {
+        let row = &mut rows[*idx];
+        if row.state == "shadowed" {
+            continue;
+        }
+        row.state = "inactive".into();
+        row.error = reasons.to_string();
+        inactive.insert((row.scope.clone(), row.id.clone()), reasons);
     }
     let rank = |s: &str| match s {
         SCOPE_PROJECT => 0,
@@ -634,7 +646,10 @@ pub(crate) async fn listings(
     rows.sort_unstable_by(|l, r| {
         (l.id.as_str(), rank(&l.scope)).cmp(&(r.id.as_str(), rank(&r.scope)))
     });
-    Ok(rows)
+    Ok(BundleInventory {
+        listings: rows,
+        inactive,
+    })
 }
 
 impl BundleManager {
@@ -687,11 +702,15 @@ impl BundleManager {
         };
         match dir {
             Some(d) => {
-                install_with_provenance(public, pol, InstallTarget::Project(d), None).await?;
+                install_project_bundle(d, public.files, &reserved_agent_ids(), pol)
+                    .map_err(project_error)?;
             }
             None => {
                 let r = open_registry().await?;
-                install_with_provenance(public, pol, InstallTarget::User(&r), None).await?;
+                let candidate = verified_install_candidate(&public)?;
+                r.install_batch_verified(&reserved_agent_ids(), pol, vec![(candidate, None)])
+                    .await
+                    .map_err(store_error)?;
             }
         }
         Ok(id)

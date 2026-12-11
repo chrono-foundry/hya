@@ -71,18 +71,20 @@ describe("UI ListDetail views (all 7 views)", () => {
   test("Bundles view (/bundles): lists bundles, shows details, and opens install popup", async () => {
     app = await renderApp({
       seed: {
-        bundles: [{ id: "hya/demo", version: "1.2.3", scope: "user", state: "active", enabled: true, removable: true, description: "Demo bundle" }],
+        bundles: [{ id: "hya/demo", version: "1.2.3", scope: "user", state: "inactive", error: "missing hya/network", enabled: true, removable: true, description: "Demo bundle" }],
         sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
       },
     })
     await runCmd(app, "/bundles")
     await app.waitForText("Bundles")
     expect(app.frame()).toContain("hya/demo")
+    expect(app.frame()).toContain("inactive")
     await app.press("i")
     await app.waitForText(".hyabundle")
     await app.press("ESCAPE")
     await app.press("RETURN")
     await app.waitForText("Demo bundle")
+    expect(app.frame()).toContain("Error: missing hya/network")
     await app.press("ESCAPE")
     await app.press("ESCAPE")
     await app.waitForGone("1 bundle")

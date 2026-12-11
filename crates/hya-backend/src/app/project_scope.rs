@@ -905,29 +905,31 @@ fn compose_scope_catalog<'a>(
     disabled: &BTreeSet<String>,
     selection: &BuiltinBundleSelection,
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
-    let en = |c: &&PreparedCatalog| !disabled.contains(&c.bundles()[0].identity().id);
-    let (inst, _) = retain_satisfied(
+    let (installed, _) = retain_satisfied(
         installed
-            .filter(en)
-            .filter(|c| selection.is_enabled(&c.bundles()[0].identity().id))
+            .filter(|c| {
+                let id = &c.bundles()[0].identity().id;
+                selection.is_enabled(id) && !disabled.contains(id)
+            })
             .collect(),
     );
-    let proj: Vec<_> = project
-        .filter(en)
-        .filter(|_| !selection.is_bare())
-        .collect();
-    let (kept, unsat) =
-        retain_satisfied(proj.iter().copied().chain(inst.iter().copied()).collect());
-    let is_kept = |c: &&PreparedCatalog| kept.iter().any(|k| std::ptr::eq(*k, *c));
     let (mut ids, mut nss) = (BTreeSet::new(), BTreeSet::new());
-    let mut sel = |c: &&PreparedCatalog| {
+    let mut claim = |c: &&PreparedCatalog| {
         let b = &c.bundles()[0];
         let id = &b.identity().id;
         !disabled.contains(id) && claim_bundle(id, b.namespace(), disabled, &mut ids, &mut nss)
     };
-    let mut cats: Vec<_> = proj.into_iter().filter(is_kept).filter(&mut sel).collect();
-    let proj_cats = cats.clone();
-    cats.extend(inst.into_iter().filter(is_kept).filter(&mut sel));
+    let proj: Vec<_> = project
+        .filter(|_| !selection.is_bare())
+        .filter(&mut claim)
+        .collect();
+    let inst = installed.into_iter().filter(&mut claim);
+    let (cats, unsat) = retain_satisfied(proj.iter().copied().chain(inst).collect());
+    let proj_cats = cats
+        .iter()
+        .copied()
+        .filter(|c| proj.iter().any(|p| std::ptr::eq(*p, *c)))
+        .collect();
     Ok((
         BundleCatalog::from_verified_catalogs(&cats).map_err(CoreError::bundle)?,
         proj_cats,
