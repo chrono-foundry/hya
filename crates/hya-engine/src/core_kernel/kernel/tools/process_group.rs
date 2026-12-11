@@ -153,6 +153,7 @@ impl BudgetGroup {
         };
         #[cfg(target_os = "linux")]
         let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", capture.pipe.as_raw_fd()))?;
+        super::tool_owner::mark(&mut cmd);
         let child = cmd.process_group(0).spawn()?;
         drop(cmd);
         let pgid = child
@@ -260,6 +261,7 @@ impl BudgetGroup {
         lifetime: Option<Duration>,
     ) -> Result<(u32, oneshot::Receiver<crate::tool::jobs::JobEnd>), ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
+        super::tool_owner::mark(&mut cmd);
         let child = cmd.spawn()?;
         let pgid = child
             .id()
@@ -495,7 +497,7 @@ fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
+pub(super) fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{FromRawFd as _, OwnedFd};
 
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
@@ -565,16 +567,18 @@ fn peek_exit(pgid: u32) -> io::Result<Option<ExitStatus>> {
 }
 
 #[cfg(target_os = "linux")]
-struct ProcStat {
-    live: bool,
+pub(super) struct ProcStat {
+    pub(super) live: bool,
     parent: u32,
     group: u32,
-    start: u64,
+    /// `PF_*` flags (field 9).
+    pub(super) flags: u32,
+    pub(super) start: u64,
 }
 
 #[cfg(target_os = "linux")]
 impl ProcStat {
-    fn read(p: &std::path::Path) -> Option<Self> {
+    pub(super) fn read(p: &std::path::Path) -> Option<Self> {
         let b = std::fs::read(p.join("stat")).ok()?;
         let mut f = std::str::from_utf8(&b[b.iter().rposition(|&c| c == b')')? + 1..])
             .ok()?
@@ -583,7 +587,8 @@ impl ProcStat {
             live: !matches!(f.next()?, "Z" | "X" | "x"),
             parent: f.next()?.parse().ok()?,
             group: f.next()?.parse().ok()?,
-            start: f.nth(16)?.parse().ok()?,
+            flags: f.nth(3)?.parse().ok()?,
+            start: f.nth(12)?.parse().ok()?,
         })
     }
 }

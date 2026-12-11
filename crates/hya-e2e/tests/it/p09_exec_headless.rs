@@ -5,7 +5,8 @@
 //! - announcement continuation, ignored-notice cap, DSML leak & spurious `<summary>` recovery,
 //! - single-turn kernel Rewrite step folding (`T2.53`),
 //! - Bash timeout and process-group cleanup (full + `--bare`) and large-output spill path,
-//! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling.
+//! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling,
+//! - tool processes do not outlive a `SIGKILL`ed `hya exec` (T2.65, Linux).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Output;
@@ -347,4 +348,201 @@ async fn exec_suppresses_auto_title_on_root_session() {
         "expected hya exec to suppress auto-titling, got {titles:?}; {}",
         env.diagnostics()
     );
+}
+
+/// A process a test started, identified by PID and start time.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct Proc {
+    pid: u32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Proc {
+    /// `/proc/<pid>/stat`: state, parent, and start time.
+    fn stat(pid: u32) -> Option<(char, u32, u64)> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut f = s.rsplit_once(") ")?.1.split_ascii_whitespace();
+        let state = f.next()?.chars().next()?;
+        let parent = f.next()?.parse().ok()?;
+        Some((state, parent, f.nth(17)?.parse().ok()?))
+    }
+
+    fn new(pid: u32) -> Option<Self> {
+        Self::stat(pid).map(|(_, _, start)| Self { pid, start })
+    }
+
+    /// Still running: same PID and start time, not a zombie.
+    fn running(self) -> bool {
+        Self::stat(self.pid).is_some_and(|(s, _, start)| start == self.start && s != 'Z')
+    }
+
+    fn kill(self) {
+        if self.running() {
+            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Kills the processes a test started if it fails before they are gone.
+#[cfg(target_os = "linux")]
+struct Reap(Vec<Proc>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Reap {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|p| p.kill());
+    }
+}
+
+/// The `hya __reap-tools` watchdog that hya process `parent` started.
+#[cfg(target_os = "linux")]
+fn watchdog_of(parent: u32) -> Option<Proc> {
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        // Check the parent first: reading `cmdline` can block on a stuck process.
+        if Proc::stat(pid)?.1 != parent {
+            return None;
+        }
+        let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+        cmd.split(|&b| b == 0)
+            .any(|a| a == b"__reap-tools")
+            .then(|| Proc::new(pid))
+            .flatten()
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Starts `hya exec` whose model runs a background job, a `tty` job, and a
+/// foreground command that also starts a `setsid` grandchild, all sleeping.
+/// Returns the `hya exec` child and the four tool processes once they run.
+#[cfg(target_os = "linux")]
+async fn exec_with_tools(env: &HeadlessEnv, db: &str) -> (tokio::process::Child, Vec<Proc>) {
+    let mut cmd = env.exec_command(db);
+    cmd.args(["--json", "start the tools"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let hya = cmd.spawn().expect("spawn hya exec");
+    let files = ["job.pid", "tty.pid", "fg.pid", "escaped.pid"].map(|f| format!("{db}-{f}"));
+    let mut procs = Vec::new();
+    until("tool processes started", 60, || {
+        procs = files
+            .iter()
+            .filter_map(|f| env.read_project_file(f).ok()?.trim().parse().ok())
+            .filter_map(Proc::new)
+            .collect();
+        procs.len() == files.len()
+    })
+    .await;
+    (hya, procs)
+}
+
+#[cfg(target_os = "linux")]
+fn tool_script(db: &str) -> Vec<ScriptStep> {
+    vec![
+        tool_step(
+            "bash",
+            json!({"command": format!("echo $$ > {db}-job.pid; exec sleep 300"), "background": true}),
+        ),
+        tool_step(
+            "bash",
+            // Ignore the hangup the kernel sends when hya's end of the terminal closes.
+            json!({"command": format!("trap '' HUP; echo $$ > {db}-tty.pid; exec sleep 300"), "background": true, "tty": true}),
+        ),
+        tool_step(
+            "bash",
+            json!({"command": format!("setsid sh -c 'echo $$ > {db}-escaped.pid; exec sleep 300' & echo $$ > {db}-fg.pid; exec sleep 300"), "timeout": 600}),
+        ),
+    ]
+}
+
+/// T2.65 — `SIGKILL` of `hya exec` mid-turn: its watchdog stops the foreground
+/// command, a `setsid` grandchild, a background job, and a `tty` job at once.
+/// When the watchdog dies too, the next hya start sweeps the orphans.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_exec_leaves_no_tool_processes() {
+    let mut steps = tool_script("dies");
+    steps.extend(tool_script("both"));
+    steps.push(text_step("NEXT_START_DONE"));
+    let env = E2eEnvBuilder::new()
+        .route(ROOT, steps)
+        .build_headless()
+        .await
+        .expect("headless env");
+
+    // 1. Only hya dies: the watchdog stops every tool process, then exits.
+    let (mut hya, procs) = exec_with_tools(&env, "dies").await;
+    let mut reap = Reap(procs.clone());
+    let pid = hya.id().expect("hya pid");
+    let watchdog = watchdog_of(pid);
+    reap.0.extend(watchdog);
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let _ = hya.wait().await;
+    until(
+        &format!("tool processes {procs:?} stop after hya exec was killed"),
+        10,
+        || procs.iter().all(|p| !p.running()),
+    )
+    .await;
+    let watchdog = watchdog.expect("hya exec started a __reap-tools watchdog");
+    until("the watchdog exits", 10, || !watchdog.running()).await;
+    drop(reap);
+
+    // 2. hya and its watchdog die: the tools survive until the next start.
+    let (mut hya, procs) = exec_with_tools(&env, "both").await;
+    let mut reap = Reap(procs.clone());
+    let pid = hya.id().expect("hya pid");
+    let watchdog = watchdog_of(pid).expect("hya exec started a __reap-tools watchdog");
+    reap.0.push(watchdog);
+    watchdog.kill();
+    until("the watchdog is killed", 10, || !watchdog.running()).await;
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let _ = hya.wait().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let survived: Vec<bool> = procs.iter().map(|p| p.running()).collect();
+    assert_eq!(
+        survived, [true; 4],
+        "without a watchdog the tools outlive hya until the next start (job, tty, fg, escaped)"
+    );
+    // The marker the tool processes carry; the next start sweeps only it.
+    let owner = std::fs::read(format!("/proc/{}/environ", procs[0].pid))
+        .expect("read tool environment")
+        .split(|&b| b == 0)
+        .find_map(|v| v.strip_prefix(b"HYA_TOOL_OWNER=").map(<[u8]>::to_vec))
+        .expect("tool process carries HYA_TOOL_OWNER");
+    let owner = String::from_utf8(owner).expect("utf-8 marker");
+    assert!(
+        owner.split(':').nth(1) == Some(pid.to_string().as_str()),
+        "{owner}"
+    );
+    let mut next = env.exec_command("next.db");
+    next.env("HYA_TEST_SWEEP_OWNERS", &owner)
+        .args(["--json", "next start"]);
+    let out = tokio::time::timeout(Duration::from_secs(60), next.output())
+        .await
+        .expect("next start finished within 60 s")
+        .expect("spawn hya exec");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NEXT_START_DONE"));
+    until(
+        &format!("the next hya start stops orphaned tools {procs:?}"),
+        10,
+        || procs.iter().all(|p| !p.running()),
+    )
+    .await;
+    drop(reap);
 }

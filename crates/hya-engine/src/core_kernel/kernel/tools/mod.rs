@@ -8,6 +8,8 @@ mod job;
 pub mod process_group;
 mod pty;
 mod read;
+#[cfg(unix)]
+pub mod tool_owner;
 
 pub use crate::tool::{RESERVED_KERNEL_TOOLS as RESERVED, is_reserved_kernel_tool as is_reserved};
 pub use bash::with_bash_max_capture;

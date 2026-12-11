@@ -491,7 +491,10 @@ fn spawn(spec: &DaemonSpec, r: &RelayFlags, log: &Path) -> Result<(Child, OwnedF
     cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir)
         .env_remove(relay::LINK_ENV)
-        .env_remove(relay::TOKEN_ENV);
+        .env_remove(relay::TOKEN_ENV)
+        // A server started from a tool command detaches: it must not die
+        // with the hya process that ran that command.
+        .env_remove(crate::core_kernel::kernel::tools::tool_owner::OWNER_ENV);
     if let Some(p) = crate::app::config::selected_config_path() {
         cmd.arg("--config")
             .arg(std::path::absolute(&p).unwrap_or(p));
