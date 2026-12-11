@@ -478,8 +478,8 @@ pub(super) mod rewrite_host {
     use futures::StreamExt as _;
     use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{
-        ActorClaim, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, Part,
-        PartId, Projection, SessionId, now_millis,
+        ActorClaim, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Projection,
+        SessionId,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -488,6 +488,7 @@ pub(super) mod rewrite_host {
     use super::super::{AgentSpec, SessionEngine};
     use super::messages::AttachmentData;
     use crate::core_kernel::{CoreError, kernel::request::projection_to_messages};
+    use crate::engine::bus::CompactionProgress;
     use crate::engine::hooks::{
         NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
     };
@@ -581,14 +582,10 @@ pub(super) mod rewrite_host {
             manual: bool,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                self.publish_envelope(Envelope {
-                    seq: EventSeq(0),
-                    ts_millis: now_millis(),
-                    event: Event::CompactionProgress {
-                        session,
-                        active: true,
-                        manual,
-                    },
+                self.bus.publish_compaction(CompactionProgress {
+                    session,
+                    active: true,
+                    manual,
                 });
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_before(NativeCompactionBeforeInput {
@@ -607,14 +604,10 @@ pub(super) mod rewrite_host {
             manual: bool,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                self.publish_envelope(Envelope {
-                    seq: EventSeq(0),
-                    ts_millis: now_millis(),
-                    event: Event::CompactionProgress {
-                        session,
-                        active: false,
-                        manual,
-                    },
+                self.bus.publish_compaction(CompactionProgress {
+                    session,
+                    active: false,
+                    manual,
                 });
                 if let Some(h) = self.active_hook_dispatcher(session) {
                     h.compaction_after(NativeCompactionAfterInput {

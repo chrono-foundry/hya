@@ -9,23 +9,38 @@ use tokio::sync::broadcast;
 pub const DEFAULT_BUS_CAPACITY: usize = 32_768;
 const MAX_SESSION_BUS_CAPACITY: usize = 16_384;
 
+/// A compaction started (`active`) or ended. Host-only: it is not an `Event`,
+/// so it is never stored and never reaches native feeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionProgress {
+    pub session: SessionId,
+    pub active: bool,
+    pub manual: bool,
+}
+
+// Every frame lives in an `Arc`, and nearly all are events: boxing the
+// envelope would add an allocation per event.
+#[allow(clippy::large_enum_variant)]
+pub enum BusFrame {
+    Event(Envelope),
+    Compaction(CompactionProgress),
+}
+
 pub struct BusEvent {
-    pub envelope: Envelope,
+    pub frame: BusFrame,
     sse_frame: OnceLock<Option<Bytes>>,
 }
 
 impl BusEvent {
-    pub fn new(envelope: Envelope) -> Self {
+    pub fn new(frame: BusFrame) -> Self {
         Self {
-            envelope,
+            frame,
             sse_frame: OnceLock::new(),
         }
     }
 
-    pub fn sse_bytes(&self, encode: impl FnOnce(&Envelope) -> Option<Bytes>) -> Option<&Bytes> {
-        self.sse_frame
-            .get_or_init(|| encode(&self.envelope))
-            .as_ref()
+    pub fn sse_bytes(&self, encode: impl FnOnce(&BusFrame) -> Option<Bytes>) -> Option<&Bytes> {
+        self.sse_frame.get_or_init(|| encode(&self.frame)).as_ref()
     }
 }
 
@@ -42,14 +57,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn is_live_only(env: &Envelope) -> bool {
+fn is_live_delta(env: &Envelope) -> bool {
     env.seq.0 == 0
         && matches!(
             env.event,
-            Event::TextDelta { .. }
-                | Event::ReasoningDelta { .. }
-                | Event::ToolInputDelta { .. }
-                | Event::CompactionProgress { .. }
+            Event::TextDelta { .. } | Event::ReasoningDelta { .. } | Event::ToolInputDelta { .. }
         )
 }
 
@@ -123,55 +135,52 @@ impl EventBus {
                     .filter(|tx| tx.receiver_count() > 0)
             })
             .flatten();
-        let sessions = self.inner.has_sessions.load(Ordering::Acquire).then(|| {
-            self.inner
-                .sessions
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-        });
-        let session = env.event.session();
-        let compaction = matches!(env.event, Event::CompactionProgress { .. });
-        let mut session_txs = sessions
-            .iter()
-            .flat_map(|map| {
-                let own = session.and_then(|id| map.get(&(id, false)));
-                let exact = session
-                    .filter(|_| !compaction)
-                    .and_then(|id| map.get(&(id, true)));
-                let progress = compaction
-                    .then(|| map.iter())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|((_, include_progress), tx)| include_progress.then_some(tx));
-                own.into_iter().chain(exact).chain(progress)
+        // A session has one channel per kind of subscriber: `false` for its own
+        // stream, `true` for a stream that also carries descendant compaction.
+        let session_txs = if self.inner.has_sessions.load(Ordering::Acquire) {
+            env.event.session().map(|sid| {
+                let map = self
+                    .inner
+                    .sessions
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                [false, true].map(|descendants| {
+                    map.get(&(sid, descendants))
+                        .filter(|tx| tx.receiver_count() > 0)
+                        .cloned()
+                })
             })
-            .filter(|tx| tx.receiver_count() > 0)
-            .peekable();
-        let want_tx = (!is_live_only(&env))
+        } else {
+            None
+        };
+        let session_txs = session_txs.iter().flatten().flatten();
+        let live_delta = is_live_delta(&env);
+        let want_tx = (!live_delta)
             .then(|| self.inner.tx.get().filter(|tx| tx.receiver_count() > 0))
             .flatten();
         let want_stream = self.inner.stream.get().filter(|tx| tx.receiver_count() > 0);
 
-        let need_arc =
-            want_stream_arc.is_some() || want_root_list.is_some() || session_txs.peek().is_some();
+        let need_arc = want_stream_arc.is_some()
+            || want_root_list.is_some()
+            || session_txs.clone().next().is_some();
         let need_val = want_tx.is_some() || want_stream.is_some();
         if need_arc {
-            let mut send_arc = |arc: Arc<BusEvent>| {
+            let send_arc = |arc: Arc<BusEvent>| {
                 if let Some(tx) = want_stream_arc {
                     let _ = tx.send(Arc::clone(&arc));
                 }
                 if let Some(tx) = want_root_list {
                     let _ = tx.send(Arc::clone(&arc));
                 }
-                for tx in session_txs.by_ref() {
+                for tx in session_txs {
                     let _ = tx.send(Arc::clone(&arc));
                 }
             };
             if !need_val {
-                send_arc(Arc::new(BusEvent::new(env)));
+                send_arc(Arc::new(BusEvent::new(BusFrame::Event(env))));
                 return;
             }
-            send_arc(Arc::new(BusEvent::new(env.clone())));
+            send_arc(Arc::new(BusEvent::new(BusFrame::Event(env.clone()))));
         }
         match (want_tx, want_stream) {
             (Some(a), Some(b)) => {
@@ -182,6 +191,28 @@ impl EventBus {
                 let _ = tx.send(env);
             }
             (None, None) => {}
+        }
+    }
+    /// Publish a host-only compaction frame to the stream subscribers: the
+    /// global stream, the session's own stream, and every stream that asked for
+    /// descendant compaction (its reader keeps the frames of its own subtree).
+    /// The durable, value, and filtered (native) feeds never see it.
+    pub fn publish_compaction(&self, progress: CompactionProgress) {
+        let arc = Arc::new(BusEvent::new(BusFrame::Compaction(progress)));
+        if let Some(tx) = self.inner.stream_arc.get() {
+            let _ = tx.send(Arc::clone(&arc));
+        }
+        if self.inner.has_sessions.load(Ordering::Acquire) {
+            let map = self
+                .inner
+                .sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for ((session, descendants), tx) in map.iter() {
+                if *descendants || *session == progress.session {
+                    let _ = tx.send(Arc::clone(&arc));
+                }
+            }
         }
     }
     pub(crate) fn observe_activity(&self, o: &Arc<SessionActivityObserver>) {
@@ -232,8 +263,8 @@ impl EventBus {
     pub fn subscribe_session_arc(&self, session: SessionId) -> broadcast::Receiver<Arc<BusEvent>> {
         self.subscribe_session_inner(session, false)
     }
-    /// Session events plus live compaction frames. The caller filters compaction
-    /// from other sessions using its ancestor scope.
+    /// Session events plus the compaction frames of every session. The caller
+    /// keeps the frames of its own subtree.
     pub fn subscribe_session_with_compaction_arc(
         &self,
         session: SessionId,

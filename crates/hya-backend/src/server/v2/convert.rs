@@ -29,7 +29,7 @@ use tokio::sync::broadcast::{
 };
 
 use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
-use crate::engine::bus::BusEvent;
+use crate::engine::bus::{BusEvent, BusFrame};
 use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
 use crate::server::pending::PendingEvent;
 use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
@@ -533,12 +533,6 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             code: code.clone(),
             error_message: text.clone(),
         }),
-        Event::CompactionProgress { active, manual, .. } => {
-            P::CompactionProgress(pb::CompactionProgress {
-                active: *active,
-                manual: *manual,
-            })
-        }
         Event::ContextCompacted {
             strategy,
             message,
@@ -925,17 +919,7 @@ fn bus_event_allowed_sync(
         return Some(false);
     }
     match scope {
-        StreamScope::Session {
-            session,
-            descendants,
-        } => {
-            let own_event = env.event.session() == Some(session);
-            if !own_event && descendants && matches!(env.event, Event::CompactionProgress { .. }) {
-                None
-            } else {
-                Some(own_event)
-            }
-        }
+        StreamScope::Session { session, .. } => Some(env.event.session() == Some(session)),
         StreamScope::Global {
             interactions_only: false,
         } => Some(true),
@@ -1052,15 +1036,8 @@ fn sse(
                     res = s.bus.recv(), if s.open[0] => {
                         match res {
                             Ok(ev) => {
-                                let env = &ev.envelope;
-                                if let Event::SessionCreated { session, parent, .. } = &env.event {
-                                    s.st.frames.record_parent(*session, *parent);
-                                }
-                                let allowed = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
-                                    Some(ok) => ok,
-                                    None => bus_event_allowed_async(&s.st, s.scope, &env.event).await,
-                                };
-                                if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
+                                let allowed = bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await;
+                                if allowed && let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) {
                                     buf.extend_from_slice(bytes);
                                     count += 1;
                                 }
@@ -1112,21 +1089,9 @@ fn sse(
                 {
                     match s.bus.try_recv() {
                         Ok(ev) => {
-                            let env = &ev.envelope;
-                            if let Event::SessionCreated {
-                                session, parent, ..
-                            } = &env.event
-                            {
-                                s.st.frames.record_parent(*session, *parent);
-                            }
                             let allowed =
-                                match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
-                                    Some(ok) => ok,
-                                    None => {
-                                        bus_event_allowed_async(&s.st, s.scope, &env.event).await
-                                    }
-                                };
-                            if allowed && let Some(bytes) = ev.sse_bytes(encode_envelope_sse) {
+                                bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await;
+                            if allowed && let Some(bytes) = ev.sse_bytes(encode_bus_frame_sse) {
                                 buf.extend_from_slice(bytes);
                                 count += 1;
                             }
@@ -1284,15 +1249,7 @@ pub(crate) fn frame_stream(
                 res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
                 res = s.bus.recv(), if s.open[0] => match res {
                     Ok(ev) => {
-                        let env = &ev.envelope;
-                        if let Event::SessionCreated { session, parent, .. } = &env.event {
-                            s.st.frames.record_parent(*session, *parent);
-                        }
-                        let ok = match bus_event_allowed_sync(&s.st, s.scope, s.since_seq, env) {
-                            Some(v) => v,
-                            None => bus_event_allowed_async(&s.st, s.scope, &env.event).await,
-                        };
-                        if ok { stream_event(env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
+                        if bus_frame_allowed(&s.st, s.scope, s.since_seq, &ev.frame).await { bus_stream_frame(&ev.frame) } else { None }
                     }
                     Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
                     Err(RecvError::Closed) => { s.open[0] = false; None }
@@ -1306,15 +1263,61 @@ pub(crate) fn frame_stream(
     })
 }
 
-async fn bus_event_allowed_async(st: &ServerState, scope: StreamScope, ev: &Event) -> bool {
-    match scope {
-        StreamScope::Session { session, .. } => {
-            let Some(source) = ev.session() else {
-                return false;
-            };
-            is_same_or_descendant(st, source, session).await
+async fn bus_frame_allowed(
+    st: &ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    frame: &BusFrame,
+) -> bool {
+    match frame {
+        BusFrame::Event(env) => {
+            if let Event::SessionCreated {
+                session, parent, ..
+            } = &env.event
+            {
+                st.frames.record_parent(*session, *parent);
+            }
+            match bus_event_allowed_sync(st, scope, since_seq, env) {
+                Some(ok) => ok,
+                None => is_root_list_event(st, &env.event).await,
+            }
         }
-        StreamScope::Global { .. } => is_root_list_event(st, ev).await,
+        BusFrame::Compaction(p) => match scope {
+            StreamScope::Session {
+                session,
+                descendants,
+            } => {
+                p.session == session
+                    || (descendants && is_same_or_descendant(st, p.session, session).await)
+            }
+            StreamScope::Global { interactions_only } => !interactions_only,
+        },
+    }
+}
+
+fn bus_stream_frame(frame: &BusFrame) -> Option<pb::StreamFrame> {
+    match frame {
+        BusFrame::Event(env) => stream_event(env).map(|ev| pb::StreamFrame {
+            frame: Some(SF::Event(ev)),
+        }),
+        BusFrame::Compaction(p) => Some(notice_frame(
+            &p.session.to_string(),
+            P::CompactionProgress(pb::CompactionProgress {
+                active: p.active,
+                manual: p.manual,
+            }),
+        )),
+    }
+}
+
+fn encode_bus_frame_sse(frame: &BusFrame) -> Option<Bytes> {
+    match frame {
+        BusFrame::Event(env) => encode_envelope_sse(env),
+        BusFrame::Compaction(_) => {
+            let mut buf = Vec::with_capacity(128);
+            write_sse_frame(&mut buf, &bus_stream_frame(frame)?);
+            Some(Bytes::from(buf))
+        }
     }
 }
 
@@ -1457,16 +1460,12 @@ mod tests {
     fn compaction_progress_sse_is_live_only() -> anyhow::Result<()> {
         let session = SessionId::new();
         for active in [true, false] {
-            let event = Envelope {
-                seq: EventSeq(0),
-                ts_millis: 0,
-                event: Event::CompactionProgress {
-                    session,
-                    active,
-                    manual: true,
-                },
-            };
-            let bytes = encode_envelope_sse(&event)
+            let frame = BusFrame::Compaction(crate::engine::bus::CompactionProgress {
+                session,
+                active,
+                manual: true,
+            });
+            let bytes = encode_bus_frame_sse(&frame)
                 .ok_or_else(|| anyhow::anyhow!("missing progress SSE"))?;
             let json = bytes
                 .strip_prefix(b"data: ")

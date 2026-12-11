@@ -946,6 +946,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_progress_is_live_and_brackets_automatic_manual_and_native_rewrites() {
+        use crate::engine::bus::BusFrame;
         use crate::engine::engine::read_in_code_tests::engine;
         use tokio::sync::broadcast::error::TryRecvError;
 
@@ -1023,30 +1024,26 @@ mod tests {
 
             let mut seen = Vec::new();
             while let Ok(row) = stream.try_recv() {
-                match row.envelope.event {
-                    Event::CompactionProgress {
-                        session: sid,
-                        active,
-                        manual: actual,
-                    } => {
-                        assert_eq!(sid, session);
-                        assert_eq!(actual, manual);
-                        assert_eq!(row.envelope.seq, EventSeq(0));
-                        seen.push(if active { "start" } else { "end" });
+                match &row.frame {
+                    BusFrame::Compaction(progress) => {
+                        assert_eq!(progress.session, session);
+                        assert_eq!(progress.manual, manual);
+                        seen.push(if progress.active { "start" } else { "end" });
                     }
-                    Event::ContextCompacted { strategy, .. } => {
-                        assert_eq!(
-                            strategy,
-                            if native {
-                                CompactionStrategy::Native
-                            } else {
-                                CompactionStrategy::Rewrite
-                            }
-                        );
-                        assert_ne!(row.envelope.seq, EventSeq(0));
-                        seen.push("applied");
+                    BusFrame::Event(env) => {
+                        if let Event::ContextCompacted { strategy, .. } = &env.event {
+                            assert_eq!(
+                                *strategy,
+                                if native {
+                                    CompactionStrategy::Native
+                                } else {
+                                    CompactionStrategy::Rewrite
+                                }
+                            );
+                            assert_ne!(env.seq, EventSeq(0));
+                            seen.push("applied");
+                        }
                     }
-                    _ => {}
                 }
             }
             let expected: &[_] = if empty {
@@ -1060,7 +1057,6 @@ mod tests {
                 match durable.try_recv() {
                     Ok(row) => {
                         assert_ne!(row.seq, EventSeq(0));
-                        assert!(!matches!(row.event, Event::CompactionProgress { .. }));
                         durable_count += 1;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -1069,10 +1065,6 @@ mod tests {
             }
             let rows = engine.replay(session).await.unwrap();
             assert_eq!(rows.len(), seed_count + durable_count);
-            assert!(
-                rows.iter()
-                    .all(|row| !matches!(row.event, Event::CompactionProgress { .. }))
-            );
             let after = log.projection(session).await.unwrap();
             assert_eq!(
                 serde_json::to_value(&*after).unwrap(),

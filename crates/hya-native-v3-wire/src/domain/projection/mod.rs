@@ -1027,7 +1027,6 @@ impl Projection {
             E::PermissionGrantIssued { .. }
             | E::TextEnd { .. }
             | E::ToolInputDelta { .. }
-            | E::CompactionProgress { .. }
             | E::CommandExecuted { .. } => {}
         }
     }

@@ -133,9 +133,6 @@ event_enum! {
             #[serde(default, skip_serializing_if = "Option::is_none")] authorization: Option<Box<ToolAuthorization>>,
         },
         ToolPartUpdated { message: MessageId, part: PartId, state: ToolPartState },
-        /// Live host stream notification; never serialized as a stored or native event.
-        #[serde(skip)]
-        CompactionProgress { active: bool, manual: bool },
         ContextCompacted {
             message: MessageId, strategy: CompactionStrategy,
             from_message: MessageId, to_message: MessageId, folded_count: u32,
