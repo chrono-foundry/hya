@@ -184,9 +184,9 @@ class Editor:
                     status = "completed" if action in ("allow", "read roots") else "failed"
                     assert set(statuses.values()) == {status}, statuses
                 if action in ("allow", "resume"):
-                    # Each model call records 90 input, 20 output, and 5 reasoning
-                    # tokens, plus 8 cache-read and 2 cache-write tokens. Count
-                    # the tool continuation, but exclude other turns.
+                    # Each model call records 90 input and 20 output tokens (5 of
+                    # them reasoning), plus 8 cache-read and 2 cache-write tokens.
+                    # Count the tool continuation, but exclude other turns.
                     calls = 2 if action == "allow" else 1
                     usage = frame["result"]["usage"]
                     assert usage["inputTokens"] == 90 * calls, usage
@@ -194,7 +194,7 @@ class Editor:
                     assert usage["thoughtTokens"] == 5 * calls, usage
                     assert usage["cachedReadTokens"] == 8 * calls, usage
                     assert usage["cachedWriteTokens"] == 2 * calls, usage
-                    assert usage["totalTokens"] == 125 * calls, usage
+                    assert usage["totalTokens"] == 120 * calls, usage
                 return
 
 
@@ -379,15 +379,41 @@ async def reopen(binary, db, first):
         missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
         assert missing["error"]["code"] == -32002, missing
 
-        forked = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd), mcpServers=[]))
+        # Fork, resume, and load apply `configOptions` like `session/new`; a duplicate changes nothing.
+        plan = {"configId": "mode", "type": "select", "value": "plan"}
+        forked = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd), mcpServers=[],
+                                            configOptions=[plan]))
         fork = forked["result"]["sessionId"]
-        assert fork != first and "mode" in [o["id"] for o in forked["result"]["configOptions"]], forked
+        assert fork != first and option(forked["result"], "mode")["currentValue"] == "plan", forked
         await c.commands(fork)
         await c.result("session/resume", sessionId=first, cwd=str(cwd), mcpServers=[], additionalDirectories=[])
         await c.commands(first)
         listed = await c.listed(cwd)
         assert listed[first].get("additionalDirectories", []) == [], listed
         assert listed[fork]["additionalDirectories"] == roots, listed
+        # A fork with a rejected `cwd` creates no session.
+        bad = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd / "missing"), mcpServers=[],
+                                         configOptions=[plan]))
+        assert bad["error"]["code"] == -32602 and set(await c.listed(cwd)) == set(listed), bad
+        setup = dict(sessionId=fork, cwd=str(cwd), mcpServers=[], additionalDirectories=roots)
+        for method, mode in (("session/resume", "accept_edits"), ("session/load", "default")):
+            await c.result("session/close", sessionId=fork)
+            before = option(await c.result("session/options", cwd=str(cwd), sessionId=fork), "mode")["currentValue"]
+            entry = {**plan, "value": mode}
+            # A duplicate option, a rejected root, or a rejected `cwd` changes neither the mode nor the roots.
+            for args in ({"configOptions": [entry, entry]},
+                         {"configOptions": [entry], "additionalDirectories": ["relative"]},
+                         {"configOptions": [entry], "additionalDirectories": [], "cwd": str(cwd / "second")}):
+                bad = await c.response(c.request(method, **{**setup, **args}))
+                assert bad["error"]["code"] == -32602, (method, bad)
+                assert (await c.result("session/status", sessionId=fork))["status"] == "saved"
+                kept = await c.result("session/options", cwd=str(cwd), sessionId=fork)
+                assert before != mode and option(kept, "mode")["currentValue"] == before, (method, kept)
+                assert (await c.listed(cwd))[fork]["additionalDirectories"] == roots, (method, args)
+            opened = await c.response(c.request(method, **setup, configOptions=[entry]))
+            assert option(opened["result"], "mode")["currentValue"] == mode, (method, opened)
+            await c.commands(fork)
+        assert fork in await c.listed(cwd)
         assert "result" in await c.response(c.request("session/delete", sessionId=fork))
 
         doomed = (await c.new(cwd, []))["result"]["sessionId"]
