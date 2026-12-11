@@ -109,7 +109,7 @@ export const forkSourceText = (src: ForkSource | undefined, sessions: readonly S
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
   // Full ProtoJSON session snapshots omit busy when it is false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
+  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (row.instructions === undefined) delete merged.instructions; return merged
 }
 
 type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }

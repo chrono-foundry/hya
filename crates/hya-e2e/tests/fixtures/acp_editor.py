@@ -75,6 +75,7 @@ class Editor:
         self.proc = proc
         self.seq = 0
         self.auth_updates = []
+        self.capabilities = {}
 
     def send(self, **frame):
         self.proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
@@ -211,7 +212,7 @@ async def launch(binary, db, version=1, *flags, env=None, model=None):
     req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
-    capabilities = result["agentCapabilities"]
+    capabilities = editor.capabilities = result["agentCapabilities"]
     assert capabilities["loadSession"] is True, result
     assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
@@ -523,8 +524,61 @@ async def editor_main(binary, db, base_url):
                 await editor.proc.wait()
 
 
+async def system_prompts(binary, db):
+    """Drive the ACP lifecycle; Rust checks what the fake model actually received."""
+    cwd = Path.cwd()
+
+    def append(*texts):
+        return {"mode": "append", "content": [{"type": "text", "text": text} for text in texts]}
+
+    original = append("ACP fixture first instruction.", "ACP fixture second instruction.")
+    replacement = append("ACP fixture replacement instruction.")
+    invalid = [dict(original, mode="override"), append(),
+               {"mode": "append", "content": [{"type": "image", "mimeType": "image/png", "data": "AA=="}]},
+               append("x" * (64 * 1024 + 1))]
+    editor = await launch(binary, db)
+    try:
+        assert editor.capabilities["sessionCapabilities"]["systemPrompt"] == {}
+        before = await editor.listed(cwd)
+        for prompt in invalid:
+            failed = await editor.new(cwd, [], systemPrompt=prompt)
+            assert failed["error"]["code"] == -32602, failed
+            assert await editor.listed(cwd) == before
+        opened = await editor.new(cwd, [], systemPrompt=original)
+        session = opened["result"]["sessionId"]
+        await editor.turn(session, "new instructions", "ACP_OK")
+        await editor.result("session/close", sessionId=session)
+
+        params = dict(sessionId=session, cwd=str(cwd), mcpServers=[])
+        for method in ("session/load", "session/resume"):
+            for prompt in invalid:
+                failed = await editor.response(editor.request(method, **params, systemPrompt=prompt))
+                assert failed["error"]["code"] == -32602, failed
+                assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+        await editor.result("session/load", **params)
+        await editor.commands(session)
+        await editor.turn(session, "load retained instructions", "ACP_OK")
+        await editor.result("session/load", **params, systemPrompt=replacement)
+        await editor.commands(session)
+        await editor.turn(session, "load replacement instructions", "ACP_OK")
+        await editor.result("session/resume", **params, systemPrompt=replacement)
+        await editor.commands(session)
+        await editor.turn(session, "resume same instructions", "ACP_OK")
+        fork = (await editor.result("session/fork", **params))["sessionId"]
+        await editor.commands(fork)
+        await editor.turn(fork, "fork inherited instructions", "ACP_OK")
+        editor.proc.stdin.close()
+        assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+            await editor.proc.wait()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--mcp":
         mcp_peer()
+    elif sys.argv[1] == "--system-prompts":
+        asyncio.run(system_prompts(*sys.argv[2:]))
     else:
         asyncio.run(editor_main(*sys.argv[1:]))

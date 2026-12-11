@@ -141,6 +141,21 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(app.terminal.copied).toEqual(["Copyable reply"])
   })
 
+  test("/status shows the current instructions' UTF-8 length and first line only", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", instructions: "Old instructions" }] },
+    })
+    app.backend.sessions[0]!.instructions = "Use café.\nSecond line"
+    await runCmd(app, "/status")
+    const frame = await app.waitForText(/Instructions\s+22 bytes · Use café\./)
+    expect(frame).not.toContain("Old instructions")
+    expect(frame).not.toContain("Second line")
+
+    delete app.backend.sessions[0]!.instructions
+    await runCmd(app, "/status")
+    await app.waitForGone("Instructions")
+  })
+
   test("/resources prints loaded context, skills, and bundles into transcript", async () => {
     app = await renderApp({
       seed: {

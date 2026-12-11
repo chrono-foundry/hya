@@ -7609,6 +7609,10 @@ pub struct SessionInfo {
     #[prost(message, repeated, tag = "26")]
     #[serde(rename = "jobs", skip_serializing_if = "Vec::is_empty")]
     pub jobs: ::prost::alloc::vec::Vec<BackgroundJob>,
+    /// Client instructions appended to the agent's system prompt. Unset when none.
+    #[prost(string, optional, tag = "28")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]
@@ -7729,6 +7733,11 @@ pub struct CreateSessionRequest {
     #[prost(bool, tag = "10")]
     #[serde(rename = "tempChat", skip_serializing_if = "crate::protojson::is_default")]
     pub temp_chat: bool,
+    /// Append client instructions to the system prompt. If set, must be
+    /// nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents.
+    #[prost(string, optional, tag = "12")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7830,6 +7839,19 @@ pub struct UpdateSessionRequest {
     #[prost(bool, optional, tag = "7")]
     #[serde(rename = "archived", skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
+    /// Replace client instructions starting with the next turn.
+    /// Unset leaves them unchanged.
+    #[prost(message, optional, tag = "9")]
+    #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
+    pub instructions: ::core::option::Option<SessionInstructionsPatch>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SessionInstructionsPatch {
+    /// New instructions (at most 64 KiB in UTF-8 bytes); empty clears them.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "text", skip_serializing_if = "String::is_empty")]
+    pub text: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

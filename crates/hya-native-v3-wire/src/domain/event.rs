@@ -61,6 +61,7 @@ event_enum! {
         SessionPermissionModeSet { mode: String },
         SessionTitled { title: String },
         SessionMetadataSet { metadata: serde_json::Value },
+        SessionInstructionsSet { text: Option<String> },
         InteractionStarterRecorded { bundle: String },
         SessionArchived { archived: serde_json::Number },
         SessionUnarchived {},

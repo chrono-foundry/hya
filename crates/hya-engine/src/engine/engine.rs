@@ -12,6 +12,8 @@ mod round_rebind_tests;
 mod scope_binding;
 mod scoped_grants;
 mod session_hooks;
+#[cfg(test)]
+mod session_instructions_tests;
 mod session_state;
 mod shell;
 mod stream_governor;
@@ -65,7 +67,7 @@ pub use {
     permissions::StepApprovalBatch,
     scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
     scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
-    session_state::CreateSession,
+    session_state::{CreateSession, MAX_SESSION_INSTRUCTIONS_BYTES},
     shell::{ClaimedUserTool, ShellTurnOutcome},
     stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
     turn::{
