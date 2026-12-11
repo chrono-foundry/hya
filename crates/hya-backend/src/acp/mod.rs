@@ -185,6 +185,56 @@ async fn next_events(
     Ok((p.next_seq > since).then_some((p.next_seq, p.events)))
 }
 
+fn defaults_http() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+/// Whether the daemon at `url` has the session-defaults route. `hya acp` also accepts
+/// daemons from before it; those answer 404 for the path.
+async fn serves_session_defaults(url: &str) -> reqwest::Result<bool> {
+    let probe = defaults_http()?
+        .get(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .send()
+        .await?;
+    Ok(probe.status() != reqwest::StatusCode::NOT_FOUND)
+}
+async fn session_defaults(
+    url: &str,
+    req: &AcpSessionDefaultsRequest,
+) -> Result<AcpSessionDefaultsResponse> {
+    let response = defaults_http()
+        .map_err(Error::into_internal_error)?
+        .post(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
+        .json(req)
+        .send()
+        .await
+        .map_err(Error::into_internal_error)?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or_default();
+        let error = &body["error"];
+        // A missing route answers 404 without the API's error body.
+        if status == reqwest::StatusCode::NOT_FOUND && error.is_null() {
+            return Err(Error::method_not_found().data(
+                "the running hya daemon is older than this `hya acp` and does not serve `session/options`; run `hya server restart` for this database",
+            ));
+        }
+        return Err(api(SdkError::Api {
+            code: error["code"].as_str().unwrap_or_default().into(),
+            message: error["message"]
+                .as_str()
+                .map_or_else(|| status.to_string(), str::to_owned),
+        }));
+    }
+    response
+        .json::<AcpSessionDefaultsResponse>()
+        .await
+        .map_err(Error::into_internal_error)
+}
+
 async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
     let bad = || inv("cwd must be an existing absolute directory");
     cwd.is_absolute().then_some(()).ok_or_else(bad)?;
@@ -603,6 +653,8 @@ struct Agent {
     backend: Arc<Backend>,
     model: Option<String>,
     temp: bool,
+    /// The daemon found at startup serves the session-defaults route.
+    options: bool,
     client: OnceLock<ClientCapabilities>,
     last_auth: tokio::sync::Mutex<Option<AuthStatusResponse>>,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -694,7 +746,7 @@ impl Agent {
             .title(SessionTitleCapabilities::new())
             .archive(SessionArchiveCapabilities::new())
             .status(SessionStatusCapabilities::new())
-            .options(SessionOptionsCapabilities::new())
+            .options(self.options.then(SessionOptionsCapabilities::new))
             .fork((!self.temp).then(SessionForkCapabilities::new));
         let p = PromptCapabilities::new().image(true).embedded_context(true);
         let m = McpCapabilities::new().http(true).sse(true);
@@ -806,38 +858,12 @@ impl Agent {
             let info = sok(&id.0, sdk.get_session(&id.0).await)?;
             Config::read(&sdk, &info).await?
         } else {
-            let call = async {
-                let response = reqwest::Client::builder()
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(Error::into_internal_error)?
-                    .post(format!("{url}{ACP_SESSION_DEFAULTS_PATH}"))
-                    .json(&AcpSessionDefaultsRequest {
-                        workdir: dir.into(),
-                        model: self.model.clone().unwrap_or_default(),
-                        temp_chat: self.temp,
-                    })
-                    .send()
-                    .await
-                    .map_err(Error::into_internal_error)?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let body: Value = response.json().await.map_err(Error::into_internal_error)?;
-                    let error = &body["error"];
-                    return Err(api(SdkError::Api {
-                        code: error["code"].as_str().unwrap_or_default().into(),
-                        message: error["message"]
-                            .as_str()
-                            .map_or_else(|| status.to_string(), str::to_owned),
-                    }));
-                }
-                response
-                    .json::<AcpSessionDefaultsResponse>()
-                    .await
-                    .map_err(Error::into_internal_error)
+            let req = AcpSessionDefaultsRequest {
+                workdir: dir.into(),
+                model: self.model.clone().unwrap_or_default(),
+                temp_chat: self.temp,
             };
+            let call = session_defaults(&url, &req);
             let (defaults, models) = tokio::try_join!(call, usable_models(&sdk))?;
             let mut cfg = Config(
                 defaults.modes,
@@ -1492,8 +1518,8 @@ fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensReco
         *sum.thought_tokens.get_or_insert(0) += usage.reasoning;
         *sum.cached_read_tokens.get_or_insert(0) += usage.cache_read;
         *sum.cached_write_tokens.get_or_insert(0) += usage.cache_write;
-        sum.total_tokens +=
-            usage.input + usage.output + usage.reasoning + usage.cache_read + usage.cache_write;
+        // `output` already includes `reasoning` (hya.v2 `TokenUsage`).
+        sum.total_tokens += usage.input + usage.cache_read + usage.cache_write + usage.output;
     }
 }
 
@@ -2328,6 +2354,7 @@ pub(super) async fn run(
         semver::Version::parse(ver).is_ok_and(|v| v >= semver::Version::new(0, 54, 0)),
         "ACP requires hya backend 0.54.0 or newer (found {ver}). Run `hya server restart` for this database."
     );
+    let options = serves_session_defaults(&url).await?;
     let agent = Arc::new(Agent {
         backend: Arc::new(Backend {
             spec: Some(spec),
@@ -2335,6 +2362,7 @@ pub(super) async fn run(
         }),
         model,
         temp,
+        options,
         ..Default::default()
     });
     let res = endpoint(&agent).connect_to(Stdio::new()).await;
@@ -2367,9 +2395,9 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r)));
     let b = open!(b, r: NewSessionRequest, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
-    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, Vec::new(), |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, Vec::new(), |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, Vec::new(), |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
     let b = on!(b, a, |r: SessionOptionsRequest, rp, _| rp
         .respond_with_result(a.options(r).await));
     let b = on!(b, a, |r: ListSessionsRequest, rp, _| rp
@@ -2482,8 +2510,8 @@ mod tests {
                     message: message.into(),
                     usage: Some(pb::TokenUsage {
                         input: factor,
-                        output: factor * 2,
-                        reasoning: factor * 3,
+                        output: factor * 3,
+                        reasoning: factor * 2,
                         cache_read: factor * 4,
                         cache_write: factor * 5,
                         ..Default::default()
@@ -2496,8 +2524,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response).unwrap()["usage"],
             json!({
-                "totalTokens": 45, "inputTokens": 3, "outputTokens": 6,
-                "thoughtTokens": 9, "cachedReadTokens": 12, "cachedWriteTokens": 15
+                "totalTokens": 39, "inputTokens": 3, "outputTokens": 9,
+                "thoughtTokens": 6, "cachedReadTokens": 12, "cachedWriteTokens": 15
             })
         );
     }
@@ -2564,6 +2592,55 @@ mod tests {
             .unwrap();
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["agentCapabilities"]["auth"]["status"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn session_options_need_a_daemon_with_the_defaults_route() {
+        use axum::{Json, Router, routing::post};
+
+        async fn daemon(app: Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+        let defaults = || async {
+            Json(AcpSessionDefaultsResponse {
+                permission_mode: "default".into(),
+                model: None,
+                modes: Vec::new(),
+            })
+        };
+        // A daemon from before the route answers 404 for its path.
+        let old = daemon(Router::new()).await;
+        let new = daemon(Router::new().route(ACP_SESSION_DEFAULTS_PATH, post(defaults))).await;
+        let req = AcpSessionDefaultsRequest {
+            workdir: "/w".into(),
+            model: String::new(),
+            temp_chat: false,
+        };
+        for (url, served) in [(old, false), (new, true)] {
+            assert_eq!(serves_session_defaults(&url).await.unwrap(), served);
+            let agent = Agent {
+                options: served,
+                ..Default::default()
+            };
+            let caps = agent
+                .initialize(InitializeRequest::new(ProtocolVersion::V1))
+                .unwrap();
+            let wire = serde_json::to_value(caps).unwrap();
+            let advertised = &wire["agentCapabilities"]["sessionCapabilities"]["options"];
+            assert_eq!(advertised.is_object(), served, "{wire}");
+            match session_defaults(&url, &req).await {
+                Ok(found) => assert!(served && found.permission_mode == "default"),
+                Err(e) => {
+                    assert!(!served);
+                    assert_eq!(e.code, Error::method_not_found().code);
+                    let why = e.data.unwrap().to_string();
+                    assert!(why.contains("hya server restart"), "{why}");
+                }
+            }
+        }
     }
 
     #[test]
