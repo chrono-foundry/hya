@@ -9,15 +9,16 @@ on:
     # change after the current version is already tagged.
     branches: [main]
   pull_request:
-    # Same-repo PRs labelled `release` pre-build all 3 targets before merge so
-    # tagging main immediately after merge hits the ~12-14s fast-release path.
+    # Same-repo PRs targeting main and labelled `release` pre-build all 3 targets
+    # before merge so tagging main immediately after merge hits the ~12-14s fast-release path.
+    branches: [main]
     types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
@@ -54,11 +55,15 @@ jobs:
             exit 1
           fi
           version="${BASH_REMATCH[1]}"
-          # Release only commits that main contains and that passed ci-gate.
+          # Release only commits that main contains and whose latest canonical ci.yml
+          # run on $GITHUB_SHA succeeded with a matching github-actions ci-gate check.
           compare_path="compare/$GITHUB_SHA...main?per_page=1"
+          ci_runs_path="actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=100"
           checks_path="commits/$GITHUB_SHA/check-runs?check_name=ci-gate&status=completed&per_page=100"
-          python3 - "$version" "$compare_path" "$checks_path" <<'PY'
+          python3 - "$version" "$compare_path" "$ci_runs_path" "$checks_path" <<'PY'
+          # release-script: fast-validate
           import concurrent.futures
+          import hashlib
           import json
           import os
           import re
@@ -66,15 +71,22 @@ jobs:
           import urllib.error
           import urllib.request
 
-          version, compare_path, checks_path = sys.argv[1], sys.argv[2], sys.argv[3]
-          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+          version, compare_path, ci_runs_path, checks_path = (
+              sys.argv[1],
+              sys.argv[2],
+              sys.argv[3],
+              sys.argv[4],
+          )
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
           token = os.environ["GH_TOKEN"]
           sha = os.environ["GITHUB_SHA"]
           tag = os.environ["GITHUB_REF_NAME"]
 
-          def fetch(path, raw=False):
+          def fetch(path, mode="json"):
               url = f"{api_base}/{path}"
-              accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
+              accept = "application/vnd.github.raw+json" if mode in ("text", "bytes") else "application/vnd.github+json"
               req = urllib.request.Request(
                   url,
                   headers={
@@ -86,11 +98,14 @@ jobs:
               )
               try:
                   with urllib.request.urlopen(req, timeout=30) as resp:
-                      body = resp.read().decode("utf-8")
+                      raw = resp.read()
               except urllib.error.HTTPError as exc:
                   detail = exc.read().decode("utf-8", errors="replace")
                   raise SystemExit(f"GitHub API {path} failed ({exc.code}): {detail}")
-              return body if raw else json.loads(body)
+              if mode == "bytes":
+                  return raw
+              text = raw.decode("utf-8")
+              return text if mode == "text" else json.loads(text)
 
           def parse_toml_section_value(text, section, key):
               in_section = section is None
@@ -107,13 +122,13 @@ jobs:
                           return m.group(1)
               return None
 
-          def resolve_backend_version(root_cargo, backend_cargo):
-              direct = parse_toml_section_value(backend_cargo, "package", "version")
+          def resolve_crate_version(root_cargo, crate_cargo):
+              direct = parse_toml_section_value(crate_cargo, "package", "version")
               if direct is not None:
                   return direct
               in_pkg = False
               uses_workspace = False
-              for raw_line in backend_cargo.splitlines():
+              for raw_line in crate_cargo.splitlines():
                   line = raw_line.split("#", 1)[0].strip()
                   if line.startswith("[") and line.endswith("]"):
                       in_pkg = line[1:-1].strip() == "package"
@@ -132,18 +147,21 @@ jobs:
               return tuple(int(part) for part in v.split("-", 1)[0].split("."))
 
           requests = {
-              "compare": (compare_path, False),
-              "checks": (checks_path, False),
-              "commit": (f"commits/{sha}", False),
-              "versions": (f"contents/versions.toml?ref={sha}", True),
-              "root_cargo": (f"contents/Cargo.toml?ref={sha}", True),
-              "backend_cargo": (f"contents/crates/hya-backend/Cargo.toml?ref={sha}", True),
-              "frontend": (f"contents/packages/hya-tui/frontend-version.ts?ref={sha}", True),
-              "changelog": (f"contents/CHANGELOG.md?ref={sha}", True),
+              "compare": (compare_path, "json"),
+              "ci_runs": (ci_runs_path, "json"),
+              "checks": (checks_path, "json"),
+              "commit": (f"commits/{sha}", "json"),
+              "versions": (f"contents/versions.toml?ref={sha}", "text"),
+              "root_cargo": (f"contents/Cargo.toml?ref={sha}", "text"),
+              "backend_cargo": (f"contents/crates/hya-backend/Cargo.toml?ref={sha}", "text"),
+              "sdk_cargo": (f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}", "text"),
+              "frontend": (f"contents/packages/hya-tui/frontend-version.ts?ref={sha}", "text"),
+              "changelog": (f"contents/CHANGELOG.md?ref={sha}", "text"),
+              "workflow": (f"contents/.github/workflows/release.yml?ref={sha}", "bytes"),
           }
           results = {}
-          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-              futures = {k: pool.submit(fetch, p, r) for k, (p, r) in requests.items()}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
+              futures = {k: pool.submit(fetch, p, m) for k, (p, m) in requests.items()}
               for k, fut in futures.items():
                   results[k] = fut.result()
 
@@ -153,14 +171,49 @@ jobs:
                   f"release tag '{tag}' points at {sha}, which is not on main (compare status: {status})"
               )
 
-          check_runs = results["checks"].get("check_runs", [])
-          if not any(r.get("conclusion") == "success" for r in check_runs):
+          ci_runs = [
+              r
+              for r in results["ci_runs"].get("workflow_runs", [])
+              if (r.get("head_repository") or {}).get("full_name") == repo
+              and r.get("head_sha") == sha
+              and r.get("status") == "completed"
+              and r.get("event") in ("push", "workflow_dispatch")
+          ]
+          if not ci_runs:
               raise SystemExit(
-                  f"release tag '{tag}': ci-gate has not succeeded on {sha}; rerun this workflow once it is green"
+                  f"release tag '{tag}': no completed canonical ci.yml push/workflow_dispatch run found on {sha}"
+              )
+          latest_ci_run = max(
+              ci_runs,
+              key=lambda r: (r.get("created_at") or "", r.get("run_number") or 0, r.get("id") or 0),
+          )
+          latest_ci_run_id = latest_ci_run.get("id")
+          if latest_ci_run.get("conclusion") != "success":
+              raise SystemExit(
+                  f"release tag '{tag}': latest canonical ci.yml run {latest_ci_run_id} on {sha} "
+                  f"concluded with '{latest_ci_run.get('conclusion')}' (expected 'success')"
               )
 
-          cargo_version = resolve_backend_version(results["root_cargo"], results["backend_cargo"])
+          expected_details_prefix = f"{server_url}/{repo}/actions/runs/{latest_ci_run_id}/"
+          check_runs = results["checks"].get("check_runs", [])
+          matching_gate = any(
+              r.get("name", "ci-gate") == "ci-gate"
+              and (r.get("app") or {}).get("slug") == "github-actions"
+              and r.get("status", "completed") == "completed"
+              and r.get("conclusion") == "success"
+              and (r.get("details_url") or "").startswith(expected_details_prefix)
+              for r in check_runs
+          )
+          if not matching_gate:
+              raise SystemExit(
+                  f"release tag '{tag}': no green github-actions ci-gate check-run bound to "
+                  f"latest canonical ci.yml run {latest_ci_run_id} on {sha}"
+              )
+
+          cargo_version = resolve_crate_version(results["root_cargo"], results["backend_cargo"])
+          sdk_version = resolve_crate_version(results["root_cargo"], results["sdk_cargo"])
           manifest_version = parse_toml_section_value(results["versions"], None, "version")
+          abi_version = parse_toml_section_value(results["versions"], None, "abi_version")
           minimum_backend = parse_toml_section_value(results["versions"], None, "minimum_backend_version")
           fe_ver_m = re.search(r'export const frontendVersion\s*=\s*"([^"]+)"', results["frontend"])
           fe_min_m = re.search(r'export const minimumBackendVersion\s*=\s*"([^"]+)"', results["frontend"])
@@ -173,6 +226,10 @@ jobs:
               raise SystemExit(f"versions.toml version '{manifest_version}' != tag version '{version}'")
           if frontend_version != version:
               raise SystemExit(f"frontend-version.ts frontendVersion '{frontend_version}' != tag version '{version}'")
+          if not abi_version:
+              raise SystemExit("versions.toml abi_version is missing")
+          if not sdk_version:
+              raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
           if not minimum_backend or frontend_minimum != minimum_backend:
               raise SystemExit(
                   f"minimum_backend_version mismatch: versions.toml='{minimum_backend}' vs frontend='{frontend_minimum}'"
@@ -199,10 +256,17 @@ jobs:
               fh.write(footer)
 
           tag_tree_sha = results["commit"]["commit"]["tree"]["sha"]
+          tag_workflow_sha256 = hashlib.sha256(results["workflow"]).hexdigest()
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
               fh.write(f"VERSION={version}\n")
+              fh.write(f"ABI_VERSION={abi_version}\n")
+              fh.write(f"SDK_VERSION={sdk_version}\n")
               fh.write(f"TAG_TREE_SHA={tag_tree_sha}\n")
-          print(f"Validated {tag} (commit={sha[:12]}, tree={tag_tree_sha[:12]})")
+              fh.write(f"TAG_WORKFLOW_SHA256={tag_workflow_sha256}\n")
+          print(
+              f"Validated {tag} (commit={sha[:12]}, tree={tag_tree_sha[:12]}, "
+              f"abi={abi_version}, sdk={sdk_version}, ci_run={latest_ci_run_id})"
+          )
           PY
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -214,213 +278,897 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          donor_json="$RUNNER_TEMP/donor-artifacts.json"
-          python3 - "$donor_json" <<'PY'
+          donor_ready="$RUNNER_TEMP/donor-ready.json"
+          rm -f "$donor_ready"
+          python3 - "$donor_ready" <<'PY'
+          # release-script: fast-donor-acquire
           import concurrent.futures
+          import hashlib
+          import io
           import json
           import os
+          import re
+          import shutil
           import sys
           import time
           import urllib.error
+          import urllib.parse
           import urllib.request
+          import zipfile
 
           out_path = sys.argv[1]
-          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
           repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
           token = os.environ["GH_TOKEN"]
           github_sha = os.environ["GITHUB_SHA"]
+          version = os.environ["VERSION"]
+          abi_version = os.environ["ABI_VERSION"]
+          sdk_version = os.environ["SDK_VERSION"]
           tag_tree_sha = os.environ["TAG_TREE_SHA"]
+          tag_workflow_sha256 = os.environ["TAG_WORKFLOW_SHA256"]
           current_run_id = int(os.environ["GITHUB_RUN_ID"])
+          poll_timeout = float(os.environ.get("DONOR_POLL_TIMEOUT_SECONDS", "900"))
+          poll_interval = float(os.environ.get("DONOR_POLL_INTERVAL_SECONDS", "5"))
 
-          REQUIRED_ARTIFACTS = (
-              "release-assets-x86_64-unknown-linux-gnu",
-              "release-assets-aarch64-unknown-linux-gnu",
-              "release-assets-aarch64-apple-darwin",
+          TARGETS = (
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
           )
-          ALLOWED_EVENTS = {"push", "pull_request", "workflow_dispatch", "schedule"}
+          REQUIRED_ARTIFACTS = tuple(f"release-assets-{t}" for t in TARGETS)
           ACTIVE_STATUSES = {"queued", "in_progress", "waiting", "pending", "requested"}
+          SUM_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
+          HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          TAG_BRANCH_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+")
 
-          def api_get(path):
+          class CrossHostNoAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_parts = urllib.parse.urlsplit(req.full_url)
+                      new_parts = urllib.parse.urlsplit(new_req.full_url)
+                      if (old_parts.scheme, old_parts.netloc) != (new_parts.scheme, new_parts.netloc):
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(CrossHostNoAuthRedirect)
+
+          def api_get(path, mode="json", allow_404=False):
+              accept = "application/vnd.github.raw+json" if mode in ("text", "bytes") else "application/vnd.github+json"
               req = urllib.request.Request(
                   f"{api_base}/{path}",
                   headers={
                       "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
+                      "Accept": accept,
                       "X-GitHub-Api-Version": "2022-11-28",
                       "User-Agent": "hya-release-workflow",
                   },
               )
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      raw = resp.read()
+              except urllib.error.HTTPError as exc:
+                  if allow_404 and exc.code == 404:
+                      return None
+                  raise
+              if mode == "bytes":
+                  return raw
+              text = raw.decode("utf-8")
+              return text if mode == "text" else json.loads(text)
+
+          def pr_base_matches_main_repo(pr):
+              base = pr.get("base") or {}
+              if base.get("ref") != "main":
+                  return False
+              base_repo = base.get("repo") or {}
+              full_name = base_repo.get("full_name")
+              if full_name is not None:
+                  return full_name == repo
+              repo_url = (base_repo.get("url") or "").rstrip("/")
+              return bool(repo_url) and repo_url.endswith(f"/repos/{repo}")
+
+          def is_allowed_donor_run(run):
+              if run.get("id") == current_run_id:
+                  return False
+              if (run.get("head_repository") or {}).get("full_name") != repo:
+                  return False
+              event = run.get("event")
+              head_branch = run.get("head_branch") or ""
+              if event in ("push", "schedule", "workflow_dispatch"):
+                  return head_branch == "main"
+              if event == "pull_request":
+                  if not head_branch or TAG_BRANCH_RE.match(head_branch):
+                      return False
+                  prs = run.get("pull_requests") or []
+                  if prs and not any(pr_base_matches_main_repo(pr) for pr in prs):
+                      return False
+                  return True
+              return False
 
           tree_cache = {github_sha: tag_tree_sha}
-          empty_completed_runs = set()
+          wf_sha256_cache = {github_sha: tag_workflow_sha256}
+          base_on_main_cache = {}
+          tried_completed_ids = set()
+          rejected_active_ids = set()
 
           def populate_trees(shas):
-              unknown = [s for s in shas if s and s not in tree_cache]
+              unknown = [s for s in dict.fromkeys(shas) if s and s not in tree_cache]
               if not unknown:
                   return
               def fetch_tree(s):
                   try:
-                      data = api_get(f"commits/{s}")
-                      return s, data.get("commit", {}).get("tree", {}).get("sha")
-                  except urllib.error.HTTPError:
+                      data = api_get(f"commits/{s}", allow_404=True)
+                      return s, (data or {}).get("commit", {}).get("tree", {}).get("sha")
+                  except (urllib.error.HTTPError, urllib.error.URLError):
                       return s, None
               with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
                   for s, t in pool.map(fetch_tree, unknown):
                       tree_cache[s] = t
 
+          def workflow_sha256_at_ref(ref_sha):
+              if ref_sha in wf_sha256_cache:
+                  return wf_sha256_cache[ref_sha]
+              try:
+                  raw = api_get(f"contents/.github/workflows/release.yml?ref={ref_sha}", mode="bytes", allow_404=True)
+              except (urllib.error.HTTPError, urllib.error.URLError):
+                  raw = None
+              digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
+              wf_sha256_cache[ref_sha] = digest
+              return digest
+
+          def is_commit_on_main(ref_sha):
+              if ref_sha in base_on_main_cache:
+                  return base_on_main_cache[ref_sha]
+              try:
+                  cmp_data = api_get(f"compare/{ref_sha}...main?per_page=1", allow_404=True)
+              except (urllib.error.HTTPError, urllib.error.URLError):
+                  cmp_data = None
+              on_main = bool(cmp_data and cmp_data.get("status") in ("identical", "ahead"))
+              base_on_main_cache[ref_sha] = on_main
+              return on_main
+
           def donor_artifacts_for_run(run_id):
-              if run_id in empty_completed_runs:
+              try:
+                  data = api_get(f"actions/runs/{run_id}/artifacts?per_page=30", allow_404=True)
+              except (urllib.error.HTTPError, urllib.error.URLError):
                   return None
-              data = api_get(f"actions/runs/{run_id}/artifacts?per_page=30")
+              if not data:
+                  return None
               found = {}
               for art in data.get("artifacts", []):
                   name = art.get("name")
-                  if name in REQUIRED_ARTIFACTS and not art.get("expired", False):
-                      found[name] = art["archive_download_url"]
+                  url = art.get("archive_download_url")
+                  if name in REQUIRED_ARTIFACTS and url and not art.get("expired", False):
+                      found[name] = url
               if len(found) == len(REQUIRED_ARTIFACTS):
                   return found
-              empty_completed_runs.add(run_id)
               return None
 
-          deadline = time.monotonic() + 1500.0
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def parse_checksum_file(path, expected_names):
+              if not os.path.isfile(path):
+                  raise ValueError(f"missing checksum file {path}")
+              lines = open(path, "r", encoding="utf-8").read().splitlines()
+              if len(lines) != len(expected_names):
+                  raise ValueError(f"{path}: expected {len(expected_names)} lines, got {len(lines)}")
+              parsed = {}
+              for line in lines:
+                  m = SUM_RE.match(line)
+                  if not m:
+                      raise ValueError(f"{path}: malformed checksum line {line!r}")
+                  digest, name = m.group(1), m.group(2)
+                  if name in parsed:
+                      raise ValueError(f"{path}: duplicate entry {name!r}")
+                  parsed[name] = digest
+              if set(parsed.keys()) != set(expected_names):
+                  raise ValueError(
+                      f"{path}: entry mismatch {sorted(parsed.keys())} != {sorted(expected_names)}"
+                  )
+              return parsed, lines
+
+          def safe_extract_zip(zip_bytes, dest_dir):
+              dest_real = os.path.realpath(dest_dir)
+              with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                  for info in zf.infolist():
+                      if info.is_dir():
+                          continue
+                      target_path = os.path.realpath(os.path.join(dest_real, info.filename))
+                      if not (target_path == dest_real or target_path.startswith(dest_real + os.sep)):
+                          raise ValueError(f"unsafe zip path {info.filename!r}")
+                      os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                      with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+
+          def download_and_verify_donor(run, artifacts_map):
+              shutil.rmtree("artifacts", ignore_errors=True)
+              shutil.rmtree("dist", ignore_errors=True)
+              os.makedirs("artifacts", exist_ok=True)
+              os.makedirs("dist", exist_ok=True)
+              try:
+                  def fetch_and_unzip(item):
+                      art_name, art_url = item
+                      req = urllib.request.Request(
+                          art_url,
+                          headers={
+                              "Authorization": f"Bearer {token}",
+                              "Accept": "application/vnd.github+json",
+                              "X-GitHub-Api-Version": "2022-11-28",
+                              "User-Agent": "hya-release-workflow",
+                          },
+                      )
+                      with opener.open(req, timeout=120) as resp:
+                          data = resp.read()
+                      dest = os.path.join("artifacts", art_name)
+                      os.makedirs(dest, exist_ok=True)
+                      safe_extract_zip(data, dest)
+
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                      list(pool.map(fetch_and_unzip, artifacts_map.items()))
+
+                  # Finding 1: verify build-provenance-$TARGET.json for all 3 targets.
+                  for target in TARGETS:
+                      prov_path = os.path.join("artifacts", f"release-assets-{target}", f"build-provenance-{target}.json")
+                      if not os.path.isfile(prov_path):
+                          raise ValueError(f"missing {prov_path}")
+                      with open(prov_path, "r", encoding="utf-8") as fh:
+                          prov = json.load(fh)
+                      if not isinstance(prov, dict):
+                          raise ValueError(f"{prov_path} is not a JSON object")
+                      if prov.get("target") != target:
+                          raise ValueError(f"{prov_path}: target mismatch {prov.get('target')!r} != {target!r}")
+                      if prov.get("source_tree_sha") != tag_tree_sha:
+                          raise ValueError(
+                              f"{prov_path}: source_tree_sha {prov.get('source_tree_sha')!r} != {tag_tree_sha!r}"
+                          )
+                      if prov.get("release_workflow_sha256") != tag_workflow_sha256:
+                          raise ValueError(
+                              f"{prov_path}: release_workflow_sha256 mismatch"
+                          )
+                      if prov.get("event_name") != run.get("event"):
+                          raise ValueError(
+                              f"{prov_path}: event_name {prov.get('event_name')!r} != run event {run.get('event')!r}"
+                          )
+                      if run.get("event") == "pull_request":
+                          pr_base_sha = prov.get("pr_base_sha")
+                          if not isinstance(pr_base_sha, str) or not HEX40_RE.match(pr_base_sha):
+                              raise ValueError(f"{prov_path}: invalid or empty pr_base_sha {pr_base_sha!r}")
+                          if not is_commit_on_main(pr_base_sha):
+                              raise ValueError(
+                                  f"{prov_path}: pull_request base {pr_base_sha[:12]} is not on main"
+                              )
+                          base_wf_sha = workflow_sha256_at_ref(pr_base_sha)
+                          if base_wf_sha != tag_workflow_sha256:
+                              raise ValueError(
+                                  f"{prov_path}: pull_request base {pr_base_sha[:12]} release.yml sha256 mismatch"
+                              )
+
+                  # Finding 4: verify exact per-target checksum manifests and assemble dist/ cleanly.
+                  all_sha_lines = []
+                  all_abi_lines = []
+                  expected_dist_files = {"SHA256SUMS", "ABI-SDK-SHA256SUMS"}
+                  expected_digests = {}
+
+                  for target in TARGETS:
+                      directory = os.path.join("artifacts", f"release-assets-{target}")
+                      archive_name = f"hya-{version}-{target}.tar.xz"
+                      kit_name = f"hya-abi-v3-kit-{abi_version}-{target}.tar.gz"
+                      sdk_name = f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
+                      manifest_name = f"abi-manifest-{target}.json"
+
+                      sha_entries, sha_lines = parse_checksum_file(
+                          os.path.join(directory, f"SHA256SUMS-{target}"),
+                          (f"./{archive_name}", f"./{kit_name}"),
+                      )
+                      abi_entries, abi_lines = parse_checksum_file(
+                          os.path.join(directory, f"ABI-SDK-SHA256SUMS-{target}"),
+                          (f"./{sdk_name}", f"./{kit_name}", f"./{manifest_name}"),
+                      )
+                      if sha_entries[f"./{kit_name}"] != abi_entries[f"./{kit_name}"]:
+                          raise ValueError(f"kit digest mismatch between manifests for {target}")
+
+                      for fname, expected_hex in (
+                          (archive_name, sha_entries[f"./{archive_name}"]),
+                          (kit_name, sha_entries[f"./{kit_name}"]),
+                          (sdk_name, abi_entries[f"./{sdk_name}"]),
+                          (manifest_name, abi_entries[f"./{manifest_name}"]),
+                      ):
+                          src_path = os.path.join(directory, fname)
+                          if not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
+                              raise ValueError(f"missing or empty asset {src_path}")
+                          actual_hex = sha256_file(src_path)
+                          if actual_hex != expected_hex:
+                              raise ValueError(f"digest mismatch for {src_path}: {actual_hex} != {expected_hex}")
+                          shutil.copy2(src_path, os.path.join("dist", fname))
+                          expected_dist_files.add(fname)
+                          expected_digests[fname] = expected_hex
+
+                      all_sha_lines.extend(sha_lines)
+                      all_abi_lines.extend(abi_lines)
+
+                  if len(all_sha_lines) != 6 or len(all_abi_lines) != 9:
+                      raise ValueError(f"unexpected manifest line counts: {len(all_sha_lines)}, {len(all_abi_lines)}")
+
+                  with open(os.path.join("dist", "SHA256SUMS"), "w", encoding="utf-8") as fh:
+                      fh.write("\n".join(all_sha_lines) + "\n")
+                  with open(os.path.join("dist", "ABI-SDK-SHA256SUMS"), "w", encoding="utf-8") as fh:
+                      fh.write("\n".join(all_abi_lines) + "\n")
+
+                  actual_dist_files = set(os.listdir("dist"))
+                  if actual_dist_files != expected_dist_files or len(actual_dist_files) != 14:
+                      raise ValueError(
+                          f"dist/ file set mismatch: got {sorted(actual_dist_files)}, expected {sorted(expected_dist_files)}"
+                      )
+                  for fname, expected_hex in expected_digests.items():
+                      actual_hex = sha256_file(os.path.join("dist", fname))
+                      if actual_hex != expected_hex:
+                          raise ValueError(f"dist/{fname} post-copy digest mismatch")
+
+                  with open(out_path, "w", encoding="utf-8") as fh:
+                      json.dump(
+                          {
+                              "run_id": run["id"],
+                              "event": run.get("event"),
+                              "head_sha": run.get("head_sha"),
+                          },
+                          fh,
+                      )
+                  print(
+                      f"Verified donor hit: run {run['id']} "
+                      f"(event={run.get('event')}, head_sha={str(run.get('head_sha', ''))[:12]})"
+                  )
+                  return True, "ok"
+              except (urllib.error.HTTPError, urllib.error.URLError, zipfile.BadZipFile, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                  shutil.rmtree("artifacts", ignore_errors=True)
+                  shutil.rmtree("dist", ignore_errors=True)
+                  return False, str(exc)
+
+          def is_active_producer_eligible(run):
+              run_id = run["id"]
+              try:
+                  jobs_data = api_get(f"actions/runs/{run_id}/jobs?per_page=100", allow_404=True)
+              except (urllib.error.HTTPError, urllib.error.URLError):
+                  return False
+              if not jobs_data:
+                  return False
+              jobs = jobs_data.get("jobs", [])
+              plan_jobs = [j for j in jobs if j.get("name") == "plan release build"]
+              build_jobs = [j for j in jobs if j.get("name") == "build" or str(j.get("name", "")).startswith("build ")]
+
+              for pj in plan_jobs:
+                  if pj.get("status") == "completed" and pj.get("conclusion") in (
+                      "failure",
+                      "cancelled",
+                      "timed_out",
+                      "skipped",
+                      "action_required",
+                  ):
+                      return False
+
+              if (
+                  plan_jobs
+                  and all(pj.get("status") == "completed" for pj in plan_jobs)
+                  and build_jobs
+                  and all(bj.get("status") == "completed" and bj.get("conclusion") == "skipped" for bj in build_jobs)
+              ):
+                  return False
+
+              for bj in build_jobs:
+                  if bj.get("status") == "completed" and bj.get("conclusion") in (
+                      "failure",
+                      "cancelled",
+                      "timed_out",
+                      "skipped",
+                      "action_required",
+                  ):
+                      return False
+                  for step in bj.get("steps", []):
+                      if step.get("name") == "Mode prebuild" and step.get("status") == "completed":
+                          if step.get("conclusion") in ("skipped", "failure", "cancelled", "timed_out"):
+                              return False
+              return True
+
+          deadline = time.monotonic() + poll_timeout
           while True:
-              exact_runs = api_get(
+              # Phase 1: check exact-SHA completed runs FIRST (0 commits/<sha> calls on hit).
+              exact_completed = api_get(
+                  f"actions/workflows/release.yml/runs?head_sha={github_sha}&status=completed&per_page=100"
+              ).get("workflow_runs", [])
+              for run in exact_completed:
+                  rid = run.get("id")
+                  if rid in tried_completed_ids or not is_allowed_donor_run(run):
+                      continue
+                  if run.get("conclusion") != "success":
+                      continue
+                  artifacts = donor_artifacts_for_run(rid)
+                  if artifacts is None:
+                      tried_completed_ids.add(rid)
+                      continue
+                  ok, reason = download_and_verify_donor(run, artifacts)
+                  if ok:
+                      sys.exit(0)
+                  print(f"Discarding exact-SHA donor run {rid}: {reason}", flush=True)
+                  tried_completed_ids.add(rid)
+
+              # Phase 2: paginate completed runs (up to 3 pages), check artifacts first,
+              # and resolve commits/<head_sha> with NO 30-SHA cutoff.
+              for page in (1, 2, 3):
+                  page_runs = api_get(
+                      f"actions/workflows/release.yml/runs?status=completed&per_page=100&page={page}"
+                  ).get("workflow_runs", [])
+                  eligible = [
+                      r
+                      for r in page_runs
+                      if r.get("id") not in tried_completed_ids
+                      and is_allowed_donor_run(r)
+                      and r.get("conclusion") == "success"
+                  ]
+                  if eligible:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                          art_results = list(pool.map(lambda r: (r, donor_artifacts_for_run(r["id"])), eligible))
+                      with_arts = []
+                      for run, arts in art_results:
+                          if arts is None:
+                              tried_completed_ids.add(run["id"])
+                          else:
+                              with_arts.append((run, arts))
+                      if with_arts:
+                          populate_trees([r.get("head_sha") for r, _ in with_arts])
+                          for run, arts in with_arts:
+                              h = run.get("head_sha")
+                              if h != github_sha and tree_cache.get(h) != tag_tree_sha:
+                                  tried_completed_ids.add(run["id"])
+                                  continue
+                              ok, reason = download_and_verify_donor(run, arts)
+                              if ok:
+                                  sys.exit(0)
+                              print(f"Discarding tree-matched donor run {run['id']}: {reason}", flush=True)
+                              tried_completed_ids.add(run["id"])
+                  if len(page_runs) < 100:
+                      break
+
+              # Phase 3: check active matching producer runs (reject non-producers immediately).
+              if time.monotonic() >= deadline:
+                  break
+              exact_recent = api_get(
                   f"actions/workflows/release.yml/runs?head_sha={github_sha}&per_page=30"
               ).get("workflow_runs", [])
-              recent_runs = api_get(
+              all_recent = api_get(
                   "actions/workflows/release.yml/runs?per_page=100"
               ).get("workflow_runs", [])
-              seen_ids = set()
-              candidates = []
-              for run in exact_runs + recent_runs:
+              seen_active = set()
+              active_candidates = []
+              for run in exact_recent + all_recent:
                   rid = run.get("id")
-                  if rid in seen_ids or rid == current_run_id:
+                  if rid in seen_active or rid in rejected_active_ids:
                       continue
-                  seen_ids.add(rid)
-                  head_repo = (run.get("head_repository") or {}).get("full_name")
-                  if head_repo != repo:
+                  seen_active.add(rid)
+                  if run.get("status") not in ACTIVE_STATUSES or not is_allowed_donor_run(run):
                       continue
-                  if run.get("event") not in ALLOWED_EVENTS:
-                      continue
-                  status = run.get("status")
-                  if status == "completed" and run.get("conclusion") != "success":
-                      continue
-                  if status != "completed" and status not in ACTIVE_STATUSES:
-                      continue
-                  candidates.append(run)
+                  active_candidates.append(run)
 
-              # First check exact head_sha matches, then populate trees for other same-repo runs.
-              non_exact_shas = list(dict.fromkeys(
-                  r.get("head_sha") for r in candidates if r.get("head_sha") != github_sha
-              ))[:30]
-              populate_trees(non_exact_shas)
-
-              matching_completed = []
+              populate_trees([r.get("head_sha") for r in active_candidates if r.get("head_sha") != github_sha])
               matching_active = []
-              for run in candidates:
-                  head_sha = run.get("head_sha")
-                  if head_sha != github_sha and tree_cache.get(head_sha) != tag_tree_sha:
+              for run in active_candidates:
+                  h = run.get("head_sha")
+                  if h != github_sha and tree_cache.get(h) != tag_tree_sha:
                       continue
-                  if run.get("status") == "completed":
-                      matching_completed.append(run)
-                  else:
+                  if is_active_producer_eligible(run):
                       matching_active.append(run)
-
-              for run in matching_completed:
-                  artifacts = donor_artifacts_for_run(run["id"])
-                  if artifacts is not None:
-                      with open(out_path, "w", encoding="utf-8") as fh:
-                          json.dump({"run_id": run["id"], "artifacts": artifacts}, fh)
-                      print(
-                          f"Donor hit: run {run['id']} (event={run['event']}, head_sha={run['head_sha'][:12]})"
-                      )
-                      sys.exit(0)
+                  else:
+                      print(f"Ignoring non-producer active run {run['id']} (0s wait)", flush=True)
+                      rejected_active_ids.add(run["id"])
 
               if matching_active and time.monotonic() < deadline:
                   ids = ", ".join(f"{r['id']}({r['status']})" for r in matching_active)
                   print(f"Waiting for in-flight matching release pre-build run(s): {ids}", flush=True)
-                  time.sleep(5)
+                  time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
                   continue
 
-              print("No completed pre-built release-assets donor found; falling back to build job.")
-              sys.exit(0)
+              break
+
+          print("No valid pre-built release-assets donor found; falling back to build job.")
+          sys.exit(0)
           PY
 
-          if [[ ! -s "$donor_json" ]]; then
+          if [[ ! -s "$donor_ready" ]]; then
             echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          rm -rf artifacts dist
-          mkdir -p artifacts dist
-          # Download all 3 prebuilt target artifacts concurrently while warming
-          # cosign's signing config and ~/.sigstore TUF root before parallel signing.
-          (
-            set -euo pipefail
-            cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
-            cosign initialize
-          ) &
-          prep_pids=("$!")
+          cat <<'PY' > "$RUNNER_TEMP/publish_release.py"
+          # release-script: release-publisher
+          import concurrent.futures
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
 
-          while IFS=$'\t' read -r art_name art_url; do
-            (
-              set -euo pipefail
-              zip_path="$RUNNER_TEMP/${art_name}.zip"
-              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                "$art_url" -o "$zip_path"
-              mkdir -p "artifacts/${art_name}"
-              unzip -q -o "$zip_path" -d "artifacts/${art_name}"
-              rm -f "$zip_path"
-            ) &
-            prep_pids+=("$!")
-          done < <(python3 - "$donor_json" <<'PY'
-          import json, sys
-          data = json.load(open(sys.argv[1]))
-          for name, url in data["artifacts"].items():
-              print(f"{name}\t{url}")
-          PY
+          TARGETS = (
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
           )
+          STABLE_TAG_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
 
-          prep_failed=0
-          for pid in "${prep_pids[@]}"; do
-            if ! wait "$pid"; then
-              prep_failed=1
-            fi
-          done
-          test "$prep_failed" -eq 0
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
+          token = os.environ["GH_TOKEN"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          version = os.environ["VERSION"]
+          abi_version = os.environ["ABI_VERSION"]
+          sdk_version = os.environ["SDK_VERSION"]
+          notes_path = os.environ.get("RELEASE_NOTES_PATH", "RELEASE_NOTES.md")
+          dist_dir = os.environ.get("DIST_DIR", "dist")
+          retry_sleep = float(os.environ.get("UPLOAD_RETRY_SLEEP_SECONDS", "2"))
 
-          targets=0
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
-            directory="artifacts/release-assets-$target"
-            test -d "$directory"
-            targets=$((targets + 1))
-            test -f "$directory/hya-${VERSION}-${target}.tar.xz"
-            test -f "$directory/abi-manifest-${target}.json"
-            (cd "$directory" && shasum -a 256 -c "SHA256SUMS-$target" "ABI-SDK-SHA256SUMS-$target")
-            cat "$directory/SHA256SUMS-$target" >> dist/SHA256SUMS
-            cat "$directory/ABI-SDK-SHA256SUMS-$target" >> dist/ABI-SDK-SHA256SUMS
-            cp "$directory"/*.tar.xz "$directory"/*.tar.gz "$directory/abi-manifest-${target}.json" dist/
-          done
-          test "$targets" -eq 3
+          def expected_asset_groups():
+              data_files = ["SHA256SUMS", "ABI-SDK-SHA256SUMS"]
+              sig_pairs = [("SHA256SUMS.sigstore.json", "SHA256SUMS")]
+              for t in TARGETS:
+                  kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
+                  sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
+                  data_files.extend(
+                      [
+                          f"hya-{version}-{t}.tar.xz",
+                          kit,
+                          sdk,
+                          f"abi-manifest-{t}.json",
+                      ]
+                  )
+                  sig_pairs.append((f"{kit}.sigstore.json", kit))
+                  sig_pairs.append((f"{sdk}.sigstore.json", sdk))
+              return data_files, sig_pairs
 
-          shopt -s nullglob
-          archives=(dist/hya-"${VERSION}"-*.tar.xz)
-          test "${#archives[@]}" -eq 3
-          kits=(dist/hya-abi-v3-kit-*.tar.gz)
-          test "${#kits[@]}" -eq 3
-          sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
-          test "${#sdks[@]}" -eq 3
-          manifests=(dist/abi-manifest-*.json)
-          test "${#manifests[@]}" -eq 3
-          (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def content_type_for(name):
+              if name.endswith(".json"):
+                  return "application/json"
+              if name.endswith(".tar.gz"):
+                  return "application/gzip"
+              if name.endswith(".tar.xz"):
+                  return "application/x-xz"
+              return "application/octet-stream"
+
+          def api_request(method, path, payload=None, full_url=None, raw_bytes=None, content_type=None, timeout=60):
+              url = full_url if full_url is not None else f"{api_base}/{path}"
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "hya-release-workflow",
+              }
+              data = None
+              if raw_bytes is not None:
+                  data = raw_bytes
+                  headers["Content-Type"] = content_type or "application/octet-stream"
+                  headers["Content-Length"] = str(len(raw_bytes))
+              elif payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      body = resp.read()
+                      if not body:
+                          return None
+                      return json.loads(body.decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API {method} {url} failed ({exc.code}): {detail}") from exc
+
+          def list_all_releases():
+              releases = []
+              page = 1
+              while True:
+                  batch = api_request("GET", f"releases?per_page=100&page={page}") or []
+                  releases.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return releases
+
+          def compute_should_make_latest(releases):
+              if "-" in version:
+                  return False
+              cur_match = STABLE_TAG_RE.match(tag)
+              if not cur_match:
+                  return False
+              cur_ver = tuple(int(p) for p in cur_match.groups())
+              for rel in releases:
+                  if rel.get("draft") or rel.get("prerelease"):
+                      continue
+                  other_tag = rel.get("tag_name") or ""
+                  if other_tag == tag:
+                      continue
+                  m = STABLE_TAG_RE.match(other_tag)
+                  if not m:
+                      continue
+                  if tuple(int(p) for p in m.groups()) > cur_ver:
+                      return False
+              return True
+
+          def find_existing_release(releases):
+              matches = [r for r in releases if r.get("tag_name") == tag]
+              for r in matches:
+                  if r.get("draft") is False:
+                      return r
+              return matches[0] if matches else None
+
+          def assets_by_name(release):
+              grouped = {}
+              for asset in release.get("assets", []):
+                  grouped.setdefault(asset.get("name"), []).append(asset)
+              return grouped
+
+          def local_meta_for(files):
+              meta = {}
+              for name in files:
+                  path = os.path.join(dist_dir, name)
+                  if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                      raise SystemExit(f"Expected local release asset missing or empty: {path}")
+                  meta[name] = (os.path.getsize(path), f"sha256:{sha256_file(path)}")
+              return meta
+
+          def is_complete_public_release(release, data_meta, sig_names):
+              if not release or release.get("draft") is not False:
+                  return False
+              grouped = assets_by_name(release)
+              for name, (size, digest) in data_meta.items():
+                  entries = grouped.get(name, [])
+                  if len(entries) != 1:
+                      return False
+                  a = entries[0]
+                  if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
+                      return False
+              for name in sig_names:
+                  entries = grouped.get(name, [])
+                  if len(entries) != 1:
+                      return False
+                  a = entries[0]
+                  if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+                      return False
+              return True
+
+          def upload_base_for(release):
+              upload_url = release.get("upload_url")
+              if upload_url:
+                  return re.sub(r"\{[^}]*\}$", "", upload_url)
+              return f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets"
+
+          def delete_assets_named(release_id, assets):
+              for asset in assets:
+                  aid = asset.get("id")
+                  if aid is not None:
+                      api_request("DELETE", f"releases/assets/{aid}")
+
+          def upload_one_asset(release_id, upload_base, name, initial_stale):
+              path = os.path.join(dist_dir, name)
+              with open(path, "rb") as fh:
+                  payload = fh.read()
+              ctype = content_type_for(name)
+              target_url = f"{upload_base}?name={urllib.parse.quote(name, safe='')}"
+              stale = list(initial_stale)
+              for attempt in range(1, 4):
+                  if stale:
+                      delete_assets_named(release_id, stale)
+                      stale = []
+                  try:
+                      return api_request(
+                          "POST",
+                          None,
+                          full_url=target_url,
+                          raw_bytes=payload,
+                          content_type=ctype,
+                          timeout=180,
+                      )
+                  except (RuntimeError, urllib.error.URLError, TimeoutError) as exc:
+                      if attempt == 3:
+                          raise SystemExit(f"Failed to upload release asset {name} after 3 attempts: {exc}")
+                      time.sleep(retry_sleep)
+                      refreshed = api_request("GET", f"releases/{release_id}")
+                      stale = assets_by_name(refreshed).get(name, [])
+
+          mode = sys.argv[1]
+          data_files, sig_pairs = expected_asset_groups()
+          sig_names = [s for s, _ in sig_pairs]
+          data_meta = local_meta_for(data_files)
+
+          releases = list_all_releases()
+          existing = find_existing_release(releases)
+
+          if mode == "--check-noop":
+              marker_path = sys.argv[2]
+              if is_complete_public_release(existing, data_meta, sig_names):
+                  with open(marker_path, "w", encoding="utf-8") as fh:
+                      fh.write("noop=true\n")
+                  print(
+                      f"Release {tag} is already published and complete with all 21 verified assets; "
+                      "skipping signing and upload (idempotent no-op)."
+                  )
+              sys.exit(0)
+
+          if mode != "--publish":
+              raise SystemExit(f"Unknown mode: {mode}")
+
+          sig_meta = local_meta_for(sig_names)
+          if is_complete_public_release(existing, data_meta, sig_names):
+              print(f"Release {tag} is already published and complete with all 21 verified assets (idempotent no-op).")
+              sys.exit(0)
+
+          should_make_latest = compute_should_make_latest(releases)
+          is_prerelease = "-" in version
+          with open(notes_path, "r", encoding="utf-8") as fh:
+              release_notes = fh.read()
+
+          if existing is None:
+              release = api_request(
+                  "POST",
+                  "releases",
+                  payload={
+                      "tag_name": tag,
+                      "target_commitish": sha,
+                      "name": tag,
+                      "body": release_notes,
+                      "draft": True,
+                      "prerelease": is_prerelease,
+                  },
+              )
+              if not release or release.get("draft") is not True or not release.get("id"):
+                  raise SystemExit(f"Expected new draft release for {tag}, got: {release}")
+          else:
+              release = existing
+
+          release_id = release["id"]
+          is_draft = bool(release.get("draft", False))
+          upload_base = upload_base_for(release)
+          existing_grouped = assets_by_name(release)
+
+          # Phase 1: upload missing/mismatched deterministic data assets FIRST.
+          data_to_upload = []
+          for name in data_files:
+              size, digest = data_meta[name]
+              entries = existing_grouped.get(name, [])
+              if (
+                  len(entries) == 1
+                  and entries[0].get("state") == "uploaded"
+                  and entries[0].get("size") == size
+                  and entries[0].get("digest") == digest
+              ):
+                  continue
+              data_to_upload.append((name, entries))
+
+          uploaded_data = {name for name, _ in data_to_upload}
+          if data_to_upload:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                  futs = [
+                      pool.submit(upload_one_asset, release_id, upload_base, name, stale)
+                      for name, stale in data_to_upload
+                  ]
+                  for fut in futs:
+                      fut.result()
+
+          # Phase 2: upload .sigstore.json assets AFTER deterministic data assets succeed.
+          sigs_to_upload = []
+          for sig_name, target_name in sig_pairs:
+              entries = existing_grouped.get(sig_name, [])
+              keep_existing = (
+                  not is_draft
+                  and target_name not in uploaded_data
+                  and len(entries) == 1
+                  and entries[0].get("state") == "uploaded"
+                  and (entries[0].get("size") or 0) > 0
+              )
+              if not keep_existing:
+                  sigs_to_upload.append((sig_name, entries))
+
+          uploaded_sigs = {name for name, _ in sigs_to_upload}
+          if sigs_to_upload:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+                  futs = [
+                      pool.submit(upload_one_asset, release_id, upload_base, name, stale)
+                      for name, stale in sigs_to_upload
+                  ]
+                  for fut in futs:
+                      fut.result()
+
+          # Phase 3: re-fetch release and verify all 21 expected assets before publishing.
+          verified = api_request("GET", f"releases/{release_id}")
+          verified_grouped = assets_by_name(verified)
+          for name, (size, digest) in data_meta.items():
+              entries = verified_grouped.get(name, [])
+              if len(entries) != 1:
+                  raise SystemExit(f"Verification failed for {name}: expected 1 asset, found {len(entries)}")
+              a = entries[0]
+              if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
+                  raise SystemExit(
+                      f"Verification failed for {name}: state={a.get('state')}, size={a.get('size')}!={size}, "
+                      f"digest={a.get('digest')}!={digest}"
+                  )
+          for sig_name in sig_names:
+              entries = verified_grouped.get(sig_name, [])
+              if len(entries) != 1:
+                  raise SystemExit(f"Verification failed for {sig_name}: expected 1 asset, found {len(entries)}")
+              a = entries[0]
+              if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+                  raise SystemExit(f"Verification failed for {sig_name}: state={a.get('state')}, size={a.get('size')}")
+              if sig_name in uploaded_sigs:
+                  size, digest = sig_meta[sig_name]
+                  if a.get("size") != size or (a.get("digest") is not None and a.get("digest") != digest):
+                      raise SystemExit(
+                          f"Verification failed for uploaded {sig_name}: size={a.get('size')}!={size}, "
+                          f"digest={a.get('digest')}!={digest}"
+                      )
+
+          # Phase 4: atomically publish release with semver-aware make_latest.
+          published = api_request(
+              "PATCH",
+              f"releases/{release_id}",
+              payload={
+                  "tag_name": tag,
+                  "name": tag,
+                  "body": release_notes,
+                  "draft": False,
+                  "prerelease": is_prerelease,
+                  "make_latest": "true" if should_make_latest else "false",
+              },
+          )
+          if not published or published.get("draft") is not False or published.get("tag_name") != tag:
+              raise SystemExit(f"Atomic publish failed for {tag}: response draft={published.get('draft') if published else None}")
+          print(
+              f"Published release {tag} (id={release_id}, prerelease={is_prerelease}, "
+              f"make_latest={should_make_latest}, assets=21)"
+          )
+          PY
+
+          noop_marker="$RUNNER_TEMP/release-noop.txt"
+          rm -f "$noop_marker"
+          python3 "$RUNNER_TEMP/publish_release.py" --check-noop "$noop_marker"
+          if [[ -s "$noop_marker" ]]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Warm cosign's signing config and ~/.sigstore TUF root before parallel signing.
+          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+          cosign initialize
 
           # hya update verifies SHA256SUMS.sigstore.json before it trusts SHA256SUMS.
           # Rekor v2 plus a TSA timestamp; hya's pinned trusted root covers both.
+          sign_targets=(
+            "dist/SHA256SUMS"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-aarch64-apple-darwin.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-aarch64-apple-darwin.tar.gz"
+          )
           sign_pids=()
-          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
+          for archive in "${sign_targets[@]}"; do
             (
               set -euo pipefail
               for attempt in 1 2 3; do
@@ -441,24 +1189,11 @@ jobs:
             fi
           done
           test "$sign_failed" -eq 0
-          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
+          for archive in "${sign_targets[@]}"; do
             test -s "${archive}.sigstore.json"
           done
 
-          release_flags=(--repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md)
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            create_flags=("${release_flags[@]}" --prerelease --latest=false)
-            edit_flags=("${release_flags[@]}" --prerelease --latest=false)
-          else
-            create_flags=("${release_flags[@]}" --latest)
-            edit_flags=("${release_flags[@]}" --prerelease=false --latest)
-          fi
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" "${edit_flags[@]}"
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${create_flags[@]}"
-          fi
+          python3 "$RUNNER_TEMP/publish_release.py" --publish
           echo "published=true" >> "$GITHUB_OUTPUT"
 
   plan:
@@ -467,6 +1202,7 @@ jobs:
       github.ref_type != 'tag' &&
       (github.event_name != 'pull_request' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == 'main' &&
           contains(github.event.pull_request.labels.*.name, 'release')))
     runs-on: ubuntu-22.04
     permissions:
@@ -487,31 +1223,50 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          # release-script: plan-classify
           import concurrent.futures
+          import hashlib
+          import io
           import json
           import os
           import re
           import urllib.error
+          import urllib.parse
           import urllib.request
+          import zipfile
 
-          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
           repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
           token = os.environ["GH_TOKEN"]
           check_sha = os.environ["CHECK_SHA"]
           event_name = os.environ["EVENT_NAME"]
           push_before = os.environ.get("PUSH_BEFORE", "")
           current_run_id = int(os.environ["GITHUB_RUN_ID"])
 
-          REQUIRED_ARTIFACTS = (
-              "release-assets-x86_64-unknown-linux-gnu",
-              "release-assets-aarch64-unknown-linux-gnu",
-              "release-assets-aarch64-apple-darwin",
+          TARGETS = (
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
           )
-          ALLOWED_EVENTS = {"push", "pull_request", "workflow_dispatch", "schedule"}
+          REQUIRED_ARTIFACTS = tuple(f"release-assets-{t}" for t in TARGETS)
+          HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          TAG_BRANCH_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+")
 
-          def fetch(path, raw=False, allow_404=False):
+          class CrossHostNoAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_parts = urllib.parse.urlsplit(req.full_url)
+                      new_parts = urllib.parse.urlsplit(new_req.full_url)
+                      if (old_parts.scheme, old_parts.netloc) != (new_parts.scheme, new_parts.netloc):
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(CrossHostNoAuthRedirect)
+
+          def fetch(path, mode="json", allow_404=False, optional=False):
               url = f"{api_base}/{path}"
-              accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
+              accept = "application/vnd.github.raw+json" if mode in ("text", "bytes") else "application/vnd.github+json"
               req = urllib.request.Request(
                   url,
                   headers={
@@ -522,14 +1277,50 @@ jobs:
                   },
               )
               try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      body = resp.read().decode("utf-8")
+                  with opener.open(req, timeout=30) as resp:
+                      raw = resp.read()
               except urllib.error.HTTPError as exc:
-                  if allow_404 and exc.code == 404:
+                  if optional or (allow_404 and exc.code == 404):
                       return None
                   detail = exc.read().decode("utf-8", errors="replace")
                   raise SystemExit(f"GitHub API {path} failed ({exc.code}): {detail}")
-              return body if raw else json.loads(body)
+              except urllib.error.URLError:
+                  if optional:
+                      return None
+                  raise
+              if mode == "bytes":
+                  return raw
+              text = raw.decode("utf-8")
+              return text if mode == "text" else json.loads(text)
+
+          def pr_base_matches_main_repo(pr):
+              base = pr.get("base") or {}
+              if base.get("ref") != "main":
+                  return False
+              base_repo = base.get("repo") or {}
+              full_name = base_repo.get("full_name")
+              if full_name is not None:
+                  return full_name == repo
+              repo_url = (base_repo.get("url") or "").rstrip("/")
+              return bool(repo_url) and repo_url.endswith(f"/repos/{repo}")
+
+          def is_allowed_donor_run(run):
+              if run.get("id") == current_run_id:
+                  return False
+              if (run.get("head_repository") or {}).get("full_name") != repo:
+                  return False
+              event = run.get("event")
+              head_branch = run.get("head_branch") or ""
+              if event in ("push", "schedule", "workflow_dispatch"):
+                  return head_branch == "main"
+              if event == "pull_request":
+                  if not head_branch or TAG_BRANCH_RE.match(head_branch):
+                      return False
+                  prs = run.get("pull_requests") or []
+                  if prs and not any(pr_base_matches_main_repo(pr) for pr in prs):
+                      return False
+                  return True
+              return False
 
           def parse_toml_section_value(text, section, key):
               in_section = section is None
@@ -597,49 +1388,142 @@ jobs:
                   return any(item.get("ref") == expected for item in data)
               return False
 
-          def has_prebuilt_donor(tree_sha):
-              exact = fetch(f"actions/workflows/release.yml/runs?head_sha={check_sha}&per_page=30").get("workflow_runs", [])
-              recent = fetch("actions/workflows/release.yml/runs?per_page=100").get("workflow_runs", [])
-              seen = set()
-              candidates = []
-              for run in exact + recent:
-                  rid = run.get("id")
-                  if rid in seen or rid == current_run_id:
-                      continue
-                  seen.add(rid)
-                  if (run.get("head_repository") or {}).get("full_name") != repo:
-                      continue
-                  if run.get("event") not in ALLOWED_EVENTS:
-                      continue
-                  if run.get("status") != "completed" or run.get("conclusion") != "success":
-                      continue
-                  candidates.append(run)
+          def donor_artifacts_for_run(run_id):
+              data = fetch(f"actions/runs/{run_id}/artifacts?per_page=30", optional=True)
+              if not data:
+                  return None
+              found = {}
+              for art in data.get("artifacts", []):
+                  name = art.get("name")
+                  url = art.get("archive_download_url")
+                  if name in REQUIRED_ARTIFACTS and url and not art.get("expired", False):
+                      found[name] = url
+              if len(found) == len(REQUIRED_ARTIFACTS):
+                  return found
+              return None
 
+          def verify_donor_provenance(run, artifacts_map, tree_sha, expected_wf_sha256, wf_cache, base_on_main_cache):
+              def read_prov(target):
+                  art_url = artifacts_map[f"release-assets-{target}"]
+                  req = urllib.request.Request(
+                      art_url,
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "hya-release-workflow",
+                      },
+                  )
+                  with opener.open(req, timeout=120) as resp:
+                      raw_zip = resp.read()
+                  prov_name = f"build-provenance-{target}.json"
+                  with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                      with zf.open(prov_name, "r") as fh:
+                          return target, json.loads(fh.read().decode("utf-8"))
+
+              try:
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                      provs = list(pool.map(read_prov, TARGETS))
+              except (urllib.error.HTTPError, urllib.error.URLError, zipfile.BadZipFile, KeyError, json.JSONDecodeError, OSError):
+                  return False
+
+              for target, prov in provs:
+                  if not isinstance(prov, dict):
+                      return False
+                  if prov.get("target") != target:
+                      return False
+                  if prov.get("source_tree_sha") != tree_sha:
+                      return False
+                  if prov.get("release_workflow_sha256") != expected_wf_sha256:
+                      return False
+                  if prov.get("event_name") != run.get("event"):
+                      return False
+                  if run.get("event") == "pull_request":
+                      pr_base_sha = prov.get("pr_base_sha")
+                      if not isinstance(pr_base_sha, str) or not HEX40_RE.match(pr_base_sha):
+                          return False
+                      if pr_base_sha not in base_on_main_cache:
+                          cmp_data = fetch(f"compare/{pr_base_sha}...main?per_page=1", optional=True)
+                          base_on_main_cache[pr_base_sha] = bool(
+                              cmp_data and cmp_data.get("status") in ("identical", "ahead")
+                          )
+                      if not base_on_main_cache[pr_base_sha]:
+                          return False
+                      if pr_base_sha not in wf_cache:
+                          raw = fetch(f"contents/.github/workflows/release.yml?ref={pr_base_sha}", mode="bytes", optional=True)
+                          wf_cache[pr_base_sha] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+                      if wf_cache[pr_base_sha] != expected_wf_sha256:
+                          return False
+              return True
+
+          def has_prebuilt_donor(tree_sha, expected_wf_sha256):
+              wf_cache = {check_sha: expected_wf_sha256}
+              base_on_main_cache = {}
               tree_cache = {check_sha: tree_sha}
-              other_shas = list(dict.fromkeys(
-                  r.get("head_sha") for r in candidates if r.get("head_sha") and r.get("head_sha") != check_sha
-              ))[:30]
-              if other_shas:
-                  def get_tree(s):
-                      data = fetch(f"commits/{s}", allow_404=True)
-                      return s, (data or {}).get("commit", {}).get("tree", {}).get("sha")
-                  with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-                      for s, t in pool.map(get_tree, other_shas):
-                          tree_cache[s] = t
+              seen_ids = set()
 
-              for run in candidates:
-                  h = run.get("head_sha")
-                  if h != check_sha and tree_cache.get(h) != tree_sha:
+              # Phase 1: check exact-SHA completed runs FIRST (0 commits/<sha> calls on hit).
+              exact = fetch(
+                  f"actions/workflows/release.yml/runs?head_sha={check_sha}&status=completed&per_page=100"
+              ).get("workflow_runs", [])
+              for run in exact:
+                  rid = run.get("id")
+                  if rid in seen_ids or not is_allowed_donor_run(run):
                       continue
-                  arts = fetch(f"actions/runs/{run['id']}/artifacts?per_page=30").get("artifacts", [])
-                  names = {
-                      a.get("name")
-                      for a in arts
-                      if a.get("name") in REQUIRED_ARTIFACTS and not a.get("expired", False)
-                  }
-                  if len(names) == len(REQUIRED_ARTIFACTS):
-                      print(f"Existing prebuilt donor run {run['id']} already covers tree {tree_sha[:12]}")
+                  seen_ids.add(rid)
+                  if run.get("conclusion") != "success":
+                      continue
+                  arts = donor_artifacts_for_run(rid)
+                  if arts and verify_donor_provenance(
+                      run, arts, tree_sha, expected_wf_sha256, wf_cache, base_on_main_cache
+                  ):
+                      print(f"Existing verified exact-SHA donor run {rid} already covers tree {tree_sha[:12]}")
                       return True
+
+              # Phase 2: paginate completed runs (up to 3 pages), check artifacts first,
+              # and resolve commits/<head_sha> with NO 30-SHA cutoff.
+              for page in (1, 2, 3):
+                  page_runs = fetch(
+                      f"actions/workflows/release.yml/runs?status=completed&per_page=100&page={page}"
+                  ).get("workflow_runs", [])
+                  eligible = []
+                  for run in page_runs:
+                      rid = run.get("id")
+                      if rid in seen_ids or not is_allowed_donor_run(run):
+                          continue
+                      seen_ids.add(rid)
+                      if run.get("conclusion") == "success":
+                          eligible.append(run)
+
+                  if eligible:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                          art_pairs = list(pool.map(lambda r: (r, donor_artifacts_for_run(r["id"])), eligible))
+                      with_arts = [(r, a) for r, a in art_pairs if a is not None]
+                      unknown_shas = [
+                          s
+                          for s in dict.fromkeys(r.get("head_sha") for r, _ in with_arts)
+                          if s and s not in tree_cache
+                      ]
+                      if unknown_shas:
+                          def get_tree(s):
+                              data = fetch(f"commits/{s}", optional=True)
+                              return s, (data or {}).get("commit", {}).get("tree", {}).get("sha")
+                          with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                              for s, t in pool.map(get_tree, unknown_shas):
+                                  tree_cache[s] = t
+
+                      for run, arts in with_arts:
+                          h = run.get("head_sha")
+                          if h != check_sha and tree_cache.get(h) != tree_sha:
+                              continue
+                          if verify_donor_provenance(
+                              run, arts, tree_sha, expected_wf_sha256, wf_cache, base_on_main_cache
+                          ):
+                              print(f"Existing verified donor run {run['id']} already covers tree {tree_sha[:12]}")
+                              return True
+
+                  if len(page_runs) < 100:
+                      break
               return False
 
           def is_warm_cache_path(path):
@@ -649,20 +1533,22 @@ jobs:
               )
 
           requests = {
-              "commit": (f"commits/{check_sha}", False),
-              "versions": (f"contents/versions.toml?ref={check_sha}", True),
-              "root_cargo": (f"contents/Cargo.toml?ref={check_sha}", True),
-              "backend_cargo": (f"contents/crates/hya-backend/Cargo.toml?ref={check_sha}", True),
-              "frontend": (f"contents/packages/hya-tui/frontend-version.ts?ref={check_sha}", True),
-              "changelog": (f"contents/CHANGELOG.md?ref={check_sha}", True),
+              "commit": (f"commits/{check_sha}", "json"),
+              "versions": (f"contents/versions.toml?ref={check_sha}", "text"),
+              "root_cargo": (f"contents/Cargo.toml?ref={check_sha}", "text"),
+              "backend_cargo": (f"contents/crates/hya-backend/Cargo.toml?ref={check_sha}", "text"),
+              "frontend": (f"contents/packages/hya-tui/frontend-version.ts?ref={check_sha}", "text"),
+              "changelog": (f"contents/CHANGELOG.md?ref={check_sha}", "text"),
+              "workflow": (f"contents/.github/workflows/release.yml?ref={check_sha}", "bytes"),
           }
           res = {}
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-              futs = {k: pool.submit(fetch, p, r) for k, (p, r) in requests.items()}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+              futs = {k: pool.submit(fetch, p, m) for k, (p, m) in requests.items()}
               for k, fut in futs.items():
                   res[k] = fut.result()
 
           tree_sha = res["commit"]["commit"]["tree"]["sha"]
+          expected_wf_sha256 = hashlib.sha256(res["workflow"]).hexdigest()
           version = parse_toml_section_value(res["versions"], None, "version") or ""
           aligned = metadata_aligns(
               version,
@@ -676,14 +1562,14 @@ jobs:
 
           mode = "skip"
           if not tagged and aligned:
-              mode = "skip" if has_prebuilt_donor(tree_sha) else "prebuild"
+              mode = "skip" if has_prebuilt_donor(tree_sha, expected_wf_sha256) else "prebuild"
           elif event_name in ("schedule", "workflow_dispatch"):
               mode = "warm-cache"
           elif event_name == "push":
               if not push_before or set(push_before) == {"0"}:
                   mode = "warm-cache"
               else:
-                  cmp = fetch(f"compare/{push_before}...{check_sha}", allow_404=True)
+                  cmp = fetch(f"compare/{push_before}...{check_sha}", optional=True)
                   if cmp is None:
                       mode = "warm-cache"
                   else:
@@ -726,6 +1612,22 @@ jobs:
     permissions:
       contents: read
     steps:
+      - id: mode
+        name: Record build mode
+        shell: bash
+        env:
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" || "$PLAN_MODE" == "prebuild" ]]; then
+            echo "package_mode=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "package_mode=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mode prebuild
+        if: steps.mode.outputs.package_mode == 'true'
+        shell: bash
+        run: echo "Packaging release assets for $TARGET"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -794,17 +1696,11 @@ jobs:
               release_rustflags="$release_rustflags -C link-arg=-Wl,--icf=all"
               ;;
             aarch64-unknown-linux-gnu)
-              sysroot="$(rustc --print sysroot)"
-              gcc_ld_dir="${sysroot}/lib/rustlib/${TARGET}/bin/gcc-ld"
-              if [[ -x "${gcc_ld_dir}/ld.lld" ]]; then
-                release_rustflags="$release_rustflags -C link-arg=-B${gcc_ld_dir} -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
-              else
-                if ! command -v ld.lld >/dev/null 2>&1; then
-                  sudo apt-get update
-                  sudo apt-get install -y lld
-                fi
-                release_rustflags="$release_rustflags -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
+              if ! command -v ld.lld >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install -y lld
               fi
+              release_rustflags="$release_rustflags -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
               ;;
             aarch64-apple-darwin)
               # Apple ld does not support -Wl,--icf.
@@ -829,6 +1725,8 @@ jobs:
       - name: Package and verify release assets
         if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           export COPYFILE_DISABLE=1
@@ -881,6 +1779,7 @@ jobs:
           scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
           "dist/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
           python3 - "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" "$TARGET" dist/hya-abi-v3-sdk-*.tar.gz <<'PY'
+          # release-script: build-abi-verify
           import json, sys, tarfile
 
           binary = json.load(open(sys.argv[1]))
@@ -922,6 +1821,33 @@ jobs:
           (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
           (cd dist && shasum -a 256 ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
+
+          # Record build provenance for workflow-definition authentication in fast-release/plan.
+          # Uploaded inside release-assets-$TARGET, NEVER copied into dist/ for GitHub Release upload.
+          python3 - "dist/build-provenance-$TARGET.json" "$TARGET" <<'PY'
+          # release-script: build-provenance
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+
+          out_path, target = sys.argv[1], sys.argv[2]
+          tree_sha = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          wf_path = os.path.join(os.environ.get("GITHUB_WORKSPACE", "."), ".github", "workflows", "release.yml")
+          with open(wf_path, "rb") as fh:
+              wf_sha256 = hashlib.sha256(fh.read()).hexdigest()
+          provenance = {
+              "target": target,
+              "source_tree_sha": tree_sha,
+              "release_workflow_sha256": wf_sha256,
+              "event_name": os.environ["GITHUB_EVENT_NAME"],
+              "pr_base_sha": os.environ.get("PR_BASE_SHA", ""),
+          }
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(provenance, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: github.ref_type == 'tag' || needs.plan.outputs.mode == 'prebuild'
         with:
@@ -932,6 +1858,7 @@ jobs:
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/*SHA256SUMS-*
+            dist/build-provenance-*.json
           if-no-files-found: error
 
   fallback-release:
@@ -963,37 +1890,137 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          export VERSION
+          meta_env="$RUNNER_TEMP/fallback-meta.env"
+          rm -f "$meta_env"
 
-          # Prepare RELEASE_NOTES.md from the tagged commit and warm cosign's
-          # signing config + TUF root concurrently with asset verification.
-          (
-            set -euo pipefail
-            cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
-            cosign initialize
-          ) &
-          cosign_init_pid=$!
-
-          python3 - "$VERSION" <<'PY'
+          python3 - "$VERSION" "$meta_env" <<'PY'
+          # release-script: fallback-prepare-and-verify
+          import concurrent.futures
+          import hashlib
           import os
+          import re
+          import shutil
           import sys
+          import urllib.error
           import urllib.request
 
-          version = sys.argv[1]
-          url = (
-              f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
-              f"/contents/CHANGELOG.md?ref={os.environ['GITHUB_SHA']}"
+          version, meta_env_path = sys.argv[1], sys.argv[2]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
+          token = os.environ["GH_TOKEN"]
+          sha = os.environ["GITHUB_SHA"]
+
+          TARGETS = (
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
           )
-          req = urllib.request.Request(
-              url,
-              headers={
-                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                  "Accept": "application/vnd.github.raw+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-                  "User-Agent": "hya-release-workflow",
-              },
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              changelog = resp.read().decode("utf-8")
+          SUM_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
+
+          def fetch_text(path):
+              req = urllib.request.Request(
+                  f"{api_base}/{path}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github.raw+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "hya-release-workflow",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.read().decode("utf-8")
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", errors="replace")
+                  raise SystemExit(f"GitHub API {path} failed ({exc.code}): {detail}")
+
+          def parse_toml_section_value(text, section, key):
+              in_section = section is None
+              for raw_line in text.splitlines():
+                  line = raw_line.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line.startswith("[") and line.endswith("]"):
+                      in_section = line[1:-1].strip() == section
+                      continue
+                  if in_section:
+                      m = re.match(rf"^{re.escape(key)}\s*=\s*\"([^\"]+)\"", line)
+                      if m:
+                          return m.group(1)
+              return None
+
+          def resolve_crate_version(root_cargo, crate_cargo):
+              direct = parse_toml_section_value(crate_cargo, "package", "version")
+              if direct is not None:
+                  return direct
+              in_pkg = False
+              uses_workspace = False
+              for raw_line in crate_cargo.splitlines():
+                  line = raw_line.split("#", 1)[0].strip()
+                  if line.startswith("[") and line.endswith("]"):
+                      in_pkg = line[1:-1].strip() == "package"
+                      continue
+                  if in_pkg and (
+                      re.match(r"^version\.workspace\s*=\s*true\b", line)
+                      or re.match(r"^version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b", line)
+                  ):
+                      uses_workspace = True
+                      break
+              if uses_workspace:
+                  return parse_toml_section_value(root_cargo, "workspace.package", "version")
+              return None
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def parse_checksum_file(path, expected_names):
+              if not os.path.isfile(path):
+                  raise SystemExit(f"missing checksum file {path}")
+              lines = open(path, "r", encoding="utf-8").read().splitlines()
+              if len(lines) != len(expected_names):
+                  raise SystemExit(f"{path}: expected {len(expected_names)} lines, got {len(lines)}")
+              parsed = {}
+              for line in lines:
+                  m = SUM_RE.match(line)
+                  if not m:
+                      raise SystemExit(f"{path}: malformed checksum line {line!r}")
+                  digest, name = m.group(1), m.group(2)
+                  if name in parsed:
+                      raise SystemExit(f"{path}: duplicate entry {name!r}")
+                  parsed[name] = digest
+              if set(parsed.keys()) != set(expected_names):
+                  raise SystemExit(
+                      f"{path}: entry mismatch {sorted(parsed.keys())} != {sorted(expected_names)}"
+                  )
+              return parsed, lines
+
+          paths = {
+              "changelog": f"contents/CHANGELOG.md?ref={sha}",
+              "versions": f"contents/versions.toml?ref={sha}",
+              "root_cargo": f"contents/Cargo.toml?ref={sha}",
+              "sdk_cargo": f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}",
+          }
+          res = {}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              futs = {k: pool.submit(fetch_text, p) for k, p in paths.items()}
+              for k, fut in futs.items():
+                  res[k] = fut.result()
+
+          abi_version = parse_toml_section_value(res["versions"], None, "abi_version")
+          sdk_version = resolve_crate_version(res["root_cargo"], res["sdk_cargo"])
+          if not abi_version:
+              raise SystemExit("versions.toml abi_version is missing")
+          if not sdk_version:
+              raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
+
           footer = (
               "\nInstall or update this release with:\n\n"
               "```sh\n"
@@ -1002,42 +2029,468 @@ jobs:
               "Without `--version` the installer installs the latest stable release.\n"
           )
           with open("RELEASE_NOTES.md", "w", encoding="utf-8") as fh:
-              fh.write(changelog)
+              fh.write(res["changelog"])
               fh.write(footer)
+
+          shutil.rmtree("dist", ignore_errors=True)
+          os.makedirs("dist", exist_ok=True)
+          all_sha_lines = []
+          all_abi_lines = []
+          expected_dist_files = {"SHA256SUMS", "ABI-SDK-SHA256SUMS"}
+          expected_digests = {}
+
+          for target in TARGETS:
+              directory = os.path.join("artifacts", f"release-assets-{target}")
+              if not os.path.isdir(directory):
+                  raise SystemExit(f"missing artifact directory {directory}")
+              archive_name = f"hya-{version}-{target}.tar.xz"
+              kit_name = f"hya-abi-v3-kit-{abi_version}-{target}.tar.gz"
+              sdk_name = f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
+              manifest_name = f"abi-manifest-{target}.json"
+
+              sha_entries, sha_lines = parse_checksum_file(
+                  os.path.join(directory, f"SHA256SUMS-{target}"),
+                  (f"./{archive_name}", f"./{kit_name}"),
+              )
+              abi_entries, abi_lines = parse_checksum_file(
+                  os.path.join(directory, f"ABI-SDK-SHA256SUMS-{target}"),
+                  (f"./{sdk_name}", f"./{kit_name}", f"./{manifest_name}"),
+              )
+              if sha_entries[f"./{kit_name}"] != abi_entries[f"./{kit_name}"]:
+                  raise SystemExit(f"kit digest mismatch between manifests for {target}")
+
+              for fname, expected_hex in (
+                  (archive_name, sha_entries[f"./{archive_name}"]),
+                  (kit_name, sha_entries[f"./{kit_name}"]),
+                  (sdk_name, abi_entries[f"./{sdk_name}"]),
+                  (manifest_name, abi_entries[f"./{manifest_name}"]),
+              ):
+                  src_path = os.path.join(directory, fname)
+                  if not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
+                      raise SystemExit(f"missing or empty asset {src_path}")
+                  actual_hex = sha256_file(src_path)
+                  if actual_hex != expected_hex:
+                      raise SystemExit(f"digest mismatch for {src_path}: {actual_hex} != {expected_hex}")
+                  shutil.copy2(src_path, os.path.join("dist", fname))
+                  expected_dist_files.add(fname)
+                  expected_digests[fname] = expected_hex
+
+              all_sha_lines.extend(sha_lines)
+              all_abi_lines.extend(abi_lines)
+
+          if len(all_sha_lines) != 6 or len(all_abi_lines) != 9:
+              raise SystemExit(f"unexpected manifest line counts: {len(all_sha_lines)}, {len(all_abi_lines)}")
+
+          with open(os.path.join("dist", "SHA256SUMS"), "w", encoding="utf-8") as fh:
+              fh.write("\n".join(all_sha_lines) + "\n")
+          with open(os.path.join("dist", "ABI-SDK-SHA256SUMS"), "w", encoding="utf-8") as fh:
+              fh.write("\n".join(all_abi_lines) + "\n")
+
+          actual_dist_files = set(os.listdir("dist"))
+          if actual_dist_files != expected_dist_files or len(actual_dist_files) != 14:
+              raise SystemExit(
+                  f"dist/ file set mismatch: got {sorted(actual_dist_files)}, expected {sorted(expected_dist_files)}"
+              )
+          for fname, expected_hex in expected_digests.items():
+              actual_hex = sha256_file(os.path.join("dist", fname))
+              if actual_hex != expected_hex:
+                  raise SystemExit(f"dist/{fname} post-copy digest mismatch")
+
+          with open(meta_env_path, "w", encoding="utf-8") as fh:
+              fh.write(f"ABI_VERSION={abi_version}\n")
+              fh.write(f"SDK_VERSION={sdk_version}\n")
+          print(f"Verified 14 fallback release assets (abi={abi_version}, sdk={sdk_version})")
           PY
 
-          rm -rf dist
-          mkdir -p dist
-          targets=0
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
-            directory="artifacts/release-assets-$target"
-            test -d "$directory"
-            targets=$((targets + 1))
-            test -f "$directory/hya-${VERSION}-${target}.tar.xz"
-            test -f "$directory/abi-manifest-${target}.json"
-            (cd "$directory" && shasum -a 256 -c "SHA256SUMS-$target" "ABI-SDK-SHA256SUMS-$target")
-            cat "$directory/SHA256SUMS-$target" >> dist/SHA256SUMS
-            cat "$directory/ABI-SDK-SHA256SUMS-$target" >> dist/ABI-SDK-SHA256SUMS
-            cp "$directory"/*.tar.xz "$directory"/*.tar.gz "$directory/abi-manifest-${target}.json" dist/
-          done
-          test "$targets" -eq 3
+          set -a
+          # shellcheck source=/dev/null
+          source "$meta_env"
+          set +a
 
-          shopt -s nullglob
-          archives=(dist/hya-"${VERSION}"-*.tar.xz)
-          test "${#archives[@]}" -eq 3
-          kits=(dist/hya-abi-v3-kit-*.tar.gz)
-          test "${#kits[@]}" -eq 3
-          sdks=(dist/hya-abi-v3-sdk-*.tar.gz)
-          test "${#sdks[@]}" -eq 3
-          manifests=(dist/abi-manifest-*.json)
-          test "${#manifests[@]}" -eq 3
-          (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)
-          wait "$cosign_init_pid"
+          cat <<'PY' > "$RUNNER_TEMP/publish_release.py"
+          # release-script: release-publisher
+          import concurrent.futures
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          TARGETS = (
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+              "aarch64-apple-darwin",
+          )
+          STABLE_TAG_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api_base = f"{os.environ['GITHUB_API_URL']}/repos/{repo}"
+          token = os.environ["GH_TOKEN"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          version = os.environ["VERSION"]
+          abi_version = os.environ["ABI_VERSION"]
+          sdk_version = os.environ["SDK_VERSION"]
+          notes_path = os.environ.get("RELEASE_NOTES_PATH", "RELEASE_NOTES.md")
+          dist_dir = os.environ.get("DIST_DIR", "dist")
+          retry_sleep = float(os.environ.get("UPLOAD_RETRY_SLEEP_SECONDS", "2"))
+
+          def expected_asset_groups():
+              data_files = ["SHA256SUMS", "ABI-SDK-SHA256SUMS"]
+              sig_pairs = [("SHA256SUMS.sigstore.json", "SHA256SUMS")]
+              for t in TARGETS:
+                  kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
+                  sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
+                  data_files.extend(
+                      [
+                          f"hya-{version}-{t}.tar.xz",
+                          kit,
+                          sdk,
+                          f"abi-manifest-{t}.json",
+                      ]
+                  )
+                  sig_pairs.append((f"{kit}.sigstore.json", kit))
+                  sig_pairs.append((f"{sdk}.sigstore.json", sdk))
+              return data_files, sig_pairs
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def content_type_for(name):
+              if name.endswith(".json"):
+                  return "application/json"
+              if name.endswith(".tar.gz"):
+                  return "application/gzip"
+              if name.endswith(".tar.xz"):
+                  return "application/x-xz"
+              return "application/octet-stream"
+
+          def api_request(method, path, payload=None, full_url=None, raw_bytes=None, content_type=None, timeout=60):
+              url = full_url if full_url is not None else f"{api_base}/{path}"
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "hya-release-workflow",
+              }
+              data = None
+              if raw_bytes is not None:
+                  data = raw_bytes
+                  headers["Content-Type"] = content_type or "application/octet-stream"
+                  headers["Content-Length"] = str(len(raw_bytes))
+              elif payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      body = resp.read()
+                      if not body:
+                          return None
+                      return json.loads(body.decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API {method} {url} failed ({exc.code}): {detail}") from exc
+
+          def list_all_releases():
+              releases = []
+              page = 1
+              while True:
+                  batch = api_request("GET", f"releases?per_page=100&page={page}") or []
+                  releases.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return releases
+
+          def compute_should_make_latest(releases):
+              if "-" in version:
+                  return False
+              cur_match = STABLE_TAG_RE.match(tag)
+              if not cur_match:
+                  return False
+              cur_ver = tuple(int(p) for p in cur_match.groups())
+              for rel in releases:
+                  if rel.get("draft") or rel.get("prerelease"):
+                      continue
+                  other_tag = rel.get("tag_name") or ""
+                  if other_tag == tag:
+                      continue
+                  m = STABLE_TAG_RE.match(other_tag)
+                  if not m:
+                      continue
+                  if tuple(int(p) for p in m.groups()) > cur_ver:
+                      return False
+              return True
+
+          def find_existing_release(releases):
+              matches = [r for r in releases if r.get("tag_name") == tag]
+              for r in matches:
+                  if r.get("draft") is False:
+                      return r
+              return matches[0] if matches else None
+
+          def assets_by_name(release):
+              grouped = {}
+              for asset in release.get("assets", []):
+                  grouped.setdefault(asset.get("name"), []).append(asset)
+              return grouped
+
+          def local_meta_for(files):
+              meta = {}
+              for name in files:
+                  path = os.path.join(dist_dir, name)
+                  if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                      raise SystemExit(f"Expected local release asset missing or empty: {path}")
+                  meta[name] = (os.path.getsize(path), f"sha256:{sha256_file(path)}")
+              return meta
+
+          def is_complete_public_release(release, data_meta, sig_names):
+              if not release or release.get("draft") is not False:
+                  return False
+              grouped = assets_by_name(release)
+              for name, (size, digest) in data_meta.items():
+                  entries = grouped.get(name, [])
+                  if len(entries) != 1:
+                      return False
+                  a = entries[0]
+                  if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
+                      return False
+              for name in sig_names:
+                  entries = grouped.get(name, [])
+                  if len(entries) != 1:
+                      return False
+                  a = entries[0]
+                  if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+                      return False
+              return True
+
+          def upload_base_for(release):
+              upload_url = release.get("upload_url")
+              if upload_url:
+                  return re.sub(r"\{[^}]*\}$", "", upload_url)
+              return f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets"
+
+          def delete_assets_named(release_id, assets):
+              for asset in assets:
+                  aid = asset.get("id")
+                  if aid is not None:
+                      api_request("DELETE", f"releases/assets/{aid}")
+
+          def upload_one_asset(release_id, upload_base, name, initial_stale):
+              path = os.path.join(dist_dir, name)
+              with open(path, "rb") as fh:
+                  payload = fh.read()
+              ctype = content_type_for(name)
+              target_url = f"{upload_base}?name={urllib.parse.quote(name, safe='')}"
+              stale = list(initial_stale)
+              for attempt in range(1, 4):
+                  if stale:
+                      delete_assets_named(release_id, stale)
+                      stale = []
+                  try:
+                      return api_request(
+                          "POST",
+                          None,
+                          full_url=target_url,
+                          raw_bytes=payload,
+                          content_type=ctype,
+                          timeout=180,
+                      )
+                  except (RuntimeError, urllib.error.URLError, TimeoutError) as exc:
+                      if attempt == 3:
+                          raise SystemExit(f"Failed to upload release asset {name} after 3 attempts: {exc}")
+                      time.sleep(retry_sleep)
+                      refreshed = api_request("GET", f"releases/{release_id}")
+                      stale = assets_by_name(refreshed).get(name, [])
+
+          mode = sys.argv[1]
+          data_files, sig_pairs = expected_asset_groups()
+          sig_names = [s for s, _ in sig_pairs]
+          data_meta = local_meta_for(data_files)
+
+          releases = list_all_releases()
+          existing = find_existing_release(releases)
+
+          if mode == "--check-noop":
+              marker_path = sys.argv[2]
+              if is_complete_public_release(existing, data_meta, sig_names):
+                  with open(marker_path, "w", encoding="utf-8") as fh:
+                      fh.write("noop=true\n")
+                  print(
+                      f"Release {tag} is already published and complete with all 21 verified assets; "
+                      "skipping signing and upload (idempotent no-op)."
+                  )
+              sys.exit(0)
+
+          if mode != "--publish":
+              raise SystemExit(f"Unknown mode: {mode}")
+
+          sig_meta = local_meta_for(sig_names)
+          if is_complete_public_release(existing, data_meta, sig_names):
+              print(f"Release {tag} is already published and complete with all 21 verified assets (idempotent no-op).")
+              sys.exit(0)
+
+          should_make_latest = compute_should_make_latest(releases)
+          is_prerelease = "-" in version
+          with open(notes_path, "r", encoding="utf-8") as fh:
+              release_notes = fh.read()
+
+          if existing is None:
+              release = api_request(
+                  "POST",
+                  "releases",
+                  payload={
+                      "tag_name": tag,
+                      "target_commitish": sha,
+                      "name": tag,
+                      "body": release_notes,
+                      "draft": True,
+                      "prerelease": is_prerelease,
+                  },
+              )
+              if not release or release.get("draft") is not True or not release.get("id"):
+                  raise SystemExit(f"Expected new draft release for {tag}, got: {release}")
+          else:
+              release = existing
+
+          release_id = release["id"]
+          is_draft = bool(release.get("draft", False))
+          upload_base = upload_base_for(release)
+          existing_grouped = assets_by_name(release)
+
+          # Phase 1: upload missing/mismatched deterministic data assets FIRST.
+          data_to_upload = []
+          for name in data_files:
+              size, digest = data_meta[name]
+              entries = existing_grouped.get(name, [])
+              if (
+                  len(entries) == 1
+                  and entries[0].get("state") == "uploaded"
+                  and entries[0].get("size") == size
+                  and entries[0].get("digest") == digest
+              ):
+                  continue
+              data_to_upload.append((name, entries))
+
+          uploaded_data = {name for name, _ in data_to_upload}
+          if data_to_upload:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                  futs = [
+                      pool.submit(upload_one_asset, release_id, upload_base, name, stale)
+                      for name, stale in data_to_upload
+                  ]
+                  for fut in futs:
+                      fut.result()
+
+          # Phase 2: upload .sigstore.json assets AFTER deterministic data assets succeed.
+          sigs_to_upload = []
+          for sig_name, target_name in sig_pairs:
+              entries = existing_grouped.get(sig_name, [])
+              keep_existing = (
+                  not is_draft
+                  and target_name not in uploaded_data
+                  and len(entries) == 1
+                  and entries[0].get("state") == "uploaded"
+                  and (entries[0].get("size") or 0) > 0
+              )
+              if not keep_existing:
+                  sigs_to_upload.append((sig_name, entries))
+
+          uploaded_sigs = {name for name, _ in sigs_to_upload}
+          if sigs_to_upload:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+                  futs = [
+                      pool.submit(upload_one_asset, release_id, upload_base, name, stale)
+                      for name, stale in sigs_to_upload
+                  ]
+                  for fut in futs:
+                      fut.result()
+
+          # Phase 3: re-fetch release and verify all 21 expected assets before publishing.
+          verified = api_request("GET", f"releases/{release_id}")
+          verified_grouped = assets_by_name(verified)
+          for name, (size, digest) in data_meta.items():
+              entries = verified_grouped.get(name, [])
+              if len(entries) != 1:
+                  raise SystemExit(f"Verification failed for {name}: expected 1 asset, found {len(entries)}")
+              a = entries[0]
+              if a.get("state") != "uploaded" or a.get("size") != size or a.get("digest") != digest:
+                  raise SystemExit(
+                      f"Verification failed for {name}: state={a.get('state')}, size={a.get('size')}!={size}, "
+                      f"digest={a.get('digest')}!={digest}"
+                  )
+          for sig_name in sig_names:
+              entries = verified_grouped.get(sig_name, [])
+              if len(entries) != 1:
+                  raise SystemExit(f"Verification failed for {sig_name}: expected 1 asset, found {len(entries)}")
+              a = entries[0]
+              if a.get("state") != "uploaded" or (a.get("size") or 0) <= 0:
+                  raise SystemExit(f"Verification failed for {sig_name}: state={a.get('state')}, size={a.get('size')}")
+              if sig_name in uploaded_sigs:
+                  size, digest = sig_meta[sig_name]
+                  if a.get("size") != size or (a.get("digest") is not None and a.get("digest") != digest):
+                      raise SystemExit(
+                          f"Verification failed for uploaded {sig_name}: size={a.get('size')}!={size}, "
+                          f"digest={a.get('digest')}!={digest}"
+                      )
+
+          # Phase 4: atomically publish release with semver-aware make_latest.
+          published = api_request(
+              "PATCH",
+              f"releases/{release_id}",
+              payload={
+                  "tag_name": tag,
+                  "name": tag,
+                  "body": release_notes,
+                  "draft": False,
+                  "prerelease": is_prerelease,
+                  "make_latest": "true" if should_make_latest else "false",
+              },
+          )
+          if not published or published.get("draft") is not False or published.get("tag_name") != tag:
+              raise SystemExit(f"Atomic publish failed for {tag}: response draft={published.get('draft') if published else None}")
+          print(
+              f"Published release {tag} (id={release_id}, prerelease={is_prerelease}, "
+              f"make_latest={should_make_latest}, assets=21)"
+          )
+          PY
+
+          noop_marker="$RUNNER_TEMP/release-noop.txt"
+          rm -f "$noop_marker"
+          python3 "$RUNNER_TEMP/publish_release.py" --check-noop "$noop_marker"
+          if [[ -s "$noop_marker" ]]; then
+            exit 0
+          fi
+
+          # Warm cosign's signing config and ~/.sigstore TUF root before parallel signing.
+          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+          cosign initialize
 
           # hya update verifies SHA256SUMS.sigstore.json before it trusts SHA256SUMS.
           # Rekor v2 plus a TSA timestamp; hya's pinned trusted root covers both.
+          sign_targets=(
+            "dist/SHA256SUMS"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-kit-${ABI_VERSION}-aarch64-apple-darwin.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/hya-abi-v3-sdk-${SDK_VERSION}-aarch64-apple-darwin.tar.gz"
+          )
           sign_pids=()
-          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
+          for archive in "${sign_targets[@]}"; do
             (
               set -euo pipefail
               for attempt in 1 2 3; do
@@ -1058,21 +2511,8 @@ jobs:
             fi
           done
           test "$sign_failed" -eq 0
-          for archive in dist/SHA256SUMS "${kits[@]}" "${sdks[@]}"; do
+          for archive in "${sign_targets[@]}"; do
             test -s "${archive}.sigstore.json"
           done
 
-          release_flags=(--repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md)
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            create_flags=("${release_flags[@]}" --prerelease --latest=false)
-            edit_flags=("${release_flags[@]}" --prerelease --latest=false)
-          else
-            create_flags=("${release_flags[@]}" --latest)
-            edit_flags=("${release_flags[@]}" --prerelease=false --latest)
-          fi
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" "${edit_flags[@]}"
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${create_flags[@]}"
-          fi
+          python3 "$RUNNER_TEMP/publish_release.py" --publish

@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -14,8 +16,11 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import tomllib
 import unittest
+import urllib.parse
+import zipfile
 from unittest import mock
 
 try:
@@ -532,6 +537,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("v[0-9]*.[0-9]*.[0-9]*", triggers["push"]["tags"])
         self.assertEqual(triggers["push"]["branches"], ["main"])
         self.assertNotIn("paths", triggers["push"])
+        self.assertEqual(triggers["pull_request"]["branches"], ["main"])
         self.assertEqual(
             triggers["pull_request"]["types"],
             ["opened", "synchronize", "reopened", "labeled"],
@@ -540,14 +546,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", triggers)
         self.assertEqual(
             release_doc["concurrency"]["group"],
-            "release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}",
+            "release-${{ github.event_name }}-${{ github.ref }}",
         )
         self.assertEqual(
             release_doc["concurrency"]["cancel-in-progress"],
             "${{ github.ref_type != 'tag' }}",
         )
 
-        # Jobs & fast-release invariants (Fulcio OfficialPolicy + zero checkout)
+        # Jobs & fast-release invariants (Fulcio OfficialPolicy + zero checkout + no gh release clobber)
         jobs = release_doc["jobs"]
         self.assertEqual(list(jobs.keys()), ["fast-release", "plan", "build", "fallback-release"])
         fast = jobs["fast-release"]
@@ -558,22 +564,34 @@ class WorkflowTests(unittest.TestCase):
         fast_uses = [step["uses"] for step in fast["steps"] if "uses" in step]
         self.assertEqual(fast_uses, ["sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"])
         self.assertNotIn("actions/attest-build-provenance", release_text)
+        self.assertNotIn("gh release ", release_text)
 
-        # plan restricts pull_request to same-repo PRs labelled `release`.
+        # plan restricts pull_request to same-repo PRs targeting main and labelled `release`.
         plan = jobs["plan"]
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", plan["if"])
+        self.assertIn("github.event.pull_request.base.ref == 'main'", plan["if"])
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'release')", plan["if"])
         self.assertEqual(set(plan["outputs"].keys()), {"mode", "version"})
 
-        # build checks out pull_request.head.sha when triggered by pull_request
-        # and guards always() with !cancelled().
+        # build checks out pull_request.head.sha when triggered by pull_request,
+        # exposes explicit Mode prebuild step, restores baseline ARM64 lld flags,
+        # uploads build-provenance-*.json, and guards always() with !cancelled().
         build = jobs["build"]
         self.assertIn("!cancelled()", build["if"])
+        mode_step = next(s for s in build["steps"] if s.get("name") == "Mode prebuild")
+        self.assertEqual(mode_step["if"], "steps.mode.outputs.package_mode == 'true'")
         checkout_step = next(s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
         self.assertEqual(checkout_step["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
         self.assertTrue(any(s.get("uses") == "./.github/actions/setup-rust" for s in build["steps"]))
+        flags_step = next(s for s in build["steps"] if s.get("name") == "Configure release build flags")
+        arm_section = flags_step["run"].split("aarch64-unknown-linux-gnu)", 1)[1].split("aarch64-apple-darwin)", 1)[0]
+        self.assertIn("sudo apt-get install -y lld", arm_section)
+        self.assertIn("-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all", arm_section)
+        self.assertNotIn("gcc_ld_dir", arm_section)
+        self.assertNotIn("-B${gcc_ld_dir}", arm_section)
         upload_step = next(s for s in build["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
         self.assertEqual(upload_step["with"]["retention-days"], 14)
+        self.assertIn("dist/build-provenance-*.json", upload_step["with"]["path"])
 
         # fallback-release signs on GitHub-hosted ubuntu-22.04 directly in release.yml
         # and guards always() with !cancelled().
@@ -591,31 +609,120 @@ class WorkflowTests(unittest.TestCase):
         mac_entry = next(m for m in smoke_matrix if m["target"] == "aarch64-apple-darwin")
         self.assertEqual(mac_entry["runner"], "macos-26")
 
-    def test_release_inline_python_scripts_compile_and_execute(self) -> None:
+    def _extract_release_scripts(self) -> dict[str, list[str]]:
         release_text = repo_text(".github/workflows/release.yml")
-        scripts = [
+        raw_blocks = [
             textwrap.dedent(m.group(1))
-            for m in re.finditer(r"python3 -[^\n]*<<'PY'\n(.*?)\n[ \t]+PY\b", release_text, re.S)
+            for m in re.finditer(r"<<'PY'[^\n]*\n(.*?)\n[ \t]+PY\b", release_text, re.S)
         ]
-        self.assertGreaterEqual(len(scripts), 5)
-        for idx, src in enumerate(scripts):
+        self.assertGreaterEqual(len(raw_blocks), 8)
+        by_name: dict[str, list[str]] = {}
+        for idx, src in enumerate(raw_blocks):
             with self.subTest(script_index=idx):
                 # ubuntu-22.04 ships Python 3.10 (no tomllib in stdlib).
                 self.assertNotIn("import tomllib", src)
                 compile(src, f"release.yml#script-{idx}", "exec")
+            first_line = src.splitlines()[0].strip()
+            self.assertTrue(first_line.startswith("# release-script: "), f"script {idx} missing marker: {first_line!r}")
+            name = first_line.split(": ", 1)[1].strip()
+            by_name.setdefault(name, []).append(src)
+        # fast-release and fallback-release must share the exact same publisher code.
+        self.assertEqual(len(by_name["release-publisher"]), 2)
+        self.assertEqual(by_name["release-publisher"][0], by_name["release-publisher"][1])
+        return by_name
 
-        fast_validate_script = scripts[0]
-        donor_lookup_script = scripts[1]
-        plan_script = scripts[3]
+    @staticmethod
+    def _build_target_zip(
+        target: str,
+        *,
+        version: str = "0.64.0",
+        abi_version: str = "3.0.0",
+        sdk_version: str = "0.1.0",
+        tree_sha: str = "b" * 40,
+        wf_sha256: str = "",
+        event_name: str = "push",
+        pr_base_sha: str = "",
+        include_provenance: bool = True,
+        corrupt_archive_bytes: bool = False,
+        extra_sha_line: str | None = None,
+        override_kit_name: str | None = None,
+        override_sdk_name: str | None = None,
+    ) -> tuple[bytes, dict[str, bytes]]:
+        archive_name = f"hya-{version}-{target}.tar.xz"
+        kit_name = override_kit_name or f"hya-abi-v3-kit-{abi_version}-{target}.tar.gz"
+        sdk_name = override_sdk_name or f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
+        manifest_name = f"abi-manifest-{target}.json"
 
-        routes: dict[str, tuple[int, str]] = {}
+        archive_bytes = f"archive-{version}-{target}".encode("utf-8")
+        kit_bytes = f"kit-{abi_version}-{target}".encode("utf-8")
+        sdk_bytes = f"sdk-{sdk_version}-{target}".encode("utf-8")
+        manifest_bytes = json.dumps({"abi_major": 3, "target": target}).encode("utf-8") + b"\n"
+
+        sha_lines = [
+            f"{hashlib.sha256(archive_bytes).hexdigest()}  ./{archive_name}",
+            f"{hashlib.sha256(kit_bytes).hexdigest()}  ./{kit_name}",
+        ]
+        if extra_sha_line is not None:
+            sha_lines.append(extra_sha_line)
+        abi_lines = [
+            f"{hashlib.sha256(sdk_bytes).hexdigest()}  ./{sdk_name}",
+            f"{hashlib.sha256(kit_bytes).hexdigest()}  ./{kit_name}",
+            f"{hashlib.sha256(manifest_bytes).hexdigest()}  ./{manifest_name}",
+        ]
+
+        stored_archive = archive_bytes + b"-tampered" if corrupt_archive_bytes else archive_bytes
+        files: dict[str, bytes] = {
+            archive_name: stored_archive,
+            kit_name: kit_bytes,
+            sdk_name: sdk_bytes,
+            manifest_name: manifest_bytes,
+            f"SHA256SUMS-{target}": ("\n".join(sha_lines) + "\n").encode("utf-8"),
+            f"ABI-SDK-SHA256SUMS-{target}": ("\n".join(abi_lines) + "\n").encode("utf-8"),
+        }
+        if include_provenance:
+            prov = {
+                "target": target,
+                "source_tree_sha": tree_sha,
+                "release_workflow_sha256": wf_sha256,
+                "event_name": event_name,
+                "pr_base_sha": pr_base_sha,
+            }
+            files[f"build-provenance-{target}.json"] = (json.dumps(prov, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, payload in files.items():
+                zf.writestr(fname, payload)
+        return buf.getvalue(), files
+
+    def test_release_inline_python_scripts_compile_and_execute(self) -> None:
+        scripts = self._extract_release_scripts()
+        fast_validate_script = scripts["fast-validate"][0]
+        donor_acquire_script = scripts["fast-donor-acquire"][0]
+        plan_script = scripts["plan-classify"][0]
+        build_prov_script = scripts["build-provenance"][0]
+        fallback_prep_script = scripts["fallback-prepare-and-verify"][0]
+
+        targets = (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+        )
+        routes: dict[str, tuple[int, bytes]] = {}
+        get_log: list[str] = []
+
+        def set_json(path: str, payload: object, status: int = 200) -> None:
+            routes[path] = (status, json.dumps(payload).encode("utf-8"))
+
+        def set_text(path: str, text: str, status: int = 200) -> None:
+            routes[path] = (status, text.encode("utf-8"))
 
         class MockGitHubHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                status, body = routes.get(self.path, (404, '{"message":"Not Found"}'))
-                data = body.encode("utf-8")
+                get_log.append(self.path)
+                status, data = routes.get(self.path, (404, b'{"message":"Not Found"}'))
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -631,114 +738,271 @@ class WorkflowTests(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
             sha = "a" * 40
             tree = "b" * 40
+            pr_sha = "d" * 40
+            pr_base_sha = "f" * 40
             repo = "chrono-foundry/hya"
+            wf_bytes = b"name: release\n# canonical v1\n"
+            wf_sha256 = hashlib.sha256(wf_bytes).hexdigest()
 
-            def seed_common(version: str = "0.64.0") -> None:
+            def seed_common(version: str = "0.64.0", ci_run_id: int = 4242) -> None:
                 routes.clear()
-                routes[f"/repos/{repo}/compare/{sha}...main?per_page=1"] = (200, json.dumps({"status": "identical"}))
-                routes[f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"] = (
-                    200,
-                    json.dumps({"check_runs": [{"conclusion": "success"}]}),
+                get_log.clear()
+                set_json(f"/repos/{repo}/compare/{sha}...main?per_page=1", {"status": "identical"})
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": ci_run_id,
+                                "run_number": 100,
+                                "created_at": "2026-05-01T12:00:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
                 )
-                routes[f"/repos/{repo}/commits/{sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
-                routes[f"/repos/{repo}/contents/versions.toml?ref={sha}"] = (
-                    200,
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    {
+                        "check_runs": [
+                            {
+                                "name": "ci-gate",
+                                "app": {"slug": "github-actions"},
+                                "status": "completed",
+                                "conclusion": "success",
+                                "details_url": f"https://github.com/{repo}/actions/runs/{ci_run_id}/job/9001",
+                            }
+                        ]
+                    },
+                )
+                set_json(f"/repos/{repo}/commits/{sha}", {"commit": {"tree": {"sha": tree}}})
+                set_text(
+                    f"/repos/{repo}/contents/versions.toml?ref={sha}",
                     f'version = "{version}"\nminimum_backend_version = "0.56.0"\nabi_version = "3.0.0"\n',
                 )
-                routes[f"/repos/{repo}/contents/Cargo.toml?ref={sha}"] = (
-                    200,
-                    f'[workspace.package]\nversion = "{version}"\n',
-                )
-                routes[f"/repos/{repo}/contents/crates/hya-backend/Cargo.toml?ref={sha}"] = (
-                    200,
+                set_text(f"/repos/{repo}/contents/Cargo.toml?ref={sha}", f'[workspace.package]\nversion = "{version}"\n')
+                set_text(
+                    f"/repos/{repo}/contents/crates/hya-backend/Cargo.toml?ref={sha}",
                     '[package]\nname = "hya-backend"\nversion.workspace = true\n',
                 )
-                routes[f"/repos/{repo}/contents/packages/hya-tui/frontend-version.ts?ref={sha}"] = (
-                    200,
+                set_text(
+                    f"/repos/{repo}/contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}",
+                    '[package]\nname = "hya-bundle-sdk"\nversion = "0.1.0"\n',
+                )
+                set_text(
+                    f"/repos/{repo}/contents/packages/hya-tui/frontend-version.ts?ref={sha}",
                     f'export const frontendVersion = "{version}"\nexport const minimumBackendVersion = "0.56.0"\n',
                 )
-                routes[f"/repos/{repo}/contents/CHANGELOG.md?ref={sha}"] = (
-                    200,
-                    f"# {version}\n\nRelease notes body.\n",
-                )
+                set_text(f"/repos/{repo}/contents/CHANGELOG.md?ref={sha}", f"# {version}\n\nRelease notes body.\n")
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={sha}"] = (200, wf_bytes)
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
+                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "ahead"})
+
+            def seed_donor_artifacts(run_id: int, **zip_kwargs: object) -> None:
+                arts = []
+                for t in targets:
+                    zbytes, _ = self._build_target_zip(t, wf_sha256=wf_sha256, tree_sha=tree, **zip_kwargs)
+                    dl_path = f"/downloads/run-{run_id}/release-assets-{t}.zip"
+                    routes[dl_path] = (200, zbytes)
+                    arts.append(
+                        {
+                            "name": f"release-assets-{t}",
+                            "expired": False,
+                            "archive_download_url": f"{base}{dl_path}",
+                        }
+                    )
+                set_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=30", {"artifacts": arts})
 
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = pathlib.Path(tmp)
                 env_file = tmp_path / "github_env.txt"
                 out_file = tmp_path / "github_output.txt"
+                donor_ready = tmp_path / "donor_ready.json"
 
-                # 1. fast-release validation succeeds on aligned tag on main with green ci-gate.
-                seed_common("0.64.0")
-                env = {
+                # --- Finding 9: canonical ci.yml + github-actions ci-gate binding ---
+                seed_common("0.64.0", ci_run_id=4242)
+                val_env = {
                     **os.environ,
                     "GITHUB_API_URL": base,
+                    "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_REPOSITORY": repo,
                     "GITHUB_SHA": sha,
                     "GITHUB_REF_NAME": "v0.64.0",
                     "GH_TOKEN": "tok",
                     "GITHUB_ENV": str(env_file),
                 }
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        fast_validate_script,
-                        "0.64.0",
-                        f"compare/{sha}...main?per_page=1",
-                        f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
-                    ],
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                val_args = [
+                    sys.executable,
+                    "-c",
+                    fast_validate_script,
+                    "0.64.0",
+                    f"compare/{sha}...main?per_page=1",
+                    f"actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                ]
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("VERSION=0.64.0", env_file.read_text(encoding="utf-8"))
-                self.assertIn(f"TAG_TREE_SHA={tree}", env_file.read_text(encoding="utf-8"))
-                notes = (tmp_path / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-                self.assertIn("# 0.64.0", notes)
-                self.assertIn("--version 0.64.0", notes)
+                env_txt = env_file.read_text(encoding="utf-8")
+                self.assertIn("VERSION=0.64.0", env_txt)
+                self.assertIn("ABI_VERSION=3.0.0", env_txt)
+                self.assertIn("SDK_VERSION=0.1.0", env_txt)
+                self.assertIn(f"TAG_TREE_SHA={tree}", env_txt)
+                self.assertIn(f"TAG_WORKFLOW_SHA256={wf_sha256}", env_txt)
 
-                # 2. fast-release validation rejects red ci-gate.
-                routes[f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100"] = (
-                    200,
-                    json.dumps({"check_runs": [{"conclusion": "failure"}]}),
+                # Finding 9 PoC 1: failed LATEST canonical ci.yml run + older green ci-gate MUST BE REJECTED.
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4242,
+                                "run_number": 100,
+                                "created_at": "2026-05-01T12:00:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "id": 4243,
+                                "run_number": 101,
+                                "created_at": "2026-05-01T12:10:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "workflow_dispatch",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            },
+                        ]
+                    },
                 )
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        fast_validate_script,
-                        "0.64.0",
-                        f"compare/{sha}...main?per_page=1",
-                        f"commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
-                    ],
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("4243", res.stderr)
+
+                # Finding 9 PoC 2: spoofed non-github-actions ci-gate check-run MUST BE REJECTED.
+                seed_common("0.64.0", ci_run_id=4242)
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    {
+                        "check_runs": [
+                            {
+                                "name": "ci-gate",
+                                "app": {"slug": "evil-app"},
+                                "status": "completed",
+                                "conclusion": "success",
+                                "details_url": f"https://github.com/{repo}/actions/runs/4242/job/9001",
+                            }
+                        ]
+                    },
                 )
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("ci-gate", res.stderr)
 
-                # 3. plan classifies unreleased version as `prebuild` even when a `-rc.1`
-                # prefix-matching tag exists in GitHub's git/ref/tags response.
-                seed_common("0.64.0")
-                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (
-                    200,
-                    json.dumps([{"ref": "refs/tags/v0.64.0-rc.1"}]),
+                # Finding 9 PoC 3: green github-actions ci-gate from a DIFFERENT workflow run ID MUST BE REJECTED.
+                set_json(
+                    f"/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&status=completed&per_page=100",
+                    {
+                        "check_runs": [
+                            {
+                                "name": "ci-gate",
+                                "app": {"slug": "github-actions"},
+                                "status": "completed",
+                                "conclusion": "success",
+                                "details_url": f"https://github.com/{repo}/actions/runs/9999/job/1234",
+                            }
+                        ]
+                    },
                 )
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30"] = (
-                    200,
-                    json.dumps({"workflow_runs": []}),
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("4242", res.stderr)
+
+                # Finding 9 PoC 4: pull_request-only ci.yml run MUST BE REJECTED (must be push or workflow_dispatch).
+                seed_common("0.64.0", ci_run_id=4242)
+                set_json(
+                    f"/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 4242,
+                                "run_number": 100,
+                                "created_at": "2026-05-01T12:00:00Z",
+                                "head_sha": sha,
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
                 )
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
-                    200,
-                    json.dumps({"workflow_runs": []}),
+                res = subprocess.run(val_args, cwd=tmp, env=val_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("push/workflow_dispatch", res.stderr)
+
+                # --- Finding 1 PoC: build-provenance script generates exact provenance JSON ---
+                git_repo = tmp_path / "git_repo"
+                git_repo.mkdir()
+                subprocess.run(["git", "init", "-b", "main"], cwd=git_repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=git_repo, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=git_repo, check=True)
+                (git_repo / ".github/workflows").mkdir(parents=True)
+                (git_repo / ".github/workflows/release.yml").write_bytes(wf_bytes)
+                subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+                subprocess.run(["git", "commit", "-m", "chore: init"], cwd=git_repo, check=True, capture_output=True)
+                expected_git_tree = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD^{tree}"], cwd=git_repo, text=True
+                ).strip()
+                prov_out = git_repo / "build-provenance-x86_64-unknown-linux-gnu.json"
+                prov_res = subprocess.run(
+                    [sys.executable, "-c", build_prov_script, str(prov_out), "x86_64-unknown-linux-gnu"],
+                    cwd=git_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_WORKSPACE": str(git_repo),
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "PR_BASE_SHA": pr_base_sha,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-                out_file.write_text("", encoding="utf-8")
+                self.assertEqual(prov_res.returncode, 0, prov_res.stderr)
+                prov_data = json.loads(prov_out.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    prov_data,
+                    {
+                        "target": "x86_64-unknown-linux-gnu",
+                        "source_tree_sha": expected_git_tree,
+                        "release_workflow_sha256": wf_sha256,
+                        "event_name": "pull_request",
+                        "pr_base_sha": pr_base_sha,
+                    },
+                )
+
+                # --- Finding 1 + Plan: PR donor with mismatched pr_base release.yml is REJECTED ---
+                donor_env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_SHA": sha,
+                    "VERSION": "0.64.0",
+                    "ABI_VERSION": "3.0.0",
+                    "SDK_VERSION": "0.1.0",
+                    "TAG_TREE_SHA": tree,
+                    "TAG_WORKFLOW_SHA256": wf_sha256,
+                    "GITHUB_RUN_ID": "999",
+                    "GH_TOKEN": "tok",
+                    "DONOR_POLL_TIMEOUT_SECONDS": "1",
+                    "DONOR_POLL_INTERVAL_SECONDS": "0.05",
+                }
                 plan_env = {
                     **os.environ,
                     "GITHUB_API_URL": base,
@@ -750,159 +1014,433 @@ class WorkflowTests(unittest.TestCase):
                     "GH_TOKEN": "tok",
                     "GITHUB_OUTPUT": str(out_file),
                 }
+
+                seed_common("0.64.0")
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (
+                    200,
+                    b"name: release\n# OLD PR BASE WORKFLOW\n",
+                )
+                set_json(f"/repos/{repo}/commits/{pr_sha}", {"commit": {"tree": {"sha": tree}}})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 501,
+                                "head_sha": pr_sha,
+                                "head_branch": "release/v0.64.0",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30", {"workflow_runs": []})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
+
+                if donor_ready.exists():
+                    donor_ready.unlink()
                 res = subprocess.run(
-                    [sys.executable, "-c", plan_script],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
-                    env=plan_env,
+                    env=donor_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "PR donor with mismatched pr_base release.yml must be rejected")
+
+                # Finding 1 PoC 2: PR donor with empty pr_base_sha or missing build-provenance-$TARGET.json is REJECTED.
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha="")
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "PR donor with empty pr_base_sha must be rejected")
+
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha, include_provenance=False)
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "donor missing build-provenance-$TARGET.json must be rejected")
+
+                # Restore mismatched pr_base_sha release.yml to verify plan also rejects it.
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (
+                    200,
+                    b"name: release\n# OLD PR BASE WORKFLOW\n",
+                )
+                seed_donor_artifacts(501, event_name="pull_request", pr_base_sha=pr_base_sha)
+
+                # plan must also classify mode=prebuild (NOT skip) when PR base release.yml mismatches!
+                set_json(f"/repos/{repo}/git/ref/tags/v0.64.0", [{"ref": "refs/tags/v0.64.0-rc.1"}])
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
 
-                # 4. plan returns `skip` when a completed same-repo run already has all 3
-                # non-expired artifacts for the exact tree.sha (e.g. PR prebuild merged to main).
-                pr_sha = "d" * 40
-                routes[f"/repos/{repo}/commits/{pr_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "workflow_runs": [
-                                {
-                                    "id": 500,
-                                    "head_sha": pr_sha,
-                                    "head_repository": {"full_name": repo},
-                                    "event": "pull_request",
-                                    "status": "completed",
-                                    "conclusion": "success",
-                                }
-                            ]
-                        }
-                    ),
-                )
-                routes[f"/repos/{repo}/actions/runs/500/artifacts?per_page=30"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "artifacts": [
-                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False},
-                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False},
-                                {"name": "release-assets-aarch64-apple-darwin", "expired": False},
-                            ]
-                        }
-                    ),
-                )
-                out_file.write_text("", encoding="utf-8")
+                # Now align pr_base_sha release.yml, but mark pr_base_sha as diverged from main -> MUST BE REJECTED!
+                routes[f"/repos/{repo}/contents/.github/workflows/release.yml?ref={pr_base_sha}"] = (200, wf_bytes)
+                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "diverged"})
                 res = subprocess.run(
-                    [sys.executable, "-c", plan_script],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
-                    env=plan_env,
+                    env=donor_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+                self.assertFalse(donor_ready.exists(), "PR donor with pr_base_sha not on main must be rejected")
 
-                # 5. When tag exists: main push touching Cargo.lock -> warm-cache; docs-only -> skip.
-                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (
-                    200,
-                    json.dumps({"ref": "refs/tags/v0.64.0"}),
-                )
-                routes[f"/repos/{repo}/compare/{'c' * 40}...{sha}"] = (
-                    200,
-                    json.dumps({"files": [{"filename": "Cargo.lock"}]}),
-                )
                 out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
+
+                # Non-main target in run.pull_requests must also be rejected even if compare passes.
+                set_json(f"/repos/{repo}/compare/{pr_base_sha}...main?per_page=1", {"status": "ahead"})
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 501,
+                                "head_sha": pr_sha,
+                                "head_branch": "release/v0.64.0",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "pull_requests": [
+                                    {
+                                        "base": {
+                                            "ref": "other-branch",
+                                            "repo": {"id": 1, "name": "hya", "url": f"https://api.github.com/repos/{repo}"},
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
                 res = subprocess.run(
-                    [sys.executable, "-c", plan_script],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
-                    env=plan_env,
+                    env=donor_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "PR targeting non-main base.ref must be rejected")
+
+                # Orphaned PR commit returning HTTP 422 in plan-classify must NOT crash plan!
+                orphan_sha = "9" * 40
+                set_json(
+                    f"/repos/{repo}/commits/{orphan_sha}",
+                    {"message": f"No commit found for SHA: {orphan_sha}", "status": "422"},
+                    status=422,
+                )
+                seed_donor_artifacts(888, event_name="pull_request", pr_base_sha=pr_base_sha)
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 888,
+                                "head_sha": orphan_sha,
+                                "head_branch": "release/orphaned",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, f"HTTP 422 on orphaned donor commit must not crash plan: {res.stderr}")
+                self.assertIn("mode=prebuild", out_file.read_text(encoding="utf-8"))
+
+                # Now restore live GitHub API pull_requests shape targeting main + pr_base_sha on main -> BOTH accept!
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 501,
+                                "head_sha": pr_sha,
+                                "head_branch": "release/v0.64.0",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "pull_requests": [
+                                    {
+                                        "base": {
+                                            "ref": "main",
+                                            "repo": {"id": 1, "name": "hya", "url": f"https://api.github.com/repos/{repo}"},
+                                        }
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    cwd=tmp,
+                    env=donor_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(donor_ready.exists())
+                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 501)
+                # Finding 1 + 4: dist/ must contain ONLY the 14 expected files (NO build-provenance-*.json!).
+                dist_files = sorted(os.listdir(tmp_path / "dist"))
+                self.assertEqual(len(dist_files), 14, dist_files)
+                self.assertFalse(any("build-provenance" in f for f in dist_files), dist_files)
+                self.assertEqual(len((tmp_path / "dist/SHA256SUMS").read_text(encoding="utf-8").splitlines()), 6)
+                self.assertEqual(len((tmp_path / "dist/ABI-SDK-SHA256SUMS").read_text(encoding="utf-8").splitlines()), 9)
+
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+
+                # When exact tag already exists: Cargo.lock change -> warm-cache; docs-only -> skip.
+                set_json(f"/repos/{repo}/git/ref/tags/v0.64.0", {"ref": "refs/tags/v0.64.0"})
+                set_json(f"/repos/{repo}/compare/{'c' * 40}...{sha}", {"files": [{"filename": "Cargo.lock"}]})
+                out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("mode=warm-cache", out_file.read_text(encoding="utf-8"))
-
-                routes[f"/repos/{repo}/compare/{'c' * 40}...{sha}"] = (
-                    200,
-                    json.dumps({"files": [{"filename": "docs/guide/intro.md"}]}),
-                )
+                set_json(f"/repos/{repo}/compare/{'c' * 40}...{sha}", {"files": [{"filename": "docs/guide/intro.md"}]})
                 out_file.write_text("", encoding="utf-8")
+                res = subprocess.run([sys.executable, "-c", plan_script], cwd=tmp, env=plan_env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+
+                # --- Finding 4 PoC: wrong kit/SDK filename or corrupted checksum rejected ---
+                # In fast-donor-acquire -> discards bad donor cleanly (non-fatal fallback).
+                donor_ready.unlink()
+                seed_donor_artifacts(
+                    501,
+                    event_name="pull_request",
+                    pr_base_sha=pr_base_sha,
+                    override_kit_name="hya-abi-v3-kit-2.9.9-x86_64-unknown-linux-gnu.tar.gz",
+                )
                 res = subprocess.run(
-                    [sys.executable, "-c", plan_script],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
-                    env=plan_env,
+                    env=donor_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+                self.assertFalse(donor_ready.exists(), "donor with mismatched ABI kit filename must be rejected")
+                self.assertFalse((tmp_path / "dist").exists())
 
-                # 6. fast-release donor lookup rejects fork runs and expired artifacts,
-                # and accepts a same-repo completed run matching TAG_TREE_SHA.
-                seed_common("0.64.0")
-                donor_out = tmp_path / "donor.json"
-                fork_sha = "e" * 40
-                pr_sha = "d" * 40
-                routes[f"/repos/{repo}/commits/{fork_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
-                routes[f"/repos/{repo}/commits/{pr_sha}"] = (200, json.dumps({"commit": {"tree": {"sha": tree}}}))
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30"] = (
-                    200,
-                    json.dumps({"workflow_runs": []}),
-                )
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "workflow_runs": [
-                                {
-                                    "id": 601,
-                                    "head_sha": fork_sha,
-                                    "head_repository": {"full_name": "evil-fork/hya"},
-                                    "event": "pull_request",
-                                    "status": "completed",
-                                    "conclusion": "success",
-                                },
-                                {
-                                    "id": 602,
-                                    "head_sha": pr_sha,
-                                    "head_repository": {"full_name": repo},
-                                    "event": "pull_request",
-                                    "status": "completed",
-                                    "conclusion": "success",
-                                },
-                            ]
-                        }
-                    ),
-                )
-                routes[f"/repos/{repo}/actions/runs/602/artifacts?per_page=30"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "artifacts": [
-                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": True, "archive_download_url": "http://x/1"},
-                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
-                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
-                            ]
-                        }
-                    ),
-                )
-                donor_env = {
+                # In fallback-prepare-and-verify -> exact manifest mismatch or corruption is FATAL (exit != 0)!
+                fb_dir = tmp_path / "fallback_case"
+                fb_dir.mkdir()
+                for t in targets:
+                    _, files = self._build_target_zip(t, wf_sha256=wf_sha256, tree_sha=tree)
+                    tdir = fb_dir / "artifacts" / f"release-assets-{t}"
+                    tdir.mkdir(parents=True)
+                    for fname, payload in files.items():
+                        (tdir / fname).write_bytes(payload)
+                meta_env = fb_dir / "meta.env"
+                fb_env = {
                     **os.environ,
                     "GITHUB_API_URL": base,
                     "GITHUB_REPOSITORY": repo,
                     "GITHUB_SHA": sha,
-                    "TAG_TREE_SHA": tree,
-                    "GITHUB_RUN_ID": "999",
                     "GH_TOKEN": "tok",
                 }
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    [sys.executable, "-c", fallback_prep_script, "0.64.0", str(meta_env)],
+                    cwd=fb_dir,
+                    env=fb_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                fb_dist = sorted(os.listdir(fb_dir / "dist"))
+                self.assertEqual(len(fb_dist), 14, fb_dist)
+                self.assertFalse(any("build-provenance" in f for f in fb_dist))
+
+                # Corrupt one archive byte in fallback -> MUST fail fatally!
+                corrupt_target = fb_dir / "artifacts/release-assets-x86_64-unknown-linux-gnu/hya-0.64.0-x86_64-unknown-linux-gnu.tar.xz"
+                corrupt_target.write_bytes(corrupt_target.read_bytes() + b"X")
+                res = subprocess.run(
+                    [sys.executable, "-c", fallback_prep_script, "0.64.0", str(meta_env)],
+                    cwd=fb_dir,
+                    env=fb_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, "corrupted fallback archive must fail fatally")
+                self.assertIn("digest mismatch", res.stderr)
+
+                # --- Finding 5 PoC: warm-cache / skipped / failed active runs & tag runs rejected in 0s ---
+                seed_common("0.64.0")
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 610,
+                                "head_sha": sha,
+                                "head_branch": "v0.64.0",  # tag run MUST be excluded!
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                seed_donor_artifacts(610, event_name="push")
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 611,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "in_progress",
+                            },
+                            {
+                                "id": 612,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "schedule",
+                                "status": "in_progress",
+                            },
+                            {
+                                "id": 613,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "workflow_dispatch",
+                                "status": "in_progress",
+                            },
+                        ]
+                    },
+                )
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
+                # Run 611: warm-cache run (Mode prebuild step skipped!)
+                set_json(
+                    f"/repos/{repo}/actions/runs/611/jobs?per_page=100",
+                    {
+                        "jobs": [
+                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
+                            {
+                                "name": "build x86_64-unknown-linux-gnu",
+                                "status": "in_progress",
+                                "conclusion": None,
+                                "steps": [{"name": "Mode prebuild", "status": "completed", "conclusion": "skipped"}],
+                            },
+                        ]
+                    },
+                )
+                # Run 612: mode=skip run (plan completed, all build jobs skipped)
+                set_json(
+                    f"/repos/{repo}/actions/runs/612/jobs?per_page=100",
+                    {
+                        "jobs": [
+                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
+                            {"name": "build", "status": "completed", "conclusion": "skipped", "steps": []},
+                        ]
+                    },
+                )
+                # Run 613: one build job already failed
+                set_json(
+                    f"/repos/{repo}/actions/runs/613/jobs?per_page=100",
+                    {
+                        "jobs": [
+                            {"name": "plan release build", "status": "completed", "conclusion": "success", "steps": []},
+                            {"name": "build x86_64-unknown-linux-gnu", "status": "completed", "conclusion": "failure", "steps": []},
+                            {"name": "build aarch64-apple-darwin", "status": "in_progress", "conclusion": None, "steps": []},
+                        ]
+                    },
+                )
+                t0 = time.monotonic()
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
+                    cwd=tmp,
+                    env={**donor_env, "DONOR_POLL_TIMEOUT_SECONDS": "30", "DONOR_POLL_INTERVAL_SECONDS": "10"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(donor_ready.exists(), "tag run and non-producer active runs must not be waited on or accepted")
+                self.assertLess(elapsed, 3.0, f"non-producer runs must reject immediately (took {elapsed:.2f}s)")
+
+                # --- Finding 6 PoC: HTTP 410 Gone artifact download discards donor & falls back cleanly ---
+                seed_common("0.64.0")
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 701,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "id": 702,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "schedule",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                        ]
+                    },
+                )
+                # Run 701 lists 3 live artifacts, but one returns HTTP 410 Gone at download time!
+                seed_donor_artifacts(701, event_name="push")
+                routes["/downloads/run-701/release-assets-aarch64-apple-darwin.zip"] = (410, b'{"message":"Gone"}')
+                seed_donor_artifacts(702, event_name="schedule")
+                res = subprocess.run(
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -910,23 +1448,31 @@ class WorkflowTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertFalse(donor_out.exists(), "expired artifact run or fork run must not be accepted")
+                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 702)
 
-                # Unexpire run 602's first artifact -> donor hit!
-                routes[f"/repos/{repo}/actions/runs/602/artifacts?per_page=30"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "artifacts": [
-                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/1"},
-                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
-                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
-                            ]
-                        }
-                    ),
+                # If ONLY run 701 (410 Gone) exists, fast-donor-acquire exits 0 with no donor_ready -> fallback runs!
+                donor_ready.unlink()
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 701,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
                 )
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1", {"workflow_runs": []})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&per_page=30", {"workflow_runs": []})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100", {"workflow_runs": []})
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -934,43 +1480,30 @@ class WorkflowTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                donor_data = json.loads(donor_out.read_text(encoding="utf-8"))
-                self.assertEqual(donor_data["run_id"], 602)
-                self.assertEqual(len(donor_data["artifacts"]), 3)
+                self.assertFalse(donor_ready.exists(), "410 Gone on sole donor must cleanly fall back (exit 0, no donor_ready)")
 
-                # 7. fast-release and plan accept completed `schedule` donors on main.
-                donor_out.unlink()
-                routes[f"/repos/{repo}/actions/workflows/release.yml/runs?per_page=100"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "workflow_runs": [
-                                {
-                                    "id": 777,
-                                    "head_sha": sha,
-                                    "head_repository": {"full_name": repo},
-                                    "event": "schedule",
-                                    "status": "completed",
-                                    "conclusion": "success",
-                                }
-                            ]
-                        }
-                    ),
+                # --- Finding 7 PoC 1: Exact-SHA hit makes ZERO commits/<sha> and ZERO paginated runs calls ---
+                seed_common("0.64.0")
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 750,
+                                "head_sha": sha,
+                                "head_branch": "main",
+                                "head_repository": {"full_name": repo},
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
                 )
-                routes[f"/repos/{repo}/actions/runs/777/artifacts?per_page=30"] = (
-                    200,
-                    json.dumps(
-                        {
-                            "artifacts": [
-                                {"name": "release-assets-x86_64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/1"},
-                                {"name": "release-assets-aarch64-unknown-linux-gnu", "expired": False, "archive_download_url": "http://x/2"},
-                                {"name": "release-assets-aarch64-apple-darwin", "expired": False, "archive_download_url": "http://x/3"},
-                            ]
-                        }
-                    ),
-                )
+                seed_donor_artifacts(750, event_name="push")
+                get_log.clear()
                 res = subprocess.run(
-                    [sys.executable, "-c", donor_lookup_script, str(donor_out)],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
                     env=donor_env,
                     capture_output=True,
@@ -978,21 +1511,368 @@ class WorkflowTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                donor_data = json.loads(donor_out.read_text(encoding="utf-8"))
-                self.assertEqual(donor_data["run_id"], 777)
+                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 750)
+                self.assertFalse(any("/commits/" in p for p in get_log), f"exact-SHA hit must make 0 commits/<sha> calls: {get_log}")
+                self.assertFalse(any("&page=" in p for p in get_log), f"exact-SHA hit must not paginate runs: {get_log}")
 
-                routes[f"/repos/{repo}/git/ref/tags/v0.64.0"] = (404, '{"message":"Not Found"}')
-                out_file.write_text("", encoding="utf-8")
+                # --- Finding 7 PoC 2: Squash-merge donor beyond 35 distinct SHAs (and page 2!) is NOT dropped ---
+                donor_ready.unlink()
+                seed_common("0.64.0")
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?head_sha={sha}&status=completed&per_page=100", {"workflow_runs": []})
+                page1_runs = []
+                for idx in range(100):
+                    dummy_sha = f"{idx:040x}"
+                    rid = 8000 + idx
+                    page1_runs.append(
+                        {
+                            "id": rid,
+                            "head_sha": dummy_sha,
+                            "head_branch": "main",
+                            "head_repository": {"full_name": repo},
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    )
+                    # Give first 35 runs live artifacts for OTHER trees to prove NO 30-SHA cutoff!
+                    if idx < 35:
+                        set_json(f"/repos/{repo}/commits/{dummy_sha}", {"commit": {"tree": {"sha": f"{idx + 1:040x}"}}})
+                        seed_donor_artifacts(rid, event_name="push")
+                    else:
+                        set_json(f"/repos/{repo}/actions/runs/{rid}/artifacts?per_page=30", {"artifacts": []})
+                set_json(f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=1", {"workflow_runs": page1_runs})
+                # Put the real squash-merge PR donor on page 2!
+                set_json(f"/repos/{repo}/commits/{pr_sha}", {"commit": {"tree": {"sha": tree}}})
+                set_json(
+                    f"/repos/{repo}/actions/workflows/release.yml/runs?status=completed&per_page=100&page=2",
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 9001,
+                                "head_sha": pr_sha,
+                                "head_branch": "release/v0.64.0",
+                                "head_repository": {"full_name": repo},
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    },
+                )
+                seed_donor_artifacts(9001, event_name="pull_request", pr_base_sha=pr_base_sha)
                 res = subprocess.run(
-                    [sys.executable, "-c", plan_script],
+                    [sys.executable, "-c", donor_acquire_script, str(donor_ready)],
                     cwd=tmp,
-                    env=plan_env,
+                    env=donor_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("mode=skip", out_file.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(donor_ready.read_text(encoding="utf-8"))["run_id"], 9001)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_release_publisher_draft_atomic_noop_and_semver_latest(self) -> None:
+        """Findings 2 & 3 PoC tests: draft-safe atomic publish, idempotent no-op, semver-aware make_latest."""
+        scripts = self._extract_release_scripts()
+        publisher_script = scripts["release-publisher"][0]
+        repo = "chrono-foundry/hya"
+        targets = (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+        )
+
+        state: dict[str, object] = {
+            "releases": [],
+            "next_release_id": 100,
+            "next_asset_id": 1000,
+            "mutations": [],
+            "upload_order": [],
+            "fail_upload_name": None,
+            "force_patch_draft": None,
+        }
+        lock = threading.Lock()
+
+        class MockReleaseHandler(http.server.BaseHTTPRequestHandler):
+            def _send_json(self, status: int, payload: object) -> None:
+                data = json.dumps(payload).encode("utf-8") if payload is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if data:
+                    self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                with lock:
+                    if parsed.path == f"/repos/{repo}/releases":
+                        page = int(qs.get("page", ["1"])[0])
+                        per_page = int(qs.get("per_page", ["100"])[0])
+                        start = (page - 1) * per_page
+                        self._send_json(200, state["releases"][start : start + per_page])
+                        return
+                    m = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/(\d+)", parsed.path)
+                    if m:
+                        rid = int(m.group(1))
+                        rel = next((r for r in state["releases"] if r["id"] == rid), None)
+                        if rel is None:
+                            self._send_json(404, {"message": "Not Found"})
+                        else:
+                            self._send_json(200, rel)
+                        return
+                self._send_json(404, {"message": "Not Found"})
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                with lock:
+                    if parsed.path == f"/repos/{repo}/releases":
+                        req = json.loads(body.decode("utf-8"))
+                        rid = state["next_release_id"]
+                        state["next_release_id"] += 1
+                        rel = {
+                            "id": rid,
+                            "tag_name": req["tag_name"],
+                            "name": req["name"],
+                            "body": req["body"],
+                            "draft": bool(req.get("draft", False)),
+                            "prerelease": bool(req.get("prerelease", False)),
+                            "upload_url": f"http://127.0.0.1:{self.server.server_address[1]}/uploads/repos/{repo}/releases/{rid}/assets{{?name,label}}",
+                            "assets": [],
+                        }
+                        state["releases"].append(rel)
+                        state["mutations"].append(("POST", parsed.path, req))
+                        self._send_json(201, rel)
+                        return
+                    m = re.fullmatch(rf"/uploads/repos/{re.escape(repo)}/releases/(\d+)/assets", parsed.path)
+                    if m:
+                        rid = int(m.group(1))
+                        name = urllib.parse.parse_qs(parsed.query).get("name", [""])[0]
+                        if state["fail_upload_name"] == name:
+                            self._send_json(500, {"message": "simulated upload failure"})
+                            return
+                        rel = next((r for r in state["releases"] if r["id"] == rid), None)
+                        if rel is None:
+                            self._send_json(404, {"message": "Not Found"})
+                            return
+                        aid = state["next_asset_id"]
+                        state["next_asset_id"] += 1
+                        asset = {
+                            "id": aid,
+                            "name": name,
+                            "state": "uploaded",
+                            "size": len(body),
+                            "digest": f"sha256:{hashlib.sha256(body).hexdigest()}",
+                        }
+                        rel["assets"].append(asset)
+                        state["upload_order"].append(name)
+                        state["mutations"].append(("UPLOAD", name, len(body)))
+                        self._send_json(201, asset)
+                        return
+                self._send_json(404, {"message": "Not Found"})
+
+            def do_PATCH(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                with lock:
+                    m = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/(\d+)", parsed.path)
+                    if m:
+                        rid = int(m.group(1))
+                        rel = next((r for r in state["releases"] if r["id"] == rid), None)
+                        if rel is None:
+                            self._send_json(404, {"message": "Not Found"})
+                            return
+                        rel.update(
+                            {
+                                "name": req.get("name", rel["name"]),
+                                "body": req.get("body", rel["body"]),
+                                "draft": state["force_patch_draft"] if state["force_patch_draft"] is not None else req["draft"],
+                                "prerelease": req["prerelease"],
+                                "make_latest": req.get("make_latest"),
+                            }
+                        )
+                        state["mutations"].append(("PATCH", parsed.path, req))
+                        self._send_json(200, rel)
+                        return
+                self._send_json(404, {"message": "Not Found"})
+
+            def do_DELETE(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                with lock:
+                    m = re.fullmatch(rf"/repos/{re.escape(repo)}/releases/assets/(\d+)", parsed.path)
+                    if m:
+                        aid = int(m.group(1))
+                        for rel in state["releases"]:
+                            rel["assets"] = [a for a in rel["assets"] if a["id"] != aid]
+                        state["mutations"].append(("DELETE", parsed.path, aid))
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                self._send_json(404, {"message": "Not Found"})
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockReleaseHandler)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def seed_dist(dist_dir: pathlib.Path, version: str, abi_version: str = "3.0.0", sdk_version: str = "0.1.0") -> None:
+                dist_dir.mkdir(parents=True, exist_ok=True)
+                data_names = ["SHA256SUMS", "ABI-SDK-SHA256SUMS"]
+                sig_names = ["SHA256SUMS.sigstore.json"]
+                for t in targets:
+                    kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
+                    sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
+                    data_names.extend([f"hya-{version}-{t}.tar.xz", kit, sdk, f"abi-manifest-{t}.json"])
+                    sig_names.extend([f"{kit}.sigstore.json", f"{sdk}.sigstore.json"])
+                for name in data_names:
+                    (dist_dir / name).write_bytes(f"data:{version}:{name}".encode("utf-8"))
+                for name in sig_names:
+                    (dist_dir / name).write_bytes(f'{{"bundle":"{version}:{name}"}}\n'.encode("utf-8"))
+
+            def run_pub(
+                workdir: pathlib.Path,
+                *,
+                version: str,
+                mode_args: list[str],
+            ) -> subprocess.CompletedProcess[str]:
+                env = {
+                    **os.environ,
+                    "GITHUB_API_URL": base,
+                    "GITHUB_REPOSITORY": repo,
+                    "GITHUB_REF_NAME": f"v{version}",
+                    "GITHUB_SHA": "a" * 40,
+                    "VERSION": version,
+                    "ABI_VERSION": "3.0.0",
+                    "SDK_VERSION": "0.1.0",
+                    "GH_TOKEN": "tok",
+                    "UPLOAD_RETRY_SLEEP_SECONDS": "0.01",
+                }
+                return subprocess.run(
+                    [sys.executable, "-c", publisher_script, *mode_args],
+                    cwd=workdir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                (tmp_path / "RELEASE_NOTES.md").write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
+                seed_dist(tmp_path / "dist", "0.64.0")
+
+                # Seed older stable v0.63.0 + higher prerelease v0.65.0-rc.1 + higher draft v0.65.0.
+                state["releases"] = [
+                    {"id": 10, "tag_name": "v0.63.0", "draft": False, "prerelease": False, "assets": []},
+                    {"id": 11, "tag_name": "v0.65.0-rc.1", "draft": False, "prerelease": True, "assets": []},
+                    {"id": 12, "tag_name": "v0.65.0", "draft": True, "prerelease": False, "assets": []},
+                ]
+
+                # 1. Fresh stable publish: creates draft first, uploads 14 data files BEFORE 7 sigstore files,
+                #    then atomically PATCHes draft=false with make_latest="true".
+                res = run_pub(tmp_path, version="0.64.0", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                post_call = next(m for m in state["mutations"] if m[0] == "POST")
+                self.assertTrue(post_call[2]["draft"], "new release must be created as draft=true first")
+                self.assertEqual(len(state["upload_order"]), 21)
+                first_sig_idx = min(i for i, n in enumerate(state["upload_order"]) if n.endswith(".sigstore.json"))
+                last_data_idx = max(i for i, n in enumerate(state["upload_order"]) if not n.endswith(".sigstore.json"))
+                self.assertLess(last_data_idx, first_sig_idx, "data files must finish uploading before .sigstore.json files")
+                patch_call = next(m for m in state["mutations"] if m[0] == "PATCH")
+                self.assertFalse(patch_call[2]["draft"])
+                self.assertFalse(patch_call[2]["prerelease"])
+                self.assertEqual(patch_call[2]["make_latest"], "true")
+
+                # 2. Idempotent NO-OP on already-complete public release: ZERO mutating HTTP requests!
+                state["mutations"].clear()
+                noop_marker = tmp_path / "noop.txt"
+                res = run_pub(tmp_path, version="0.64.0", mode_args=["--check-noop", str(noop_marker)])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(noop_marker.exists())
+                self.assertEqual(state["mutations"], [])
+                res = run_pub(tmp_path, version="0.64.0", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(state["mutations"], [], "idempotent rerun must NOT delete, upload, or patch anything")
+
+                # 3. Semver-aware make_latest: publishing older stable tag v0.62.0 when v0.64.0 exists -> make_latest="false"!
+                old_dir = tmp_path / "v062"
+                old_dir.mkdir()
+                (old_dir / "RELEASE_NOTES.md").write_text("# 0.62.0\n\nBackport.\n", encoding="utf-8")
+                seed_dist(old_dir / "dist", "0.62.0")
+                state["mutations"].clear()
+                state["upload_order"].clear()
+                res = run_pub(old_dir, version="0.62.0", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                patch_call = next(m for m in state["mutations"] if m[0] == "PATCH")
+                self.assertEqual(patch_call[2]["make_latest"], "false", "older stable release must NOT steal latest")
+
+                # 4. Upload failure leaves new release as unpublished draft (never calls PATCH draft=false)!
+                fail_dir = tmp_path / "v066"
+                fail_dir.mkdir()
+                (fail_dir / "RELEASE_NOTES.md").write_text("# 0.66.0\n\nNotes.\n", encoding="utf-8")
+                seed_dist(fail_dir / "dist", "0.66.0")
+                state["mutations"].clear()
+                state["fail_upload_name"] = "SHA256SUMS.sigstore.json"
+                res = run_pub(fail_dir, version="0.66.0", mode_args=["--publish"])
+                self.assertNotEqual(res.returncode, 0, "upload failure must fail fatally")
+                self.assertFalse(any(m[0] == "PATCH" for m in state["mutations"]), "failed upload must never publish draft")
+                draft_rel = next(r for r in state["releases"] if r["tag_name"] == "v0.66.0")
+                self.assertTrue(draft_rel["draft"])
+
+                # 5. Retrying the draft resumes without re-uploading matching data assets, then publishes atomically!
+                state["fail_upload_name"] = None
+                state["mutations"].clear()
+                state["upload_order"].clear()
+                res = run_pub(fail_dir, version="0.66.0", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(any(m[0] == "POST" for m in state["mutations"]), "must reuse existing draft instead of creating a duplicate")
+                self.assertFalse(
+                    any(not n.endswith(".sigstore.json") for n in state["upload_order"]),
+                    f"already-matching deterministic data files must be skipped on draft resume: {state['upload_order']}",
+                )
+                self.assertFalse(draft_rel["draft"])
+
+                # 6. Prerelease tag sets prerelease=True and make_latest="false", and pagination discovers
+                #    existing releases on page 2 (>100 releases).
+                pre_dir = tmp_path / "v068rc1"
+                pre_dir.mkdir()
+                (pre_dir / "RELEASE_NOTES.md").write_text("# 0.68.0-rc.1\n\nRC.\n", encoding="utf-8")
+                seed_dist(pre_dir / "dist", "0.68.0-rc.1")
+                for filler in range(105):
+                    state["releases"].append(
+                        {"id": 500 + filler, "tag_name": f"v0.1.{filler}", "draft": False, "prerelease": False, "assets": []}
+                    )
+                state["mutations"].clear()
+                res = run_pub(pre_dir, version="0.68.0-rc.1", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                patch_call = next(m for m in state["mutations"] if m[0] == "PATCH")
+                self.assertTrue(patch_call[2]["prerelease"])
+                self.assertEqual(patch_call[2]["make_latest"], "false")
+                # Rerunning v0.68.0-rc.1 (now on page 2 of /releases) must discover it and no-op!
+                state["mutations"].clear()
+                res = run_pub(pre_dir, version="0.68.0-rc.1", mode_args=["--publish"])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(state["mutations"], [], "page-2 published release must be discovered and no-op")
+
+                # 7. If PATCH unexpectedly returns draft=True, publisher MUST fail fatally!
+                bad_patch_dir = tmp_path / "v067"
+                bad_patch_dir.mkdir()
+                (bad_patch_dir / "RELEASE_NOTES.md").write_text("# 0.67.0\n\nNotes.\n", encoding="utf-8")
+                seed_dist(bad_patch_dir / "dist", "0.67.0")
+                state["force_patch_draft"] = True
+                res = run_pub(bad_patch_dir, version="0.67.0", mode_args=["--publish"])
+                self.assertNotEqual(res.returncode, 0, "PATCH response with draft=true must fail fatally")
         finally:
             server.shutdown()
             server.server_close()
