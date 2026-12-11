@@ -92,17 +92,37 @@ pub(crate) struct SelectedBundle {
     pub version: RegistryBundleVersion,
     pub artifact: Option<RegistryArtifact>,
 }
+impl SelectedBundle {
+    pub(crate) fn same_release(&self, other: &Self) -> bool {
+        self.registry.name() == other.registry.name()
+            && self.registry.root_url() == other.registry.root_url()
+            && self.manifest.schema_version == other.manifest.schema_version
+            && self.manifest.id == other.manifest.id
+            && self.manifest.publisher == other.manifest.publisher
+            && self.manifest.trust_tier == other.manifest.trust_tier
+            && self.version == other.version
+            && self.artifact == other.artifact
+    }
+}
+
 pub(crate) struct PrerequisiteProvider {
     pub(crate) id: String,
     pub(crate) version: Version,
     pub(crate) requires: Vec<String>,
-    pub(crate) installed: bool,
+    pub(crate) source: ProviderSource,
+}
+
+pub(crate) enum ProviderSource {
+    Installed,
+    Local,
+    Registry,
 }
 
 #[derive(Debug)]
 pub(crate) struct ResolvedInstall {
     pub(crate) bundles: Vec<SelectedBundle>,
     pub(crate) installed_prerequisites: BTreeSet<String>,
+    pub(crate) error: Option<anyhow::Error>,
 }
 
 #[derive(Default)]
@@ -137,9 +157,9 @@ reg_doc! {
     #[derive(Clone)] pub(crate) struct RegistryIndex { pub schema_version: u32, pub profiles: Vec<String>, pub bundles: Vec<RegistryIndexEntry>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndexEntry { pub id: String, pub summary: String, pub runtime_kind: String, pub trust_tier: String, pub capabilities: Vec<String>, pub latest_version: String, pub tags: Vec<String>, pub supported_targets: Vec<String>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryBundleManifest { pub schema_version: u32, pub id: String, pub publisher: String, pub trust_tier: String, pub versions: Vec<RegistryBundleVersion>, #[serde(flatten)] pub extra: Extra }
-    #[derive(Clone)] pub(crate) struct RegistryBundleVersion { pub version: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub hya_version_req: Option<String>, pub requires: Vec<String>, pub runtime_kind: String, pub artifacts: Vec<RegistryArtifact>, #[serde(default, skip_serializing_if = "Option::is_none")] pub source: Option<RegistrySourceRecipe>, #[serde(flatten)] pub extra: Extra }
-    #[derive(Clone)] pub(crate) struct RegistryArtifact { #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_major: Option<u32>, #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub target: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_digest: Option<String>, pub filename: String, pub download_url: String, pub sha256: String, pub size_bytes: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub sigstore_bundle_url: Option<String> }
-    #[derive(Clone)] pub(crate) struct RegistrySourceRecipe { #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub git_url: String, pub commit: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub subdir: Option<String>, pub crate_dir: String, pub abi_version: u32, #[serde(default, skip_serializing_if = "Option::is_none")] pub compatible_abi_sdk: Option<String> }
+    #[derive(Clone, PartialEq)] pub(crate) struct RegistryBundleVersion { pub version: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub hya_version_req: Option<String>, pub requires: Vec<String>, pub runtime_kind: String, pub artifacts: Vec<RegistryArtifact>, #[serde(default, skip_serializing_if = "Option::is_none")] pub source: Option<RegistrySourceRecipe>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone, PartialEq)] pub(crate) struct RegistryArtifact { #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_major: Option<u32>, #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub target: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_digest: Option<String>, pub filename: String, pub download_url: String, pub sha256: String, pub size_bytes: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub sigstore_bundle_url: Option<String> }
+    #[derive(Clone, PartialEq)] pub(crate) struct RegistrySourceRecipe { #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub git_url: String, pub commit: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub subdir: Option<String>, pub crate_dir: String, pub abi_version: u32, #[serde(default, skip_serializing_if = "Option::is_none")] pub compatible_abi_sdk: Option<String> }
     #[derive(Clone)] pub(crate) struct RegistryProfile { pub schema_version: u32, pub name: String, pub bundles: Vec<String>, #[serde(flatten)] pub extra: Extra }
 }
 
@@ -920,10 +940,9 @@ impl ResolveState<'_> {
             .find(|p| pin.is_none_or(|pin| *pin == p.version))
     }
 
-    async fn prefetch(&mut self, roots: &[BundleSpec]) {
+    async fn prefetch(&mut self, roots: &[&BundleSpec]) {
         let mut visited = BTreeSet::new();
         let mut frontier = Vec::new();
-        let mut spec_pins = self.pins.clone();
         for r in roots {
             if visited.insert(r.id.clone()) {
                 frontier.push(r.id.clone());
@@ -938,7 +957,7 @@ impl ResolveState<'_> {
             let to_fetch: Vec<String> = frontier
                 .iter()
                 .filter(|id| {
-                    self.provider(id, spec_pins.get(id.as_str())).is_none()
+                    self.provider(id, self.pins.get(id.as_str())).is_none()
                         && !self.manifests.contains_key(id.as_str())
                         && !self.prefetch_errors.contains_key(id.as_str())
                 })
@@ -973,14 +992,19 @@ impl ResolveState<'_> {
             }
             let mut next_frontier = Vec::new();
             for id in frontier {
-                let requires = if let Some(provider) = self.provider(&id, spec_pins.get(&id)) {
+                let requires = if let Some(provider) = self.provider(&id, self.pins.get(&id)) {
+                    if matches!(provider.source, ProviderSource::Registry)
+                        && visited.insert(provider.id.clone())
+                    {
+                        next_frontier.push(provider.id.clone());
+                    }
                     provider.requires.clone()
                 } else {
                     let Some((_, man)) = self.manifests.get(&id) else {
                         continue;
                     };
                     let Ok((ver, _)) =
-                        select_for_install(man, spec_pins.get(&id), self.target, self.from_source)
+                        select_for_install(man, self.pins.get(&id), self.target, self.from_source)
                     else {
                         continue;
                     };
@@ -990,7 +1014,6 @@ impl ResolveState<'_> {
                     let Ok(dep) = raw.parse::<BundleSpec>() else {
                         continue;
                     };
-                    let _ = add_pin(&mut spec_pins, &dep);
                     if visited.insert(dep.id.clone()) {
                         next_frontier.push(dep.id);
                     }
@@ -1001,68 +1024,73 @@ impl ResolveState<'_> {
     }
     fn visit<'a>(&'a mut self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            if let Some(provider) =
-                self.provider(id, self.observed.get(id).or_else(|| self.pins.get(id)))
-            {
-                let (owner, requires, installed) = (
-                    provider.id.clone(),
-                    provider.requires.clone(),
-                    provider.installed,
-                );
-                if self.visited_providers.insert(owner.clone()) {
-                    if installed {
+            if let Some(provider) = self.provider(id, self.pins.get(id)) {
+                let owner = provider.id.clone();
+                let requires = provider.requires.clone();
+                match provider.source {
+                    ProviderSource::Registry => return self.visit_registry(&owner).await,
+                    ProviderSource::Installed => {
                         self.installed_prerequisites.insert(owner.clone());
                     }
-                    self.visit_requirements(&owner, &requires).await?;
+                    ProviderSource::Local => {}
+                }
+                if self.visited_providers.insert(owner.clone()) {
+                    return self.visit_requirements(&owner, &requires).await;
                 }
                 return Ok(());
             }
-            if let Some(&done) = self.nodes.get(id) {
-                ensure!(done, "cyclic registry dependency at {id}");
-                return Ok(());
-            }
-            self.nodes.insert(id.into(), false);
-            if !self.manifests.contains_key(id) {
-                if let Some(err) = self.prefetch_errors.remove(id) {
-                    return Err(err);
-                }
-                self.manifests
-                    .insert(id.into(), find_bundle(self.clients, id).await?);
-            }
-            let (reg, man) = self.manifests[id].clone();
-            let (ver, art) = select_for_install(
-                &man,
-                self.observed.get(id).or_else(|| self.pins.get(id)),
-                self.target,
-                self.from_source,
-            )?;
-            if !self.options.no_deps {
-                self.visit_requirements(id, &ver.requires).await?;
-            }
-            self.nodes.insert(id.into(), true);
-            self.out.push(SelectedBundle {
-                registry: reg,
-                manifest: man,
-                version: ver,
-                artifact: art,
-            });
-            Ok(())
+            self.visit_registry(id).await
         })
     }
+
+    async fn visit_registry(&mut self, id: &str) -> anyhow::Result<()> {
+        if let Some(&done) = self.nodes.get(id) {
+            ensure!(done, "cyclic registry dependency at {id}");
+            return Ok(());
+        }
+        if !self.manifests.contains_key(id) {
+            if let Some(err) = self.prefetch_errors.remove(id) {
+                return Err(err);
+            }
+            self.manifests
+                .insert(id.into(), find_bundle(self.clients, id).await?);
+        }
+        let (reg, man) = self.manifests[id].clone();
+        let (ver, art) =
+            select_for_install(&man, self.pins.get(id), self.target, self.from_source)?;
+        self.nodes.insert(id.into(), false);
+        let result = if self.options.no_deps {
+            Ok(())
+        } else {
+            self.visit_requirements(id, &ver.requires).await
+        };
+        self.nodes.insert(id.into(), true);
+        self.out.push(SelectedBundle {
+            registry: reg,
+            manifest: man,
+            version: ver,
+            artifact: art,
+        });
+        result
+    }
+
     async fn visit_requirements(&mut self, owner: &str, requires: &[String]) -> anyhow::Result<()> {
         let deps = requires
             .iter()
             .map(|s| s.parse::<BundleSpec>())
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut result = Ok(());
         for dep in &deps {
-            add_pin(&mut self.observed, dep)?;
+            result = result.and(add_pin(&mut self.observed, dep));
         }
         for dep in deps {
-            self.visit(&dep.id)
+            let visit = self
+                .visit(&dep.id)
                 .await
-                .map_err(|error| requirement_error(error, owner, &dep))?;
+                .map_err(|error| requirement_error(error, owner, &dep));
+            result = result.and(visit);
         }
-        Ok(())
+        result
     }
 }
 
@@ -1535,8 +1563,24 @@ pub(crate) async fn resolve_selected(
     from_source: bool,
     options: &ResolveOptions,
 ) -> anyhow::Result<ResolvedInstall> {
+    let mut result = plan_selected(clients, roots, target, from_source, options).await?;
+    if let Some(error) = result.error.take() {
+        return Err(error);
+    }
+    Ok(result)
+}
+
+pub(crate) async fn plan_selected(
+    clients: &[RegistryClient],
+    roots: &[BundleSpec],
+    target: &ArtifactTarget,
+    from_source: bool,
+    options: &ResolveOptions,
+) -> anyhow::Result<ResolvedInstall> {
+    let mut roots: Vec<_> = roots.iter().collect();
+    roots.sort_by(|l, r| l.id.cmp(&r.id));
     let mut root_pins = BTreeMap::new();
-    for r in roots {
+    for r in &roots {
         add_pin(&mut root_pins, r)?;
     }
     let mut st = ResolveState {
@@ -1565,24 +1609,26 @@ pub(crate) async fn resolve_selected(
         st.installed_prerequisites.clear();
         st.visited_providers.clear();
         st.observed.clone_from(&root_pins);
-        st.prefetch(roots).await;
-        let res: anyhow::Result<()> = async {
-            for r in roots {
-                st.visit(&r.id).await?;
-            }
-            for (owner, dep) in &options.requires {
-                st.visit(&dep.id)
-                    .await
-                    .map_err(|error| requirement_error(error, owner, dep))?;
-            }
-            Ok(())
+        st.prefetch(&roots).await;
+        // Resolve every reachable edge against one pin snapshot. An error
+        // belongs to that snapshot and can disappear when all pins are known.
+        let mut result = Ok(());
+        for r in &roots {
+            result = result.and(st.visit(&r.id).await);
         }
-        .await;
+        for (owner, dep) in &options.requires {
+            result = result.and(add_pin(&mut st.observed, dep));
+            let visit = st
+                .visit(&dep.id)
+                .await
+                .map_err(|error| requirement_error(error, owner, dep));
+            result = result.and(visit);
+        }
         if st.pins == st.observed {
-            res?;
             return Ok(ResolvedInstall {
                 bundles: st.out,
                 installed_prerequisites: st.installed_prerequisites,
+                error: result.err(),
             });
         }
         std::mem::swap(&mut st.pins, &mut st.observed);

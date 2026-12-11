@@ -812,13 +812,9 @@ async fn remote_registry_cli_lifecycle() {
 
     let mixed = release(&root, "mixed", "1.0.0", &["acme/signed"], false);
     bundle(&root, "mixed", &[mixed], "local");
-    let error = cli_with_backend(&["install", "acme/mixed", "-y"], backend)
+    cli_with_backend(&["install", "acme/mixed", "-y"], backend)
         .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("does not publish acme/signed"),
-        "{error:#}"
-    );
+        .unwrap();
     assert_eq!(refreshes.load(Ordering::Relaxed), 3);
     assert!(records().await.iter().any(|r| r.bundle_id == "acme/mixed"));
 

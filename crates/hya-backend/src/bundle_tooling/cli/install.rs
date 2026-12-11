@@ -23,9 +23,9 @@ use crate::bundle_tooling::project_install::{
     plan_project_install, try_project_bundles,
 };
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, BundleSpec, PrerequisiteProvider, RegistryClient, RegistryConfig,
-    RegistryEntry, RegistryError, ResolveOptions, ResolvedInstall, SelectedBundle, find_bundle,
-    find_profile, parse_sha256, resolve_selected, select,
+    ArtifactTarget, BundleSpec, PrerequisiteProvider, ProviderSource, RegistryClient,
+    RegistryConfig, RegistryEntry, RegistryError, ResolveOptions, ResolvedInstall, SelectedBundle,
+    find_bundle, find_profile, parse_sha256, plan_selected, resolve_selected, select,
     source_build::{self, BuildOptions},
 };
 use crate::server::BundleListing;
@@ -351,11 +351,10 @@ async fn prove_activation_many(
     db: &str,
     scope: WriteScope,
     items: &[(String, String)],
-    reused: &[(String, String)],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
-    let here = prove_activation_here(db, scope, items, reused, reg, fb).await;
+    let here = prove_activation_here(db, scope, items, reg, fb).await;
     if scope == WriteScope::User && !items.is_empty() {
         refresh_other_profiles(db, fb).await;
     }
@@ -365,7 +364,6 @@ async fn prove_activation_here(
     db: &str,
     scope: WriteScope,
     items: &[(String, String)],
-    reused: &[(String, String)],
     reg: Option<&BundleRegistry>,
     fb: &FindBackend,
 ) -> anyhow::Result<()> {
@@ -391,18 +389,16 @@ async fn prove_activation_here(
     let inventory =
         bundle_admin::inventory(&state_profile()?, directory.as_deref(), Some(&selection)).await?;
     let mut expected: BTreeSet<&str> = BTreeSet::new();
-    for (index, (id, _)) in items.iter().chain(reused).enumerate() {
+    for (id, _) in items {
         if let Some(unmet) = inventory
             .inactive
             .get(&(scope.as_str().to_owned(), id.clone()))
         {
-            if index < items.len() {
-                eprint!("warning: {id} installed but inactive ({unmet})");
-                for prerequisite in &unmet.disabled {
-                    eprint!("; run 'hya bundle enable {prerequisite}'");
-                }
-                eprintln!();
+            eprint!("warning: {id} installed but inactive ({unmet})");
+            for prerequisite in &unmet.disabled {
+                eprint!("; run 'hya bundle enable {prerequisite}'");
             }
+            eprintln!();
         } else if !disabled.contains(id) {
             expected.insert(id.as_str());
         }
@@ -439,18 +435,14 @@ async fn prove_activation_here(
                 .message
                 .starts_with(&format!("bundle `{}` is not loaded: ", error.bundle_id))
     });
-    let installed: BTreeSet<&str> = items
-        .iter()
-        .chain(reused)
-        .map(|(id, _)| id.as_str())
-        .collect();
+    let installed: BTreeSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
     report_refresh_errors_for(Some(&installed), &body.errors)
         .map_err(|e| anyhow::anyhow!("installed but not activated: {e}"))?;
     if let Some(status) = inactive {
         println!("activation: {status}");
         return Ok(());
     }
-    let missing = items.iter().chain(reused).find_map(|(id, digest)| {
+    let missing = items.iter().find_map(|(id, digest)| {
         (expected.contains(id.as_str())
             && !body
                 .bundles
@@ -837,6 +829,7 @@ pub(super) async fn reg_info(id: &str, reg: Option<&str>) -> anyhow::Result<()> 
 struct BundleMeta {
     id: String,
     namespace: String,
+    overrides: Option<String>,
     version: String,
     kind: &'static str,
     digest: String,
@@ -861,6 +854,43 @@ enum AcquiredBundle {
     },
     User(Box<ReadyUserBundle>),
     Project(Box<ReadyProjectBundle>),
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct RegistryClaim {
+    id: String,
+    namespace: String,
+    overrides: Option<String>,
+    version: Version,
+}
+
+impl AcquiredBundle {
+    fn registry_claim(
+        &self,
+        installed: &BTreeMap<String, InstalledBundleSummary>,
+    ) -> anyhow::Result<RegistryClaim> {
+        let meta = match self {
+            Self::User(item) => &item.meta,
+            Self::Project(item) => &item.meta,
+            Self::Unchanged {
+                required, version, ..
+            } => {
+                let b = &installed[&required.bundle_id].bundle;
+                return Ok(RegistryClaim {
+                    id: required.bundle_id.clone(),
+                    namespace: b.namespace().to_owned(),
+                    overrides: b.overrides().map(str::to_owned),
+                    version: version.parse()?,
+                });
+            }
+        };
+        Ok(RegistryClaim {
+            id: meta.id.clone(),
+            namespace: meta.namespace.clone(),
+            overrides: meta.overrides.clone(),
+            version: meta.version.parse()?,
+        })
+    }
 }
 
 fn prepare_inspected_bundle(
@@ -896,6 +926,7 @@ fn prepare_inspected_bundle(
     let meta = BundleMeta {
         id: b.identity().id.clone(),
         namespace: b.namespace().to_owned(),
+        overrides: b.overrides().map(str::to_owned),
         version: b.identity().version.clone(),
         kind: b.kind().as_str(),
         digest: b.digest().to_string(),
@@ -1062,7 +1093,7 @@ async fn install_project_ready_list(
         );
         activation.push((item.meta.id, item.meta.digest));
     }
-    prove_activation_many(o.db, WriteScope::Project, &activation, &[], None, o.fb).await
+    prove_activation_many(o.db, WriteScope::Project, &activation, None, o.fb).await
 }
 
 async fn install_user_ready_list(
@@ -1375,13 +1406,6 @@ async fn install_acquired(
             }
         })
         .collect();
-    let reused: Vec<_> = required_unchanged
-        .iter()
-        .map(|dep| {
-            let id = &dep.bundle_id;
-            (id.clone(), installed[id].bundle.digest().to_owned())
-        })
-        .collect();
     let mut activation_items = Vec::new();
     for item in items {
         match item {
@@ -1406,15 +1430,7 @@ async fn install_acquired(
     match o.scope {
         WriteScope::User => {
             let reg = install_user_ready_list(ready_user, reg, &required_unchanged, o).await?;
-            prove_activation_many(
-                o.db,
-                o.scope,
-                &activation_items,
-                &reused,
-                reg.as_ref(),
-                o.fb,
-            )
-            .await
+            prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
         }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
@@ -1527,10 +1543,6 @@ pub(super) async fn install_targets(
         .iter()
         .map(|(pkg, _)| &pkg.prepared.bundles()[0])
         .collect();
-    let mut options = ResolveOptions {
-        no_deps: t.no_deps,
-        ..ResolveOptions::default()
-    };
     let disabled = if !t.no_deps
         && o.scope == WriteScope::Project
         && let Some(reg) = &reg
@@ -1539,20 +1551,27 @@ pub(super) async fn install_targets(
     } else {
         BTreeSet::new()
     };
-    if !t.no_deps {
-        // A project can overlay the user catalog, but it cannot recover a
-        // user bundle by installing that bundle's missing files in the project.
-        let user_catalog = (o.scope == WriteScope::Project).then(|| {
-            partition_prerequisites(
-                installed.values().map(|r| &r.bundle).collect(),
-                &PrerequisiteFailures::default(),
-                bundle_requirements,
-            )
-            .0
-            .into_iter()
-            .map(|b| b.identity().id.as_str())
-            .collect::<BTreeSet<_>>()
-        });
+    // Project overlays can only reuse bundles from the user catalog that its
+    // own scope can satisfy. Disabled bundles still count for installation.
+    let user_catalog = (!t.no_deps && o.scope == WriteScope::Project).then(|| {
+        partition_prerequisites(
+            installed.values().map(|r| &r.bundle).collect(),
+            &PrerequisiteFailures::default(),
+            bundle_requirements,
+        )
+        .0
+        .into_iter()
+        .map(|b| b.identity().id.as_str())
+        .collect::<BTreeSet<_>>()
+    });
+    let plan_options = |claims: &[RegistryClaim]| -> anyhow::Result<ResolveOptions> {
+        let mut options = ResolveOptions {
+            no_deps: t.no_deps,
+            ..ResolveOptions::default()
+        };
+        if t.no_deps {
+            return Ok(options);
+        }
         let mut ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
         let mut project_shadows = BTreeSet::new();
@@ -1575,6 +1594,19 @@ pub(super) async fn install_targets(
             let scope = installed_record.map_or(o.scope, |_| WriteScope::User);
             let id = &bundle.identity().id;
             let ns = bundle.namespace();
+            if reused
+                && claims.iter().any(|c| {
+                    let shadows_user = o.scope == WriteScope::Project && scope == WriteScope::User;
+                    let claims_namespace = if shadows_user {
+                        !disabled.contains(&c.id)
+                    } else {
+                        o.policy == NamespaceInstallPolicy::OverwriteConflicts
+                    };
+                    c.id == *id || (claims_namespace && c.namespace == ns)
+                })
+            {
+                continue;
+            }
             if ids.contains(id.as_str())
                 || namespaces.contains(&(scope.as_str(), ns))
                 || (scope == WriteScope::User && project_shadows.contains(ns))
@@ -1602,58 +1634,74 @@ pub(super) async fn install_targets(
                         id: id.clone(),
                         version: version.clone(),
                         requires: bundle.requires().to_vec(),
-                        installed: reused,
+                        source: if reused {
+                            ProviderSource::Installed
+                        } else {
+                            ProviderSource::Local
+                        },
                     });
             }
         }
-        for bundle in local_bundles {
+        for claim in claims {
+            if let Some(alias) = &claim.overrides {
+                options
+                    .provided
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(PrerequisiteProvider {
+                        id: claim.id.clone(),
+                        version: claim.version.clone(),
+                        requires: Vec::new(),
+                        source: ProviderSource::Registry,
+                    });
+            }
+        }
+        for bundle in &local_bundles {
             for req in bundle.requires() {
                 options
                     .requires
                     .push((bundle.identity().id.clone(), req.parse()?));
             }
         }
-    }
+        Ok(options)
+    };
     let opts = RegOpts {
         require_official: req_off,
         ..*o
     };
     let mut registry_loaded = needs_registry;
+    let mut claims = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut acquired: BTreeMap<String, (SelectedBundle, AcquiredBundle)> = BTreeMap::new();
     let (registry, used) = loop {
-        let resolution = resolve_selected(&clients, &roots, &target, t.from_source, &options).await;
-        if !registry_loaded
-            && matches!(
-                resolution
-                    .as_ref()
-                    .err()
-                    .and_then(anyhow::Error::downcast_ref),
-                Some(RegistryError::BundleNotFound(_))
-            )
-        {
+        let options = plan_options(&claims)?;
+        let ResolvedInstall {
+            bundles,
+            installed_prerequisites,
+            mut error,
+        } = plan_selected(&clients, &roots, &target, t.from_source, &options).await?;
+        let missing = error
+            .as_ref()
+            .is_some_and(|e| matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))));
+        if missing && !registry_loaded {
             clients = RegistryConfig::load()?.clients(None)?;
             registry_loaded = true;
             continue;
         }
-        let ResolvedInstall { bundles, installed_prerequisites } = resolution.map_err(|e| {
-            if let Some(RegistryError::NoMatchingNativeArtifact {
-                bundle_id,
-                version,
-                has_source_recipe: true,
-                ..
-            }) = e.downcast_ref()
-            {
-                let h = format!("{e}; try hya bundle install {bundle_id}@{version} --from-source");
-                return e.context(h);
-            }
-            if e.chain().count() > 1
-                && matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_)))
-            {
-                return e.context("cannot resolve prerequisite; configure a registry that provides it or retry with --no-deps");
-            }
-            e
-        })?;
-        let acquired = acquire_selected(
-            bundles,
+        if !missing && let Some(error) = error.take() {
+            return Err(install_resolution_error(error));
+        }
+        let needed: Vec<_> = bundles
+            .iter()
+            .filter(|b| {
+                acquired
+                    .get(&b.manifest.id)
+                    .is_none_or(|(prior, _)| !b.same_release(prior))
+            })
+            .cloned()
+            .collect();
+        let fetched = acquire_selected(
+            needed.clone(),
             &installed,
             reg.as_ref(),
             &target,
@@ -1661,45 +1709,35 @@ pub(super) async fn install_targets(
             &opts,
         )
         .await?;
-        if (o.scope == WriteScope::User && o.policy != NamespaceInstallPolicy::OverwriteConflicts)
-            || installed_prerequisites.is_empty()
-        {
-            break (acquired, installed_prerequisites);
+        for (b, item) in needed.into_iter().zip(fetched) {
+            acquired.insert(b.manifest.id.clone(), (b, item));
         }
-        let claims: Vec<_> = acquired
+        let mut next_claims = bundles
             .iter()
-            .filter_map(|item| match item {
-                AcquiredBundle::User(b) => Some(&b.meta),
-                AcquiredBundle::Project(b) => Some(&b.meta),
-                AcquiredBundle::Unchanged { .. } => None,
-            })
-            .collect();
-        let replaced: BTreeSet<_> = installed_prerequisites
-            .iter()
-            .filter(|id| {
-                let project_bundle = project.iter().find(|p| p.bundle_id() == id.as_str());
-                let existing = project_bundle
-                    .map(ProjectBundle::bundle)
-                    .or_else(|| installed.get(id.as_str()).map(|r| &r.bundle));
-                let shadows_user = o.scope == WriteScope::Project && project_bundle.is_none();
-                existing.is_some_and(|b| {
-                    claims.iter().any(|c| {
-                        let claims_namespace = if shadows_user {
-                            !disabled.contains(&c.id)
-                        } else {
-                            o.policy == NamespaceInstallPolicy::OverwriteConflicts
-                        };
-                        c.id == **id || (claims_namespace && c.namespace == b.namespace())
-                    })
+            .map(|b| acquired[&b.manifest.id].1.registry_claim(&installed))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        next_claims.sort_unstable();
+        if t.no_deps || next_claims == claims {
+            if let Some(error) = error {
+                return Err(install_resolution_error(error));
+            }
+            let selected = bundles
+                .into_iter()
+                .map(|b| {
+                    let (_, item) = acquired
+                        .remove(&b.manifest.id)
+                        .with_context(|| format!("missing acquired release {}", b.manifest.id))?;
+                    Ok(item)
                 })
-            })
-            .collect();
-        if replaced.is_empty() {
-            break (acquired, installed_prerequisites);
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            break (selected, installed_prerequisites);
         }
-        for providers in options.provided.values_mut() {
-            providers.retain(|p| !p.installed || !replaced.contains(&p.id));
-        }
+        // Rebuild from the verified selection rather than accumulating namespace
+        // exclusions or aliases from bundles abandoned by a later pin.
+        ensure!(
+            seen.insert(std::mem::replace(&mut claims, next_claims)),
+            "registry provider selection does not converge"
+        );
     };
     let mut items = local
         .into_iter()
@@ -1707,6 +1745,23 @@ pub(super) async fn install_targets(
         .collect::<anyhow::Result<Vec<_>>>()?;
     items.extend(registry);
     install_acquired(items, used, &installed, reg, &opts).await
+}
+
+fn install_resolution_error(e: anyhow::Error) -> anyhow::Error {
+    if let Some(RegistryError::NoMatchingNativeArtifact {
+        bundle_id,
+        version,
+        has_source_recipe: true,
+        ..
+    }) = e.downcast_ref()
+    {
+        let hint = format!("{e}; try hya bundle install {bundle_id}@{version} --from-source");
+        return e.context(hint);
+    }
+    if e.chain().count() > 1 && matches!(e.downcast_ref(), Some(RegistryError::BundleNotFound(_))) {
+        return e.context("cannot resolve prerequisite; configure a registry that provides it or retry with --no-deps");
+    }
+    e
 }
 
 pub(super) async fn reg_upgrade(
