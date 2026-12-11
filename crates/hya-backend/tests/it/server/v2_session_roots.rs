@@ -216,3 +216,29 @@ async fn always_under_a_session_root_is_a_listed_revocable_session_grant() {
     assert!(ok_get(&app, &grants_uri).await.get("grants").is_none());
 }
 
+#[tokio::test]
+async fn fork_copies_only_the_roots_that_still_validate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let [workdir, kept, gone, swapped, target] =
+        ["workdir", "kept", "gone", "swapped", "target"].map(|name| dir.join(name));
+    for path in [&workdir, &kept, &gone, &swapped, &target] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let app = router(state_with_provider(TextProvider).await.build());
+    let source = create_session_id(
+        &app,
+        json!({"workdir": workdir, "additionalRoots": [kept, gone, swapped]}),
+    )
+    .await;
+    std::fs::remove_dir(&gone).unwrap();
+    std::fs::remove_dir(&swapped).unwrap();
+    std::os::unix::fs::symlink(&target, &swapped).unwrap();
+
+    let fork = ok_post(&app, &format!("/v2/sessions/{source}/fork"), json!({})).await;
+    assert_eq!(fork["session"]["additionalRoots"], json!([kept]));
+    assert_eq!(
+        ok_get(&app, &format!("/v2/sessions/{source}")).await["additionalRoots"],
+        json!([kept, gone, swapped])
+    );
+}

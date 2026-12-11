@@ -1988,6 +1988,18 @@ pub(super) async fn fork_session(
             .unwrap_or_default(),
         _ => String::new(),
     };
+    // A source root that is gone, replaced, or no longer trusted is not copied.
+    let additional_roots = proj
+        .session
+        .additional_roots
+        .iter()
+        .filter(|root| {
+            st.engine
+                .validate_additional_roots(std::slice::from_ref(*root))
+                .is_ok_and(|valid| valid.as_slice() == std::slice::from_ref(*root))
+        })
+        .cloned()
+        .collect();
     let target = st
         .engine
         .create(CreateSession {
@@ -2005,7 +2017,7 @@ pub(super) async fn fork_session(
             workdir,
             project: proj.session.project,
             kind: proj.session.kind,
-            additional_roots: proj.session.additional_roots.clone(),
+            additional_roots,
         })
         .await?;
     st.engine.set_session_ephemeral(src, false).await?;
