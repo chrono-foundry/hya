@@ -406,10 +406,17 @@ fn watchdog_of(parent: u32) -> Option<Proc> {
             return None;
         }
         let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
-        cmd.split(|&b| b == 0)
-            .any(|a| a == b"__reap-tools")
-            .then(|| Proc::new(pid))
-            .flatten()
+        let mut args = cmd.split(|&b| b == 0).skip(1);
+        // The startup sweep uses the same subcommand with "orphans"
+        // instead of an owner marker.
+        if args.next()? != b"__reap-tools" {
+            return None;
+        }
+        let owner = args.next()?;
+        if owner.is_empty() || owner == b"orphans" {
+            return None;
+        }
+        Proc::new(pid)
     })
 }
 
