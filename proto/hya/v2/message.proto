@@ -347,7 +347,8 @@ message RevertedFile {
 }
 
 // A background shell job started by the core `bash` tool
-// (`background: true`). Its process belongs to the server process.
+// (`background: true`). A service runs in its own session and can outlive
+// headless execution.
 message BackgroundJob {
   // Job id, for example `j3fa2c1`, unique within the server process.
   string id = 1;
@@ -376,4 +377,6 @@ message BackgroundJob {
   // Regex whose matching output lines reach the model as notices; unset
   // when the job has none.
   optional string notify = 12;
+  // Whether the job was started with `service: true`.
+  bool service = 13;
 }

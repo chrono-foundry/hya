@@ -38,8 +38,9 @@ fn row(i: &JobInfo) -> String {
     let cmd = i.command.lines().next().unwrap_or_default();
     let cmd: String = cmd.chars().take(120).collect();
     format!(
-        "{}  {}  {}  `{}`  output: {}",
+        "{}{}  {}  {}  `{}`  output: {}",
         i.id,
+        if i.service { " [service]" } else { "" },
         i.status(),
         fmt_elapsed(i.elapsed),
         cmd,
@@ -51,7 +52,7 @@ fn rows(v: &[JobInfo]) -> Value {
     Value::Array(
         v.iter()
             .map(|i| {
-                json!({"id": i.id, "status": i.status(), "running": i.running(), "exitCode": i.exit_code, "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX), "command": i.command, "outputPath": display_path(&i.output_path), "pgid": i.pgid})
+                json!({"id": i.id, "service": i.service, "status": i.status(), "running": i.running(), "exitCode": i.exit_code, "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX), "command": i.command, "outputPath": display_path(&i.output_path), "pgid": i.pgid})
             })
             .collect(),
     )
@@ -142,13 +143,9 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 }
                 None => requested,
             };
-            let (notices, finished) = hub.wait(session, ids.as_deref(), limit, &ctx.cancel).await;
+            let (notices, finished, running) =
+                hub.wait(session, ids.as_deref(), limit, &ctx.cancel).await;
             check_cancel(ctx)?;
-            let running: Vec<JobInfo> = hub
-                .list(session)
-                .into_iter()
-                .filter(|i| i.running() && ids.as_ref().is_none_or(|w| w.contains(&i.id)))
-                .collect();
             let mut parts = notices;
             if parts.is_empty() {
                 parts.push(if running.is_empty() {

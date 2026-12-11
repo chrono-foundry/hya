@@ -59,11 +59,12 @@ for the tool's default and argument range.
 
 A `bash` call with `background: true` starts a
 [background job](../reference/tools-and-bundles.md#background-jobs) instead. When the lead
-would end the run while one of its background jobs is still running, `hya exec` waits for a
-job to finish or to print a line matching its `notify` regex, and continues the run with that
-notice. With `--time-budget` it waits
-until the budget's final window begins. Without a budget it waits up to 10 minutes in total
-across the run. Jobs still running when the run ends are stopped.
+would end the run while one of its finite background jobs is still running, `hya exec`
+waits for its notices and continues with another turn. Without a budget it waits for all
+finite jobs to finish. With `--time-budget` it waits until the final window begins, then
+stops any remaining finite jobs at exit. Use `background: true, service: true` to start a
+service that survives headless exit. It runs in its own process session, and `hya exec`
+exits without waiting for it.
 
 ### Streaming JSONL events (`--json`)
 

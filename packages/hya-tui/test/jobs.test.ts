@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createAppStore, jobsText, mainContent, mergeJob, runningJobs, statusLine, statusLineText, toolCard } from "../src/state/store"
 import { defaultSegments } from "../src/config/tuiConfig"
+import { renderApp } from "./support/appHarness"
 
 describe("background jobs", () => {
   test("session jobs seed the store and job events merge by id", () => {
@@ -37,6 +38,24 @@ describe("background jobs", () => {
     expect(statusLineText(statusLine(store.state, ["jobs"], 120), 120)).toBe("")
     expect(jobsText([])).toBe("No background jobs in this session.")
     expect(mergeJob([{ id: "a", command: "x", status: "running" }], { id: "a", status: "stopped" })).toEqual([{ id: "a", command: "x", status: "stopped" }])
+  })
+
+  test("the jobs view keeps the service tag after completion and notification", async () => {
+    const app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "a", workdir: "/w" }] },
+      startup: { continue: false, session: "s1" },
+    })
+    try {
+      app.backend.emitSession("s1", { jobUpdated: { job: { id: "j1", command: "npm run dev", status: "running", service: true } } })
+      app.backend.emitSession("s1", { jobUpdated: { job: { id: "j1", status: "exited", exitCode: 0 } } })
+      app.backend.emitSession("s1", { jobUpdated: { job: { id: "j1", notified: true } } })
+      await app.controller.submit("/jobs")
+      await app.waitForText("[service]")
+      expect(app.frame()).toContain("j1  exited 0")
+      expect(app.store.state.jobs[0]).toMatchObject({ service: true, status: "exited", notified: true })
+    } finally {
+      await app.dispose()
+    }
   })
 
   test("bash card names a background job", () => {

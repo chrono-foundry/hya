@@ -1272,8 +1272,6 @@ async fn bash_budgeted_completion_follows_shell_exit() {
     .await
     .expect("background job delayed shell completion")
     .unwrap();
-    assert_eq!(result["exit_code"], 7);
-    assert_eq!(result["output"], "[exit code: 7]");
     let pid: libc::pid_t = std::fs::read_to_string(root.join("bg.pid"))
         .unwrap()
         .trim()
@@ -1283,6 +1281,16 @@ async fn bash_budgeted_completion_follows_shell_exit() {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
+    assert_eq!(result["exit_code"], 7);
+    #[cfg(target_os = "linux")]
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("[exit code: 7]\n[Foreground Bash left processes running.")
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(result["output"], "[exit code: 7]");
 }
 
 #[cfg(target_os = "linux")]

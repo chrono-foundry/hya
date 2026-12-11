@@ -179,6 +179,7 @@ pub(crate) fn background_jobs(
             finished_at: j.finished_ms.and_then(timestamp),
             notified: j.notified,
             tty: j.tty,
+            service: j.service,
             notify: j.notify.clone(),
         })
         .collect();
@@ -600,6 +601,7 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             pgid,
             output_path,
             tty,
+            service,
             notify,
             ..
         } => P::JobUpdated(pb::JobUpdated {
@@ -610,6 +612,7 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
                 pgid: *pgid,
                 output_path: output_path.clone(),
                 tty: *tty,
+                service: *service,
                 notify: notify.clone(),
                 status: "running".into(),
                 started_at: timestamp(env.ts_millis),

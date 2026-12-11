@@ -13,8 +13,8 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
 | `edit` | Ask | Exact text replacement on an existing file (the optional `hya/hashline` bundle upgrades this to `LINE#HASH` anchor edits in full mode). |
-| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. |
-| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). |
+| `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
+| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
@@ -64,14 +64,16 @@ capture stop returns `exit_code: null`.
 When the shell exits, Bash returns the result after collecting buffered output.
 It discards subsequent descendant output until the pipe closes or the combined
 output exceeds the cap. At that point Bash closes the pipe and, on Linux,
-signals scoped holders individually.
+signals scoped holders individually. On Linux, if the call leaves tool processes
+running, Bash appends a warning that they stop when hya exits. Start persistent
+processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
 ### Background jobs
 
-For dev servers, watchers, and long builds or test runs, `bash` can run a command as a
-background job: `{"command":"npm run dev","background":true}`. The call returns at once with
+Use `bash` with `background: true` for long builds, test runs, and services. For a finite
+job, use a call such as `{"command":"npm test","background":true}`. The call returns at once with
 the job id in `job_id` and in `metadata.jobId`, the process group in `metadata.pgid`, and the
 output file in `metadata.logPath`. The command's stdout and stderr go to
 `.hya/jobs/<id>.log` in the session's working directory, so `read` and `grep` can open it.
@@ -80,11 +82,20 @@ owner-only (`0700` directory, `0600` file) temporary file in the OS temporary di
 which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
-- **Lifetime.** A job runs until it exits, the model stops it, or its `timeout` passes. A
-  background call without `timeout` sets no limit. A job also stops when its session is
-  archived, when the server shuts down or restarts, and when a run's time budget ends.
-  A job started by a subagent stops when that subagent's turn ends. A session can have
-  16 running jobs at most.
+- **Finite jobs.** A finite job stops when it exits, the model stops it, its explicit
+  `timeout` passes, or the run's time budget expires. A finite job started by a subagent
+  stops when that subagent's turn ends. After the lead's last turn, `hya exec` waits for its
+  finite jobs and delivers completion notices as new turns. With `--time-budget` it stops
+  waiting when the final window begins and stops any remaining finite jobs at exit.
+- **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a
+  server or watcher that must stay running after `hya exec` exits. A service starts in
+  its own process session, can survive a subagent's turn, and is exempt from the run's
+  time budget and headless exit cleanup. `service: true` requires `background: true`
+  and rejects `tty: true` and `timeout`. Bash reports the flag as `metadata.service`.
+  Check readiness in a separate foreground call, for example by curling the server's port.
+- **Managed jobs.** A session can have up to 16 running jobs. Session archive and
+  graceful `hya server` shutdown stop all tracked jobs, including services. While hya
+  supervises a service, `job` can list, wait for, and stop it.
 - **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
   watches the job's output while it runs. Each output line that matches the regex
   ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
@@ -102,9 +113,11 @@ The environment variable `HYA_JOB_ID` holds the job id.
   Hya starts a turn with the notice as its prompt, for the main session only. A job that was
   stopped on request sends no notice.
 - **`job` tool.** `{"op":"list"}` shows every job of the session with its status, runtime,
-  and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until one of the
-  jobs finishes and returns its notice; without `ids` it watches every running job. The
-  default wait is 300 seconds (at most 3,600), and the run's time budget can shorten it.
+  service tag, and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
+  one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
+  jobs, running services with a `notify` pattern, and jobs with pending notices. Explicit
+  ids can include any of the session's jobs. The default wait is 300 seconds (at most
+  3,600), and the run's time budget can shorten it.
   `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `wait` also returns
   when a watched job prints a line that matches its `notify` regex.
   `{"op":"input","ids":["j1a2b3c"],"text":"print(1 + 1)\n"}` writes `text` to the terminal
@@ -115,26 +128,27 @@ The environment variable `HYA_JOB_ID` holds the job id.
   command. `job` reaches only the jobs of the calling session.
 - **Durable record.** Each job is recorded in the session log as `job_started`,
   `job_finished`, and `job_notified` events. `SessionInfo.jobs` in the `hya.v2` API lists
-  them, and the session stream sends a `jobUpdated` event for each change. A job that was
-  still running when the server stopped without stopping it is marked `lost` at the
-  session's next turn. A job's exit `status` is `exited`, `stopped`, `timed_out`, `budget`,
-  `shutdown`, or `lost`. `BackgroundJob.tty` and `BackgroundJob.notify` record how the job
-  was started.
+  them, and the session stream sends a `jobUpdated` event for each change. A job's exit
+  `status` is `exited`, `stopped`, `timed_out`, `budget`, `shutdown`, or `lost`.
+  `BackgroundJob.tty`, `BackgroundJob.notify`, and `BackgroundJob.service` record how the
+  job was started. For a service that survives headless exit the final event can be
+  `job_started`. If another hya process resumes the session, it marks previously running
+  jobs `lost`, meaning the process that supervised them is gone.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
-  segment), and `/jobs` lists the session's jobs, tagging terminal jobs and `notify` patterns.
+  segment), and `/jobs` lists the session's jobs, tagging services, terminal jobs, and
+  `notify` patterns.
 
 ### When the hya process dies
 
-On Linux, `bash` commands do not outlive the hya process that runs them (`hya server`, or
-`hya exec` and `hya -p` when no server owns the database), even when it dies without cleaning
-up: `kill -9`, the OOM killer, or a crash. This covers foreground commands, background jobs,
-`tty` jobs, and every process they start, including processes that left the process group
-with `setsid` or a double fork.
+On Linux, foreground commands and finite background jobs are cleaned up when the hya
+process that runs them exits (`hya server`, or `hya exec` and `hya -p` when no server owns
+the database), even after `kill -9`, the OOM killer, or a crash. This includes processes
+that left the process group with `setsid` or a double fork.
 
-Every process a `bash` call starts carries `HYA_TOOL_OWNER=<pid namespace>:<pid>:<start time>`,
+These tool processes carry `HYA_TOOL_OWNER=<pid namespace>:<pid>:<start time>`,
 which names the hya process that owns it; child processes inherit it. Two mechanisms use it:
 
-- **Watchdog.** Before its first `bash` command, a hya process starts a small helper,
+- **Watchdog.** Before its first owned `bash` command, a hya process starts a small helper,
   `hya __reap-tools <owner>`, in its own session. The helper waits for the owner to exit and
   then kills every process of the same user whose `HYA_TOOL_OWNER` names that owner. While
   the owner runs, the helper only waits.
@@ -151,6 +165,8 @@ stop each other's tool processes while their owner runs. A process that removes
 `HYA_TOOL_OWNER` from its environment, for example `env -u HYA_TOOL_OWNER cmd &`, opts out
 and survives hya. `hya server start` run from a `bash` command also starts the server
 without the marker, so the server outlives the hya process that ran the command.
+Likewise, a job with `service: true` starts in its own process session with
+`HYA_TOOL_OWNER` removed, so the watchdog and startup sweep leave it running.
 
 Hya does not use `PR_SET_PDEATHSIG`: Linux sends that signal when the *thread* that started
 the child exits, not the process, so it would kill healthy commands when a runtime worker

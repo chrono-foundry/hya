@@ -2087,7 +2087,10 @@ echo started
     .await
     .expect("the writer must not delay the foreground result")
     .unwrap();
-    assert_eq!(result["output"], "started\n[exit code: 0]");
+    assert!(
+        tool_result_text(&result)
+            .starts_with("started\n[exit code: 0]\n[Foreground Bash left processes running.")
+    );
     let pid = std::fs::read_to_string(&pid_file.0).unwrap();
     let proc_stat = format!("/proc/{}/stat", pid.trim());
     assert!(
@@ -2134,7 +2137,10 @@ time.sleep(30)
     let pid = std::fs::read_to_string(&pid_file.0).unwrap();
     let proc_stat = format!("/proc/{}/stat", pid.trim());
     if background {
-        assert_eq!(result["output"], "started\n[exit code: 0]");
+        assert!(
+            tool_result_text(&result)
+                .starts_with("started\n[exit code: 0]\n[Foreground Bash left processes running.")
+        );
         std::fs::write(dir.path().join("write"), []).unwrap();
     } else {
         assert_eq!(result["exit_code"], Value::Null);
@@ -2481,7 +2487,7 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
             .await
             .unwrap();
         let id = out["job_id"].as_str().unwrap().to_owned();
-        let (_, finished) = jobs::hub()
+        let (_, finished, _) = jobs::hub()
             .wait(
                 session,
                 Some(std::slice::from_ref(&id)),
@@ -2761,7 +2767,13 @@ async fn bash_background_and_timeout_validation() {
         .collect();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["exit_code"], 3);
-    assert_eq!(tool_result_text(results[0]), "started\n[exit code: 3]");
+    let started = tool_result_text(results[0]);
+    assert!(started.starts_with("started\n[exit code: 3]"), "{started}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        started.contains("Foreground Bash left processes running"),
+        "{started}"
+    );
     assert_eq!(tool_errors(&log).len(), 1);
 }
 
@@ -3060,6 +3072,92 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     assert_eq!(wakes.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
+    use hya_backend::tool::jobs;
+
+    let dir = super::support::TestDir::new("bash-service");
+    let _group = BashGroupFile(dir.path().join("pgid"));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    let session = SessionId::new();
+    ctx.session = Some(session);
+    ctx.parent_session = Some(SessionId::new());
+    ctx.jobs = Some(Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: true,
+        wakes: Arc::default(),
+    }));
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+    for (input, message) in [
+        (
+            json!({"command": "true", "service": true}),
+            "`service` requires `background: true`",
+        ),
+        (
+            json!({"command": "true", "background": true, "service": true, "tty": true}),
+            "`tty` cannot be combined",
+        ),
+        (
+            json!({"command": "true", "background": true, "service": true, "timeout": 1}),
+            "`timeout` cannot be combined",
+        ),
+    ] {
+        let err = bash.execute(&ctx, input).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::Input(ref text) if text.contains(message)),
+            "{err}"
+        );
+    }
+
+    let out = bash
+        .execute(
+            &ctx,
+            json!({
+                "command": "echo $$ > pgid; exec sleep 30",
+                "background": true,
+                "service": true
+            }),
+        )
+        .await
+        .unwrap();
+    let id = out["job_id"].as_str().unwrap();
+    let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
+    wait_for_bash_test_file(&dir.path().join("pgid")).await;
+    jobs::hub().turn_ended(session).await;
+    assert!(jobs::hub().is_running(session, id));
+    assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0);
+
+    let waiting = tokio::time::timeout(
+        Duration::from_secs(2),
+        job.execute(&ctx, json!({"op": "wait"})),
+    )
+    .await
+    .expect("implicit wait skips a service without a notify pattern")
+    .unwrap();
+    assert_eq!(waiting["metadata"]["running"], json!([]));
+    let waiting = job
+        .execute(&ctx, json!({"op": "wait", "ids": [id], "timeout": 1}))
+        .await
+        .unwrap();
+    assert_eq!(waiting["metadata"]["running"][0]["id"], id);
+    let stopped = job
+        .execute(&ctx, json!({"op": "stop", "ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["metadata"]["jobs"][0]["status"], "stopped");
+    assert_ne!(unsafe { libc::killpg(pgid, 0) }, 0);
+
+    let mut projection = Projection::default();
+    for e in store.replay(session).await.unwrap() {
+        projection.apply(&e);
+    }
+    let service = &projection.session.jobs[id];
+    assert!(service.service);
+    assert!(!service.running());
+}
+
 async fn bash_background_job_tty_input_and_notify() {
     use hya_backend::tool::jobs;
     let dir = super::support::TestDir::new("bash-bg-tty");
@@ -3105,7 +3203,7 @@ async fn bash_background_job_tty_input_and_notify() {
     )
     .await
     .unwrap();
-    let (notices, finished) = jobs::hub()
+    let (notices, finished, _) = jobs::hub()
         .wait(
             session,
             Some(std::slice::from_ref(&id)),
@@ -3237,14 +3335,14 @@ async fn bash_background_job_wait_returns_on_match() {
     let out = bash
         .execute(
             &ctx,
-            json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "notify": "listening"}),
+            json!({"command": "sleep 0.5; echo listening; sleep 30", "background": true, "service": true, "notify": "listening"}),
         )
         .await
         .unwrap();
     let id = out["job_id"].as_str().unwrap().to_owned();
     let t0 = std::time::Instant::now();
     let waited = job
-        .execute(&ctx, json!({"op": "wait", "ids": [id], "timeout": 20}))
+        .execute(&ctx, json!({"op": "wait", "timeout": 20}))
         .await
         .unwrap();
     let text = tool_result_text(&waited);
@@ -3319,7 +3417,13 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
         })
         .collect();
     assert_eq!(results.len(), 4);
-    assert_eq!(tool_result_text(results[0]), "launched\n[exit code: 0]");
+    let launch = tool_result_text(results[0]);
+    assert!(launch.starts_with("launched\n[exit code: 0]"), "{launch}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        launch.contains("Foreground Bash left processes running"),
+        "{launch}"
+    );
     assert!(tool_result_text(results[2]).contains("hello"));
     assert_eq!(tool_result_text(results[3]), "followup\n[exit code: 0]");
 }
@@ -5902,6 +6006,10 @@ async fn kernel_suite_4() {
     read_image_reaches_model_once_live_and_replayed_and_handles_oversized().await;
     large_image_result_stays_below_rewrite_pressure().await;
     a3_cancel_is_an_observation().await;
+}
+
+#[tokio::test]
+async fn bash_tool_and_background_job_suite() {
     bash_syntax_exit_codes_and_pythonunbuffered().await;
     bash_background_and_timeout_validation().await;
     bash_timeout_kills_group_and_returns_partial_output().await;

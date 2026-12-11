@@ -59,6 +59,8 @@ struct Args {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    service: bool,
+    #[serde(default)]
     tty: bool,
     notify: Option<String>,
 }
@@ -70,6 +72,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         timeout,
         cwd: req_cwd,
         background,
+        service,
         tty,
         notify,
     } = args(input)?;
@@ -83,6 +86,18 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     ensure!(
         background || (!tty && notify.is_none()),
         "`tty` and `notify` apply only with `background: true`"
+    );
+    ensure!(
+        background || !service,
+        "`service` requires `background: true`"
+    );
+    ensure!(
+        !service || !tty,
+        "`tty` cannot be combined with `service: true`"
+    );
+    ensure!(
+        !service || timeout.is_none(),
+        "`timeout` cannot be combined with `service: true`"
     );
     let notify = match notify.as_deref() {
         Some(n) => Some(
@@ -122,6 +137,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     }
     if background {
         let opts = Background {
+            service,
             timeout,
             tty,
             notify,
@@ -144,7 +160,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     let cancel = ctx.cancel.child_token();
     let guard = cancel.clone().drop_guard();
     let max_capture = TEST_MAX_CAPTURE.try_with(|&v| v).unwrap_or(MAX_CAPTURE);
-    let (outcome, CaptureSummary { len, capped }) = BudgetGroup::run(
+    let (
+        outcome,
+        CaptureSummary {
+            len,
+            capped,
+            leftover,
+        },
+    ) = BudgetGroup::run(
         proc,
         dl,
         &cancel,
@@ -197,7 +220,11 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         GroupOutcome::Finished(st) => {
             let code = json!(st.code().or_else(|| st.signal().map(|s| 128 + s)));
             meta["exit"] = code.clone();
-            json!({"title": command, "exit_code": code, "output": fmt_out(output, &format!("exit code: {code}")), "metadata": meta})
+            let mut output = fmt_out(output, &format!("exit code: {code}"));
+            if leftover {
+                output.push_str("\n[Foreground Bash left processes running. They stop when hya exits. Use `background: true, service: true` for processes that must survive the run.]");
+            }
+            json!({"title": command, "exit_code": code, "output": output, "metadata": meta})
         }
         GroupOutcome::CaptureLimit => {
             json!({"title": command, "exit_code": null, "output": output, "metadata": meta})
@@ -223,6 +250,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
 }
 
 struct Background {
+    service: bool,
     timeout: Option<u64>,
     tty: bool,
     notify: Option<regex::Regex>,
@@ -234,6 +262,7 @@ async fn start_background(
     cwd: &Path,
     wd: &Path,
     Background {
+        service,
         timeout,
         tty,
         notify,
@@ -261,15 +290,25 @@ async fn start_background(
         drop(file);
         Some(Pty::attach(&mut proc)?)
     } else {
-        proc.process_group(0)
-            .stdin(Stdio::null())
+        if service {
+            // SAFETY: setsid is async-signal-safe between fork and exec.
+            unsafe {
+                proc.pre_exec(|| {
+                    cvt(libc::setsid())?;
+                    Ok(())
+                });
+            }
+        } else {
+            proc.process_group(0);
+        }
+        proc.stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file);
         None
     };
     let stop = tokio_util::sync::CancellationToken::new();
     let lifetime = timeout.map(Duration::from_secs);
-    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime)?;
+    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
@@ -277,6 +316,7 @@ async fn start_background(
         .register(jobs::NewJob {
             session,
             root: ctx.parent_session.is_none(),
+            service,
             id: id.clone(),
             call: Some(ctx.operation.source_tool_call_id()),
             command: command.clone(),
@@ -294,14 +334,17 @@ async fn start_background(
         Some(l) => format!("it is stopped after {l:?}"),
         None => "it runs until it exits or is stopped".into(),
     };
-    let wake = if ctx.parent_session.is_none() {
+    let wake = if service {
+        "it survives headless exit; check readiness in a separate foreground call"
+    } else if ctx.parent_session.is_none() {
         "a notice with its exit code and last output lines reaches you when it finishes, even after this turn ends"
     } else {
         "a notice with its exit code and last output lines reaches you when it finishes; jobs of a subagent are stopped when its turn ends"
     };
     let lp = display_path(&log);
+    let kind = if service { "service" } else { "background" };
     let mut note = format!(
-        "[background job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
+        "[{kind} job {id} started · process group {pgid} · output: {lp}]\nThe command runs in the background and {limit}; {wake}. Do not poll it. Read or grep its output file when you need it, call `job` with op `wait` only when you cannot continue without the result, and `job` with op `stop` when it is no longer needed."
     );
     if let Some(p) = &pattern {
         let _ = write!(
@@ -319,7 +362,7 @@ async fn start_background(
         "exit_code": null,
         "job_id": info.id,
         "output": note,
-        "metadata": {"cwd": cwd_s, "truncated": false, "background": true, "jobId": id, "pgid": pgid, "logPath": lp, "tty": tty, "notify": pattern},
+        "metadata": {"cwd": cwd_s, "truncated": false, "background": true, "jobId": id, "pgid": pgid, "logPath": lp, "tty": tty, "service": service, "notify": pattern},
     }))
 }
 

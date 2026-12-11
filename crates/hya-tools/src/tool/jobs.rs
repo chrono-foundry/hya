@@ -73,6 +73,7 @@ pub struct JobInfo {
     pub exit_code: Option<i32>,
     pub reason: Option<JobEndReason>,
     pub tty: bool,
+    pub service: bool,
     pub notify: Option<String>,
 }
 
@@ -104,6 +105,7 @@ struct Job {
     notified: bool,
     input: Option<Arc<std::fs::File>>,
     tty: bool,
+    service: bool,
     notify: Option<String>,
     matches: Vec<String>,
     dropped_matches: usize,
@@ -121,6 +123,7 @@ impl Job {
             exit_code: self.end.and_then(|e| e.0),
             reason: self.end.map(|e| e.1),
             tty: self.tty,
+            service: self.service,
             notify: self.notify.clone(),
         }
     }
@@ -197,6 +200,7 @@ pub type JobEnd = (Option<i32>, JobEndReason);
 pub struct NewJob {
     pub session: SessionId,
     pub root: bool,
+    pub service: bool,
     pub id: String,
     pub call: Option<ToolCallId>,
     pub command: String,
@@ -258,6 +262,7 @@ impl JobHub {
         let NewJob {
             session,
             root,
+            service,
             id,
             call,
             command,
@@ -294,6 +299,7 @@ impl JobHub {
                 notified: false,
                 input: input.map(Arc::new),
                 tty,
+                service,
                 notify: pattern.clone(),
                 matches: Vec::new(),
                 dropped_matches: 0,
@@ -314,6 +320,7 @@ impl JobHub {
                     output_path: output_path.display().to_string(),
                     call,
                     tty,
+                    service,
                     notify: pattern,
                 },
             )
@@ -635,6 +642,14 @@ impl JobHub {
             .map_or(0, |s| s.jobs.values().filter(|j| j.end.is_none()).count())
     }
 
+    /// Whether any finite job of `session` is still running.
+    #[must_use]
+    pub fn has_running_finite(&self, session: SessionId) -> bool {
+        self.lock()
+            .get(&session)
+            .is_some_and(|s| s.jobs.values().any(|j| !j.service && j.end.is_none()))
+    }
+
     /// Whether `session` has running jobs or undelivered completion notices.
     #[must_use]
     pub fn outstanding(&self, session: SessionId) -> bool {
@@ -657,6 +672,16 @@ impl JobHub {
         ids: Option<&[String]>,
         reason: JobEndReason,
     ) -> Vec<JobInfo> {
+        self.stop_matching(session, reason, |id, _| ids.is_none_or(|w| w.contains(id)))
+            .await
+    }
+
+    async fn stop_matching(
+        &self,
+        session: SessionId,
+        reason: JobEndReason,
+        matches: impl Fn(&String, &Job) -> bool,
+    ) -> Vec<JobInfo> {
         let targets: Vec<String> = {
             let mut map = self.lock();
             let Some(s) = map.get_mut(&session) else {
@@ -664,7 +689,7 @@ impl JobHub {
             };
             s.jobs
                 .iter_mut()
-                .filter(|(id, j)| j.end.is_none() && ids.is_none_or(|w| w.contains(id)))
+                .filter(|(id, j)| j.end.is_none() && matches(id, j))
                 .map(|(id, j)| {
                     j.stop_reason = Some(reason);
                     j.stop.cancel();
@@ -695,11 +720,12 @@ impl JobHub {
             .collect()
     }
 
-    /// A non-root session's turn ended: stop the jobs it started.
+    /// A non-root session's turn ended: stop the finite jobs it started.
     pub async fn turn_ended(&self, session: SessionId) {
         let child = self.lock().get(&session).is_some_and(|s| !s.root);
         if child {
-            self.stop(session, None, JobEndReason::Stopped).await;
+            self.stop_matching(session, JobEndReason::Stopped, |_, j| !j.service)
+                .await;
         }
     }
 
@@ -719,17 +745,19 @@ impl JobHub {
         futures::future::join_all(sessions.into_iter().map(|s| self.stop(s, None, reason))).await;
     }
 
-    /// Wait until any of `ids` (every running job for `None`) of `session`
+    /// Wait for the named jobs of `session` (by default, finite jobs, services
+    /// with a notify pattern, and jobs with pending notices) until one
     /// finishes or prints a line matching its `notify` pattern, `timeout`
     /// passes, or `cancel` fires. Returns the notices among them not yet
-    /// delivered, with the finished jobs, and marks them delivered.
+    /// delivered, with the finished and still-running watched jobs, and marks
+    /// those notices delivered.
     pub async fn wait(
         &self,
         session: SessionId,
         ids: Option<&[String]>,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> (Vec<String>, Vec<JobInfo>) {
+    ) -> (Vec<String>, Vec<JobInfo>, Vec<JobInfo>) {
         let watched: Vec<String> = {
             let map = self.lock();
             map.get(&session)
@@ -738,7 +766,10 @@ impl JobHub {
                         .iter()
                         .filter(|(id, j)| match ids {
                             Some(w) => w.contains(id),
-                            None => j.end.is_none() || j.pending(),
+                            None => {
+                                j.pending()
+                                    || (j.end.is_none() && (!j.service || j.notify.is_some()))
+                            }
                         })
                         .map(|(id, _)| id.clone())
                         .collect()
@@ -761,6 +792,17 @@ impl JobHub {
         }
         let taken = self.take(session, Some(&watched));
         self.record_notified(session, &taken).await;
+        let running = self.lock().get(&session).map_or_else(Vec::new, |s| {
+            watched
+                .iter()
+                .filter_map(|id| {
+                    s.jobs
+                        .get(id)
+                        .filter(|j| j.end.is_none())
+                        .map(|j| j.info(id))
+                })
+                .collect()
+        });
         (
             taken.iter().map(Delivery::text).collect(),
             taken
@@ -768,6 +810,7 @@ impl JobHub {
                 .filter(|d| d.finished)
                 .map(|d| d.info)
                 .collect(),
+            running,
         )
     }
 
@@ -799,7 +842,7 @@ impl JobHub {
     }
 }
 
-/// A turn of `session` ended. A subagent's jobs end with its turn.
+/// A turn of `session` ended. A subagent's finite jobs end with its turn.
 pub fn turn_released(session: SessionId) {
     let child = hub()
         .lock()

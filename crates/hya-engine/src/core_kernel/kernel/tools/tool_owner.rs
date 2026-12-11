@@ -1,6 +1,6 @@
 //! Ties `bash` tool processes to the hya process that started them.
 //!
-//! Every tool process (foreground `bash`, background jobs, and `tty` jobs)
+//! Every foreground or finite background tool process
 //! carries [`OWNER_ENV`] = `<pid namespace>:<pid>:<start time>` of the hya
 //! process that started it. Descendants inherit it, including ones that
 //! double-forked or called `setsid` to leave the process group.
@@ -33,6 +33,8 @@
 
 /// Environment variable that names the hya process owning a tool process.
 pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
+/// Environment variable that identifies a foreground Bash invocation.
+pub const CAPTURE_SCOPE_ENV: &str = "HYA_CAPTURE_SCOPE";
 /// Hidden subcommand: `<owner>` runs the watchdog, [`ORPHANS_ARG`] the startup sweep.
 pub const WATCHDOG_ARG: &str = "__reap-tools";
 /// Argument of [`WATCHDOG_ARG`] that runs the startup sweep.
@@ -108,7 +110,7 @@ pub(super) mod linux {
     /// Stuck `environ` readers after which a sweep stops reading environments.
     const MAX_ABANDONED: usize = 8;
     /// `PF_EXITING` in `/proc/<pid>/stat` flags: the process is exiting.
-    const PF_EXITING: u32 = 0x4;
+    pub(crate) const PF_EXITING: u32 = 0x4;
 
     /// A hya process: its PID namespace, PID, and start time (clock ticks
     /// after boot, `/proc/<pid>/stat` field 22).
@@ -309,13 +311,13 @@ pub(super) mod linux {
     /// [`ENV_TIMEOUT`] the stuck helper is abandoned (the wait is killable and
     /// ends with this process) and the next read starts a new one.
     #[derive(Default)]
-    struct EnvReader {
+    pub(crate) struct EnvReader {
         helper: Option<EnvHelper>,
         abandoned: usize,
     }
 
     impl EnvReader {
-        fn read(&mut self, proc_pid: &Path) -> Option<Vec<u8>> {
+        pub(crate) fn read(&mut self, proc_pid: &Path) -> Option<Vec<u8>> {
             if self.abandoned >= MAX_ABANDONED {
                 return None;
             }
