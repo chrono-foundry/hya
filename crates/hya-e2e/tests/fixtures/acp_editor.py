@@ -406,7 +406,7 @@ async def reopen(binary, db, first):
             for code, args in ((-32602, {"configOptions": [entry, entry]}),
                                (-32602, {"additionalDirectories": ["relative"]}),
                                (-32602, {"additionalDirectories": [], "cwd": str(cwd / "second")}),
-                               (-32012, {"mcpServers": [broken]})):
+                               (-32012, {"additionalDirectories": [], "mcpServers": [broken]})):
                 bad = await c.response(c.request(method, **{"configOptions": [entry], **setup, **args}))
                 assert bad["error"]["code"] == code, (method, bad)
                 assert (await c.result("session/status", sessionId=fork))["status"] == "saved"

@@ -963,22 +963,8 @@ impl Agent {
         };
         let res = async {
             let mut info = sok(&id, sdk.get_session(&id).await)?;
-            if !created {
-                if Path::new(&info.workdir) != canon {
-                    return Err(inv("cwd must match the session workdir"));
-                }
-                // Load and resume supply the full list, even when it is empty.
-                info = roots_session_result(
-                    &id,
-                    sdk.update_session(pb::UpdateSessionRequest {
-                        session: id.clone(),
-                        additional_roots: Some(pb::AdditionalRoots {
-                            roots: additional_roots,
-                        }),
-                        ..Default::default()
-                    })
-                    .await,
-                )?;
+            if !created && Path::new(&info.workdir) != canon {
+                return Err(inv("cwd must match the session workdir"));
             }
             let mut cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
@@ -1029,6 +1015,22 @@ impl Agent {
             } else {
                 None
             };
+            // Load and resume supply the full list, even when it is empty. The roots are stored
+            // after the other setup steps and before the options: a request that fails changes
+            // no root, and a rejected root changes no option.
+            if !created {
+                info = roots_session_result(
+                    &id,
+                    sdk.update_session(pb::UpdateSessionRequest {
+                        session: id.clone(),
+                        additional_roots: Some(pb::AdditionalRoots {
+                            roots: additional_roots,
+                        }),
+                        ..Default::default()
+                    })
+                    .await,
+                )?;
+            }
             // Keep this after every fallible setup step: a request that fails changes no option.
             for option in initial {
                 if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
