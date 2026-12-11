@@ -2187,9 +2187,9 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = on!(b, a, |r: InitializeRequest, rp, _| rp
         .respond_with_result(a.initialize(r)));
     let b = open!(b, r: NewSessionRequest, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
-    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, Vec::new(), |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, Vec::new(), |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, Vec::new(), |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
     let b = on!(b, a, |r: SessionOptionsRequest, rp, _| rp
         .respond_with_result(a.options(r).await));
     let b = on!(b, a, |r: ListSessionsRequest, rp, _| rp

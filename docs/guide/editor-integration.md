@@ -105,10 +105,13 @@ Auth state is `authenticated` if a usable model has credentials, `not_required`
 if usable models exist and none require credentials (for example, with
 `hya --model hya/offline acp`), or `unauthenticated` if no models are usable.
 
-Clients can also set initial options in `session/new`. Use the IDs and values
-returned by `session/options` to populate the `configOptions` request array.
-Hya applies the entries in order, like `session/set_config_option`, before it
-returns the resulting `configOptions`. For example, if these values are offered:
+Clients can also set initial options in `session/new`, `session/load`,
+`session/resume`, and `session/fork`. Use the IDs and values returned by
+`session/options` to populate the `configOptions` request array. After it sets
+up the session, Hya applies the entries in order, like
+`session/set_config_option`, and then returns the resulting `configOptions`. A
+malformed entry or a duplicate `configId` returns `-32602` and changes nothing.
+For example, if these values are offered, a `session/new` request can send:
 
 ```json
 {
