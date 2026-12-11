@@ -359,4 +359,4 @@ Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.
 | `2` | CLI flag or argument parsing error. |
 | `75` | Database locked by another process (`EX_TEMPFAIL`), or per-run flag incompatible with the running daemon. |
 | `130` | Interrupted by `Ctrl+C` (`SIGINT`). |
-| `143` | Terminated by `SIGTERM`. |
+| `143` | Terminated by `SIGTERM`, or by `SIGHUP` during headless execution. |

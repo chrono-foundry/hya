@@ -3072,6 +3072,7 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
     assert_eq!(wakes.lock().unwrap().len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     use hya_backend::tool::jobs;

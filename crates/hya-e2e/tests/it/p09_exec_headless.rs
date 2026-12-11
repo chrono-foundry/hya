@@ -704,6 +704,81 @@ async fn killed_exec_leaves_no_tool_processes() {
     drop(reap);
 }
 
+/// T2.65 — A hangup drains a finite job like SIGTERM and leaves services running.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hangup_ends_headless_job_wait() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let env = E2eEnvBuilder::new()
+            .route(
+                ROOT,
+                vec![
+                    tool_step(
+                        "bash",
+                        json!({"command": "echo $$ > service.pid; exec sleep 60", "background": true, "service": true}),
+                    ),
+                    tool_step(
+                        "bash",
+                        json!({"command": "echo $$ > finite.pid; exec sleep 60", "background": true}),
+                    ),
+                    text_step("Waiting on the finite job."),
+                ],
+            )
+            .build_headless()
+            .await
+            .unwrap();
+        let events = env.project_path("events.jsonl");
+        let mut hya = env
+            .exec_command("signal.db")
+            .args(["--json", "start a service and a finite job"])
+            .stdout(std::fs::File::create(&events).unwrap())
+            .spawn()
+            .unwrap();
+        let mut reap = Reap(Vec::new());
+        for file in ["service.pid", "finite.pid"] {
+            let mut process = None;
+            until(file, 15, || {
+                process = env
+                    .read_project_file(file)
+                    .ok()
+                    .and_then(|pid| Proc::new(pid.trim().parse().ok()?));
+                process.is_some()
+            })
+            .await;
+            reap.0.push(process.unwrap());
+        }
+        let [service, finite] = reap.0.as_slice() else {
+            unreachable!()
+        };
+        until(
+            "assistant turn finished before sending the signal",
+            15,
+            || {
+                std::fs::read_to_string(&events)
+                    .unwrap()
+                    .lines()
+                    .any(|line| {
+                        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|e| {
+                            e["event"]["type"] == "message_finished"
+                                && e["event"]["role"] == "assistant"
+                        })
+                    })
+            },
+        )
+        .await;
+        assert!(service.running() && finite.running());
+        let pid = hya.id().unwrap() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(5), hya.wait())
+            .await
+            .unwrap_or_else(|_| panic!("hya did not exit after signal {sig}"))
+            .unwrap();
+        assert_eq!(status.code(), Some(143), "signal {sig}: {status}");
+        assert!(!finite.running(), "finite job survived signal {sig}");
+        assert!(service.running(), "service stopped on signal {sig}");
+    }
+}
+
 /// T2.65 — A service keeps serving after headless exit and a startup sweep.
 #[cfg(all(target_os = "linux", debug_assertions))]
 #[tokio::test]
