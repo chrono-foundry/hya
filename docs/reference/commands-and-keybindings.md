@@ -63,7 +63,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/open <number \| id>` | Switch to a session by sidebar number (`1`, `2.1`) or `hysec_...` ID. |
 | `/resume [<id>]` | Unarchive and reopen a session, or pick from active and archived sessions. |
 | `/rename <title>` | Rename the current session. |
-| `/undo` / `/redo` | Revert the last prompt *and* its file edits on disk / restore an undone turn before sending a new prompt. |
+| `/undo` / `/redo` | Revert the last prompt and its structured file edits / restore an undone turn before sending a new prompt. |
 | `/fork` | Branch the conversation into a new session at the latest reply or before any chosen prompt. |
 | `/compact` (`/summarize`) | Compact earlier conversation turns immediately to free context window space. |
 | `/project` (`/projects`) | Open the Projects manager (`Enter` switch, `n` new, `e` edit roots, `r` rename, `d` delete, `t` temp session). |
