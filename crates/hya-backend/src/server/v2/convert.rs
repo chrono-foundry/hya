@@ -157,6 +157,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
         kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
         effort_source: pb::EffortSource::None as i32,
         jobs: background_jobs(s),
+        additional_roots: s.additional_roots.clone(),
         instructions: s.instructions.clone(),
         ..Default::default()
     }

@@ -240,6 +240,7 @@ impl Fixture {
                 workdir,
                 project: Some(project),
                 kind: SessionKind::Project,
+                additional_roots: Vec::new(),
             })
             .await
             .unwrap();
@@ -871,6 +872,7 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
             workdir: f._dir.path().to_str().unwrap().into(),
             project: Some(f.project),
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -1201,6 +1203,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             workdir: f._dir.path().display().to_string(),
             project: None,
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -1379,6 +1382,7 @@ async fn v3_interactions_observe_and_answer_only_within_bundle_scope() {
             remember: RememberScope {
                 pattern: "echo test".into(),
                 scope: None,
+                session_root: false,
             },
             expires_after: None,
             reply,
@@ -1491,6 +1495,7 @@ async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId 
             workdir: f._dir.path().to_str().unwrap().into(),
             project: Some(f.project),
             kind: SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

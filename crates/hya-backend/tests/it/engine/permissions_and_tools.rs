@@ -439,6 +439,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -540,6 +541,7 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -592,6 +594,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

@@ -972,6 +972,7 @@ async fn run_engine_scenario(
                     workdir: workdir.display().to_string(),
                     project: None,
                     kind: SessionKind::Project,
+                    additional_roots: Vec::new(),
                 })
                 .await
             {

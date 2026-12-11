@@ -26,6 +26,7 @@ pub(crate) fn error_cause(e: &CoreError) -> Option<FinishCause> {
 pub(crate) fn error_code(e: &CoreError) -> &'static str {
     use crate::engine::ModelFailureClass as C;
     match e {
+        CoreError::ProjectUntrusted(_) => "project_untrusted",
         CoreError::Provider(p) if C::of(p) == C::Auth => "provider_auth",
         CoreError::Provider(_) => "provider_error",
         CoreError::Tool(t) if matches!(&**t, crate::tool::ToolError::Overloaded(_)) => "overloaded",

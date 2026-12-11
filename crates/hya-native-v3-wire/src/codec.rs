@@ -963,6 +963,7 @@ event_codec! {
         InitialContextRecorded: [text],
         SessionAgentModelOverrideSet: [agent, model],
         SessionPermissionModeSet: [mode],
+        SessionRootsSet: [roots],
         SessionTitled: [title],
         SessionMetadataSet: [metadata],
         SessionEphemeralSet: [ephemeral],

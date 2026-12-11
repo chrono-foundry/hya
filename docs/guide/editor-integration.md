@@ -4,6 +4,12 @@ Prefer working inside **Zed** or another editor that speaks the [Agent Client Pr
 
 Behind the scenes, `hya acp` connects straight to your local Hya background server (starting it on demand). That means your editor, terminal TUI, and browser WebUI all share the exact same sessions, model credentials, and `permissions.toml` rules.
 
+## Additional workspace roots
+
+ACP advertises `sessionCapabilities.additionalDirectories`. On `session/new`, `session/load`, or `session/resume`, pass an `additionalDirectories` array of absolute paths to existing, trusted directories. Paths must not contain a `..` component. A rejected root returns ACP error `-32602` without creating or attaching a session.
+
+On load and resume, use the session's original `cwd` and send the full list again: omitting it or sending `[]` clears the saved roots. A different `cwd` returns `-32602` without changing the session. Forking copies the source session's saved roots that still validate. A root that is gone, was replaced by a symlink, or is no longer trusted is dropped, and the fork still succeeds. `session/list` reports only the saved session roots in `additionalDirectories`. Project roots remain active for every session in the Project and are not included in that field.
+
 ## Connect Zed
 
 Open `~/.config/zed/settings.json` and add `hya` under `agent_servers`:

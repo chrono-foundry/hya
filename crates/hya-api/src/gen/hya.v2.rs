@@ -7637,6 +7637,11 @@ pub struct SessionInfo {
     #[prost(string, optional, tag = "28")]
     #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
     pub instructions: ::core::option::Option<::prost::alloc::string::String>,
+    /// Additional workspace roots recorded on this session, excluding its
+    /// workdir and Project roots.
+    #[prost(string, repeated, tag = "29")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Vec::is_empty")]
+    pub additional_roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Where a forked session came from.
 #[derive(serde::Serialize)]
@@ -7762,6 +7767,12 @@ pub struct CreateSessionRequest {
     #[prost(string, optional, tag = "12")]
     #[serde(rename = "instructions", skip_serializing_if = "Option::is_none")]
     pub instructions: ::core::option::Option<::prost::alloc::string::String>,
+    /// Additional workspace roots. Each must be an existing absolute
+    /// directory without `..` components. Invalid roots fail with
+    /// `invalid_argument`; untrusted roots fail with `project_untrusted`.
+    #[prost(string, repeated, tag = "13")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Vec::is_empty")]
+    pub additional_roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -7822,6 +7833,15 @@ pub struct ListSessionsResponse {
     #[serde(rename = "page", skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+/// A complete replacement list of additional workspace roots. An empty list
+/// clears the existing roots. The same validation as for creation applies.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdditionalRoots {
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "roots", skip_serializing_if = "Vec::is_empty")]
+    pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateSessionRequest {
@@ -7863,6 +7883,11 @@ pub struct UpdateSessionRequest {
     #[prost(bool, optional, tag = "7")]
     #[serde(rename = "archived", skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
+    /// Replace the session's additional workspace roots when present;
+    /// leave them unchanged when unset.
+    #[prost(message, optional, tag = "10")]
+    #[serde(rename = "additionalRoots", skip_serializing_if = "Option::is_none")]
+    pub additional_roots: ::core::option::Option<AdditionalRoots>,
     /// Replace client instructions starting with the next turn.
     /// Unset leaves them unchanged.
     #[prost(message, optional, tag = "9")]

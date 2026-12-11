@@ -189,11 +189,12 @@ class Editor:
                 assert frame.get("id") == req, frame
                 reason = {"cancel": "cancelled", "refuse": "refusal"}.get(action, "end_turn")
                 assert "error" not in frame and frame.get("result", {}).get("stopReason") == reason, frame
-                assert asked == (action in ("allow", "deny", "cancel")), (action, statuses)
+                assert asked == (action in ("allow", "deny", "cancel", "outside roots")), (action, statuses)
                 if expected:
                     assert "".join(chunks) == expected, chunks
-                if action in ("allow", "deny"):
-                    assert set(statuses.values()) == {"completed" if action == "allow" else "failed"}, statuses
+                if action in ("allow", "deny", "read roots", "outside roots"):
+                    status = "completed" if action in ("allow", "read roots") else "failed"
+                    assert set(statuses.values()) == {status}, statuses
                 if action in ("allow", "resume"):
                     # Each model call records 90 input and 20 output tokens (5 of
                     # them reasoning), plus 8 cache-read and 2 cache-write tokens.
@@ -235,7 +236,7 @@ async def launch(binary, db, version=1, *flags, env=None, model=None, compaction
     assert capabilities["loadSession"] is True, result
     assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
-    for method in ("list", "delete", "resume", "close"):
+    for method in ("list", "delete", "resume", "close", "additionalDirectories"):
         assert capabilities["sessionCapabilities"][method] == {}, result
     if "--temp" not in flags:
         for method in ("title", "archive", "status", "options"):
@@ -327,6 +328,18 @@ async def reopen(binary, db, first):
         saved_options = await c.result("session/options", cwd=str(cwd), sessionId=first)
         assert (await c.result("session/status", sessionId=first))["status"] == "saved"
 
+        roots = [str(cwd.parent / "acp-extra")]
+        assert (await c.listed(cwd))[first]["additionalDirectories"] == roots
+        for method in ("session/load", "session/resume"):
+            for args in ({"cwd": str(cwd / "second")},
+                         {"cwd": str(cwd), "additionalDirectories": [str(cwd.parent / "acp-blocked")]},
+                         {"cwd": str(cwd), "additionalDirectories": ["relative"]}):
+                updates = []
+                bad = await c.response(c.request(method, sessionId=first, mcpServers=[], **args), updates)
+                assert bad["error"]["code"] == -32602 and not updates, (bad, updates)
+                assert (await c.result("session/status", sessionId=first))["status"] == "saved"
+                assert (await c.listed(cwd))[first]["additionalDirectories"] == roots
+
         replay = []
         loaded = await c.response(c.request("session/load", sessionId=first, cwd=str(cwd), mcpServers=[]), replay)
         loaded = loaded["result"]
@@ -340,6 +353,8 @@ async def reopen(binary, db, first):
         assert (await c.result("session/status", sessionId=first))["status"] == "open"
         assert saved_options["configOptions"] == loaded["configOptions"], (saved_options, loaded)
         await rename(c, cwd, first)
+        assert (await c.listed(cwd))[first].get("additionalDirectories", []) == []
+        await c.turn(first, "outside roots", "OUTSIDE_ROOTS")
 
         updates = []
         await c.response(c.request("session/set_mode", sessionId=first, modeId="accept_edits"), updates)
@@ -376,9 +391,11 @@ async def reopen(binary, db, first):
                                          configId="mode", value="no-such-mode"))
         assert bad["error"]["code"] == -32602, bad
 
-        resumed = await c.response(c.request("session/resume", sessionId=first, cwd=str(cwd), mcpServers=[]))
+        resumed = await c.response(c.request("session/resume", sessionId=first, cwd=str(cwd), mcpServers=[],
+                                             additionalDirectories=roots))
         assert resumed["result"]["modes"]["currentModeId"] == "accept_edits", resumed
         await c.commands(first)
+        assert (await c.listed(cwd))[first]["additionalDirectories"] == roots
         missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
         assert missing["error"]["code"] == -32002, missing
 
@@ -389,23 +406,37 @@ async def reopen(binary, db, first):
         fork = forked["result"]["sessionId"]
         assert fork != first and option(forked["result"], "mode")["currentValue"] == "plan", forked
         await c.commands(fork)
-        setup = dict(sessionId=fork, cwd=str(cwd), mcpServers=[])
+        await c.result("session/resume", sessionId=first, cwd=str(cwd), mcpServers=[], additionalDirectories=[])
+        await c.commands(first)
+        listed = await c.listed(cwd)
+        assert listed[first].get("additionalDirectories", []) == [], listed
+        assert listed[fork]["additionalDirectories"] == roots, listed
+        # A fork with a rejected `cwd` creates no session.
+        bad = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd / "missing"), mcpServers=[],
+                                         configOptions=[plan]))
+        assert bad["error"]["code"] == -32602 and set(await c.listed(cwd)) == set(listed), bad
+        setup = dict(sessionId=fork, cwd=str(cwd), mcpServers=[], additionalDirectories=roots)
         broken = dict(peer("broken"), command="/missing/acp-fixture")
         for method, mode in (("session/resume", "accept_edits"), ("session/load", "default")):
             await c.result("session/close", sessionId=fork)
             before = option(await c.result("session/options", cwd=str(cwd), sessionId=fork), "mode")["currentValue"]
             entry = {**plan, "value": mode}
-            for code, servers, entries in ((-32602, [], [entry, entry]), (-32012, [broken], [entry])):
-                bad = await c.response(c.request(method, **{**setup, "mcpServers": servers}, configOptions=entries))
+            # A duplicate option, a rejected root, a rejected `cwd`, or an MCP server that cannot start
+            # changes neither the mode nor the roots.
+            for code, args in ((-32602, {"configOptions": [entry, entry]}),
+                               (-32602, {"additionalDirectories": ["relative"]}),
+                               (-32602, {"additionalDirectories": [], "cwd": str(cwd / "second")}),
+                               (-32012, {"additionalDirectories": [], "mcpServers": [broken]})):
+                bad = await c.response(c.request(method, **{"configOptions": [entry], **setup, **args}))
                 assert bad["error"]["code"] == code, (method, bad)
                 assert (await c.result("session/status", sessionId=fork))["status"] == "saved"
                 kept = await c.result("session/options", cwd=str(cwd), sessionId=fork)
                 assert before != mode and option(kept, "mode")["currentValue"] == before, (method, code, kept)
+                assert (await c.listed(cwd))[fork].get("additionalDirectories") == roots, (method, args)
             opened = await c.response(c.request(method, **setup, configOptions=[entry]))
             assert option(opened["result"], "mode")["currentValue"] == mode, (method, opened)
             await c.commands(fork)
-        listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
-        assert fork in [s["sessionId"] for s in listed], listed
+        assert fork in await c.listed(cwd)
         assert "result" in await c.response(c.request("session/delete", sessionId=fork))
 
         doomed = (await c.new(cwd, []))["result"]["sessionId"]
@@ -835,7 +866,12 @@ async def editor_main(binary, db, base_url):
         before = await a.listed(cwd)
         preview = await a.result("session/options", cwd=str(cwd))
         assert await a.listed(cwd) == before
-        opened = (await a.new(cwd, [peer("alpha")]))["result"]
+        extra = cwd.parent / "acp-extra"
+        for root in ("relative", str(extra / ".." / extra.name), str(extra / "missing"),
+                     str(extra / "root.txt"), str(cwd.parent / "acp-blocked")):
+            bad = await a.new(cwd, [], additionalDirectories=[str(extra), root])
+            assert bad["error"]["code"] == -32602, bad
+        opened = (await a.new(cwd, [peer("alpha")], additionalDirectories=[str(extra)]))["result"]
         assert preview["configOptions"] == opened["configOptions"], (preview, opened)
         first = opened["sessionId"]
         second = (await a.new(other_dir, [peer("beta")]))["result"]["sessionId"]
@@ -849,6 +885,7 @@ async def editor_main(binary, db, base_url):
         await exited(other_dir / "beta.pid")
         assert "error" in await a.response(a.prompt(second, "closed"))
         await a.turn(first, "resume", "RESUMED")
+        await a.turn(first, "read roots", "READ_ROOTS")
         await a.turn(first, "eof", None)
         assert await asyncio.wait_for(a.proc.wait(), 6) == 0
         await b.turn(survivor, "survive", "SURVIVED")

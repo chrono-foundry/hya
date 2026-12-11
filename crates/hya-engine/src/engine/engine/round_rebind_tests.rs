@@ -147,6 +147,7 @@ async fn a_round_rebind_keeps_the_scope_pin_on_the_activation_chain() {
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
+            additional_roots: Vec::new(),
             project: None,
             kind: SessionKind::Project,
         })

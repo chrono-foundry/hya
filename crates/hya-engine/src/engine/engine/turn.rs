@@ -1931,7 +1931,7 @@ impl SessionEngine {
         let _service_handoff = self.scope_service_handoff(session, &binding);
         let workspace = self
             .session_workspace(session, &proj, binding.workdir())
-            .await;
+            .await?;
         let sc_hooks = sc_handle
             .as_ref()
             .and_then(|h| h.hook_dispatcher())

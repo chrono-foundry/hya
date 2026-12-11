@@ -3170,6 +3170,7 @@ Projection summary of one session.
 | `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 | `jobs` (26) | `repeated BackgroundJob` | Background jobs the core `bash` tool started in this session with `background: true`, oldest first, running and finished. |
 | `instructions` (28) | `optional string` | Client instructions appended to the agent's system prompt. Unset when none. |
+| `additional_roots` (29) | `repeated string` | Additional workspace roots recorded on this session, excluding its workdir and Project roots. |
 
 ### `ForkSource`
 
@@ -3226,6 +3227,7 @@ components.
 | `kind` (9) | `SessionKind` | Kind of the new root session; unset means `SESSION_KIND_PROJECT`. |
 | `temp_chat` (10) | `bool` | Create a temp chat: a root session the server deletes, used or not, once no client has a `StreamSessionEvents` stream open on it (after the same short grace as an ephemeral session), for throwaway work such as an orchestrator's title generation. It never registers a Project: with `workdir` and no `project_id`, it joins the Project whose roots contain `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in `workdir`; no scratch directory). Ignored with `parent`; `title` and `ephemeral` do not keep it. A fork of a temp chat is an ordinary session. |
 | `instructions` (12) | `optional string` | Append client instructions to the system prompt. If set, must be nonempty and at most 64 KiB (UTF-8 bytes). Not inherited by subagents. |
+| `additional_roots` (13) | `repeated string` | Additional workspace roots. Each must be an existing absolute directory without `..` components. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. |
 
 ### `CreateSessionResponse`
 
@@ -3260,6 +3262,15 @@ components.
 | `sessions` (1) | `repeated SessionInfo` | Session summaries in reverse-creation order. |
 | `page` (2) | `PageInfo` | Pagination outcome. |
 
+### `AdditionalRoots`
+
+A complete replacement list of additional workspace roots. An empty list
+clears the existing roots. The same validation as for creation applies.
+
+| Field | Type | Description |
+|---|---|---|
+| `roots` (1) | `repeated string` |  |
+
 ### `UpdateSessionRequest`
 
 
@@ -3272,6 +3283,7 @@ components.
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
+| `additional_roots` (10) | `AdditionalRoots` | Replace the session's additional workspace roots when present; leave them unchanged when unset. |
 | `instructions` (9) | `SessionInstructionsPatch` | Replace client instructions starting with the next turn. Unset leaves them unchanged. |
 
 ### `SessionInstructionsPatch`

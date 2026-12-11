@@ -769,6 +769,7 @@ assets:
             agent: AgentName::new("build"),
             model: ModelRef::new("anthropic/claude-sonnet"),
             workdir: dir_str,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

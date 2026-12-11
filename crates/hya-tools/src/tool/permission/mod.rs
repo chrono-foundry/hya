@@ -114,6 +114,7 @@ pub struct PermissionPlane {
     pub(crate) native_grants: Arc<Mutex<HashSet<ExactSubject>>>,
     pub(crate) scoped: Arc<Mutex<HashMap<GrantScope, PermissionRules>>>,
     grant_scope: Option<GrantScope>,
+    session_root_scopes: Option<Arc<SessionRootScopes>>,
     pub(crate) asks: mpsc::UnboundedSender<AskRequest>,
     pub(crate) session: Option<SessionId>,
     pub(crate) message_id: Option<MessageId>,
@@ -135,11 +136,16 @@ pub enum Decision {
 pub struct RememberScope {
     pub pattern: String,
     pub scope: Option<GrantScope>,
+    pub session_root: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GrantScope {
     Project(String),
     Session(SessionId),
+}
+struct SessionRootScopes {
+    additional: crate::tool::ProjectScope,
+    base: crate::tool::ProjectScope,
 }
 pub(crate) enum PolicyBackend {
     Static(Arc<PermissionPolicy>),
@@ -512,6 +518,7 @@ impl PermissionPlane {
             native_grants: Arc::default(),
             scoped: Arc::default(),
             grant_scope: None,
+            session_root_scopes: None,
             asks,
             session: None,
             message_id: None,
@@ -533,6 +540,48 @@ impl PermissionPlane {
         pub(crate) fn current_policy -> Arc<PolicyBackend>: |s| s.policy.read().unwrap_or_else(PoisonError::into_inner).clone();
         pub fn invocation_model -> PermissionModel: |s| s.active_model(&s.current_policy());
         pub fn grant_scope -> Option<GrantScope>: |s| s.grant_scope.clone().or_else(|| s.session.map(GrantScope::Session));
+    }
+    /// Set the paths for which approvals belong only to the current session.
+    pub fn with_session_root_scopes(
+        mut self,
+        workdir: &Path,
+        base: &[PathBuf],
+        additional: &[PathBuf],
+    ) -> Self {
+        self.session_root_scopes = (!additional.is_empty()).then(|| {
+            Arc::new(SessionRootScopes {
+                additional: crate::tool::ProjectScope::new(workdir, additional),
+                base: crate::tool::ProjectScope::new(workdir, base),
+            })
+        });
+        self
+    }
+    pub fn is_session_root_path(&self, path: &Path) -> bool {
+        self.session.is_some()
+            && self.session_root_scopes.as_ref().is_some_and(|scopes| {
+                scopes.additional.contains(path) && !scopes.base.contains(path)
+            })
+    }
+    fn remember_scope(&self, resource: &Resource, resolved: Option<&Path>) -> RememberScope {
+        let session_root = resolved.map_or_else(
+            || match resource {
+                Resource::Path(path) if !path.contains("://") => {
+                    self.is_session_root_path(Path::new(path))
+                }
+                _ => false,
+            },
+            |path| self.is_session_root_path(path),
+        );
+        let scope = if session_root {
+            self.session.map(GrantScope::Session)
+        } else {
+            self.grant_scope()
+        };
+        RememberScope {
+            pattern: resource.pattern(),
+            scope,
+            session_root,
+        }
     }
     pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
         self.with_backend(Arc::new(PolicyBackend::Static(Arc::new(policy))))
@@ -665,10 +714,7 @@ impl PermissionPlane {
             Mode::Deny => Err(denied_with_reason(a, r, reason)),
             Mode::Ask if self.approves_own(&a) && m != PermissionModel::DontAsk => Ok(()),
             Mode::Ask => {
-                let rem = RememberScope {
-                    pattern: r.pattern(),
-                    scope: self.grant_scope(),
-                };
+                let rem = self.remember_scope(&r, None);
                 self.intercept_or_ask(a, r, rem).await
             }
         }

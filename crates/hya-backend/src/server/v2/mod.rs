@@ -388,6 +388,7 @@ impl From<crate::core_kernel::CoreError> for V2Error {
         let code = match &error {
             E::TurnAlreadyActive { .. } => Code::SessionBusy,
             E::Invalid(_) => Code::InvalidArgument,
+            E::ProjectUntrusted(_) => Code::ProjectUntrusted,
             E::Cancelled => Code::Unavailable,
             E::Tool(e) if matches!(&**e, crate::tool::ToolError::Overloaded(_)) => Code::Overloaded,
             _ => Code::Internal,

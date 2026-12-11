@@ -117,6 +117,10 @@ message SessionPermissionModeSet {
   string mode = 1;
 }
 
+message SessionRootsSet {
+  repeated string roots = 1;
+}
+
 message SessionTitled {
   string title = 1;
 }
@@ -401,5 +405,6 @@ message Event {
     EventExtension extension = 44;
     // Read-only host records with no typed v3 representation yet.
     AttachedEvent attached_event = 45;
+    SessionRootsSet session_roots_set = 47;
   }
 }

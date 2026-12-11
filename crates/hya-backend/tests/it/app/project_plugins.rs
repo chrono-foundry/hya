@@ -338,6 +338,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner(
             workdir: cfg_root.display().to_string(),
             project: Some(with_p.id),
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -349,6 +350,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence_inner(
             workdir: other_root.display().to_string(),
             project: Some(without_p.id),
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();
@@ -449,6 +451,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
             workdir: root.display().to_string(),
             project: Some(project_id),
             kind: hya_native_v3_wire::domain::SessionKind::Project,
+            additional_roots: Vec::new(),
         })
         .await
         .unwrap();

@@ -122,6 +122,18 @@ fn sok<T>(id: &str, r: SdkRes<T>) -> Result<T> {
         other => ok(other),
     }
 }
+fn roots_error(e: SdkError) -> Error {
+    match e {
+        SdkError::Api { code, message } if code == "project_untrusted" => inv(message),
+        other => api(other),
+    }
+}
+fn roots_session_result<T>(id: &str, r: SdkRes<T>) -> Result<T> {
+    match r {
+        Err(SdkError::Api { code, .. }) if code == "session_not_found" => Err(unk(id)),
+        other => other.map_err(roots_error),
+    }
+}
 fn ev_of(f: pb::StreamFrame) -> Option<pb::StreamEvent> {
     match f.frame {
         Some(pb::stream_frame::Frame::Event(e)) => Some(e),
@@ -829,6 +841,7 @@ impl Agent {
             .map_err(|_| Error::invalid_request())?;
         let s = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
+            .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
             .delete(SessionDeleteCapabilities::new())
             .resume(SessionResumeCapabilities::new())
             .close(SessionCloseCapabilities::new())
@@ -905,6 +918,7 @@ impl Agent {
     async fn open<R: agent_client_protocol::JsonRpcResponse>(
         &self,
         cwd: &Path,
+        additional_directories: Vec<PathBuf>,
         servers: Vec<McpServer>,
         existing: Option<&str>,
         fork: bool,
@@ -925,6 +939,7 @@ impl Agent {
         let opened = self
             .build_session(
                 cwd,
+                additional_directories,
                 servers,
                 existing,
                 fork,
@@ -994,6 +1009,7 @@ impl Agent {
     async fn build_session(
         &self,
         cwd: &Path,
+        additional_directories: Vec<PathBuf>,
         servers: Vec<McpServer>,
         existing: Option<&str>,
         fork: bool,
@@ -1029,10 +1045,22 @@ impl Agent {
         let dir = canon.to_str().ok_or_else(Error::invalid_params)?;
         let url = self.backend.live(true).await?;
         let sdk = Arc::new(Sdk::for_local_daemon(&url, dir).map_err(Error::into_internal_error)?);
+        let mut additional_roots = additional_directories
+            .into_iter()
+            .map(|path| {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| Error::invalid_params())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let (id, created, replace) = match (existing, fork) {
             (Some(id), true) => {
                 root_session(&sdk, id).await?;
-                (sok(id, sdk.fork_session(id).await)?.id, true, true)
+                (
+                    roots_session_result(id, sdk.fork_session(id).await)?.id,
+                    true,
+                    true,
+                )
             }
             (Some(id), false) => (id.to_owned(), false, true),
             (None, _) => {
@@ -1041,14 +1069,22 @@ impl Agent {
                     model: self.model.clone().unwrap_or_default(),
                     ephemeral: true,
                     temp_chat: self.temp,
+                    additional_roots: std::mem::take(&mut additional_roots),
                     instructions: instructions.take(),
                     ..Default::default()
                 };
-                (ok(sdk.create_session(req).await)?.id, true, false)
+                (
+                    sdk.create_session(req).await.map_err(roots_error)?.id,
+                    true,
+                    false,
+                )
             }
         };
         let res = async {
             let mut info = root_session(&sdk, &id).await?;
+            if !created && Path::new(&info.workdir) != canon {
+                return Err(inv("cwd must match the session workdir"));
+            }
             let mut cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
@@ -1119,6 +1155,22 @@ impl Agent {
             } else {
                 None
             };
+            // Load and resume supply the full list, even when it is empty. The roots are stored
+            // after the other setup steps and before the options: a request that fails changes
+            // no root, and a rejected root changes no option.
+            if !created {
+                info = roots_session_result(
+                    &id,
+                    sdk.update_session(pb::UpdateSessionRequest {
+                        session: id.clone(),
+                        additional_roots: Some(pb::AdditionalRoots {
+                            roots: additional_roots,
+                        }),
+                        ..Default::default()
+                    })
+                    .await,
+                )?;
+            }
             // Keep this after every fallible setup step: a request that fails changes no option.
             for option in initial {
                 if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
@@ -1207,6 +1259,9 @@ impl Agent {
                     .and_then(|v| v.as_str().map(str::to_owned));
                 out.push(
                     SessionInfo::new(s.id, s.workdir)
+                        .additional_directories(
+                            s.additional_roots.into_iter().map(PathBuf::from).collect(),
+                        )
                         .title(ne(&s.title))
                         .updated_at(ts)
                         .archived(s.archived),
@@ -2612,10 +2667,11 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         }};
     }
     macro_rules! open {
-        ($b:expr, $r:ident: $ty:ty, $ex:expr, $fk:expr, $re:expr, $initial:expr, $mk:expr) => {
+        ($b:expr, $r:ident: $ty:ty, $roots:expr, $ex:expr, $fk:expr, $re:expr, $initial:expr, $mk:expr) => {
             on!($b, a, |$r: $ty, rp, c| a
                 .open(
                     &$r.cwd,
+                    $roots,
                     $r.mcp_servers,
                     $ex,
                     $fk,
@@ -2637,10 +2693,10 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
         .respond_with_error(inv(
             "hya does not support agent-side authentication"
         )));
-    let b = open!(b, r: NewSessionRequest, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
-    let b = open!(b, r: LoadSessionRequest, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ResumeSessionRequest, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
-    let b = open!(b, r: ForkSessionRequest, Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: NewSessionRequest, r.additional_directories, None, false, false, r.config_options, |id, m, o| NewSessionResponse::new(id).modes(m).config_options(o));
+    let b = open!(b, r: LoadSessionRequest, r.additional_directories, Some(&r.session_id.0), false, true, r.config_options, |_, m, o| LoadSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ResumeSessionRequest, r.additional_directories, Some(&r.session_id.0), false, false, r.config_options, |_, m, o| ResumeSessionResponse::new().modes(m).config_options(o));
+    let b = open!(b, r: ForkSessionRequest, Vec::new(), Some(&r.session_id.0), true, false, r.config_options, |id, m, o| ForkSessionResponse::new(id).modes(m).config_options(o));
     let b = on!(b, a, |r: SessionOptionsRequest, rp, _| rp
         .respond_with_result(a.options(r).await));
     let b = on!(b, a, |r: ListSessionsRequest, rp, _| rp

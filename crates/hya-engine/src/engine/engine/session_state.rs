@@ -13,6 +13,7 @@ pub struct CreateSession {
     pub agent: AgentName,
     pub model: ModelRef,
     pub workdir: String,
+    pub additional_roots: Vec<String>,
     pub project: Option<ProjectId>,
     pub kind: SessionKind,
 }
@@ -221,22 +222,20 @@ impl SessionEngine {
         let stable_agent_id = spec.agent.as_str().to_string();
         let workdir = PathBuf::from(&spec.workdir);
         let (project, kind) = self.session_project(&spec).await?;
-        if self
+        let enforce_trust = self
             .catalog_refresh
             .as_ref()
-            .is_some_and(|r| r.enforces_project_trust())
-        {
-            let roots = match project {
-                Some(p) => self
-                    .store
-                    .get_project(p)
-                    .await?
-                    .map(|p| p.roots.into_iter().map(PathBuf::from).collect())
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            self.validate_scope_trust(&workdir, &roots)?;
+            .is_some_and(|r| r.enforces_project_trust());
+        let project_roots = if enforce_trust || !spec.additional_roots.is_empty() {
+            self.project_roots(project).await?
+        } else {
+            Vec::new()
+        };
+        if enforce_trust {
+            self.validate_scope_trust(&workdir, &project_roots)?;
         }
+        let roots =
+            self.normalize_additional_roots(&workdir, &project_roots, &spec.additional_roots)?;
         let mut events = vec![Event::SessionCreated {
             session: id,
             parent: spec.parent,
@@ -246,6 +245,9 @@ impl SessionEngine {
             project,
             kind,
         }];
+        if !roots.is_empty() {
+            events.push(Event::SessionRootsSet { session: id, roots });
+        }
         if let Some(text) = instructions {
             events.push(Event::SessionInstructionsSet {
                 session: id,
@@ -295,6 +297,28 @@ impl SessionEngine {
         }
         self.idle_hooks(id).session_start(id).await;
         Ok(id)
+    }
+    pub async fn set_additional_roots(
+        &self,
+        session: SessionId,
+        roots: Vec<String>,
+    ) -> Result<(), CoreError> {
+        let proj = self.store.read_projection_core(session).await?;
+        let workdir = projection_workdir(&proj)
+            .ok_or_else(|| CoreError::Invalid("session not found".into()))?;
+        let project_roots = self.project_roots(proj.session.project).await?;
+        let roots = self.normalize_additional_roots(&workdir, &project_roots, &roots)?;
+        self.emit_interactive(session, Event::SessionRootsSet { session, roots })
+            .await
+    }
+    async fn project_roots(&self, project: Option<ProjectId>) -> Result<Vec<PathBuf>, CoreError> {
+        let roots = match project {
+            Some(project) => self.store.get_project(project).await?,
+            None => None,
+        };
+        Ok(roots
+            .map(|p| p.roots.into_iter().map(PathBuf::from).collect())
+            .unwrap_or_default())
     }
     pub async fn ensure_session_delete_allowed(&self, session: SessionId) -> Result<(), CoreError> {
         if self.session_lineage(session).await?.1 == 0 {

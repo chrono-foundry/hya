@@ -45,6 +45,7 @@ fn spec(agent: &AgentSpec, parent: Option<SessionId>) -> CreateSession {
         workdir: agent.workdir.to_string_lossy().into_owned(),
         project: None,
         kind: SessionKind::Project,
+        additional_roots: Vec::new(),
     }
 }
 

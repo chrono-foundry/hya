@@ -421,6 +421,13 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
+    SessionRootsSet,
+    fields: [
+        (roots, "roots", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
     SessionTitled,
     fields: [
         (title, "title", plain),
@@ -822,5 +829,6 @@ crate::protojson::impl_oneof_msg!(
         ("error") => Error(plain),
         ("extension") => Extension(plain),
         ("attachedEvent" | "attached_event") => AttachedEvent(plain),
+        ("sessionRootsSet" | "session_roots_set") => SessionRootsSet(plain),
     }
 );

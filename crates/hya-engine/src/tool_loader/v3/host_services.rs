@@ -460,6 +460,7 @@ pub fn event_kind(event: &p::Event) -> &'static str {
         SessionMetadataSet => "session_metadata_set", SessionInstructionsSet => "session_instructions_set",
         InteractionStarterRecorded => "interaction_starter_recorded", SessionArchived => "session_archived",
         SessionUnarchived => "session_unarchived", SessionEphemeralSet => "session_ephemeral_set",
+        SessionRootsSet => "session_roots_set",
         AgentSwitched => "agent_switched", ModelSwitched => "model_switched", CommandExecuted => "command_executed",
         MessageStarted => "message_started", TurnBindingRecorded => "turn_binding_recorded",
         UserPromptContextRecorded => "user_prompt_context_recorded", MessageFinished => "message_finished",
