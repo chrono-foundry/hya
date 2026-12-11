@@ -53,6 +53,15 @@ pub(crate) async fn resolve_new_session_agent_model(
     explicit: Option<ModelRef>,
 ) -> Result<(AgentName, ModelRef), V2Error> {
     let binding = st.engine.bind_scope_runtime(scope, workdir).await?;
+    resolve_agent_model(st, &binding, requested, explicit)
+}
+
+pub(super) fn resolve_agent_model(
+    st: &ServerState,
+    binding: &TurnBinding,
+    requested: Option<&str>,
+    explicit: Option<ModelRef>,
+) -> Result<(AgentName, ModelRef), V2Error> {
     let cand = requested
         .map(str::to_owned)
         .or_else(|| st.default_agent.clone())
@@ -68,7 +77,7 @@ pub(crate) async fn resolve_new_session_agent_model(
         (None, None) => st.agent.model.clone(),
         (None, Some(ctrl)) => {
             let row = ctrl
-                .states(&binding, &st.agent.model)
+                .states(binding, &st.agent.model)
                 .into_iter()
                 .find(|s| s.agent_id == agent.as_str())
                 .ok_or_else(|| {
@@ -785,15 +794,18 @@ pub(crate) async fn permission_mode_rows(
             m
         }
     };
-    Ok(modes
-        .into_iter()
-        .map(|m| pb::PermissionModeSummary {
-            id: m.id,
-            title: m.title,
-            description: m.description,
-            source: m.source,
-        })
-        .collect())
+    Ok(modes.into_iter().map(permission_mode_summary).collect())
+}
+
+pub(super) fn permission_mode_summary(
+    m: permission_mode::PublishedPermissionMode,
+) -> pb::PermissionModeSummary {
+    pb::PermissionModeSummary {
+        id: m.id,
+        title: m.title,
+        description: m.description,
+        source: m.source,
+    }
 }
 pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRule>, V2Error> {
     let mut rules = Vec::new();

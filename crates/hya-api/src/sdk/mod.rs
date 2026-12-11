@@ -379,6 +379,7 @@ impl Sdk {
         get_session(id: &str) -> pb::SessionInfo : GET format!("/v2/sessions/{}", enc(id));
         list_sessions(p: Option<pb::PageRequest>) -> pb::ListSessionsResponse : GET "/v2/sessions", q = p.as_ref().map(pq);
         list_project_sessions(pr: &str, p: Option<pb::PageRequest>) -> pb::ListSessionsResponse : GET "/v2/sessions", q = jq([Some(format!("projectId={}", enc(pr))), p.as_ref().map(pq)]);
+        list_sessions_request(r: &pb::ListSessionsRequest) -> pb::ListSessionsResponse : GET "/v2/sessions", q = jq([(!r.parent.is_empty()).then(|| format!("parent={}", enc(&r.parent))), r.page.as_ref().map(pq), r.include_archived.then(|| "includeArchived=true".into()), r.archived_only.then(|| "archivedOnly=true".into()), (!r.project_id.is_empty()).then(|| format!("projectId={}", enc(&r.project_id)))]);
         list_projects() -> Vec<pb::ProjectInfo> : GET "/v2/projects" => pb::ListProjectsResponse, field.projects;
         get_project(p: &str) -> pb::ProjectInfo : GET format!("/v2/projects/{}", enc(p));
         create_project(name: &str, roots: Vec<String>) -> pb::ProjectInfo : POST "/v2/projects", b = &pb::CreateProjectRequest { name: name.into(), roots };

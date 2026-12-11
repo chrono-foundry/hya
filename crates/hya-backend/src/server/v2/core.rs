@@ -931,6 +931,71 @@ ep!(json set_project_trust(st, req: pb::SetProjectTrustRequest) -> pb::SetProjec
 
 // --- Sessions ---
 
+pub(crate) const ACP_SESSION_DEFAULTS_PATH: &str = "/internal/acp/session-defaults";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpSessionDefaultsRequest {
+    pub workdir: String,
+    pub model: String,
+    pub temp_chat: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AcpSessionDefaultsResponse {
+    pub permission_mode: String,
+    pub model: Option<pb::ModelRef>,
+    pub modes: Vec<pb::PermissionModeSummary>,
+}
+
+pub(super) async fn acp_session_defaults(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> V2Res<AcpSessionDefaultsResponse> {
+    extra::require_local_owner(request.extensions(), &headers)?;
+    let Json(req) =
+        <Json<AcpSessionDefaultsRequest> as axum::extract::FromRequest<_>>::from_request(
+            request, &st,
+        )
+        .await
+        .map_err(|_| V2Error::invalid_argument("invalid ACP session defaults request"))?;
+    let workdir = canonical_workdir(&req.workdir)?;
+    check_trust(&st, &workdir)?;
+    let project = resolve_proj(st.store(), Path::new(&workdir)).await?;
+    let scope = if project.is_none() && !req.temp_chat {
+        // Preview the project that regular session creation would ensure, without inserting it.
+        let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, workdir.as_bytes());
+        CatalogScope::Project {
+            id: ProjectId::from_uuid(id),
+            roots: vec![workdir.clone().into()],
+        }
+    } else {
+        checked_scope(&st, &workdir, project)?
+    };
+    let workdir = Path::new(&workdir);
+    let binding = st.engine.bind_scope_runtime(&scope, workdir).await?;
+    let model = (!req.model.trim().is_empty()).then(|| ModelRef::new(req.model.trim()));
+    let (_, model) = catalog::resolve_agent_model(&st, &binding, None, model)?;
+    let permission_mode = binding
+        .scoped_permission()
+        .unwrap_or_else(|| st.engine.permission_plane())
+        .invocation_model()
+        .as_str()
+        .to_owned();
+    let mut modes = crate::engine::permission_mode::builtin_permission_modes();
+    modes.extend(binding.published_permission_modes());
+    Ok(Json(AcpSessionDefaultsResponse {
+        permission_mode,
+        model: catalog::model_ref(&model.to_string()),
+        modes: modes
+            .into_iter()
+            .map(catalog::permission_mode_summary)
+            .collect(),
+    }))
+}
+
 pub(super) async fn create_session(
     State(st): State<ServerState>,
     Json(req): Json<pb::CreateSessionRequest>,

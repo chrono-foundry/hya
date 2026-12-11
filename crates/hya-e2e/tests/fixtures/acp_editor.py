@@ -74,6 +74,7 @@ class Editor:
     def __init__(self, proc):
         self.proc = proc
         self.seq = 0
+        self.auth_updates = []
 
     def send(self, **frame):
         self.proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
@@ -84,12 +85,15 @@ class Editor:
         return self.seq
 
     async def read(self):
-        line = await asyncio.wait_for(self.proc.stdout.readline(), 8)
-        assert line, "unexpected ACP EOF"
-        frame = json.loads(line)
-        if os.environ.get("HYA_ACP_TEST_TRACE"):
-            print("ACP", frame, file=sys.stderr, flush=True)
-        return frame
+        while True:
+            line = await asyncio.wait_for(self.proc.stdout.readline(), 8)
+            assert line, "unexpected ACP EOF"
+            frame = json.loads(line)
+            if os.environ.get("HYA_ACP_TEST_TRACE"):
+                print("ACP", frame, file=sys.stderr, flush=True)
+            if frame.get("method") != "auth/status_update":
+                return frame
+            self.auth_updates.append(frame["params"])
 
     async def response(self, ident, updates=None):
         """The response to `ident`, collecting the session updates before it."""
@@ -102,12 +106,21 @@ class Editor:
             assert frame.get("id") == ident, frame
             return frame
 
-    async def new(self, cwd, peers):
-        req = self.request("session/new", cwd=str(cwd), mcpServers=peers)
+    async def new(self, cwd, peers, **params):
+        req = self.request("session/new", cwd=str(cwd), mcpServers=peers, **params)
         frame = await self.response(req)
         if "result" in frame:
             await self.commands(frame["result"]["sessionId"])
         return frame
+
+    async def result(self, method, **params):
+        frame = await self.response(self.request(method, **params))
+        assert "result" in frame, frame
+        return frame["result"]
+
+    async def listed(self, cwd, **params):
+        sessions = (await self.result("session/list", cwd=str(cwd), **params))["sessions"]
+        return {s["sessionId"]: s for s in sessions}
 
     async def commands(self, session):
         """The command list a session setup announces after its response."""
@@ -169,6 +182,18 @@ class Editor:
                     assert "".join(chunks) == expected, chunks
                 if action in ("allow", "deny"):
                     assert set(statuses.values()) == {"completed" if action == "allow" else "failed"}, statuses
+                if action in ("allow", "resume"):
+                    # Each model call records 90 input, 20 output, and 5 reasoning
+                    # tokens, plus 8 cache-read and 2 cache-write tokens. Count
+                    # the tool continuation, but exclude other turns.
+                    calls = 2 if action == "allow" else 1
+                    usage = frame["result"]["usage"]
+                    assert usage["inputTokens"] == 90 * calls, usage
+                    assert usage["outputTokens"] == 20 * calls, usage
+                    assert usage["thoughtTokens"] == 5 * calls, usage
+                    assert usage["cachedReadTokens"] == 8 * calls, usage
+                    assert usage["cachedWriteTokens"] == 2 * calls, usage
+                    assert usage["totalTokens"] == 125 * calls, usage
                 return
 
 
@@ -177,9 +202,11 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db, version=1, *flags):
-    proc = await asyncio.create_subprocess_exec(binary, "--db", db, "acp", *flags,
-                                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+async def launch(binary, db, version=1, *flags, env=None, model=None):
+    model_flags = ("--model", model) if model else ()
+    proc = await asyncio.create_subprocess_exec(binary, "--db", db, *model_flags, "acp", *flags,
+                                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                env=env)
     editor = Editor(proc)
     req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
     result = (await editor.response(req))["result"]
@@ -190,6 +217,10 @@ async def launch(binary, db, version=1, *flags):
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
     for method in ("list", "delete", "resume", "close"):
         assert capabilities["sessionCapabilities"][method] == {}, result
+    if "--temp" not in flags:
+        for method in ("title", "archive", "status", "options"):
+            assert capabilities["sessionCapabilities"][method] == {}, result
+        assert capabilities["auth"]["status"] == {}, result
     # A fork is an ordinary session: a temp-chat adapter offers none.
     assert ("fork" in capabilities["sessionCapabilities"]) == ("--temp" not in flags), result
     return editor
@@ -222,6 +253,47 @@ def option(result, ident):
     return next(o for o in result["configOptions"] if o["id"] == ident)
 
 
+async def saved_session(editor, cwd, session):
+    """Read without attaching; archive and restore the same saved history."""
+    before = await editor.listed(cwd)
+    assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+    missing = await editor.response(editor.request("session/status", sessionId="missing"))
+    assert missing["error"]["code"] == -32002, missing
+    assert missing["error"]["data"]["sessionId"] == "missing", missing
+    assert await editor.listed(cwd) == before
+    assert before[session]["archived"] is False, before
+
+    await editor.result("session/archive", sessionId=session)
+    assert session not in await editor.listed(cwd)
+    both = await editor.listed(cwd, archived="include")
+    assert both.keys() == before.keys() and both[session]["archived"] is True, both
+    archived = await editor.listed(cwd, archived="only")
+    assert archived == {session: both[session]}, archived
+    bad = await editor.response(editor.request("session/list", cwd=str(cwd), archived="unrecognized"))
+    assert bad["error"]["code"] == -32602, bad
+
+    await editor.result("session/unarchive", sessionId=session)
+    assert (await editor.listed(cwd))[session]["archived"] is False
+    assert session not in await editor.listed(cwd, archived="only")
+    assert (await editor.result("session/status", sessionId=session))["status"] == "saved"
+
+
+async def rename(editor, cwd, session):
+    title = "Renamed by the editor"
+    updates = []
+    renamed = await editor.response(editor.request("session/set_title", sessionId=session, title=title), updates)
+    assert renamed["result"]["title"] == title, renamed
+
+    def matches(update):
+        return update["sessionUpdate"] == "session_info_update" and update.get("title") == title
+
+    while not any(map(matches, updates)):
+        frame = await editor.read()
+        assert frame["method"] == "session/update" and frame["params"]["sessionId"] == session, frame
+        updates.append(frame["params"]["update"])
+    assert (await editor.listed(cwd))[session]["title"] == title
+
+
 async def reopen(binary, db, first):
     """List, load, reconfigure, resume, and delete sessions from a fresh editor
     that asks for ACP v2 first, as T3 Code does."""
@@ -231,6 +303,9 @@ async def reopen(binary, db, first):
         listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
         assert first in [s["sessionId"] for s in listed], listed
         assert all(s["cwd"] == str(cwd) for s in listed), listed
+        await saved_session(c, cwd, first)
+        saved_options = await c.result("session/options", cwd=str(cwd), sessionId=first)
+        assert (await c.result("session/status", sessionId=first))["status"] == "saved"
 
         replay = []
         loaded = await c.response(c.request("session/load", sessionId=first, cwd=str(cwd), mcpServers=[]), replay)
@@ -242,6 +317,9 @@ async def reopen(binary, db, first):
         assert "tool_call" in kinds, kinds
         assert loaded["modes"]["currentModeId"] == "default", loaded
         assert option(loaded, "mode")["currentValue"] == "default", loaded
+        assert (await c.result("session/status", sessionId=first))["status"] == "open"
+        assert saved_options["configOptions"] == loaded["configOptions"], (saved_options, loaded)
+        await rename(c, cwd, first)
 
         updates = []
         await c.response(c.request("session/set_mode", sessionId=first, modeId="accept_edits"), updates)
@@ -295,7 +373,17 @@ async def reopen(binary, db, first):
         doomed = (await c.new(cwd, []))["result"]["sessionId"]
         assert "result" in await c.response(c.request("session/delete", sessionId=doomed))
         # An orchestrator's probe: a session opened for its models and modes, then closed unused.
-        probe = (await c.new(cwd, []))["result"]["sessionId"]
+        prepared = await c.result("session/options", cwd=str(cwd))
+        models = option(prepared, "model")
+        model = "fake/alternate"
+        assert model != models["currentValue"] and model in [m["value"] for m in models["options"]], models
+        configured = (await c.new(cwd, [], configOptions=[
+            {"configId": "mode", "type": "select", "value": "accept_edits"},
+            {"configId": "model", "type": "select", "value": model},
+        ]))["result"]
+        probe = configured["sessionId"]
+        assert option(configured, "mode")["currentValue"] == "accept_edits", configured
+        assert option(configured, "model")["currentValue"] == model, configured
         assert "result" in await c.response(c.request("session/close", sessionId=probe))
         listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
         assert doomed not in [s["sessionId"] for s in listed], listed
@@ -324,7 +412,63 @@ async def exited(pidfile):
     raise AssertionError(f"MCP peer {pid} survived its session")
 
 
-async def editor_main(binary, db):
+async def auth_status(binary, base_url):
+    """Use fresh XDG roots so no user's credentials can satisfy the probe."""
+    cwd = Path.cwd()
+    with tempfile.TemporaryDirectory(prefix="acp-auth-") as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
+                   XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+                   XDG_CACHE_HOME=str(root / "cache"))
+        cfg = root / "config" / "hya"
+        cfg.mkdir(parents=True)
+        (cfg / "config.toml").write_text('schema_version = 3\n')
+        (cfg / "permissions.toml").write_text(
+            f'schema_version = 1\n[projects.{json.dumps(str(cwd))}]\ntrust = "all"\n')
+
+        async def hya(db, *args, data=None):
+            proc = await asyncio.create_subprocess_exec(
+                binary, "--db", db, *args, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(data), 15)
+            assert proc.returncode == 0, (args, out, err)
+
+        (cfg / "models.toml").write_text(
+            f'schema_version = 1\n[providers.acp_fixture]\nkind = "openai-compatible"\n'
+            f'base_url = {json.dumps(base_url)}\n[[providers.acp_fixture.models]]\nid = "model"\n')
+        db = root / "login.db"
+        editor = await launch(binary, db, env=env)
+        try:
+            status = await editor.result("auth/status")
+            assert status["state"] == "unauthenticated" and not status.get("accounts"), status
+            key = "acp-fixture-secret"
+            await hya(db, "auth", "login", "acp_fixture", "--api-key-stdin", data=(key + "\n").encode())
+            opened = (await editor.new(cwd, []))["result"]
+            changed = await editor.result("auth/status")
+            assert changed["state"] == "authenticated", changed
+            assert [account["label"] for account in changed["accounts"]] == ["acp_fixture"], changed
+            assert key not in json.dumps(changed["accounts"]), changed
+            assert editor.auth_updates == [changed], editor.auth_updates
+            await editor.result("session/close", sessionId=opened["sessionId"])
+        finally:
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+            await hya(db, "server", "stop")
+
+        # Explicit offline selection needs no auth even with a saved account.
+        offline_db = root / "offline.db"
+        editor = await launch(binary, offline_db, env=env, model="hya/offline")
+        try:
+            status = await editor.result("auth/status")
+            assert status["state"] == "not_required", status
+            assert status["accounts"] == changed["accounts"], status
+        finally:
+            editor.proc.stdin.close()
+            assert await asyncio.wait_for(editor.proc.wait(), 6) == 0
+            await hya(offline_db, "server", "stop")
+
+
+async def editor_main(binary, db, base_url):
     a = await launch(binary, db)
     b = await launch(binary, db)
     try:
@@ -337,7 +481,12 @@ async def editor_main(binary, db):
         failed = await a.new(cwd, [peer("partial"), invalid])
         assert failed["error"]["code"] == -32012, failed
         assert failed["error"]["message"].startswith("MCP server `bad` failed during "), failed
-        first = (await a.new(cwd, [peer("alpha")]))["result"]["sessionId"]
+        before = await a.listed(cwd)
+        preview = await a.result("session/options", cwd=str(cwd))
+        assert await a.listed(cwd) == before
+        opened = (await a.new(cwd, [peer("alpha")]))["result"]
+        assert preview["configOptions"] == opened["configOptions"], (preview, opened)
+        first = opened["sessionId"]
         second = (await a.new(other_dir, [peer("beta")]))["result"]["sessionId"]
         survivor = (await b.new(cwd, []))["result"]["sessionId"]
         assert "error" in await b.response(b.prompt(first, "foreign session"))
@@ -366,6 +515,7 @@ async def editor_main(binary, db):
             await exited(pidfile)
         await reopen(binary, db, first)
         await temp_chat(binary, db)
+        await auth_status(binary, base_url)
     finally:
         for editor in (a, b):
             if editor.proc.returncode is None:

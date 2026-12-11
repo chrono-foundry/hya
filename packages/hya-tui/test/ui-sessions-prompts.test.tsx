@@ -49,6 +49,18 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     await app.waitFor(() => app!.store.state.selected?.id === "s1", "open s1")
   })
 
+  test("shows a title changed by another client in the session picker", async () => {
+    app = await renderApp({ seed: { sessions: [{ ...promptSession, title: "Original" }] } })
+    await runCmd(app, "/sessions")
+    await app.waitForText("Original")
+    await app.press("ESCAPE")
+    app.backend.sessions[0]!.title = "Renamed in the editor"
+    app.backend.emitGlobal({ session: "s1", sessionUpdated: { title: "Renamed in the editor" } })
+    await app.waitFor(() => app!.store.state.selected?.title === "Renamed in the editor", "title update")
+    await runCmd(app, "/sessions")
+    await app.waitForText("Renamed in the editor")
+  })
+
   test("a reopened turn stays busy through tool calls until the session becomes idle", async () => {
     app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true }] } })
     expect(turnActive(app.store.state)).toBe(true)

@@ -910,6 +910,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .yolo(false)
         .permission_model("default")
         .code_mode("with_tools")
+        .additional_models(["alternate"])
         .scripts(vec![
             tool_step("mcp__peer__alpha", json!({})),
             text_step("ALLOWED"),
@@ -928,6 +929,13 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .build()
         .await
         .unwrap();
+    env.fake.state.lock().unwrap().usage = Some(json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+        "prompt_tokens_details": {"cached_tokens": 8, "cache_creation_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 5},
+    }));
     let output = tokio::process::Command::from(test_command("python3"))
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -935,7 +943,12 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         ))
         .arg(&env.backend.spec.binary)
         .arg(env.backend.db())
+        .arg(&env.fake.base_url)
         .current_dir(env.backend.project())
+        .env_remove("HYA_HOME")
+        .env_remove("HYA_MODEL")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
         .env("XDG_DATA_HOME", env.backend.xdg_data_home())
         .output()
@@ -971,8 +984,9 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
     assert_eq!(rows.len(), 3, "failed discovery must not leave a session");
     let first = rows
         .iter()
-        .find(|row| row["workdir"] == env.backend.workdir_str())
-        .unwrap();
+        .find(|row| row["title"] == "Renamed by the editor")
+        .expect("the TUI session projection contains the ACP title");
+    assert_eq!(first["workdir"], env.backend.workdir_str());
     let second = rows
         .iter()
         .find(|row| row["workdir"] == env.project_path("second").display().to_string())
