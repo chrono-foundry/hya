@@ -29,7 +29,7 @@ describe("UI Commands, Pickers, Layout Tree, Config, Help, and Keybindings", () 
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", additionalRoots: ["/extra/design", "/extra/tests"] }] },
     })
     await runCmd(app, "/status")
-    await app.waitForText("Session roots")
+    await app.waitForText(/Roots {7}\/extra\/design/)
     expect(app.frame()).toContain("/extra/design")
     expect(app.frame()).toContain("/extra/tests")
   })
