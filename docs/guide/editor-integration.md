@@ -36,7 +36,13 @@ Want a separate entry pinned to a specific starting model? Pass `--model` before
 }
 ```
 
-### Connecting ACP orchestrators (Paseo, T3 Code)
+## Sign in from your editor
+
+If your editor supports ACP terminal sign-in, Hya offers **Sign in to `<provider>`** for each configured provider without usable credentials. The editor opens a terminal and appends `--login <PROVIDER>` to its configured Hya command. Follow the API-key prompt or the provider's default OAuth flow. The sign-in process exits when finished; it does not start an ACP server.
+
+If your editor does not offer terminal sign-in, run [`hya auth login <PROVIDER>`](../reference/cli.md#hya-auth) yourself. Hya does not offer editor logout: credentials are shared with the TUI and other clients of the daemon, so editor logout would sign those clients out too. Use `hya auth logout <PROVIDER>` to sign out of a specific provider.
+
+## Connecting ACP orchestrators (Paseo, T3 Code)
 
 Desktop orchestrators connect via `hya acp` the same way, and often open short-lived background sessions to generate thread titles, branch names, or commit messages. Give metadata generation its own `--temp` entry so throwaway threads clean themselves up automatically without cluttering `/sessions`:
 

@@ -1499,6 +1499,55 @@ pub(crate) fn oauth_login_summary(r: &oauth::OAuthLoginResult) -> String {
     )
 }
 
+pub(crate) async fn cmd_acp_login(
+    provider: String,
+    db: &str,
+    flags: &crate::app::RuntimeFlags,
+) -> Result<()> {
+    let mut oauth_type = None;
+    if std::io::stdin().is_terminal() {
+        let declaration = config::provider_declarations()?
+            .into_iter()
+            .find(|d| d.id == provider);
+        if let Some(d) = declaration {
+            let kinds = provider_kinds::load_for_selection(
+                flags.bare,
+                flags.bundles.as_deref(),
+                flags.pure,
+            )
+            .await?;
+            if let Some(protocol) = kinds.protocol(&d.kind) {
+                oauth_type = kinds
+                    .oauth_types()
+                    .find(|t| {
+                        kinds
+                            .oauth_kind(t)
+                            .is_some_and(|k| k.protocol.kind() == protocol.kind())
+                    })
+                    .map(str::to_owned);
+            }
+        }
+    }
+    cmd_auth(
+        AuthCommand::Login {
+            provider,
+            oauth_type,
+            account: None,
+            new_account: false,
+            label: None,
+            loopback: false,
+            no_browser: false,
+            browser: false,
+            register_model: None,
+            base_url: None,
+            api_key_stdin: false,
+        },
+        db,
+        flags,
+    )
+    .await
+}
+
 pub(crate) async fn cmd_auth(
     cmd: AuthCommand,
     db: &str,

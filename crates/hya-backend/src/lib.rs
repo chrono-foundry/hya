@@ -523,6 +523,9 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             headless::exec_entry(run, &path, run_flags(&cli)?).await
         }
         Some(Command::Acp(a)) => {
+            if let Some(provider) = a.login {
+                return admin::cmd_acp_login(provider, &db()?, &rt_flags()).await;
+            }
             headless::preflight_project_trust(&cli)?;
             acp::run(db()?, run_flags(&cli)?, a.temp).await
         }
