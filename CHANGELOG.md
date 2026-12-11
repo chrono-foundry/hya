@@ -1,15 +1,30 @@
-# 0.62.1
+# 0.63.0
 
-Fixes the one-line installer on hosts without a global `bun` (#357), verified by `install-smoke` on Linux x86_64, Linux aarch64, and macOS aarch64 with `0.62.1-rc.1`. No code changes since `0.62.1-rc.1`.
+Adds native ABI v3 interfaces for runtime context, pending interactions, turn identity, and tool-aware permission reviews; bundle prerequisites and dedicated profiles; and Bash service jobs that outlive headless runs. Tool scheduling is now per session, so one pending prompt no longer blocks other sessions on the daemon.
+
+## Features
+
+- **Bundle prerequisites (#375, #395).** Archive, Git, Claude, and registry targets install in one batch with their prerequisites resolved against installed bundles, overrides, and configured registries. `hya bundle install` accepts several targets and `--no-deps`. The CLI, `hya.v2`, TUI, and doctor report inactive bundles and why their commands are unavailable.
+- **Dedicated bundle profiles and server-only services (#374, #400).** Bundle manifests can declare dedicated profile defaults; per-profile enable and disable overrides are stored in the registry. `hya bundle install --profile-setup` creates a missing profile. `services.run_in: server` limits a service to the server lifecycle.
+- **Bash service jobs (#391, #404).** `bash {background: true, service: true}` runs in its own process session and survives headless exit and subagent completion; job stop, session archive, and graceful server shutdown still stop it. Headless exec waits for the lead's finite background jobs and delivers their notices as continuation turns. `job list` and the TUI show the service flag.
+- **Headless tool-free fallback (#392, #402).** When a headless run stops after a plain-text reply with no tool run and no continuation notice, the model gets one notice to start work. This can add one model call.
+- **Native runtime context (#373, #394).** `CatalogReader.GetRuntimeContext` (revision 2) reports the host's resolved profile, paths, and process kind; the Rust SDK exposes it as `ctx.host().runtime_context()`.
+- **Native pending interactions (#370, #397).** Bundles can observe `interaction.requested` / `interaction.resolved`, list and answer pending permission and question prompts, filter `permission.ask` by `agents`, and let deferred approvals expire.
+- **Tool input on `permission.ask` (#372, #403).** Intercepts receive the tool call and a truncation flag (`Hook` revision 3). `TURN`/`SESSION` approvals are keyed on the full call, so allowing one `write` no longer allows a different `write` to the same path.
+- **Turn identity and targeted cancellation (#376, #405).** `TurnRunner` revision 2 assigns each turn a UUIDv7 ID, reports it in status and outcomes, and can cancel a specific turn. Omitting the ID keeps session-wide cancellation.
 
 ## Fixes
 
-- **Bundle self-checks use the Bun hya manages (#357, #362).** `hya bundle install` and `hya bundle verify` launch a `bun` self-check with a non-empty `$BUN`, then `<prefix>/lib/hya/bin/bun`, then `bun` on `PATH`. The one-line installer's default profile install no longer fails on hosts without a global `bun`.
-- **Pre-tool durability barriers wait out transient storage stalls (#365, #371).** While the store is only degraded (for example an external SQLite write lock held past the 2 s write timeout), committing a round's tool calls before the tools run waits up to 10 s for recovery instead of failing the turn. It still stops when the turn is cancelled and fails at once on a permanent writer halt. See "Storage stalls and durability" in `docs/advanced/tuning.md`.
-- **Provider discovery uses the account endpoint (#330).** Catalog discovery sends a saved account's credential to that account's endpoint, and one bad credential no longer fails resolution for the other providers.
-- **Test flakes (#354, #355, #356; #359, #360, #361).** The remote TUI spec waits for the project switch before checking `/status`; MCP and ACP connection-refused tests use port 1 instead of a released ephemeral port; the PTY test terminal waits for focus reporting before sending focus events.
+- **Per-session tool scheduling (#390, #398).** The daemon-wide workspace reservation is gone: an unanswered `ask_user` or `plan_exit` blocks only its own session. Calls in one batch are ordered by their resolved effects, and disjoint file writes can overlap. Bash no longer takes Git snapshots; MCP `readOnlyHint` is honored.
+- **Orphaned tool processes (#385, #387).** On Linux, `bash` processes carry an owner marker; a watchdog and a startup sweep kill them when their hya process dies without cleanup.
+- **Unanalyzable Bash in bypass mode (#393, #399).** Commands static analysis cannot classify follow the active permission mode instead of always asking, so headless exec no longer rejects them. A Bash deny rule still fails closed and the error names it.
+- **ACP question batches (#386, #396).** The ACP bridge sends a whole question batch as one form, offers per-question choosers to clients without forms, and returns a capability error when a batch cannot be shown.
+- **Empty `notify` on foreground Bash (#381, #382).** `"notify": ""` is treated as unset instead of being refused.
+
+## Docs
+
+- **Hashline is opt-in (#388).** `hya/hashline` is no longer in the `default` and `minimal` profiles; install it on its own.
 
 ## Internal
 
-- **Faster PR CI (#369).** The PR pipeline runs fewer, consolidated test suites.
-- **`hya-backend` split into layered crates (#377).** `hya-version`, `hya-relay-net`, `hya-store`, `hya-tools`, and `hya-engine` are extracted and re-exported from `hya-backend`, which cuts dev build time and memory. No user-visible behaviour change.
+- **CI (#384, #401, #406).** macOS jobs run on `macos-26`; watchdog, shell-timing, foreground Bash leftover, and SQLite read-timeout tests are stabilized.
