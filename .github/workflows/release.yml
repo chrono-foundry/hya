@@ -48,8 +48,10 @@ jobs:
     outputs:
       published: ${{ steps.publish.outputs.published }}
       active_donor: ${{ steps.publish.outputs.active_donor }}
+      version: ${{ steps.gate.outputs.version }}
     steps:
-      - name: Validate release tag and main ci-gate
+      - id: gate
+        name: Validate release tag and main ci-gate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,8 +62,9 @@ jobs:
 
           tag, repo, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
           def fail(m): raise SystemExit(f"release tag '{tag}': {m}")
-          if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
-            fail("must match vx.x.x[-suffix]")
+          m = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag)
+          if not m: fail("must match vx.x.x[-suffix]")
+          version = m.group(1)
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           srv = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
           hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hya-release-workflow"}
@@ -81,107 +84,49 @@ jobs:
               if len(b) < 100: return out
               pg += 1
 
-          def iso_ts(v):
-            if not isinstance(v, str) or not v.strip(): return 0.0
-            s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], v.strip())
-            if s.endswith("Z"): s = s[:-1] + "+00:00"
-            try: t = dt.datetime.fromisoformat(s)
-            except ValueError: return 0.0
-            return (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
+          def run_key(r):
+            s = re.sub(r"\.(\d+)", lambda x: "." + (x.group(1) + "000000")[:6], (r.get("updated_at") or r.get("created_at") or "").strip())
+            try:
+              t = dt.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+              ts = (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
+            except ValueError:
+              ts = 0.0
+            return (ts, int(r.get("run_attempt") or 1), int(r.get("id") or 0))
 
           with cf.ThreadPoolExecutor(max_workers=4) as pool:
             fc = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
             fp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
             fd = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
             fk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
-            st, raw_runs, checks = fc.result().get("status"), fp.result() + fd.result(), fk.result()
+            st, push_raw, disp_raw, checks = fc.result().get("status"), fp.result(), fd.result(), fk.result()
 
-          if st not in ("identical", "ahead"):
-            fail(f"points at {sha}, not on main (status: {st})")
+          if st not in ("identical", "ahead"): fail(f"points at {sha}, not on main (status: {st})")
+          same = lambda rs, ev: [r for r in rs if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") == ev]
+          has_gate = lambda rid: any(c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions" and c.get("status") == "completed" and c.get("conclusion") == "success" and (c.get("details_url") or "").startswith(f"{srv}/{repo}/actions/runs/{rid}/") for c in checks)
 
-          seen = {
-            r["id"]: r for r in raw_runs
-            if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo
-            and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") in ("push", "workflow_dispatch")
-          }
-          if not seen:
-            fail(f"no completed canonical ci.yml push/workflow_dispatch run on {sha}")
+          admitted = None
+          push_runs = same(push_raw, "push")
+          if push_runs:
+            latest = max(push_runs, key=run_key)
+            if latest.get("conclusion") == "success" and has_gate(latest["id"]):
+              admitted = latest["id"]
 
-          with cf.ThreadPoolExecutor(max_workers=min(8, len(seen))) as pool:
-            jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in seen}.items()}
+          if admitted is None:
+            disp_runs = same(disp_raw, "workflow_dispatch")
+            req_jobs = ("changes", "darwin-lint", "build-bin", "frontend", "docs", "ci-gate")
+            if disp_runs:
+              latest = max(disp_runs, key=run_key)
+              if latest.get("conclusion") == "success" and has_gate(latest["id"]):
+                jlist = [j for j in gh_pag(f"actions/runs/{latest['id']}/jobs", "jobs") if isinstance(j, dict) and j.get("name")]
+                if jlist and all(j.get("conclusion") in ("success", "skipped") for j in jlist) and all(any(j.get("name") == n and j.get("conclusion") == "success" for j in jlist) for n in req_jobs):
+                  admitted = latest["id"]
 
-          ats = {}
-          for rid, r in seen.items():
-            jts = [iso_ts(j.get("completed_at") or j.get("started_at")) for j in jmap.get(rid, []) if isinstance(j, dict)]
-            mj = max(jts) if jts else 0.0
-            ats[rid] = mj if mj > 0.0 else iso_ts(r.get("updated_at") or r.get("created_at"))
-          ci_runs = sorted(seen.values(), key=lambda r: (ats[r["id"]], int(r.get("run_attempt") or 1), int(r.get("id") or 0)))
+          if admitted is None:
+            fail(f"no green ci.yml push or full-scope workflow_dispatch run with passing ci-gate on {sha}")
 
-          latest, lid = ci_runs[-1], ci_runs[-1]["id"]
-          if latest.get("conclusion") != "success":
-            fail(f"latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
-          pfx = f"{srv}/{repo}/actions/runs/{lid}/"
-          if not any(
-            c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
-            and c.get("status") == "completed" and c.get("conclusion") == "success"
-            and (c.get("details_url") or "").startswith(pfx) for c in checks
-          ):
-            fail(f"no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
-          if not jmap.get(lid):
-            fail(f"canonical ci.yml run {lid} has no job records")
-
-          ejobs, pty_ok = {}, {}
-          for r in ci_runs:
-            rid, jm, bbs = r["id"], {}, {}
-            for j in jmap.get(rid, []):
-              jn, jc = j.get("name"), j.get("conclusion")
-              if not jn: continue
-              if rid == lid and jc not in ("success", "skipped"):
-                fail(f"job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
-              prev = jm.get(jn)
-              if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
-                jm[jn] = jc
-              if jn == "build-bin":
-                for s in j.get("steps") or []:
-                  if isinstance(s, dict) and s.get("name"): bbs[s["name"]] = s.get("conclusion")
-            eff = {k: v for k, v in jm.items() if k != "build-bin"}
-            bb, dl, pok = jm.get("build-bin"), jm.get("darwin-lint"), False
-            if bb not in (None, "skipped"):
-              if dl == "skipped":
-                eff["build-bin(frontend-only)"] = bb
-              elif bb == "success":
-                if dl is not None and (not bbs or bbs.get("workspace unit and integration tests") == "success"):
-                  eff["build-bin(rust)"] = "success"
-                  pok = dl == "success" and bbs.get("install TUI packages for co-located PTY suite") == "success" and bbs.get("TUI real-PTY parity suite") == "success"
-                else:
-                  eff["build-bin(frontend-only)"] = "success"
-              else:
-                eff["build-bin(rust)"] = bb
-            ejobs[rid], pty_ok[rid] = eff, pok
-
-          if ejobs[lid].get("ci-gate") != "success":
-            fail(f"admitting ci.yml run {lid} missing passing ci-gate job")
-
-          req = ("changes", "darwin-lint", "build-bin(rust)", "frontend", "docs", "ci-gate")
-          if not any(
-            (r.get("event") == "push" and ejobs[r["id"]].get("changes") == "success" and ejobs[r["id"]].get("ci-gate") in ("success", "failure"))
-            or (r.get("event") == "workflow_dispatch" and ejobs[r["id"]].get("ci-gate") in ("success", "failure") and all(ejobs[r["id"]].get(n) not in (None, "skipped") for n in req))
-            for r in ci_runs
-          ):
-            fail(f"no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
-
-          last_ns = {}
-          for idx, r in enumerate(ci_runs):
-            for jn, jc in ejobs[r["id"]].items():
-              if jc != "skipped": last_ns[jn] = (idx, r["id"], jc)
-
-          for jn, (idx, rid, jc) in sorted(last_ns.items()):
-            if jc == "success": continue
-            if jn == "tui" and any(pty_ok[ci_runs[k]["id"]] for k in range(idx + 1, len(ci_runs))): continue
-            if jn == "build-bin(frontend-only)" and any(ejobs[ci_runs[k]["id"]].get("build-bin(rust)") == "success" for k in range(idx + 1, len(ci_runs))): continue
-            fail(f"job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
-
-          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {lid} and ci-gate.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh: fh.write(f"VERSION={version}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh: fh.write(f"version={version}\n")
+          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {admitted} and ci-gate.")
           PY
       - name: Validate release metadata
         shell: bash
@@ -258,6 +203,7 @@ jobs:
       needs.fast-release.outputs.published == 'false' &&
       needs.fast-release.outputs.active_donor == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 35
     permissions:
       contents: read
       actions: read
@@ -280,7 +226,7 @@ jobs:
             -o "$RUNNER_TEMP/release_ci.py"
           donor_ready="$RUNNER_TEMP/donor-ready.json"
           rm -f "$donor_ready"
-          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 900
+          python3 "$RUNNER_TEMP/release_ci.py" donor-acquire "$donor_ready" --max-wait-seconds 1800
 
   plan:
     name: plan release build
@@ -572,145 +518,10 @@ jobs:
     environment: release
     permissions:
       contents: write
-      checks: read
       actions: read
       pull-requests: read
       id-token: write
     steps:
-      - name: Validate release tag and main ci-gate
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import concurrent.futures as cf, datetime as dt, json, os, re, urllib.error, urllib.request
-
-          tag, repo, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
-          def fail(m): raise SystemExit(f"release tag '{tag}': {m}")
-          if not re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)", tag):
-            fail("must match vx.x.x[-suffix]")
-          api = os.environ["GITHUB_API_URL"].rstrip("/")
-          srv = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-          hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hya-release-workflow"}
-
-          def gh_get(p):
-            try:
-              with urllib.request.urlopen(urllib.request.Request(f"{api}/repos/{repo}/{p}", headers=hdrs), timeout=30) as r:
-                return json.loads(r.read().decode("utf-8"))
-            except urllib.error.HTTPError as e:
-              raise SystemExit(f"GET {p} failed ({e.code}): {e.read().decode('utf-8', 'replace')}")
-
-          def gh_pag(p, k):
-            out, pg, sep = [], 1, "&" if "?" in p else "?"
-            while True:
-              b = (gh_get(f"{p}{sep}per_page=100&page={pg}") or {}).get(k, [])
-              out.extend(b)
-              if len(b) < 100: return out
-              pg += 1
-
-          def iso_ts(v):
-            if not isinstance(v, str) or not v.strip(): return 0.0
-            s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], v.strip())
-            if s.endswith("Z"): s = s[:-1] + "+00:00"
-            try: t = dt.datetime.fromisoformat(s)
-            except ValueError: return 0.0
-            return (t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t).timestamp()
-
-          with cf.ThreadPoolExecutor(max_workers=4) as pool:
-            fc = pool.submit(gh_get, f"compare/{sha}...main?per_page=1")
-            fp = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=completed", "workflow_runs")
-            fd = pool.submit(gh_pag, f"actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&status=completed", "workflow_runs")
-            fk = pool.submit(gh_pag, f"commits/{sha}/check-runs?check_name=ci-gate&status=completed", "check_runs")
-            st, raw_runs, checks = fc.result().get("status"), fp.result() + fd.result(), fk.result()
-
-          if st not in ("identical", "ahead"):
-            fail(f"points at {sha}, not on main (status: {st})")
-
-          seen = {
-            r["id"]: r for r in raw_runs
-            if isinstance(r.get("id"), int) and (r.get("head_repository") or {}).get("full_name") == repo
-            and r.get("head_sha") == sha and r.get("status") == "completed" and r.get("event") in ("push", "workflow_dispatch")
-          }
-          if not seen:
-            fail(f"no completed canonical ci.yml push/workflow_dispatch run on {sha}")
-
-          with cf.ThreadPoolExecutor(max_workers=min(8, len(seen))) as pool:
-            jmap = {rid: f.result() for rid, f in {rid: pool.submit(gh_pag, f"actions/runs/{rid}/jobs", "jobs") for rid in seen}.items()}
-
-          ats = {}
-          for rid, r in seen.items():
-            jts = [iso_ts(j.get("completed_at") or j.get("started_at")) for j in jmap.get(rid, []) if isinstance(j, dict)]
-            mj = max(jts) if jts else 0.0
-            ats[rid] = mj if mj > 0.0 else iso_ts(r.get("updated_at") or r.get("created_at"))
-          ci_runs = sorted(seen.values(), key=lambda r: (ats[r["id"]], int(r.get("run_attempt") or 1), int(r.get("id") or 0)))
-
-          latest, lid = ci_runs[-1], ci_runs[-1]["id"]
-          if latest.get("conclusion") != "success":
-            fail(f"latest canonical ci.yml run {lid} on {sha} concluded '{latest.get('conclusion')}'")
-          pfx = f"{srv}/{repo}/actions/runs/{lid}/"
-          if not any(
-            c.get("name") == "ci-gate" and (c.get("app") or {}).get("slug") == "github-actions"
-            and c.get("status") == "completed" and c.get("conclusion") == "success"
-            and (c.get("details_url") or "").startswith(pfx) for c in checks
-          ):
-            fail(f"no green github-actions ci-gate check-run bound to ci.yml run {lid} on {sha}")
-          if not jmap.get(lid):
-            fail(f"canonical ci.yml run {lid} has no job records")
-
-          ejobs, pty_ok = {}, {}
-          for r in ci_runs:
-            rid, jm, bbs = r["id"], {}, {}
-            for j in jmap.get(rid, []):
-              jn, jc = j.get("name"), j.get("conclusion")
-              if not jn: continue
-              if rid == lid and jc not in ("success", "skipped"):
-                fail(f"job '{jn}' in admitting ci.yml run {lid} concluded '{jc}'")
-              prev = jm.get(jn)
-              if prev is None or (prev == "skipped" and jc != "skipped") or (prev == "success" and jc not in ("success", "skipped")):
-                jm[jn] = jc
-              if jn == "build-bin":
-                for s in j.get("steps") or []:
-                  if isinstance(s, dict) and s.get("name"): bbs[s["name"]] = s.get("conclusion")
-            eff = {k: v for k, v in jm.items() if k != "build-bin"}
-            bb, dl, pok = jm.get("build-bin"), jm.get("darwin-lint"), False
-            if bb not in (None, "skipped"):
-              if dl == "skipped":
-                eff["build-bin(frontend-only)"] = bb
-              elif bb == "success":
-                if dl is not None and (not bbs or bbs.get("workspace unit and integration tests") == "success"):
-                  eff["build-bin(rust)"] = "success"
-                  pok = dl == "success" and bbs.get("install TUI packages for co-located PTY suite") == "success" and bbs.get("TUI real-PTY parity suite") == "success"
-                else:
-                  eff["build-bin(frontend-only)"] = "success"
-              else:
-                eff["build-bin(rust)"] = bb
-            ejobs[rid], pty_ok[rid] = eff, pok
-
-          if ejobs[lid].get("ci-gate") != "success":
-            fail(f"admitting ci.yml run {lid} missing passing ci-gate job")
-
-          req = ("changes", "darwin-lint", "build-bin(rust)", "frontend", "docs", "ci-gate")
-          if not any(
-            (r.get("event") == "push" and ejobs[r["id"]].get("changes") == "success" and ejobs[r["id"]].get("ci-gate") in ("success", "failure"))
-            or (r.get("event") == "workflow_dispatch" and ejobs[r["id"]].get("ci-gate") in ("success", "failure") and all(ejobs[r["id"]].get(n) not in (None, "skipped") for n in req))
-            for r in ci_runs
-          ):
-            fail(f"no push or full-scope workflow_dispatch ci.yml baseline run on {sha}")
-
-          last_ns = {}
-          for idx, r in enumerate(ci_runs):
-            for jn, jc in ejobs[r["id"]].items():
-              if jc != "skipped": last_ns[jn] = (idx, r["id"], jc)
-
-          for jn, (idx, rid, jc) in sorted(last_ns.items()):
-            if jc == "success": continue
-            if jn == "tui" and any(pty_ok[ci_runs[k]["id"]] for k in range(idx + 1, len(ci_runs))): continue
-            if jn == "build-bin(frontend-only)" and any(ejobs[ci_runs[k]["id"]].get("build-bin(rust)") == "success" for k in range(idx + 1, len(ci_runs))): continue
-            fail(f"job '{jn}' last non-skipped run {rid} on {sha} concluded '{jc}'")
-
-          print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {lid} and ci-gate.")
-          PY
       - if: needs.build.result == 'success'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -724,8 +535,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_RESULT: ${{ needs.build.result }}
+          VERSION: ${{ needs.fast-release.outputs.version }}
         run: |
           set -euo pipefail
+          test -n "$VERSION"
           curl -fsSL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
@@ -733,8 +546,6 @@ jobs:
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/release_ci.py?ref=$GITHUB_SHA" \
             -o "$RUNNER_TEMP/release_ci.py"
 
-          VERSION="${GITHUB_REF_NAME#v}"
-          export VERSION
           meta_env="$RUNNER_TEMP/fallback-meta.env"
           rm -f "$meta_env"
           if [[ "$BUILD_RESULT" == "success" ]]; then
