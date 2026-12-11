@@ -190,8 +190,6 @@ impl BudgetGroup {
                     .finish(&mut buf)
                     .map(|()| (GroupOutcome::Finished(status), capture.summary()))
                     .map_err(Into::into);
-                // Reaping consumes the group guard. Detached cleanup can only signal pipe holders.
-                g.reap().await;
                 #[cfg(target_os = "linux")]
                 let fg = match fg {
                     Ok((outcome, mut summary)) => {
@@ -206,6 +204,8 @@ impl BudgetGroup {
                     }
                     Err(e) => Err(e),
                 };
+                // Keep the exited leader unreaped until the scan finishes so its group ID stays reserved.
+                g.reap().await;
                 let finished = fg.is_ok();
                 let _ = reply.send(fg);
                 drop(tokens);
@@ -415,11 +415,16 @@ impl WriterScope {
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|pid| pid != me.owner.pid)
                 && entry.metadata().is_ok_and(|m| m.uid() == me.uid)
-                && ProcStat::read(&path)
-                    .is_some_and(|s| s.live && s.start >= self.start && s.flags & PF_EXITING == 0)
-                && env.read(&path).is_some_and(|vars| {
-                    Owner::in_environ(&vars) == Some(me.owner)
-                        && vars.split(|&b| b == 0).any(|v| v == self.marker.as_bytes())
+                && ProcStat::read(&path).is_some_and(|s| {
+                    s.live
+                        && s.start >= self.start
+                        && s.flags & PF_EXITING == 0
+                        // Group membership survives exec even when /proc/<pid>/environ races it.
+                        && (s.group == self.leader
+                            || env.read(&path).is_some_and(|vars| {
+                                Owner::in_environ(&vars) == Some(me.owner)
+                                    && vars.split(|&b| b == 0).any(|v| v == self.marker.as_bytes())
+                            }))
                 })
         })
     }
@@ -690,6 +695,24 @@ mod tests {
         assert!(scope.holds_pipe(&fd_path(write.as_raw_fd())));
         assert!(!scope.holds_pipe(&fd_path(other.as_raw_fd())));
         assert!(!scope.holds_pipe(&fd_path(file.as_raw_fd())));
+    }
+
+    #[tokio::test]
+    async fn foreground_scan_finds_a_group_member_without_an_environment_marker() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30 &"])
+            .env_clear()
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id().unwrap();
+        let group = BudgetGroup(child, pgid, true);
+        let scope = WriterScope::new(pgid, "missing".into(), Default::default()).unwrap();
+
+        assert!(wait_leader(pgid).await.unwrap().success());
+        let found = scope.has_live_descendants();
+        group.stop().await.unwrap();
+        assert!(found, "the foreground group still has a live child");
     }
 
     #[tokio::test]
