@@ -1038,16 +1038,18 @@ async fn read_timeouts_bound_healthy_blob_and_degraded_cold_reads() {
                     initial.extend(message_events(cold, &"r".repeat(16_384)));
                     prior.append_events(cold, initial).await.unwrap();
                 }
+                // The unstalled retry may need to open a reader on a busy CI runner.
+                let read_timeout = Duration::from_millis(250);
                 let store = SessionStore::connect_with_timeouts(
                     db.to_str().unwrap(),
                     Duration::from_secs(5),
-                    Duration::from_millis(30),
+                    read_timeout,
                 )
                 .await
                 .unwrap();
                 case.policy
                     .stall_main_reads_ms
-                    .store(300, Ordering::Relaxed);
+                    .store(2_000, Ordering::Relaxed);
                 let error = store.file_blob_bytes(cold).await.unwrap_err();
                 case.policy.stall_main_reads_ms.store(0, Ordering::Relaxed);
                 assert!(matches!(
@@ -1055,7 +1057,7 @@ async fn read_timeouts_bound_healthy_blob_and_degraded_cold_reads() {
                     StoreError::StorageTimeout {
                         operation: "file_blob_bytes",
                         timeout,
-                    } if timeout == Duration::from_millis(30)
+                    } if timeout == read_timeout
                 ));
                 assert_eq!(store.health(), StoreHealth::Healthy);
                 assert_eq!(store.file_blob_bytes(cold).await.unwrap(), 0);
