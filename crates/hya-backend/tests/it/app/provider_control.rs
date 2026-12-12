@@ -1071,3 +1071,221 @@ api_key = "test"
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_types_and_remove",
+        "app::provider_control::provider_types_list_presets_protocols_and_sign_ins_and_providers_can_be_removed",
+        provider_types_and_remove_inner,
+    )
+    .await;
+}
+
+async fn provider_types_and_remove_inner() {
+    let _lock = env_lock().await;
+    let env = env("types", None);
+    let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
+    kinds
+        .register(
+            "test/bundle",
+            hya_backend::provider::ProviderKindEntry {
+                protocol: crate::provider_test_support::stub_protocol("acme-wire"),
+                auth_flow: Some(Arc::new(NoLoginFlow)),
+            },
+        )
+        .unwrap();
+    let (offline, _) = hya_backend::app::offline_router(None);
+    let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
+
+    let (status, body) = send(&app, Method::GET, "/v2/auth/provider-types", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let types = body["types"].as_array().unwrap();
+    let ids: Vec<&str> = types.iter().filter_map(|t| t["id"].as_str()).collect();
+    // Presets whose protocol is registered (`openai` is core), not those
+    // that need a missing bundle (`anthropic`, `google`).
+    assert!(
+        ids.contains(&"preset:openrouter") && ids.contains(&"preset:ollama"),
+        "{ids:?}"
+    );
+    assert!(
+        !ids.contains(&"preset:anthropic") && !ids.contains(&"preset:google"),
+        "{ids:?}"
+    );
+    assert!(
+        ids.contains(&"protocol:openai") && ids.contains(&"protocol:acme-wire"),
+        "{ids:?}"
+    );
+    let sign_in = types
+        .iter()
+        .find(|t| t["id"] == "sign-in:acme-oauth")
+        .unwrap();
+    assert_eq!(sign_in["auth"], "PROVIDER_TYPE_AUTH_SIGN_IN");
+    assert_eq!(sign_in["oauthType"], "acme-oauth");
+    assert_eq!(sign_in["suggestedProviderId"], "acme");
+    assert_eq!(sign_in["fields"][0]["key"], "provider_id");
+    let ollama = types.iter().find(|t| t["id"] == "preset:ollama").unwrap();
+    assert_eq!(ollama["auth"], "PROVIDER_TYPE_AUTH_NONE");
+    assert!(
+        !ollama["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["key"] == "api_key"),
+        "a local server asks for no key: {ollama}"
+    );
+
+    // Every "Add provider" form ends with the optional proxy field.
+    for t in types {
+        let last = t["fields"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["key"], "proxy", "{t}");
+        assert_eq!(last["kind"], "FORM_FIELD_KIND_URL", "{t}");
+        assert_eq!(last["label"], "HTTP proxy", "{t}");
+        assert_ne!(last["required"], true, "{t}");
+    }
+
+    // Unknown sign-ins are refused before anything runs.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/v2/auth/logins",
+        json!({"providerId": "acme", "oauthType": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = send(&app, Method::GET, "/v2/auth/logins/nope", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Add a provider with a key, then remove it with the key.
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": "http://127.0.0.1:9/v1", "apiKey": "sk-test"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        std::fs::read_to_string(env.config.with_file_name("models.toml"))
+            .unwrap()
+            .contains("[providers.gw]")
+    );
+    let (status, body) = send(&app, Method::DELETE, "/v2/providers/gw", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    assert!(
+        !std::fs::read_to_string(env.config.with_file_name("models.toml"))
+            .unwrap()
+            .contains("[providers.gw]")
+    );
+    assert_eq!(
+        hya_backend::app::auth::load_token_in(&env.auth, "gw").unwrap(),
+        None
+    );
+    let (_, body) = send(&app, Method::GET, "/v2/providers", Value::Null).await;
+    assert!(
+        !body["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "gw"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn upsert_proxy_routes_discovery_shows_redacted_and_is_removable() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_proxy",
+        "app::provider_control::upsert_proxy_routes_discovery_shows_redacted_and_is_removable",
+        upsert_proxy_inner,
+    )
+    .await;
+}
+
+async fn upsert_proxy_inner() {
+    let _lock = env_lock().await;
+    let env = env("proxy", None);
+    // The fake provider stands in for the proxy: it answers `GET /v1/models`
+    // whatever host the absolute-form request line names, and `.invalid`
+    // never resolves, so discovery can only succeed through the proxy.
+    let (base_url, fake) = fake_provider().await;
+    let host = base_url
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1");
+    let proxy = format!("http://user:s3cret@{host}");
+    let models_toml = env.config.with_file_name("models.toml");
+    let (offline, _) = hya_backend::app::offline_router(None);
+    let (app, _) = app(offline).await;
+    let url = "http://upstream.invalid:9/v1";
+
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": url, "proxy": proxy}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discovery"]["ok"], true, "{body}");
+    assert_eq!(body["discovery"]["modelCount"], 2);
+    assert_eq!(fake.seen.lock().unwrap().model_list_auth.len(), 1);
+    let shown = body["provider"]["summary"]["proxy"].as_str().unwrap();
+    assert!(
+        shown.contains("***") && !shown.contains("s3cret"),
+        "{shown}"
+    );
+    assert!(
+        std::fs::read_to_string(&models_toml)
+            .unwrap()
+            .contains(&format!("proxy = \"{proxy}\""))
+    );
+
+    // Absent keeps it.
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": url}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discovery"]["ok"], true, "{body}");
+    assert!(
+        std::fs::read_to_string(&models_toml)
+            .unwrap()
+            .contains("proxy =")
+    );
+
+    // Anything but http(s) is refused and leaves the entry alone.
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": url, "proxy": "socks5://127.0.0.1:1080"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        std::fs::read_to_string(&models_toml)
+            .unwrap()
+            .contains("proxy =")
+    );
+
+    // Empty removes it, and the unreachable host is then unreachable.
+    let (status, body) = send(
+        &app,
+        Method::PUT,
+        "/v2/providers/gw",
+        json!({"kind": "openai", "baseUrl": url, "proxy": ""}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discovery"]["result"], "unavailable", "{body}");
+    assert_eq!(body["provider"]["summary"]["proxy"], Value::Null);
+    assert!(
+        !std::fs::read_to_string(&models_toml)
+            .unwrap()
+            .contains("proxy")
+    );
+}

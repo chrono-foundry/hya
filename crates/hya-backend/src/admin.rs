@@ -1598,9 +1598,11 @@ pub(crate) async fn cmd_auth(
                 browser: (browser || no_browser).then_some(browser),
                 model: register_model,
                 base_url,
+                proxy: None,
                 auth_dir: None,
                 config_path: None,
                 timeout: std::time::Duration::from_secs(600),
+                interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
             };
             let r = oauth::login(opts, &kinds)
                 .await
@@ -1916,6 +1918,16 @@ pub(crate) async fn cmd_provider(
                         })
                 })
                 .transpose()?;
+            let proxy = args
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            if let Some(p) = &proxy {
+                crate::provider::validate_proxy_url(p)
+                    .map_err(|e| anyhow::anyhow!("--proxy: {e}"))?;
+            }
             let base_url = match args.base_url {
                 Some(u) => {
                     config::validate_base_url(&u).map_err(anyhow::Error::msg)?;
@@ -1978,10 +1990,16 @@ pub(crate) async fn cmd_provider(
             let api_key = Some(raw_key.trim().to_owned()).filter(|k| !k.is_empty());
             let probe_id = named.clone().unwrap_or_else(|| suggested_id(&base_url));
             eprintln!("Fetching models from {base_url}/models …");
-            let disc =
-                config::probe_provider(&probe_id, &protocol, &base_url, api_key.as_deref(), &kinds)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let disc = config::probe_provider(
+                &probe_id,
+                &protocol,
+                &base_url,
+                api_key.as_deref(),
+                proxy.as_deref(),
+                &kinds,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             let ids = disc.model_ids();
             if disc.ok() {
                 println!(
@@ -2036,6 +2054,7 @@ pub(crate) async fn cmd_provider(
                 &protocol,
                 &base_url,
                 key_op,
+                proxy.as_deref(),
                 Some(&disc),
                 &kinds,
             )

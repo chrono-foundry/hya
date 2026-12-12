@@ -46,6 +46,14 @@ service Catalog {
   //
   // hya.http: POST /v2/providers/{provider_id}/refresh
   rpc RefreshProvider(RefreshProviderRequest) returns (ProviderUpdate);
+
+  // Remove a provider from `models.toml` together with its saved
+  // credentials and cached models (what `hya provider remove` does), and
+  // apply it live. A preset id keeps working from its built-in defaults
+  // when an environment key is set.
+  //
+  // hya.http: DELETE /v2/providers/{provider_id}
+  rpc RemoveProvider(RemoveProviderRequest) returns (RemoveProviderResponse);
   // Refresh the installed-bundle catalog and the directory's Project
   // overlay now instead of at the next bind, and report what is published.
   // A generation that fails to prepare (for example a bundle process that
@@ -272,6 +280,10 @@ message ProviderSummary {
   string key_source = 8;
   // Number of model rows the provider currently serves.
   uint32 model_count = 9;
+  // Config `proxy`: the `http://` or `https://` proxy this provider's
+  // requests go through; empty when unset (the `HTTPS_PROXY` environment
+  // applies). Credentials in the URL are replaced by `***`.
+  string proxy = 10;
 }
 
 message ListProvidersResponse {
@@ -330,6 +342,12 @@ message UpsertProviderRequest {
   // API key to save in `auth/<id>.yaml`; absent or empty keeps the current
   // credential.
   optional string api_key = 5;
+  // `http://` or `https://` proxy to send this provider's requests through
+  // (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent
+  // keeps the current setting; empty removes it; a value is written to the
+  // provider's `models.toml` entry. Another scheme is rejected with
+  // `PROVIDER_INVALID_REQUEST`.
+  optional string proxy = 6;
 }
 
 message RefreshProviderRequest {
@@ -749,4 +767,17 @@ message TuiExtensionFile {
 
 message ListTuiExtensionsResponse {
   repeated TuiExtensionDescriptor extensions = 1;
+}
+
+message RemoveProviderRequest {
+  // Provider to remove.
+  string provider_id = 1;
+}
+
+message RemoveProviderResponse {
+  // Whether `models.toml` had an entry for the provider.
+  bool removed = 1;
+  // `config.toml` keys that still name a model of the provider (such as
+  // `default_model`); they fail until changed.
+  repeated string references = 2;
 }
