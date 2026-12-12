@@ -242,20 +242,63 @@ fn set_path(root: &mut dyn TableLike, path: &[String], v: &J) -> anyhow::Result<
             .and_then(Item::as_table_like_mut)
             .with_context(|| format!("{} is not a table", path[..=i].join(".")))?;
     }
-    let keep_inline = t.get(last).is_some_and(Item::is_inline_table);
-    match v {
-        J::Object(m) if !keep_inline => {
-            let mut table = Table::new();
-            for (k, child) in m {
-                if !child.is_null() {
-                    table.insert(k, json_item(child)?);
-                }
-            }
-            t.insert(last, Item::Table(table));
+    replace_member(t, last, v)
+}
+
+// An object replaces the whole table. Retain the existing table and the
+// keys that survive the replacement so their decorations and order survive.
+fn replace_member(t: &mut dyn TableLike, key: &str, v: &J) -> anyhow::Result<()> {
+    if let J::Object(m) = v {
+        if !t.get(key).is_some_and(Item::is_table_like) {
+            t.insert(key, Item::Table(Table::new()));
         }
-        _ => super::set_value(t, last, json_value(v)?),
+        let table = t
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .context("expected table")?;
+        let removed: Vec<_> = table
+            .iter()
+            .filter(|(k, _)| !m.contains_key(*k))
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        for k in removed {
+            table.remove(&k);
+        }
+        for (k, child) in m {
+            if child.is_null() {
+                table.remove(k);
+            } else {
+                replace_member(table, k, child)?;
+            }
+        }
+    } else {
+        let new = json_value(v)?;
+        if let Some(old) = t.get(key).and_then(Item::as_value)
+            && same_value(old, &new)
+        {
+            return Ok(());
+        }
+        super::set_value(t, key, new);
     }
     Ok(())
+}
+
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.value() == y.value(),
+        (Value::Integer(x), Value::Integer(y)) => x.value() == y.value(),
+        (Value::Boolean(x), Value::Boolean(y)) => x.value() == y.value(),
+        (Value::Float(x), Value::Float(y)) => x.value().to_bits() == y.value().to_bits(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| same_value(a, b))
+        }
+        (Value::InlineTable(x), Value::InlineTable(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|other| same_value(v, other)))
+        }
+        _ => false,
+    }
 }
 
 /// Removes a key and prunes tables the removal leaves empty. Returns whether
@@ -275,22 +318,6 @@ fn remove_path(t: &mut dyn TableLike, path: &[String]) -> bool {
         t.remove(first);
     }
     removed
-}
-
-/// Converts a table member: objects become sub-tables, the rest values.
-fn json_item(v: &J) -> anyhow::Result<Item> {
-    Ok(match v {
-        J::Object(m) => {
-            let mut table = Table::new();
-            for (k, child) in m {
-                if !child.is_null() {
-                    table.insert(k, json_item(child)?);
-                }
-            }
-            Item::Table(table)
-        }
-        _ => Item::Value(json_value(v)?),
-    })
 }
 
 /// Converts JSON to a TOML value; objects become inline tables.
@@ -446,6 +473,33 @@ mod tests {
         assert_eq!(
             inline,
             "schema_version = 3\nadmission = { session_tools = 4 }\n"
+        );
+    }
+
+    #[test]
+    fn replacing_objects_keeps_surviving_keys_in_place() {
+        let raw = "schema_version = 3\n# keep context\n[context] # header\ncompact_max_context = 1_000 # cap\ntoken_accounting = 'auto'\n";
+        let same = json!({"compact_max_context": 1000, "token_accounting": "auto"});
+        assert_eq!(apply(raw, &[(&["context"], Some(same))]), raw);
+        let changed = apply(
+            raw,
+            &[(&["context"], Some(json!({"compact_max_context": 2000})))],
+        );
+        assert_eq!(
+            changed,
+            "schema_version = 3\n# keep context\n[context] # header\ncompact_max_context = 2000 # cap\n"
+        );
+        let inline =
+            "schema_version = 3\nadmission = { session_tools = 2, queue_capacity = 4 } # note\n";
+        assert_eq!(
+            apply(
+                inline,
+                &[(
+                    &["admission"],
+                    Some(json!({"session_tools": 6, "queue_capacity": 4}))
+                )]
+            ),
+            inline.replace("= 2", "= 6"),
         );
     }
 
