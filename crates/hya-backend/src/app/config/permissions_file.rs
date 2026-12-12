@@ -220,7 +220,7 @@ fn project_key(path: &Path) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("Project root is not a UTF-8 path: {}", path.display()))
 }
 
-fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
+pub(super) fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
     let mut f: PermissionsFile = super::parse_toml_err(raw, "permissions.toml")?;
     ensure!(
         f.schema_version == 1,
@@ -256,7 +256,7 @@ fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
     Ok(f)
 }
 
-fn read(path: &Path) -> anyhow::Result<(Option<fs::Metadata>, String)> {
+pub(super) fn read(path: &Path) -> anyhow::Result<(Option<fs::Metadata>, String)> {
     use std::io::Read as _;
     let mut f = match fs::File::open(path) {
         Ok(f) => f,
@@ -466,7 +466,7 @@ pub fn effective_permission_spec(
     Ok(spec)
 }
 
-fn validate(f: &PermissionsFile) -> anyhow::Result<()> {
+pub(super) fn validate(f: &PermissionsFile) -> anyhow::Result<()> {
     let mut spec = PermissionRuleSpec::default();
     ext!(spec, f);
     for p in f.presets.values() {
@@ -587,7 +587,7 @@ impl StoredPermissionRule {
     }
 }
 
-fn edit(
+pub(super) fn edit(
     cfg: &Path,
     f: impl FnOnce(&mut DocumentMut) -> anyhow::Result<bool>,
 ) -> anyhow::Result<(PathBuf, bool)> {

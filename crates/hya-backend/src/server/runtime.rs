@@ -1155,6 +1155,8 @@ pub struct ServerState {
     pub(crate) permission_requests: pending::PermissionRequests,
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) config: Arc<RwLock<Value>>,
+    /// `config.toml` was edited through `/v2/settings` since start.
+    pub(crate) settings_edited: Arc<AtomicBool>,
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Option<Arc<PersistentAgentModelControl>>,
     pub(crate) permissions_control: Option<Arc<dyn PermissionsControl>>,
@@ -1230,6 +1232,7 @@ impl AppState {
                 permission_requests: pending::PermissionRequests::new(store),
                 question_requests: pending::QuestionRequests::new(),
                 config: Arc::new(RwLock::new(json!({}))),
+                settings_edited: Arc::new(AtomicBool::new(false)),
                 mcp_control: Arc::new(EmptyMcpControl),
                 agent_model_control: None,
                 permissions_control: None,

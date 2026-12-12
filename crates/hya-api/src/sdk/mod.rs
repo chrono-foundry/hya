@@ -417,5 +417,7 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
+        get_settings() -> pb::SettingsState : GET "/v2/settings";
+        update_settings(r: pb::UpdateSettingsRequest) -> pb::SettingsState : PATCH "/v2/settings", b = &r;
     }
 }

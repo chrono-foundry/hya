@@ -29,6 +29,7 @@ use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
 mod provider;
+pub(crate) mod user_settings;
 
 pub use permissions_file::*;
 pub(crate) use provider::{

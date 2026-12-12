@@ -1081,6 +1081,26 @@
         "x-server-streaming": false
       }
     },
+    "/v2/settings": {
+      "get": {
+        "operationId": "Settings.GetSettings",
+        "summary": "The user's `config.toml` and `permissions.toml`, with the keys a higher",
+        "tags": [
+          "Settings"
+        ],
+        "x-grpc-method": "hya.v2.Settings.GetSettings",
+        "x-server-streaming": false
+      },
+      "patch": {
+        "operationId": "Settings.UpdateSettings",
+        "summary": "Set or remove keys in one user file and return the new state. All edits",
+        "tags": [
+          "Settings"
+        ],
+        "x-grpc-method": "hya.v2.Settings.UpdateSettings",
+        "x-server-streaming": false
+      }
+    },
     "/v2/skills": {
       "get": {
         "operationId": "Catalog.ListSkills",
@@ -5595,6 +5615,99 @@
           }
         }
       },
+      "SettingsFileState": {
+        "type": "object",
+        "description": "One user configuration file as stored.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/SettingsFile"
+          },
+          "path": {
+            "type": "string"
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "values": {
+            "type": "object"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "SettingsOverride": {
+        "type": "object",
+        "description": "A `config.toml` key whose effective value comes from a layer above the user's base file, so editing the base file does not change it.",
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "value": {
+            "$ref": "#/components/schemas/google.protobuf.Value"
+          }
+        }
+      },
+      "SettingsState": {
+        "type": "object",
+        "description": "The user configuration files and how they apply to this process.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/SettingsFileState"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/SettingsFileState"
+          },
+          "overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsOverride"
+            }
+          },
+          "profile": {
+            "type": "string"
+          },
+          "restart_required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SettingsEdit": {
+        "type": "object",
+        "description": "One key to set or remove.",
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "value": {
+            "$ref": "#/components/schemas/google.protobuf.Value"
+          }
+        }
+      },
+      "UpdateSettingsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/SettingsFile"
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsEdit"
+            }
+          }
+        }
+      },
       "PromptTurn": {
         "type": "object",
         "description": "A plain user prompt turn.",
@@ -5969,6 +6082,15 @@
           "SESSION_KIND_UNSPECIFIED",
           "SESSION_KIND_PROJECT",
           "SESSION_KIND_TEMPORARY"
+        ]
+      },
+      "SettingsFile": {
+        "type": "string",
+        "description": "One of the user configuration files.",
+        "enum": [
+          "SETTINGS_FILE_UNSPECIFIED",
+          "SETTINGS_FILE_CONFIG",
+          "SETTINGS_FILE_PERMISSIONS"
         ]
       },
       "TurnState": {
