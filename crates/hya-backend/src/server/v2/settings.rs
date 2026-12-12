@@ -27,7 +27,8 @@ ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsStat
             (e.path, value)
         })
         .collect();
-    let changed = tokio::task::spawn_blocking(move || us::update_user_file(file, &edits))
+    let settings = st.user_settings.clone();
+    let changed = tokio::task::spawn_blocking(move || us::update_user_file(context(&settings), file, &edits))
         .await
         .map_err(|e| V2Error::internal(format!("settings update task: {e}")))?
         .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
@@ -37,14 +38,21 @@ ep!(json update_settings(st, req: pb::UpdateSettingsRequest) -> pb::SettingsStat
     state(&st).await?
 });
 
-/// Reads both user files and the overrides off the async runtime.
+// Embedded routers built without the daemon capture their context on first access.
+fn context(cell: &std::sync::OnceLock<us::SettingsContext>) -> &us::SettingsContext {
+    cell.get_or_init(|| us::SettingsContext::capture(None, &Default::default()))
+}
+
+/// Reads both user files off the async runtime.
 async fn state(st: &ServerState) -> Result<pb::SettingsState, V2Error> {
-    let (config, permissions, overrides, profile) = tokio::task::spawn_blocking(|| {
+    let settings = st.user_settings.clone();
+    let (config, permissions, overrides, profile) = tokio::task::spawn_blocking(move || {
+        let ctx = context(&settings);
         (
-            us::read_user_file(UserFile::Config),
-            us::read_user_file(UserFile::Permissions),
-            us::overrides(),
-            us::active_profile(),
+            ctx.read(UserFile::Config),
+            ctx.read(UserFile::Permissions),
+            ctx.overrides.clone(),
+            ctx.profile.clone(),
         )
     })
     .await

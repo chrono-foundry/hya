@@ -1129,6 +1129,24 @@ async fn settings_read_and_edit_user_files() {
             assert_eq!(s["profile"], json!("default"));
             assert!(s.get("restartRequired").is_none_or(|v| v == &json!(false)), "{s}");
 
+            let original = std::fs::read_to_string(&cfg).unwrap();
+            for invalid in [
+                json!({"path":["profile"],"value":"missing"}),
+                json!({"path":["mcp","bad name"],"value":{"url":"https://example.invalid/mcp"}}),
+                json!({"path":["permission_preset"],"value":"missing"}),
+            ] {
+                assert_err(
+                    patch_json(&app, "/v2/settings", json!({
+                        "file": "SETTINGS_FILE_CONFIG",
+                        "edits": [{"path":["reasoning"],"value":"high"}, invalid],
+                    })).await,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_argument",
+                );
+                assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
+            }
+            let s = ok_get(&app, "/v2/settings").await;
+            assert!(s.get("restartRequired").is_none(), "{s}");
             let s = ok_patch(
                 &app,
                 "/v2/settings",
@@ -1174,9 +1192,125 @@ async fn settings_read_and_edit_user_files() {
             )
             .await;
             assert!(s["config"]["values"].get("reasoning").is_none(), "{s}");
+
+            std::fs::write(&cfg, "").unwrap();
+            let s = ok_get(&app, "/v2/settings").await;
+            assert!(s["config"]["error"].as_str().unwrap().contains("schema_version"));
+            assert!(s["permissions"].get("error").is_none(), "{s}");
+            std::fs::remove_file(&cfg).unwrap();
+            let s = ok_get(&app, "/v2/settings").await;
+            assert!(s["config"].get("error").is_none(), "{s}");
+            assert_eq!(s["config"]["values"], json!({}));
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn settings_follow_running_server_until_restart() -> crate::common::TestResult {
+    use crate::common::{ForegroundServer, Scratch};
+    let scratch = Scratch::new("hya-settings")?;
+    let cfg = scratch.0.join("config.toml");
+    let perms = scratch.0.join("permissions.toml");
+    std::fs::write(
+        &cfg,
+        "schema_version = 3\npermission_preset = 'review'\n[context] # header\ncompact_max_context = 1_000 # cap\n",
+    )?;
+    let rules = "schema_version = 1\n[presets.review]\ndefault_mode = 'plan'\n[presets.other]\ndefault_mode = 'default'\n";
+    std::fs::write(&perms, rules)?;
+    std::fs::create_dir(scratch.0.join("profiles"))?;
+    std::fs::write(scratch.0.join("profiles/work.toml"), "reasoning = 'high'\n")?;
+    let mut cmd = scratch.hya();
+    cmd.env("HYA_CONFIG", &cfg).args([
+        "--bare",
+        "--model",
+        "hya/offline",
+        "server",
+        "run",
+        "--ephemeral",
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    let server = ForegroundServer::start(cmd, "hya server listening on ", None)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let url = format!("{}/v2/settings", server.url);
+    let patch = |file: &str, edits: Value| {
+        client
+            .patch(&url)
+            .json(&json!({"file": format!("SETTINGS_FILE_{file}"), "edits": edits}))
+            .send()
+    };
+    let state: Value = patch(
+        "CONFIG",
+        json!([{"path":["context"],"value":{"compact_max_context":1000}}]),
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert!(state.get("restartRequired").is_none(), "{state}");
+    let overrides = state["overrides"].as_array().ok_or("missing overrides")?;
+    for (key, source, value) in [
+        (json!(["default_model"]), "cli:--model", "hya/offline"),
+        (
+            json!(["bundles", "builtin", "profile"]),
+            "cli:--bare",
+            "bare",
+        ),
+    ] {
+        assert!(
+            overrides
+                .iter()
+                .any(|o| o["path"] == key && o["source"] == source && o["value"] == value),
+            "{state}"
+        );
+    }
+    patch(
+        "CONFIG",
+        json!([{"path":["permission_preset"],"value":"other"}]),
+    )
+    .await?
+    .error_for_status()?;
+    for preset in ["review", "other"] {
+        let response = patch("PERMISSIONS", json!([{"path":["presets",preset]}])).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&perms)?, rules);
+    }
+    let state: Value = patch(
+        "CONFIG",
+        json!([
+            {"path":["profile"],"value":"work"},
+            {"path":["permission_preset"]},
+            {"path":["permissions_file"],"value":"next.toml"},
+        ]),
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(state["profile"], "default");
+    assert_eq!(state["config"]["values"]["profile"], "work");
+    assert_eq!(state["permissions"]["path"], json!(perms));
+    assert_eq!(state["restartRequired"], true);
+    patch(
+        "PERMISSIONS",
+        json!([{"path":["projects",scratch.0,"trust"],"value":"limited"}]),
+    )
+    .await?
+    .error_for_status()?;
+    let trust: Value = client
+        .get(format!("{}/v2/projects/trust", server.url))
+        .query(&[("path", &scratch.0)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(trust["trust"], "limited");
+    assert!(!scratch.0.join("next.toml").exists());
+    Ok(())
 }
 
 // Consolidated scenario suites.
