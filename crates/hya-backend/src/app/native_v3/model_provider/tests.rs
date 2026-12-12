@@ -269,6 +269,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
         loopback: false,
         browser: Some(false),
         timeout: Duration::from_secs(5),
+        interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
     };
     let cred: OAuthCredential = flow.login(req, http.clone()).await.unwrap();
     assert_eq!(cred.access_token, ACCESS_JWT);

@@ -88,6 +88,7 @@ pub(crate) struct ParsedProvider {
     retry: RetryConfig,
     prompt_cache: Option<bool>,
     headers: BTreeMap<String, String>,
+    proxy: Option<String>,
     compat: ModelCompat,
     include: Vec<String>,
     exclude: Vec<String>,
@@ -164,6 +165,7 @@ struct LiveAuth {
     fallback: Result<Option<RouteCredential>, String>,
     declarative: Vec<DeclarativeAccount>,
     default_base_url: String,
+    proxy: Option<String>,
     id: String,
     own_proto: bool,
     proto: String,
@@ -205,6 +207,9 @@ pub(super) struct ProviderConfig {
     #[serde(default = "yes")]
     pub(super) enabled: bool,
     pub(super) headers: BTreeMap<String, String>,
+    /// `http(s)://` proxy for every request made for this provider. Takes
+    /// precedence over `HTTPS_PROXY` / `HTTP_PROXY`; not env-expanded, like `base_url`.
+    pub(super) proxy: Option<String>,
     include: Vec<String>,
     exclude: Vec<String>,
     compat: ModelCompat,
@@ -475,6 +480,19 @@ pub(crate) fn validate_base_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a provider's `proxy` and returns it trimmed, or `None` when unset
+/// or blank. The error names the provider and never echoes the URL.
+///
+/// * `id` - provider id, for the message.
+/// * `proxy` - the configured value.
+pub(crate) fn validated_proxy(id: &str, proxy: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(raw) = proxy.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    crate::provider::validate_proxy_url(raw).map_err(|e| anyhow::anyhow!("provider {id}: {e}"))?;
+    Ok(Some(raw.to_owned()))
+}
+
 impl ProviderCred {
     fn status(&self) -> PAS {
         if self.token.as_deref().is_some_and(|t| !t.is_empty()) {
@@ -727,6 +745,7 @@ pub(super) fn resolve_providers_filtered(
             retry: resolve_retry(global_retry, p.retry.as_ref()),
             prompt_cache: p.prompt_cache,
             headers: expand_hdrs(&p.headers, expand)?,
+            proxy: validated_proxy(id, p.proxy.as_deref())?,
             compat: expand_compat(&p.compat, expand)?,
             include: p.include.clone(),
             exclude: p.exclude.clone(),
@@ -1203,9 +1222,10 @@ impl LiveAuth {
                     .as_ref()
                     .ok_or_else(|| self.expired("credential store unavailable"))?;
                 let flow = self.flow(&o.oauth_type)?;
-                let (current, credential) = refresh_saved_oauth(auth, &self.id, &account_key, flow)
-                    .await
-                    .map_err(map_oauth_err)?;
+                let (current, credential) =
+                    refresh_saved_oauth(auth, &self.id, &account_key, flow, self.proxy.as_deref())
+                        .await
+                        .map_err(map_oauth_err)?;
                 Ok(ResolvedAccount {
                     account_key,
                     session_headers: self.own_proto
@@ -1237,6 +1257,7 @@ impl LiveAuth {
                 Some(&id_str),
                 flow,
                 Some(stale.expose_secret()),
+                self.proxy.as_deref(),
             )
             .await
             .map_err(map_oauth_err)?;
@@ -1337,6 +1358,7 @@ fn build_route(
             fallback: fb,
             declarative,
             default_base_url: p.base_url.clone(),
+            proxy: p.proxy.clone(),
             id: p.id.clone(),
             own_proto: sh,
             proto: proto_kind.into(),
@@ -1355,6 +1377,7 @@ fn build_route(
         .with_prompt_cache(pc)
         .with_catalog_source(MCS::Configured)
         .with_retry(p.retry)
+        .with_proxy(p.proxy.clone())
         .with_model_sources(ms.iter().map(|m| (m.id.clone(), m.source)))
         .with_model_reasoning_variants(ms.iter().map(|m| (m.id.clone(), m.variants.clone())))
         .with_model_reasoning_defaults(ms.iter().map(|m| (m.id.clone(), m.default_effort)))
@@ -1404,6 +1427,7 @@ fn build_route(
     .with_session_headers(sh)
     .with_catalog_source(MCS::Configured)
     .with_retry(p.retry)
+    .with_proxy(p.proxy.clone())
     .with_model_sources(ms.iter().map(|m| (m.id.clone(), m.source)))
     .with_model_reasoning_variants(ms.iter().map(|m| (m.id.clone(), m.variants.clone())))
     .with_model_reasoning_defaults(ms.iter().map(|m| (m.id.clone(), m.default_effort)))
@@ -1444,6 +1468,7 @@ fn build_route(
     Ok(PlannedRoute::Http(Arc::new(r)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn discover_raw(
     kinds: &ProviderKinds,
     pid: &str,
@@ -1452,16 +1477,20 @@ pub(crate) async fn discover_raw(
     url: &str,
     cred: Option<RouteCredential>,
     hdrs: &BTreeMap<String, String>,
+    proxy: Option<&str>,
 ) -> PDO {
     if let Some(pk) = kinds.process_provider(pr.kind()) {
-        return pk.discover(pid, route_kind, url, cred, hdrs).await;
+        return pk.discover(pid, route_kind, url, cred, hdrs, proxy).await;
     }
     match kinds.host_codec(pr.kind()) {
-        Some(c) => crate::provider::http::host_codec::discover(c.as_ref(), url, cred, hdrs).await,
+        Some(c) => {
+            crate::provider::http::host_codec::discover(c.as_ref(), url, cred, hdrs, proxy).await
+        }
         None => {
             discover_models(
                 CatalogDiscoveryRequest::new(pid.to_owned(), pr, url.to_owned(), cred)
-                    .with_headers(hdrs.clone()),
+                    .with_headers(hdrs.clone())
+                    .with_proxy(proxy.map(str::to_owned)),
             )
             .await
         }
@@ -1473,9 +1502,11 @@ async fn refresh_saved_oauth(
     provider: &str,
     account: &str,
     flow: &dyn ProviderAuthFlow,
+    proxy: Option<&str>,
 ) -> Result<(Arc<CachedCredential>, RouteCredential), OAuthError> {
     let token =
-        crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None).await?;
+        crate::app::oauth::ensure_token_for(auth, provider, Some(account), flow, None, proxy)
+            .await?;
     let entry = auth
         .credential_for(provider, Some(account), false)?
         .filter(|entry| entry.credential().access_token() == *token.expose_secret())
@@ -1508,6 +1539,7 @@ async fn resolve_saved_route(
     auth: &CachedAuth,
     provider: &str,
     entry: Arc<CachedCredential>,
+    proxy: Option<&str>,
 ) -> Result<(Arc<CachedCredential>, Option<RouteCredential>), OAuthError> {
     match entry.credential() {
         AuthCredential::Api { .. } => {
@@ -1523,7 +1555,7 @@ async fn resolve_saved_route(
             })?;
             let account = entry.id().to_string();
             let (entry, route) =
-                refresh_saved_oauth(auth, provider, &account, flow.as_ref()).await?;
+                refresh_saved_oauth(auth, provider, &account, flow.as_ref(), proxy).await?;
             Ok((entry, Some(route)))
         }
         AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
@@ -1564,7 +1596,8 @@ async fn discover(
                 return mk(status, PCR::Unavailable, None, Some(e.to_string()));
             }
         };
-        match resolve_saved_route(kinds, &auth, &p.id, Arc::clone(&entry)).await {
+        match resolve_saved_route(kinds, &auth, &p.id, Arc::clone(&entry), p.proxy.as_deref()).await
+        {
             Ok((entry, route)) => (Some(entry), route),
             Err(e) => {
                 let status = match &e {
@@ -1609,7 +1642,16 @@ async fn discover(
         ..mk(auth, result, rows, error)
     };
     let ts = mc::now_ms();
-    let fut = discover_raw(kinds, &p.id, Some(&p.kind), pr, base_url, cur, &headers);
+    let fut = discover_raw(
+        kinds,
+        &p.id,
+        Some(&p.kind),
+        pr,
+        base_url,
+        cur,
+        &headers,
+        p.proxy.as_deref(),
+    );
     let outcome = if is_local(&p.id) {
         match tokio::time::timeout(Duration::from_millis(200), fut).await {
             Ok(o) => o,
@@ -1691,6 +1733,7 @@ pub(crate) async fn probe_provider(
     kind: &str,
     url: &str,
     key: Option<&str>,
+    proxy: Option<&str>,
     kinds: &ProviderKinds,
 ) -> Result<DiscoveryResult, ConfigEditError> {
     let pr = kinds
@@ -1702,6 +1745,8 @@ pub(crate) async fn probe_provider(
         id: id.into(),
         kind: kind.into(),
         base_url: url.into(),
+        proxy: validated_proxy(id, proxy)
+            .map_err(|e| ConfigEditError::Invalid(format!("{e:#}")))?,
         ..Default::default()
     };
     let cred = ProviderCred {
@@ -2224,6 +2269,7 @@ pub(crate) struct ProbeAccountTarget {
     pub(crate) base_url: String,
     pub(crate) credential: Option<RouteCredential>,
     pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) proxy: Option<String>,
 }
 
 pub(crate) fn merged_provider_accounts(
@@ -2371,6 +2417,7 @@ pub(crate) async fn resolve_probe_target(
         .as_ref()
         .map(|p| p.headers.clone())
         .unwrap_or_default();
+    let provider_proxy = parsed.as_ref().and_then(|p| p.proxy.clone());
 
     let resolve_decl = |label: &str| -> Option<Result<ProbeAccountTarget, HostError>> {
         let acc = parsed
@@ -2401,6 +2448,7 @@ pub(crate) async fn resolve_probe_target(
             base_url,
             credential,
             headers,
+            proxy: provider_proxy.clone(),
         }))
     };
 
@@ -2419,10 +2467,11 @@ pub(crate) async fn resolve_probe_target(
         let cache = crate::app::auth::cached_auth_file(path);
         match cache.credential_for(provider, Some(account_ref), false) {
             Ok(Some(entry)) => {
-                let (entry, credential) = resolve_saved_route(kinds, &cache, provider, entry)
-                    .await
-                    .map_err(map_oauth_err)
-                    .map_err(|e| HostError::Unavailable(e.to_string()))?;
+                let (entry, credential) =
+                    resolve_saved_route(kinds, &cache, provider, entry, provider_proxy.as_deref())
+                        .await
+                        .map_err(map_oauth_err)
+                        .map_err(|e| HostError::Unavailable(e.to_string()))?;
                 let Some(base_url) = entry
                     .base_url()
                     .map(str::to_owned)
@@ -2440,6 +2489,7 @@ pub(crate) async fn resolve_probe_target(
                     base_url,
                     credential,
                     headers,
+                    proxy: provider_proxy,
                 });
             }
             Ok(None) => {}
@@ -2684,6 +2734,9 @@ assets:
                     loopback: false,
                     browser: Some(false),
                     timeout: Duration::from_millis(40),
+                    interaction: std::sync::Arc::new(
+                        crate::provider::login::TerminalLoginInteraction,
+                    ),
                 },
                 Arc::new(ReqwestOAuthHttpClient::new().unwrap()),
             )
@@ -2774,6 +2827,9 @@ assets:
                     loopback: true,
                     browser: Some(false),
                     timeout: Duration::from_secs(15),
+                    interaction: std::sync::Arc::new(
+                        crate::provider::login::TerminalLoginInteraction,
+                    ),
                 },
                 Arc::clone(&http) as Arc<dyn OAuthHttpClient>,
             )

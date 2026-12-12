@@ -5,6 +5,7 @@ pub(crate) mod convert;
 pub(crate) mod core;
 pub(crate) mod extra;
 mod grpc;
+mod logins;
 mod settings;
 
 use std::collections::BTreeMap;
@@ -174,7 +175,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/bundles" => get(cat::list_bundles);
         "/v2/bundles:{verb}" => post(cat::bundle_verb);
         "/v2/providers" => get(cat::list_providers);
-        "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider);
+        "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider).delete(cat::remove_provider);
         "/v2/providers/{provider_id}/refresh" => post(cat::refresh_provider);
         "/v2/providers/{provider_id}/models" => put(cat::set_provider_model).delete(cat::remove_provider_model);
         "/v2/providers/{provider_id}/test" => post(cat::test_provider_model);
@@ -187,6 +188,11 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/permissions/rules" => get(cat::list_saved_rules);
         "/v2/permissions/rules/{rule}" => delete(cat::delete_saved_rule);
         "/v2/auth" => get(cat::list_provider_auth);
+        "/v2/auth/provider-types" => get(logins::list_provider_types);
+        "/v2/auth/logins" => post(logins::start_provider_login);
+        "/v2/auth/logins/{login_id}" => get(logins::get_provider_login);
+        "/v2/auth/logins/{login_id}/answer" => post(logins::answer_provider_login);
+        "/v2/auth/logins/{login_id}/cancel" => post(logins::cancel_provider_login);
         "/v2/auth/{provider_id}" => put(cat::set_provider_auth).delete(cat::remove_provider_auth);
         "/v2/agent-models" => get(cat::list_agent_models);
         "/v2/agent-models/{agent_id}" => put(cat::set_agent_model);
