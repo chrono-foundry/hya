@@ -148,6 +148,12 @@ impl FileChanges {
         let mut targets = Targets::new();
         for (p, mode) in paths {
             let p = cwd.join(p);
+            #[cfg(target_os = "macos")]
+            let p = if mode == WatchPath::Tree {
+                event_tree_path(&p).unwrap_or(p)
+            } else {
+                p
+            };
             match mode {
                 WatchPath::File => add_file_target(&mut targets, &p),
                 WatchPath::PluginTree => {
@@ -220,6 +226,20 @@ impl FileChanges {
         self.unreliable
             .store(st.polling.is_none(), Ordering::Release);
     }
+}
+
+// FSEvents reports physical paths (e.g. /private/var for /var). Resolve
+// the longest existing prefix even when a project has no .hya/bundles yet,
+// so the first creation matches the non-recursive ancestor watch as well.
+#[cfg(target_os = "macos")]
+fn event_tree_path(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|ancestor| {
+        let mut resolved = ancestor.canonicalize().ok()?;
+        if ancestor != path {
+            resolved.push(path.strip_prefix(ancestor).ok()?);
+        }
+        Some(resolved)
+    })
 }
 
 fn dir_id(p: &Path) -> Option<FileIdentity> {
