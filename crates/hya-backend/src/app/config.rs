@@ -29,6 +29,7 @@ use crate::tool::{PermissionModel as PM, PermissionPolicy};
 
 pub(crate) mod permissions_file;
 mod provider;
+pub(crate) mod user_settings;
 
 pub use permissions_file::*;
 pub(crate) use provider::{
@@ -1010,6 +1011,16 @@ fn load_layers_for_profile(
     profile: Option<&str>,
 ) -> anyhow::Result<EffectiveConfigReport> {
     let base = read_table(cfg).context("parse hya config.toml")?;
+    load_layers_from_base(cfg, roots, profile, base)
+}
+
+// A pending edit must resolve relative paths and profiles against the real config path.
+fn load_layers_from_base(
+    cfg: &Path,
+    roots: &[PathBuf],
+    profile: Option<&str>,
+    base: Option<toml::Table>,
+) -> anyhow::Result<EffectiveConfigReport> {
     if let Some(b) = &base {
         ensure!(
             b.get("schema_version").and_then(TV::as_integer)
@@ -1221,11 +1232,12 @@ impl EffectiveConfigReport {
         Ok(())
     }
     pub(crate) fn validate(&self, cfg: &Path) -> anyhow::Result<()> {
+        self.validate_with_permissions(cfg, permissions_file::path_for_config(cfg)?)
+    }
+    fn validate_with_permissions(&self, cfg: &Path, path: PathBuf) -> anyhow::Result<()> {
         (|| -> anyhow::Result<()> {
-            let s = PermissionsStore::with_preset(
-                permissions_file::path_for_config(cfg)?,
-                self.settings.file.permission_preset.clone(),
-            )?;
+            let s =
+                PermissionsStore::with_preset(path, self.settings.file.permission_preset.clone())?;
             self.validate_project_permission_preset(&s.snapshot())?;
             resolve_mcp(&self.settings.file)?;
             Ok(())

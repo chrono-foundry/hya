@@ -27,6 +27,7 @@ path segment.
 - [Pty service](#service-pty)
 - [RelayControl service](#service-relaycontrol)
 - [Session service](#service-session)
+- [Settings service](#service-settings)
 - [Turn service](#service-turn)
 - [Messages](#messages)
 - [Enums](#enums)
@@ -848,6 +849,28 @@ one), or undo the pending revert (`undo`). A revert hides that user
 message and every later message and restores the files their tool
 calls changed; the next prompt or shell turn commits it. Fails with
 `session_busy` while a turn runs.
+
+
+## Service `Settings`
+
+User configuration files: read them, and edit them key by key.
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `GetSettings` | `GET /v2/settings` | `hya.v2.Settings.GetSettings` | `GetSettingsRequest` | `SettingsState` |
+| `UpdateSettings` | `PATCH /v2/settings` | `hya.v2.Settings.UpdateSettings` | `UpdateSettingsRequest` | `SettingsState` |
+
+### `Settings.GetSettings`
+
+The user's `config.toml` and `permissions.toml`, with the keys a higher
+layer (profile, environment, command line) overrides.
+
+
+### `Settings.UpdateSettings`
+
+Set or remove keys in one user file and return the new state. All edits
+apply together or not at all: an edit that leaves the file invalid
+fails the call and changes nothing.
 
 
 ## Service `Turn`
@@ -3378,6 +3401,58 @@ clears the existing roots. The same validation as for creation applies.
 | `session` (1) | `SessionInfo` | Projection summary after the revert (`revert` set after a revert, unset after an undo). |
 | `files` (2) | `repeated RevertedFile` | Files this call wrote (or could not restore). |
 
+### `SettingsFileState`
+
+One user configuration file as stored.
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | Which file this is. |
+| `path` (2) | `string` | Absolute path of the file on the backend machine. |
+| `exists` (3) | `bool` | Whether the file exists. A missing file reads as its defaults. |
+| `values` (4) | `google.protobuf.Struct` | The file's own keys as a JSON object (no defaults, no other layers). Secret values (API keys, tokens, passwords, environment and header values) read as `"<redacted>"`; `{env:VAR}` references are shown. |
+| `error` (5) | `string` | Why the file cannot be read or is invalid; `values` is then empty. |
+
+### `SettingsOverride`
+
+A `config.toml` key whose effective value comes from a layer above the
+user's base file, so editing the base file does not change it.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path, e.g. `["context", "compact_max_context"]`. |
+| `source` (2) | `string` | The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`. |
+| `value` (3) | `google.protobuf.Value` | The effective value from that layer (secrets redacted as in `values`). |
+
+### `SettingsState`
+
+The user configuration files and how they apply to this process.
+
+| Field | Type | Description |
+|---|---|---|
+| `config` (1) | `SettingsFileState` | `config.toml`. |
+| `permissions` (2) | `SettingsFileState` | `permissions.toml`. |
+| `overrides` (3) | `repeated SettingsOverride` | `config.toml` keys a profile, environment variable or command-line flag overrides for this process. |
+| `profile` (4) | `string` | The active configuration profile. |
+| `restart_required` (5) | `bool` | `config.toml` changed through `UpdateSettings` since this process started; this process applies it after a restart. `permissions.toml` edits apply live. |
+
+### `SettingsEdit`
+
+One key to set or remove.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path from the file's root, e.g. `["context", "token_accounting"]` or `["mcp", "docs"]`. Must not be empty or name `schema_version`. |
+| `value` (2) | `google.protobuf.Value` | New value. A JSON object becomes a TOML table; numbers without a fraction become integers. Absent or `null` removes the key. A value must not contain `"<redacted>"`. |
+
+### `UpdateSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | The file to edit. |
+| `edits` (2) | `repeated SettingsEdit` | Edits, applied in order. |
+
 ### `PromptTurn`
 
 A plain user prompt turn.
@@ -3720,6 +3795,16 @@ Kind of a session (ADR-0024).
 | `SESSION_KIND_UNSPECIFIED` | 0 | Unset. On `CreateSessionRequest` it means `SESSION_KIND_PROJECT`; the server never reports it. |
 | `SESSION_KIND_PROJECT` | 1 | A session of a Project: its workdir lies inside the Project's roots (sessions created before Projects existed have no Project). |
 | `SESSION_KIND_TEMPORARY` | 2 | A session of no Project, working in its own fresh scratch directory `$XDG_CACHE_HOME/hya/scratch/<session id>` (fallback `$HOME/.cache/hya/scratch/<session id>`), which hya never deletes. |
+
+### `SettingsFile`
+
+One of the user configuration files.
+
+| Value | Number | Description |
+|---|---|---|
+| `SETTINGS_FILE_UNSPECIFIED` | 0 | Unset sentinel; rejected by `UpdateSettings`. |
+| `SETTINGS_FILE_CONFIG` | 1 | `config.toml`: core backend configuration. |
+| `SETTINGS_FILE_PERMISSIONS` | 2 | `permissions.toml`: permission rules, presets and Project trust. |
 
 ### `TurnState`
 

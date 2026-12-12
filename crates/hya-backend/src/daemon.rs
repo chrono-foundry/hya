@@ -741,11 +741,15 @@ pub(crate) async fn cmd_serve(
         crate::app::startup_trace::mark("store_open", None);
         crate::app::config::first_run_config_bootstrap(false)?;
         let yolo = flags.yolo;
-        let cfg = crate::app::resolve_runtime(flags.model, flags.runtime)
+        let cfg = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
             .await?
             .with_yolo(yolo);
         crate::app::startup_trace::mark("runtime_resolved", None);
         let sel = cfg.settings.builtin_bundles().clone();
+        let settings = crate::app::config::user_settings::SettingsContext::capture(
+            cfg.settings.permissions_store.as_deref(),
+            &flags,
+        );
         let engine = crate::app::ServerEngine::build(store, cfg).await?;
         let mut lock = has_file
             .then(|| {
@@ -770,7 +774,8 @@ pub(crate) async fn cmd_serve(
         }
         let profile = crate::app::config::state_profile()?;
         let mut rt = engine.assemble(|st| {
-            st.with_allowed_hosts(hosts.clone())
+            st.with_user_settings(settings)
+                .with_allowed_hosts(hosts.clone())
                 .with_relay_host(rh.clone())
                 .with_bundle_control(crate::bundle_tooling::admin::BundleManager::new(
                     sel,
