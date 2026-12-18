@@ -1,15 +1,14 @@
 //! Optional workspace revisions supplied by a native driver in the session binding.
 use std::collections::{HashMap, HashSet};
 
-use hya_native_v3_wire::domain::{
-    Event, FileState, MessageId, MessageProjection, Projection, SessionId,
-};
+use hya_domain::domain::{Event, FileState, MessageId, MessageProjection, Projection, SessionId};
 use serde_json::{Value, json};
 
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionEngine, TurnBinding, TurnLease};
+use super::{SessionEngine, TurnLease};
 use crate::core_kernel::CoreError;
+use crate::engine::TurnBinding;
 use crate::tool::host_runtime::{DriverReport, DriverRequest, NativeDriver};
 
 // A host-owned extension key, outside the publisher/name bundle namespace.

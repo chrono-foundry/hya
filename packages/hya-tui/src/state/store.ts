@@ -1,17 +1,23 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { HttpError, type AgentModelState, type BackgroundJob, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
-import { apiOperationNames, operations, type CompletionContext } from "../commands"
+import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
+import { apiOperationNames, operations } from "../apiOperations"
+import type { CompletionContext } from "../commandTypes"
+import { errorLine } from "./errors"
 import { formatBytes, type VimMode } from "../composer/input"
+import { dropLastGrapheme, printable } from "../composer/text"
 import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
 import { extensionManager, type ExtensionInfo } from "../extensions/manager"
-import { isShiftTab, type KeyLike } from "../keys"
-import type { ActiveView } from "../views/views"
+import { isShiftTab, type KeyLike } from "../keyBindings"
+import type { ActiveView, Tone, ToolLine } from "./view"
+
+export type { Tone, ToolLine } from "./view"
+export type { PermissionModeInfo, RespondBody } from "../client"
 import { defaultPaneLayout, normalizePaneFocus, paneLeaves, paneNodes, toggledProjectsSidebar, toggledSidebar, visiblePaneRoot, type PaneKind, type PaneLayout, type SidebarMode, type VisiblePaneOptions } from "./panes"
 
 export { stripTerminalControls }
-export const errorLine = (error: unknown) => (error instanceof HttpError ? error.detail : error instanceof TypeError ? `unavailable: ${error.message}` : error instanceof Error ? error.message : String(error)).split(/\r?\n/).map((p) => stripTerminalControls(p).trim()).find(Boolean) ?? "unknown error"
+export { errorLine }
 
 export interface PickerRow { id: string; label: string; shortcut?: string; name?: string; detail?: string; tag?: string; current?: boolean }
 export interface PickerAction { id: string; key: string; ctrl?: boolean; label: string; prompt: "value" | "confirm" | "none"; confirmText?: string; disabled?: (row: PickerRow) => string | undefined }
@@ -28,12 +34,11 @@ export const pickerRows = (s: PickerState) => pickerMatches(s.rows, s.query), pi
 export const pickerWindow = (count: number, index: number, height: number) => { if (count <= height) return { start: 0, end: count }; const start = Math.min(Math.max(0, index - height + 1), count - height); return { start, end: start + height } }
 const toList = (s: PickerState): PickerState => ({ ...s, mode: "list", actionRow: undefined, actionId: undefined, editValue: undefined, confirmText: undefined })
 const withQuery = (s: PickerState, query: string): PickerState => ({ ...s, query, index: query ? 0 : currentIdx(s.rows) })
-const printable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   if (state.mode === "rename" || state.mode === "confirm") {
     if (key.name === "escape") return { type: "update", state: toList(state) }
     if (isEnter(key)) { const row = state.rows.find((c) => c.id === state.actionRow); return row ? { type: "commit", id: state.actionId ?? "", row, ...(state.mode === "rename" ? { value: state.editValue ?? "" } : {}) } : { type: "update", state: toList(state) } }
-    if (state.mode === "rename") return key.name === "backspace" ? { type: "update", state: { ...state, editValue: (state.editValue ?? "").slice(0, -1) } } : printable(key) ? { type: "update", state: { ...state, editValue: (state.editValue ?? "") + key.sequence } } : { type: "none" }
+    if (state.mode === "rename") return key.name === "backspace" ? { type: "update", state: { ...state, editValue: dropLastGrapheme(state.editValue ?? "") } } : printable(key) ? { type: "update", state: { ...state, editValue: (state.editValue ?? "") + key.sequence } } : { type: "none" }
     return { type: "none" }
   }
   const rows = pickerRows(state), action = !key.meta && !key.shift ? (state.actions ?? []).find((a) => a.key === key.name && Boolean(a.ctrl) === Boolean(key.ctrl)) : undefined
@@ -48,10 +53,9 @@ export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   if (key.name === "up" || (key.name === "tab" && key.shift)) return rows.length ? { type: "update", state: { ...state, index: (state.index - 1 + rows.length) % rows.length } } : { type: "none" }
   if (key.name === "down" || key.name === "tab") return rows.length ? { type: "update", state: { ...state, index: (state.index + 1) % rows.length } } : { type: "none" }
   if (state.description) return { type: "none" }
-  return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, state.query.slice(0, -1)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
+  return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, dropLastGrapheme(state.query)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
 }
 
-export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
 export const defaultMode = "default", bypassConfirmText = "Enable bypass? Tools can run without permission prompts · Enter confirms · Esc cancels"
 export const builtinModes: readonly PermissionModeInfo[] = [
   { id: defaultMode, title: "Default", description: "Allow workspace reads and ask for other actions.", source: "builtin" },
@@ -108,19 +112,18 @@ export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: f
 export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
 export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
   if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
-  // Full ProtoJSON session snapshots omit booleans when false.
-  const merged: SessionInfo = { ...current, ...row, busy: row.busy ?? false }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; if (!row.reloadPending) delete merged.reloadPending; if (!row.serverUpdateAvailable) delete merged.serverUpdateAvailable; if (!row.pinnedServerInstance) delete merged.pinnedServerInstance; if (!row.ownCost) delete merged.ownCost; if (!row.totalCost) delete merged.totalCost; if (row.instructions === undefined) delete merged.instructions; return merged
+  // This is a full ProtoJSON snapshot. Omitted fields have their default
+  // values, including fields the server cleared since the previous row.
+  return { ...row, busy: row.busy ?? false }
 }
 export const isSessionPinnedToOlderGeneration = (s: SessionInfo | undefined): boolean => Boolean(s && (s.reloadPending || s.bundlesOutdated || (s.runtimeGeneration && s.latestGeneration && s.runtimeGeneration !== s.latestGeneration)))
 
-type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
 export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
 export interface PromptOption { label: string; digit?: number; detail?: string; choice: PromptChoice }
 export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number; step?: { index: number; count: number } }
 export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[]; questionAnswers?: QuestionAnswers }
 /** Answers to the leading questions of each pending multi-question ask. */
 export type QuestionAnswers = Record<string, string[]>
-export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true; unsupportedReason?: string } } | { questionBatch: { answers: { labels: string[] }[] } }
 export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
 export const promptBodyLines = 8
 const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
@@ -515,7 +518,18 @@ export class TranscriptOverlay {
     return base
   }
   markLiveLost() { for (const m of this.byId.values()) for (const p of m.parts.values()) if (!p.durable) p.liveLost = true }
-  turnEnd(userMessage: string): FinishedInfo | undefined { let after = false; for (const m of this.byId.values()) { if (m.id === userMessage) { after = true; continue }; if (after && m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) return { message: m.id, role: m.role, finish: m.finish, ...(m.cause ? { cause: m.cause } : {}) } } }
+  turnEnd(userMessage: string, projection?: MessageInfo[]): FinishedInfo | undefined {
+    let after = false
+    for (const m of projection ? this.messages(projection) : this.byId.values()) {
+      if (m.id === userMessage) { after = true; continue }
+      if (!after) continue
+      if (m.role === "ROLE_USER") return
+      if (m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) {
+        const cause = this.byId.get(m.id)?.cause
+        return { message: m.id, role: m.role, finish: m.finish, ...(cause ? { cause } : {}) }
+      }
+    }
+  }
   prune(projection: MessageInfo[]) { for (const m of projection) if (m.finish) this.byId.delete(m.id) }
   messages(projection = emptyProjection): MessageInfo[] { if (!this.byId.size) return projection; const out = projection.map((r) => { const live = this.byId.get(r.id); return live && !r.finish ? publishMessage(live, r) : r }), ids = new Set(projection.map((r) => r.id)); for (const [id, live] of this.byId) if (!ids.has(id)) out.push(publishMessage(live, undefined)); return out }
   lastMessageId(projection: MessageInfo[]) { const ids = new Set(projection.map((m) => m.id)); let last = projection.at(-1)?.id ?? ""; for (const id of this.byId.keys()) if (!ids.has(id)) last = id; return last }
@@ -525,8 +539,6 @@ export class TranscriptOverlay {
 
 const builtinTools = new Set(["bash", "job", "read", "edit", "write", "apply_patch", "grep", "glob", "ls", "lsp", "webfetch", "websearch", "skill", "ask_user", "todo__update_content", "todo", "todo__read", "todo__write", "todo__update", "todo__update_status", "todo__replace", "todo__add", "todo__remove", "todo__clear"])
 export type ToolStatus = "pending" | "running" | "done" | "failed"
-export type Tone = "fg" | "muted" | "add" | "remove" | "hunk" | "error"
-export interface ToolLine { text: string; tone: Tone }
 export interface ToolCardView { tool: string; status: ToolStatus; summary: string; displayArgs?: string; args?: string; duration?: string; error?: string; body: ToolLine[]; output?: ToolLine[]; resultJson?: string; command?: string }
 export const toolBodyLines = 12
 const toolCardParsedArgs = new WeakMap<ToolCardView, { has: boolean; value: unknown }>()
@@ -548,11 +560,12 @@ function clippedTextLines(t: string, max = toolBodyLines, tone: Tone = "muted"):
   const tail: ToolLine[] = []; let end = s.length
   for (let i = 0; i < tailCount; i++) {
     const prev = s.lastIndexOf("\n", end - 1)
-    if (prev < pos - 1) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
+    if (prev < pos) return clipLines(s.split("\n").map((text) => ({ text, tone })), max)
     tail.push({ text: s.slice(prev + 1, end), tone }); end = prev
   }
   tail.reverse()
   let hidden = 1; for (let i = pos; i < end; i++) if (s.charCodeAt(i) === 10) hidden++
+  if (hidden === 1) return [...head, { text: s.slice(pos, end), tone }, ...tail]
   return [...head, { text: `… ${hidden} lines hidden`, tone: "muted" }, ...tail]
 }
 export const toolStatus = (s?: string): ToolStatus => s === "TOOL_EXECUTION_STATE_RUNNING" ? "running" : s === "TOOL_EXECUTION_STATE_OK" ? "done" : s === "TOOL_EXECUTION_STATE_ERROR" ? "failed" : "pending"
@@ -718,6 +731,20 @@ export const reasoningPreview = (text: string) => {
   return line.replace(/^\s*(?:#+|[-*+]|\d+[.)]|>)\s+/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim()
 }
 export const formatElapsed = (ms: number) => { const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), p = (n: number) => String(n).padStart(2, "0"); return h > 0 ? `${h}:${p(m)}:${p(t % 60)}` : `${m}:${p(t % 60)}` }
+/** A model round the engine will send again after a provider error (`hya/engine` `round_retry`). */
+export type RoundRetry = { session: string; attempt: number; maxAttempts: number; retryAt: number; error: string }
+export function roundRetryOf(e: StreamEvent, now: number): RoundRetry | undefined {
+  const x = e.extensionEvent
+  if (x?.bundle !== "hya/engine" || x.kind !== "round_retry" || !x.payload || typeof x.payload !== "object") return undefined
+  const p = x.payload as Record<string, unknown>, num = (k: string) => { const v = Number(p[k]); return Number.isFinite(v) && v >= 0 ? v : 0 }
+  return { session: x.sessionId || e.session || "", attempt: num("attempt"), maxAttempts: num("max_attempts"), retryAt: now + num("wait_ms"), error: typeof p.error === "string" ? p.error : "" }
+}
+/** The retry ends once the round produces output or the turn ends. */
+export const endsRoundRetry = (e: StreamEvent, r: RoundRetry) => (!e.session || e.session === r.session) && !!(e.partStarted || e.messageFinished || e.errorReported)
+export function retryText(r: RoundRetry, now: number): string {
+  const s = Math.ceil((r.retryAt - now) / 1000), first = r.error.split("\n", 1)[0]!.trim(), err = first.length > 80 ? `${first.slice(0, 79)}…` : first
+  return `${s > 0 ? `Retrying in ${formatElapsed(s * 1000)}` : "Retrying"} (attempt ${r.attempt}/${r.maxAttempts})${err ? ` · ${err}` : ""}`
+}
 export function activityText(state: AppState): string | undefined {
   const prompt = currentPrompt(state); if (prompt) return prompt.view.kind === "question" ? "Waiting for an answer" : "Waiting for approval"
   if (!state.selected) return undefined
@@ -767,7 +794,7 @@ export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "
   }
   return undefined
 }
-export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const r = s.roundRetry, act = r && r.session === s.selected?.id && !currentPrompt(s) ? retryText(r, now) : activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
@@ -795,7 +822,7 @@ const initialState = () => ({
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
   gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
   permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
-  modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
+  modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined, roundRetry: undefined as RoundRetry | undefined,
   backend: undefined as BackendInfo | undefined, web: undefined as WebInfo | undefined, projects: [] as ProjectInfo[], projectsError: undefined as string | undefined,
   activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, remoteVisitor: false, remoteProgress: undefined as string | undefined, projectsFocus: false,
   extensionOverlay: undefined as string | undefined, sessionsPickerAllProjects: false, webTab: false,

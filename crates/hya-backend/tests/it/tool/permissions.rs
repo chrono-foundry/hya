@@ -15,7 +15,6 @@ use hya_backend::tool::{
     PermissionToolCall, ProjectScope, RememberScope, Resource, Tool, ToolCtx, ToolError,
 };
 use hya_native_v3_wire::domain::SessionId;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -551,17 +550,7 @@ enum Target {
 struct ScopedTool(Target);
 
 impl Tool for ScopedTool {
-    fn name(&self) -> &str {
-        "scoped"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new("scoped"),
-            description: "scoped".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!("scoped", "scoped");
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -677,7 +666,7 @@ async fn project_roots_enforce_second_root_outside_symlink_and_bypass() {
 }
 
 fn job_input_is_gated_like_a_shell_command() {
-    use hya_backend::core_kernel::kernel::tools as kt;
+    use hya_builtins::tools as kt;
     let registry = hya_backend::tool::ToolRegistry::default();
     kt::register_standard_tool(&registry, kt::job_tool());
     let job = registry.resolve("job").unwrap();
@@ -733,7 +722,7 @@ fn hash_inside_parameter_expansion_is_not_a_comment() {
     // An unquoted comment fails closed: only an exact or regex rule allows it.
     assert_ne!(eval(&allow_only, "git diff # note"), Mode::Allow);
 
-    use hya_backend::core_kernel::kernel::tools as kt;
+    use hya_builtins::tools as kt;
     let registry = hya_backend::tool::ToolRegistry::default();
     kt::register_standard_tool(&registry, kt::job_tool());
     let input = registry
@@ -2444,7 +2433,7 @@ fn shell_analysis_is_bounded_on_a_worker_stack() {
 /// syntax (`HEAD~1`, `HEAD^!`, `@{u}`) stays literal.
 #[test]
 fn terminal_input_needs_more_than_a_prefix_rule() {
-    use hya_backend::core_kernel::kernel::tools as kt;
+    use hya_builtins::tools as kt;
     let registry = hya_backend::tool::ToolRegistry::default();
     kt::register_standard_tool(&registry, kt::job_tool());
     let job = registry.resolve("job").unwrap();
@@ -2519,7 +2508,7 @@ fn terminal_input_needs_more_than_a_prefix_rule() {
 /// a second prompt, on a plain plane and on a session-compiled one.
 #[tokio::test]
 async fn terminal_input_check_keeps_prefix_rules_off_and_prompts_once() {
-    use hya_backend::core_kernel::kernel::tools as kt;
+    use hya_builtins::tools as kt;
     // `None` when the check waits for an answer, that is, it prompted.
     async fn typed(plane: &PermissionPlane, text: &str) -> Option<Result<(), PermissionError>> {
         tokio::time::timeout(

@@ -1,4 +1,4 @@
-//! Headless execution: signals, runtime composition, JSONL streaming, routed SDK, and drivers.
+//! Headless execution, runtime composition, JSONL streaming, routed SDK and drivers.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Read as _, Write};
@@ -7,118 +7,20 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Projection, SessionId};
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{BuiltSessionEngine, open_store, prepare_driver, run_headless_lead};
+use crate::app::{BuiltSessionEngine, RunFlags, open_store, prepare_driver, run_headless_lead};
 use crate::cli_args::Cli;
 use crate::engine::{AgentSpec, CreateSession, render_transcript};
-use crate::plugin::child_io::exit_with_child_cleanup;
+use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
+use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
+use hya_engine::core_kernel::kernel::round_retry::{self as retry, RoundRetry};
 
 const POLL: Duration = Duration::from_millis(250);
-const SIGQUIT_EXIT_CODE: i32 = 128 + libc::SIGQUIT;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RunFlags {
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) runtime: crate::app::RuntimeFlags,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StopSignal {
-    Interrupt,
-    Terminate,
-}
-impl StopSignal {
-    fn cause(self) -> FinishCause {
-        if self == Self::Interrupt {
-            FinishCause::UserCancel
-        } else {
-            FinishCause::Shutdown
-        }
-    }
-    fn code(self) -> i32 {
-        if self == Self::Interrupt { 130 } else { 143 }
-    }
-}
-pub(crate) fn exit_stopped(s: StopSignal) -> ! {
-    let _ = std::io::stdout().flush();
-    exit_with_child_cleanup(s.code());
-}
-pub(crate) fn exit_if_stopped(s: Option<StopSignal>) {
-    if let Some(s) = s {
-        exit_stopped(s);
-    }
-}
-
-pub(crate) struct Signals {
-    int: Signal,
-    term: Signal,
-    quit: Signal,
-    hup: Option<Signal>,
-}
-pub(crate) type StopSignals = Signals;
-pub(crate) type HangupSignals = Signals;
-
-impl Signals {
-    pub(crate) fn install() -> Result<Self> {
-        Ok(Self {
-            int: signal(SignalKind::interrupt())?,
-            term: signal(SignalKind::terminate())?,
-            quit: signal(SignalKind::quit())?,
-            hup: signal(SignalKind::hangup()).ok(),
-        })
-    }
-    pub(crate) async fn recv(&mut self) -> StopSignal {
-        if self.recv_sig().await == libc::SIGINT {
-            StopSignal::Interrupt
-        } else {
-            StopSignal::Terminate
-        }
-    }
-    pub(crate) async fn recv_sig(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = self.int.recv() => libc::SIGINT,
-            _ = self.term.recv() => libc::SIGTERM,
-            _ = async { if let Some(h) = &mut self.hup { h.recv().await; } else { std::future::pending::<()>().await; } } => libc::SIGHUP,
-        }
-    }
-    pub(crate) async fn guard_drain<T>(
-        &mut self,
-        st: &SessionStore,
-        already: bool,
-        fut: impl Future<Output = T>,
-    ) -> T {
-        tokio::select! {
-            biased;
-            sig = self.recv() => {
-                if already && sig == StopSignal::Interrupt {
-                    eprintln!("hya: interrupted again; exiting without finishing the drain");
-                }
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(sig);
-            }
-            out = fut => out,
-        }
-    }
-    pub(crate) async fn drain_store_on_exit(&mut self, st: &SessionStore, already: bool) {
-        self.guard_drain(
-            st,
-            already,
-            st.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT),
-        )
-        .await;
-    }
-}
-
 struct HeadlessRt {
     built: BuiltSessionEngine,
     agent: AgentSpec,
@@ -156,13 +58,13 @@ impl HeadlessRt {
                 rt.settings.set_builtin_bundles(sel);
                 (rt, false, false)
             } else {
-                crate::app::config::first_run_config_bootstrap(false)?;
+                crate::app::config::first_run_config_bootstrap()?;
                 let rt = crate::app::resolve_runtime(flags.model, flags.runtime).await?;
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
             };
             if matches!(launch, Launch::FreshRun) {
-                rt.settings.permission_mode = crate::app::config::RuntimePermissionMode::Headless;
+                rt.settings.set_headless();
             }
             let rt = rt.with_yolo(yolo);
             let agent = crate::app::agent_for_runtime(&rt, None)?;
@@ -226,7 +128,7 @@ impl HeadlessRt {
             let a = &mut self.agent;
             a.workdir = crate::engine::catalog_scope::canonical_project_path(&a.workdir)?;
             eng.validate_scope_trust(&a.workdir, &[])?;
-            let st = eng.store();
+            let st = self.built.store();
             let proj = match crate::engine::catalog_scope::resolve_project(st, &a.workdir).await? {
                 Some(p) => p,
                 None => {
@@ -255,7 +157,7 @@ impl HeadlessRt {
                 model,
                 workdir: a.workdir.to_string_lossy().into_owned(),
                 project: Some(proj.id),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::domain::SessionKind::Project,
                 additional_roots: Vec::new(),
             })
             .await?
@@ -267,29 +169,28 @@ impl HeadlessRt {
         Ok(s)
     }
 
-    async fn run_work<T>(
+    // Build work in its pinned slot, then borrow it for the race and drain.
+    async fn run_work<T, F: Future<Output = T>>(
         &self,
         sigs: &mut Signals,
         cancel: &CancellationToken,
-        work: impl Future<Output = T>,
+        work: impl FnOnce() -> F,
     ) -> (T, Option<StopSignal>) {
-        tokio::pin!(work);
+        let mut work = std::pin::pin!(work());
         let stop = tokio::select! { out = &mut work => return (out, None), s = sigs.recv() => s };
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
-        let st = self.built.engine().store().clone();
-        let out = tokio::select! {
-            (out, _, ()) = async { tokio::join!(&mut work, self.built.drain_turns(stop.cause()), crate::tool::deadline::shutdown_background_jobs()) } => out,
-            _ = sigs.quit.recv() => exit_with_child_cleanup(SIGQUIT_EXIT_CODE),
-            _ = sigs.int.recv() => {
-                eprintln!("hya: interrupted again; exiting without finishing the drain");
-                let _ = std::io::stdout().flush();
-                crate::tool::deadline::shutdown_background_jobs().await;
-                st.drain_and_report_exit(Duration::ZERO).await;
-                exit_stopped(StopSignal::Interrupt);
-            }
-        };
+        let st = self.built.store();
+        let (out, _, ()) = sigs
+            .guard_turns(st, || async {
+                tokio::join!(
+                    &mut work,
+                    self.built.drain_turns(stop.cause()),
+                    shutdown_background_jobs()
+                )
+            })
+            .await;
         (out, Some(stop))
     }
 
@@ -308,16 +209,8 @@ impl HeadlessRt {
     }
 }
 
-pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrustStatus {
-    let t = cli
-        .trust
-        .as_deref()
-        .and_then(crate::app::config::ProjectTrust::parse);
-    crate::app::config::set_cli_trust_override(t);
-    t
-}
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::admin::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, cli.trust_override())
 }
 
 struct JsonStream<W: Write> {
@@ -364,13 +257,25 @@ impl<W: Write> JsonStream<W> {
         self.print(env)?;
         Ok(())
     }
+    /// The stream's unprinted events. Lists sequence numbers first, so a stream
+    /// the live feed kept complete decodes nothing. A single session decodes
+    /// from its first unprinted event; a tree still replays whole.
     async fn replay(&self, st: &SessionStore, bounded: bool) -> Result<Vec<Envelope>, StoreError> {
         let (t, is_tree) = (st.read_timeout(), self.tree.is_some());
         let fut = async {
+            let seqs = if is_tree {
+                st.tree_event_seqs(self.root).await?
+            } else {
+                st.event_seqs(self.root).await?
+            };
+            let Some(first) = seqs.into_iter().find(|s| !self.printed.contains(&s.0)) else {
+                return Ok(Vec::new());
+            };
             if is_tree {
                 st.replay_tree(self.root).await
             } else {
-                st.replay(self.root).await
+                st.replay_page(self.root, first.0.saturating_sub(1), 0)
+                    .await
             }
         };
         if !bounded {
@@ -496,6 +401,30 @@ fn sdk_client(url: &str) -> Result<(Sdk, String)> {
         wd,
     ))
 }
+/// Admit `kind` in `session` as a turn that stays open until the background
+/// work it leaves behind (finite jobs, subagents) has finished and its
+/// wake-up turns ran (`CreateTurnRequest.await_background_work`). `None`:
+/// the daemon predates that field and admitted nothing.
+pub(crate) async fn create_turn_awaiting_work(
+    sdk: &Sdk,
+    session: &str,
+    kind: pb::create_turn_request::Kind,
+) -> std::result::Result<Option<pb::TurnInfo>, SdkError> {
+    let req = pb::CreateTurnRequest {
+        session: session.into(),
+        kind: Some(kind),
+        await_background_work: true,
+    };
+    match sdk.create_turn_request(&req).await {
+        Err(SdkError::Api { code, message })
+            if code == "invalid_argument" && message.contains("awaitBackgroundWork") =>
+        {
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 async fn create_remote_session(sdk: &Sdk, wd: &str, model: Option<String>) -> Result<String> {
     let req = pb::CreateSessionRequest {
         model: model.unwrap_or_default(),
@@ -576,6 +505,62 @@ impl Asks {
     }
 }
 
+/// The stderr line for a model round the engine will retry, so a text-mode
+/// run that waits on provider retries does not look stuck.
+fn retry_text(r: RoundRetry) -> String {
+    if r.error.is_empty() {
+        format!("hya: {}", r.summary())
+    } else {
+        format!("hya: {}: {}", r.summary(), r.error)
+    }
+}
+
+fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
+    let Event::Extension {
+        session: s,
+        bundle,
+        kind,
+        payload,
+    } = &env.event
+    else {
+        return None;
+    };
+    RoundRetry::parse(bundle, kind, payload)
+        .filter(|_| *s == session)
+        .map(retry_text)
+}
+
+fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
+    let Some(pb::stream_event::Payload::ExtensionEvent(x)) = &ev.payload else {
+        return None;
+    };
+    if x.bundle != retry::BUNDLE || x.kind != retry::KIND {
+        return None;
+    }
+    let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+    RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text)
+}
+
+/// Prints retry lines for `session` from the live bus until aborted.
+fn print_retries(
+    mut rx: broadcast::Receiver<Envelope>,
+    session: SessionId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(e) => {
+                    if let Some(l) = retry_line(&e, session) {
+                        eprintln!("{l}");
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>, u64)> {
     let r = sdk.list_raw_events(id, since).await.map_err(sdk_err)?;
     let envs = r
@@ -599,19 +584,28 @@ async fn routed_exec(
     let id = if let Some(ex) = session {
         ex
     } else if cont {
-        sdk.list_sessions(None)
-            .await
-            .map_err(sdk_err)?
-            .sessions
-            .into_iter()
-            .filter(|s| s.parent.is_empty() && s.workdir == wd)
-            .max_by_key(|s| {
-                s.time_created
-                    .as_ref()
-                    .map_or((0, 0), |t| (t.seconds, t.nanos))
-            })
-            .map(|s| s.id)
-            .with_context(|| format!("no active session found for {wd} to --continue"))?
+        // The server lists sessions newest first, so the first match is the latest.
+        let mut page = pb::PageRequest {
+            limit: 500,
+            ..Default::default()
+        };
+        loop {
+            let resp = sdk
+                .list_sessions(Some(page.clone()))
+                .await
+                .map_err(sdk_err)?;
+            if let Some(s) = resp
+                .sessions
+                .into_iter()
+                .find(|s| s.parent.is_empty() && s.workdir == wd)
+            {
+                break s.id;
+            }
+            let Some(info) = resp.page.filter(|p| p.has_more) else {
+                bail!("no active session found for {wd} to --continue");
+            };
+            page.cursor = info.next_cursor;
+        }
     } else {
         create_remote_session(&sdk, &wd, model).await?
     };
@@ -624,11 +618,26 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
+    // Text mode reports only this run's retries, not a resumed session's history.
+    let mut retries_since = if json {
+        None
+    } else {
+        Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
+    };
     let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
         text: prompt,
         ..Default::default()
     });
-    let turn = sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id;
+    // The server keeps the turn open until the jobs and subagents it starts
+    // have reported, as `exec` waits for them in process; an older daemon
+    // ends it with the model's reply.
+    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone())
+        .await
+        .map_err(sdk_err)?
+    {
+        Some(t) => (t.id, true),
+        None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
+    };
     let mut sigs = Signals::install()?;
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
     let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
@@ -640,12 +649,22 @@ async fn routed_exec(
             }
             p.out.flush()?;
             since = next;
+        } else if let Some(from) = retries_since
+            && let Ok(r) = sdk.list_events(&id, from).await
+        {
+            for l in r.events.iter().filter_map(remote_retry_line) {
+                eprintln!("{l}");
+            }
+            retries_since = Some(r.next_seq.max(from));
         }
         asks.reject_pending(&sdk).await;
         tokio::select! {
             info = sdk.wait_turn(&id, &turn, POLL) => {
                 let info = info.map_err(sdk_err)?;
                 if matches!(pb::TurnState::try_from(info.state), Ok(pb::TurnState::Finished | pb::TurnState::Failed | pb::TurnState::Cancelled)) { break info; }
+                // A turn awaiting background work stays running until that work
+                // has reported; the session is not busy while it waits for it.
+                if follow && info.state == pb::TurnState::Running as i32 { idle = 0; continue; }
                 idle = if sdk.get_session(&id).await.map_or(true, |r| r.busy) { 0 } else { idle.saturating_add(1) };
                 if idle >= 4 { break info; }
             }
@@ -664,7 +683,7 @@ async fn routed_exec(
     };
     let failed = info.state == pb::TurnState::Failed as i32;
     if let Some(mut p) = printer.take() {
-        for e in &replay_remote(&sdk, &id, 0).await?.0 {
+        for e in &replay_remote(&sdk, &id, since).await?.0 {
             p.print(e)?;
         }
         p.out.flush()?;
@@ -728,17 +747,19 @@ pub(crate) fn read_prompt_arg(mut prompt: String) -> Result<String> {
     Ok(prompt)
 }
 
-async fn race_start<T>(
+// Construct the future in select! so it has a single slot and is dropped
+// before the signal arm begins shutdown.
+async fn race_start<T, F: Future<Output = Result<T>>>(
     sigs: &mut Signals,
     st: &SessionStore,
-    fut: impl Future<Output = Result<T>>,
+    start: impl FnOnce() -> F,
 ) -> Result<T> {
     tokio::select! {
-        r = fut => r,
+        r = start() => r,
         stop = sigs.recv() => {
             eprintln!("hya: stopping — draining store before exit");
             sigs.drain_store_on_exit(st, true).await;
-            crate::tool::deadline::shutdown_background_jobs().await;
+            shutdown_background_jobs().await;
             exit_stopped(stop);
         }
     }
@@ -799,32 +820,34 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut fb = None;
-                for row in list {
-                    let p = store.read_projection_shared(row.session).await?;
-                    if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
-                        continue;
-                    }
-                    if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        fb = Some(row.session);
-                        break;
-                    }
-                    fb.get_or_insert(row.session);
-                }
-                Some(fb.context("no active session found to --continue")?)
+                // The newest unarchived root of this directory, read from placements
+                // without folding any session's log.
+                let places = store.session_placements().await?;
+                let matched = list.into_iter().find(|row| {
+                    places
+                        .get(&row.session)
+                        .is_some_and(|p| p.parent.is_none() && !p.archived && p.workdir == cwd)
+                });
+                Some(
+                    matched
+                        .context("no active session found to --continue")?
+                        .session,
+                )
             } else {
                 None
             };
-            cmd_exec(
-                run.prompt,
-                store,
-                flags,
-                run.output,
-                run.time_budget,
-                existing,
-                run.actions,
-            )
-            .await
+            let context =
+                crate::tool::deadline::RunContext::new(run.time_budget.map(Duration::from_secs));
+            context
+                .scope(cmd_exec(
+                    run.prompt,
+                    store,
+                    flags,
+                    run.output,
+                    existing,
+                    run.actions,
+                ))
+                .await
         }
     }
 }
@@ -834,33 +857,25 @@ async fn cmd_exec(
     store: SessionStore,
     flags: RunFlags,
     output: ExecOutput,
-    budget: Option<u64>,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
-    if let Some(secs) = budget {
-        crate::tool::deadline::install(Duration::from_secs(secs));
-    }
     let es = store.clone();
     let launch = if existing.is_some() {
         Launch::Configured
     } else {
         Launch::FreshRun
     };
-    let mut rt = match race_start(&mut sigs, &es, HeadlessRt::start(store, flags, launch)).await {
+    let mut rt = match race_start(&mut sigs, &es, || HeadlessRt::start(store, flags, launch)).await
+    {
         Ok(r) => r,
         Err(e) => {
-            sigs.guard_drain(
-                &es,
-                false,
-                crate::tool::deadline::shutdown_background_jobs(),
-            )
-            .await;
+            sigs.guard_drain(&es, false, shutdown_background_jobs).await;
             return Err(e);
         }
     };
-    let session = match race_start(&mut sigs, &es, rt.open_session(existing, "headless")).await {
+    let session = match race_start(&mut sigs, &es, || rt.open_session(existing, "headless")).await {
         Ok(s) => s,
         Err(e) => {
             let _ = rt.shutdown().await;
@@ -873,41 +888,47 @@ async fn cmd_exec(
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
         let mut jp = (output != ExecOutput::Transcript).then(|| {
-            let ts = (output == ExecOutput::TreeJson).then(|| eng.store().clone());
+            let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
             let js = JsonStream::new(std::io::stdout(), session, ts);
             (
-                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, eng.store().clone())),
+                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
+        let retries = (output == ExecOutput::Transcript).then(|| {
+            let rx = eng
+                .bus()
+                .subscribe_filtered(std::sync::Arc::new(move |e: &Envelope| {
+                    matches!(&e.event, Event::Extension { session: s, bundle, kind, .. }
+                    if *s == session && bundle == retry::BUNDLE && kind == retry::KIND)
+                }));
+            print_retries(rx, session)
+        });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
-            .run_work(
-                &mut sigs,
-                &cancel,
-                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt),
-            )
+            .run_work(&mut sigs, &cancel, || {
+                run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
+            })
             .await;
+        if let Some(t) = retries {
+            t.abort();
+        }
         let stopped = stop.is_some();
-        sigs.guard_drain(
-            &es,
-            stopped,
-            crate::tool::deadline::shutdown_background_jobs(),
-        )
-        .await;
+        sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+            .await;
         if !stopped {
             let cause = if turn.is_err() {
                 FinishCause::LeaderFailed
             } else {
                 FinishCause::Shutdown
             };
-            sigs.guard_drain(&es, false, rt.built.drain_turns(cause))
+            sigs.guard_drain(&es, false, || rt.built.drain_turns(cause))
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
-            let st = eng.store().clone();
-            sigs.guard_drain(&es, stopped, async move {
+            let st = rt.built.store().clone();
+            sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await
                     .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))??
@@ -917,7 +938,7 @@ async fn cmd_exec(
             .await?;
         } else if turn.is_ok() {
             let proj = sigs
-                .guard_drain(&es, stopped, eng.read_projection_shared(session))
+                .guard_drain(&es, stopped, || eng.read_projection_shared(session))
                 .await?;
             print!("{}", render_transcript(&proj));
             let _ = std::io::stdout().flush();
@@ -926,17 +947,16 @@ async fn cmd_exec(
     }
     .await;
     let stopped = body.as_ref().ok().is_some_and(|(_, s)| s.is_some());
-    let shut = sigs.guard_drain(&es, stopped, rt.shutdown()).await;
-    sigs.guard_drain(
-        &es,
-        stopped,
-        crate::tool::deadline::shutdown_background_jobs(),
-    )
-    .await;
+    let shut = sigs.guard_drain(&es, stopped, || rt.shutdown()).await;
+    sigs.guard_drain(&es, stopped, shutdown_background_jobs)
+        .await;
     let (turn, stop) = body?;
     shut?;
     exit_if_stopped(stop);
-    turn?;
+    ensure!(
+        turn? != FinishReason::Error,
+        "run turn: provider returned an error"
+    );
     Ok(())
 }
 
@@ -947,11 +967,9 @@ pub(crate) async fn cmd_driver(
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
-    let mut rt = race_start(
-        &mut sigs,
-        &st,
-        HeadlessRt::start(st.clone(), flags, Launch::FreshRun),
-    )
+    let mut rt = race_start(&mut sigs, &st, || {
+        HeadlessRt::start(st.clone(), flags, Launch::FreshRun)
+    })
     .await?;
     let session = match rt.open_session(None, "headless").await {
         Ok(s) => s,
@@ -969,7 +987,7 @@ pub(crate) async fn cmd_driver(
         args,
     };
     let res = match prepare_driver(&rt.built, driver, req, cancel.clone()) {
-        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, w).await),
+        Ok(w) => Ok(rt.run_work(&mut sigs, &cancel, || w).await),
         Err(e) => Err(e),
     };
     let shut = rt.shutdown().await;
@@ -988,14 +1006,14 @@ pub(crate) async fn cmd_database_api(
     args: serde_json::Value,
     flags: RunFlags,
 ) -> Result<()> {
-    let db_path = crate::resolve_default_db(cli.db.as_deref())?;
+    let db_path = crate::app::config::state::resolve_default_db(cli.db.as_deref())?;
     crate::store::validate_database_arg(&db_path)?;
     let cmd = db_cfg.command.as_str();
     if db_cfg.read {
         let cwd = std::env::current_dir()?;
         let proj = if !db_path.is_empty() && std::path::Path::new(&db_path).try_exists()? {
             crate::engine::catalog_scope::resolve_project(
-                &crate::admin::open_ro_store(&db_path).await?,
+                &crate::app::open_ro_store(&db_path).await?,
                 &cwd,
             )
             .await?
@@ -1014,9 +1032,8 @@ pub(crate) async fn cmd_database_api(
             body,
             cwd.clone(),
             roots,
-            r.bare,
-            r.bundles.as_deref(),
-            r.pure,
+            r,
+            &crate::app::bundle_registry::installed(),
         )
         .await?
         {
@@ -1112,7 +1129,7 @@ pub(crate) async fn cmd_bundle_api(
 ) -> Result<()> {
     let body = jobj! { "args": args, "cwd": std::env::current_dir()?.to_string_lossy() };
     let (es, mut sigs) = (store.clone(), Signals::install()?);
-    let (mut rt, call, created) = race_start(&mut sigs, &es, async {
+    let (mut rt, call, created) = race_start(&mut sigs, &es, || async {
         let launch = if offline {
             Launch::Offline
         } else {
@@ -1166,7 +1183,7 @@ pub(crate) async fn cmd_bundle_api(
     let eng = rt.built.engine();
     let cancel = CancellationToken::new();
     let (reply, stop) = rt
-        .run_work(&mut sigs, &cancel, eng.invoke_bundle_api(call))
+        .run_work(&mut sigs, &cancel, || eng.invoke_bundle_api(call))
         .await;
     let unused = match created {
         Some((s, seq))
@@ -1181,7 +1198,8 @@ pub(crate) async fn cmd_bundle_api(
         }
         _ => Ok(None),
     };
-    sigs.guard_drain(&es, stop.is_some(), rt.shutdown()).await?;
+    sigs.guard_drain(&es, stop.is_some(), || rt.shutdown())
+        .await?;
     exit_if_stopped(stop);
     if let Some(s) = unused? {
         es.delete_session(s).await?;
@@ -1210,7 +1228,7 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_domain::domain::EventSeq;
 
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {
@@ -1258,7 +1276,7 @@ mod tests {
             }
             assert_eq!(sigs.recv().await, StopSignal::Interrupt);
             eprintln!("draining");
-            sigs.guard_drain(&store, true, std::future::pending::<()>())
+            sigs.guard_drain(&store, true, std::future::pending::<()>)
                 .await;
             unreachable!();
         }
@@ -1337,5 +1355,29 @@ mod tests {
                 && !p.print(&env(3, s)).unwrap()
         );
         assert_eq!(String::from_utf8(p.out).unwrap().lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn json_catch_up_decodes_only_from_the_first_unprinted_event() {
+        let st = SessionStore::connect_memory().await.unwrap();
+        let (s, other) = (SessionId::new(), SessionId::new());
+        for i in 0..4 {
+            for id in [s, other] {
+                let title = Event::SessionTitled {
+                    session: id,
+                    title: format!("t{i}"),
+                };
+                st.append_events(id, vec![title]).await.unwrap();
+            }
+        }
+        let all = st.replay(s).await.unwrap();
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        for e in &all {
+            p.print(e).unwrap();
+        }
+        assert!(p.replay(&st, true).await.unwrap().is_empty());
+        p.printed.remove(&all[1].seq.0);
+        let seqs = |envs: &[Envelope]| envs.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&p.replay(&st, true).await.unwrap()), seqs(&all[1..]));
     }
 }

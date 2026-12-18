@@ -1,12 +1,21 @@
 //! The library test binary's one global allocator. The counter is off
 //! (`None`) until a test switches it on for its own thread.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
     /// Net and gross allocated bytes, for the store read-in-code tests.
     pub(crate) static ALLOCATED: Cell<Option<(i64, u64)>> = const { Cell::new(None) };
+}
+
+/// Count gross allocation requests on the current test thread.
+pub(crate) fn count_allocations(run: impl FnOnce()) -> u64 {
+    ALLOCATED.set(Some((0, 0)));
+    run();
+    let Some((_, bytes)) = ALLOCATED.take() else {
+        panic!("the measured code disabled allocation tracking");
+    };
+    bytes
 }
 
 fn on_alloc(bytes: usize) {
@@ -25,31 +34,5 @@ fn on_dealloc(bytes: usize) {
     });
 }
 
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            on_alloc(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        on_dealloc(layout.size());
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let ptr = unsafe { System.realloc(ptr, layout, size) };
-        if !ptr.is_null() {
-            on_dealloc(layout.size());
-            on_alloc(size);
-        }
-        ptr
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+#[path = "../../../tests/fixtures/counting_allocator.rs"]
+mod counting;

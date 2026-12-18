@@ -42,6 +42,13 @@ hya --db ./ci-review.db exec -c "Fix the first failure and re-run the test"
 hya exec --ephemeral - < prompt.md
 ```
 
+If a model request fails with a transient error, such as a refused connection,
+`hya exec` prints `hya: Model request failed; retrying in 10s (attempt 2 of 8): <error>`
+to stderr before each retry. With `--json`, the same retry appears as a
+`hya/engine` `round_retry` extension event in the stream. A provider error that
+cannot succeed on retry ends the run with a nonzero status and the provider's
+message.
+
 You can also bound total wall-clock execution time with `--time-budget <SECS>`, which injects wrap-up notices before the deadline and caps individual `bash` calls so a hung command cannot stall a CI runner:
 
 ```sh
@@ -65,6 +72,13 @@ finite jobs to finish. With `--time-budget` it waits until the final window begi
 stops any remaining finite jobs at exit. Use `background: true, service: true` to start a
 service that survives headless exit. It runs in its own process session, and `hya exec`
 exits without waiting for it.
+
+When a running server owns `--db`, `hya exec` routes the turn to it, and the server keeps
+the turn open the same way: until the finite background jobs and subagents the turn
+started have finished and the wake-up turns that report them have run. `hya exec` prints
+those turns' output too, so the last reply it prints is the final one. A server started by
+an older hya does not support this; `hya exec` then ends with the model's first reply.
+Run `hya server restart` to upgrade it.
 
 ### Streaming JSONL events (`--json`)
 

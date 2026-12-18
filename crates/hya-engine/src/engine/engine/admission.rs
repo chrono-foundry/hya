@@ -12,11 +12,61 @@ use crate::engine::hooks::{
 };
 use crate::engine::{HookChain, TurnBinding};
 use crate::tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Projection, Role, SessionId,
 };
 use tokio_util::sync::CancellationToken;
 
+use super::turn_gate::TurnLease;
+use crate::tool::host_runtime::TurnStart;
+use hya_domain::domain::FinishCause;
+
+#[must_use = "dropping an admitted turn ends its claim and leaves its prompt unanswered"]
+#[derive(Debug)]
+pub struct AdmittedTurn {
+    pub(crate) lease: TurnLease,
+    pub(crate) prompt: MessageId,
+    pub(crate) step: Option<super::stream_governor::StepReservation>,
+}
+
+impl AdmittedTurn {
+    pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
+        self.step = Some(step);
+        self
+    }
+    pub fn prompt(&self) -> MessageId {
+        self.prompt
+    }
+}
+
+impl SessionEngine {
+    pub async fn admit_turn<E: From<CoreError>>(
+        &self,
+        s: SessionId,
+        start: TurnStart,
+        c: &CancellationToken,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        self.bundle_root(s).await?;
+        let lease = match start {
+            TurnStart::Always => match self.begin_turn(s, c).await? {
+                Some(l) => l,
+                None => return Ok(None),
+            },
+            TurnStart::IfIdle => self.try_begin_turn(s)?,
+        };
+        if c.is_cancelled() {
+            self.turn_gate
+                .cancel_where(s, FinishCause::UserCancel, |_| true);
+        }
+        self.prepare_turn_runtime(&lease).await?;
+        Ok(admit.await?.map(|prompt| AdmittedTurn {
+            lease,
+            prompt,
+            step: None,
+        }))
+    }
+}
 fn map_admission_error(e: HostError) -> CoreError {
     match e {
         HostError::Cancelled => CoreError::Cancelled,

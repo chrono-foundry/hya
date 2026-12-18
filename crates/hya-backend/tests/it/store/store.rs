@@ -2,21 +2,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_backend::store::{SessionStore, StoreError};
+use crate::test_store::TestLog as _;
+use hya_backend::store::SessionStore;
 use hya_native_v3_wire::domain::{
     Event, EventSeq, FinishReason, MessageId, PartId, PartProjection, Projection, Role, SessionId,
 };
 
 fn created(session: SessionId, parent: Option<SessionId>) -> Event {
-    Event::SessionCreated {
-        session,
-        parent,
-        agent: "build".into(),
-        model: "fake".into(),
-        workdir: "/tmp".into(),
-        project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
-    }
+    crate::events::project_session(session, parent, "build", "fake", "/tmp")
 }
 
 #[tokio::test]
@@ -28,38 +21,11 @@ async fn migration_projection_and_idempotent_reducer() {
 
     for e in [
         created(s, None),
-        Event::MessageStarted {
-            session: s,
-            message: m,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::TextStart {
-            session: s,
-            message: m,
-            part: p,
-        },
-        Event::TextDelta {
-            session: s,
-            message: m,
-            part: p,
-            delta: "Hello ".into(),
-        },
-        Event::TextDelta {
-            session: s,
-            message: m,
-            part: p,
-            delta: "world".into(),
-        },
-        Event::MessageFinished {
-            session: s,
-            message: m,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        },
+        crate::events::started(s, m, Role::Assistant),
+        crate::events::text_start(s, m, p),
+        crate::events::text_delta(s, m, p, "Hello ".into()),
+        crate::events::text_delta(s, m, p, "world".into()),
+        crate::events::finished(s, m, Role::Assistant, FinishReason::Stop),
     ] {
         store.append_event(s, &e).await.unwrap();
     }
@@ -94,15 +60,8 @@ async fn replay_list_and_session_info_are_scoped_and_handle_hysec_ids() {
     for (s, titles) in [(a, ["a1", "a2"].as_slice()), (b, ["b1"].as_slice())] {
         for title in titles {
             store
-                .append_event(
-                    s,
-                    &Event::SessionTitled {
-                        session: s,
-                        title: (*title).into(),
-                    },
-                )
-                .await
-                .unwrap();
+                .append_ok(s, &crate::events::title(s, (*title).into()))
+                .await;
         }
     }
     assert_eq!(store.replay(a).await.unwrap().len(), 2);
@@ -150,10 +109,7 @@ async fn delete_session_cascades_descendants_without_touching_unrelated_sessions
         (grandchild, Some(child)),
         (unrelated, None),
     ] {
-        store
-            .append_event(session, &created(session, parent))
-            .await
-            .unwrap();
+        store.append_ok(session, &created(session, parent)).await;
     }
     assert_eq!(
         store.read_projection(child).await.unwrap().session.id,
@@ -178,39 +134,48 @@ async fn delete_session_cascades_descendants_without_touching_unrelated_sessions
 }
 
 #[tokio::test]
+async fn reap_rechecks_both_the_sequence_and_the_leaf_in_one_transaction() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let root = SessionId::new();
+    let child = SessionId::new();
+    let (observed, _) = store.append_ok(root, &created(root, None)).await;
+    let (grown, _) = store
+        .append_ok(root, &crate::events::title(root, "updated".into()))
+        .await;
+    assert!(!store.delete_session_leaf_at(root, observed).await.unwrap());
+    assert!(store.list_child_sessions(root).await.unwrap().is_empty());
+
+    // A child commits between the reaper's read and write. No root event.
+    let (child_seq, _) = store.append_ok(child, &created(child, Some(root))).await;
+    assert!(!store.delete_session_leaf_at(root, grown).await.unwrap());
+    assert_eq!(store.replay(root).await.unwrap().len(), 2);
+    assert_eq!(store.list_child_sessions(root).await.unwrap(), vec![child]);
+    assert_eq!(store.replay(child).await.unwrap().len(), 1);
+
+    assert!(
+        store
+            .delete_session_leaf_at(child, child_seq)
+            .await
+            .unwrap()
+    );
+    assert!(store.delete_session_leaf_at(root, grown).await.unwrap());
+    assert!(!store.delete_session_leaf_at(root, grown).await.unwrap());
+}
+
+#[tokio::test]
 async fn delete_session_at_guards_root_growth_and_cascades_children() {
     let store = SessionStore::connect_memory().await.unwrap();
     let root = SessionId::new();
     let child = SessionId::new();
     let other = SessionId::new();
-    let (checked, _) = store
-        .append_event(root, &created(root, None))
-        .await
-        .unwrap();
+    let (checked, _) = store.append_ok(root, &created(root, None)).await;
+    store.append_ok(child, &created(child, Some(root))).await;
     store
-        .append_event(child, &created(child, Some(root)))
-        .await
-        .unwrap();
-    store
-        .append_event(
-            other,
-            &Event::SessionTitled {
-                session: other,
-                title: "other".into(),
-            },
-        )
-        .await
-        .unwrap();
+        .append_ok(other, &crate::events::title(other, "other".into()))
+        .await;
     let (grown, _) = store
-        .append_event(
-            root,
-            &Event::SessionTitled {
-                session: root,
-                title: "grown".into(),
-            },
-        )
-        .await
-        .unwrap();
+        .append_ok(root, &crate::events::title(root, "grown".into()))
+        .await;
 
     assert!(!store.delete_session_tree_at(root, checked).await.unwrap().0);
     assert!(store.session_exists(root).await.unwrap());
@@ -230,7 +195,7 @@ async fn delete_session_at_guards_root_growth_and_cascades_children() {
 
 #[test]
 fn commit_task_panic_maps_to_non_storage_error() {
-    let err = StoreError::from(sqlx::Error::Protocol(
+    let err = hya_backend::store::error::sqlite(sqlx::Error::Protocol(
         "commit task failed: task panicked".into(),
     ));
     assert!(!err.is_storage_fault(), "{err}");

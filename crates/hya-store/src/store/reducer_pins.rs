@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Projection, SessionId};
+use hya_domain::domain::{Projection, SessionId};
 
 use super::projection_cache;
 use super::{ReducerRegistry, SessionStore, StoreError};
@@ -17,7 +17,7 @@ impl SessionStore {
     /// generations.
     pub fn set_reducer_registry(&self, registry: &ReducerRegistry) {
         self.projections
-            .set_stateful_registry(Arc::clone(&registry.inner));
+            .set_stateful_registry(Arc::clone(registry.shared()));
     }
 
     /// Snapshot the current default [`ReducerRegistry`] (wait-free).
@@ -31,7 +31,7 @@ impl SessionStore {
     /// deterministically under `registry`.
     pub fn pin_session_reducers(&self, session: SessionId, registry: &ReducerRegistry) {
         self.projections
-            .pin_session_reducers(session, Arc::clone(&registry.inner));
+            .pin_session_reducers(session, Arc::clone(registry.shared()));
     }
 
     /// Remove per-session reducer pins for `sessions`, returning them to the
@@ -55,18 +55,23 @@ impl SessionStore {
         session: SessionId,
         registry: &ReducerRegistry,
     ) -> Result<Arc<Projection>, StoreError> {
-        if let Some(base) = self.projections.get_for_registry(session, &registry.inner) {
+        if let Some(mut base) = self
+            .projections
+            .get_for_registry(session, registry.shared())
+        {
             if let Some(queue) = &self.write_queue {
-                if let Some(verified) = queue.cached_base_async(session).await
+                // A second reference to the view would force a render to copy it.
+                drop(base);
+                if let Some(mut verified) = queue.cached_base_async(session).await
                     && verified.registry.id() == registry.id()
                 {
-                    return self.projections.render_async(session, &verified).await;
+                    return self.projections.render_async(session, &mut verified).await;
                 }
             } else {
-                return self.projections.render_async(session, &base).await;
+                return self.projections.render_async(session, &mut base).await;
             }
         }
-        let reg = Arc::clone(&registry.inner);
+        let reg = Arc::clone(registry.shared());
         let signature = reg.signature();
         let prepared = self
             .run_read_bounded("read_projection_with_reducers", async |conn| {
@@ -96,7 +101,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
+    use hya_domain::domain::{Envelope, Event, SessionId};
     use serde_json::value::RawValue as RawJson;
 
     use crate::store::{

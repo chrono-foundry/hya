@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from "bun:test"
 import { createRevertController, createTurnRunner } from "../src/app/controller"
 import { HttpError, type HyaClient, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -34,6 +34,20 @@ describe("TranscriptOverlay and streaming projection merge", () => {
     expect(ov.messages([])[0]?.parts?.[0]?.toolCall).toMatchObject({ tool: "read", errorMessage: "Missing file", errorJson })
   })
 
+  test("turn completion spans projection and stream but stops at the next user", () => {
+    const ov = new TranscriptOverlay("0")
+    const rows: MessageInfo[] = [
+      { id: "u", role: "ROLE_USER", finish: "FINISH_REASON_STOP" },
+      { id: "tools", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS" },
+    ]
+    expect(ov.turnEnd("u", rows)).toBeUndefined()
+    ov.apply({ seq: "1", messageStarted: { message: "a", role: "ROLE_ASSISTANT" } })
+    ov.apply({ seq: "2", messageFinished: { message: "a", finish: "FINISH_REASON_ERROR" } })
+    expect(ov.turnEnd("u", rows)?.finish).toBe("FINISH_REASON_ERROR")
+    rows.push({ id: "next", role: "ROLE_USER" })
+    expect(ov.turnEnd("u", rows)).toBeUndefined()
+  })
+
   test("handles tool state changes, reasoning deltas, part replacement, and liveLost", () => {
     const ov = new TranscriptOverlay("0")
     ov.apply({ seq: "1", messageStarted: { message: "m1", role: "ROLE_USER" } })
@@ -53,6 +67,35 @@ describe("TranscriptOverlay and streaming projection merge", () => {
 })
 
 describe("Tool cards, diffs, skill blocks, and transcript views", () => {
+  test("a full session row clears omitted defaults and ignores older snapshots", () => {
+    const store = createAppStore()
+    const row = { id: "s1", agent: "a", workdir: "/w", model: { providerId: "p", modelId: "m" } }
+    const initial = { ...row, lastSeq: "5", effectiveEffort: "high", effortSource: "EFFORT_SOURCE_PREFERENCE",
+      additionalRoots: ["/extra"], archived: true, archivedAt: "123", title: "old", ephemeral: true, busy: true, instructions: "old" }
+    store.setSessions([initial])
+    store.openSession(initial)
+    store.syncSession({ ...row, lastSeq: "6" })
+    expect(store.state.selected).toEqual({ ...row, lastSeq: "6", busy: false })
+    expect(store.state.sessions[0]).toEqual(store.state.selected!)
+    expect(modelEffortLabel(store.state.selected!)).toBe("p/m:default")
+    store.syncSession(initial)
+    expect(store.state.selected?.lastSeq).toBe("6")
+    expect(store.state.selected?.title).toBeUndefined()
+  })
+
+  test("long tool output clips only lines beyond the budget", () => {
+    for (const tool of ["lsp", "bash"]) {
+      for (const n of [10, 11, 12, 13, 14, 30]) {
+        const lines = Array.from({ length: n }, (_, i) => i === 5 ? "" : "row " + i + "x".repeat(300))
+        const command = tool === "bash" ? "echo" : undefined
+        const card = toolCard({ callId: "c", tool, state: "TOOL_EXECUTION_STATE_OK",
+          inputJson: JSON.stringify({ command }), outputJson: JSON.stringify(lines.join("\n")) })
+        const extra = command ? 1 : 0
+        expect(card.body.slice(extra)).toEqual(clipLines(lines.map((text) => ({ text, tone: "muted" })), 12 - extra))
+      }
+    }
+  })
+
   test("toolCard renders edit diff, duration, clipping, and toggle helpers", () => {
     const tc: ToolCallPart = {
       callId: "c1",
@@ -163,6 +206,17 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(formatElapsed(5000)).toBe("0:05")
     expect(activityText(store.state)).toBeTruthy()
     expect(workingLineText(store.state, Date.now())).toContain("0:05")
+
+    const now = Date.now(), ev = { seq: "9", session: "s1", extensionEvent: { sessionId: "s1", bundle: "hya/engine", kind: "round_retry", payload: { message: "m1", attempt: 2, max_attempts: 8, wait_ms: 10000, error: "transport: connection refused\nbody" } } }
+    const retry = roundRetryOf(ev, now)!
+    expect(retry).toEqual({ session: "s1", attempt: 2, maxAttempts: 8, retryAt: now + 10000, error: "transport: connection refused\nbody" })
+    expect(roundRetryOf({ ...ev, extensionEvent: { ...ev.extensionEvent, bundle: "hya/compaction" } }, now)).toBeUndefined()
+    store.set("roundRetry", retry)
+    expect(workingLineText(store.state, now)).toContain("Retrying in 0:10 (attempt 2/8) · transport: connection refused · Esc")
+    expect(workingLineText(store.state, now + 11000)).toContain("· Retrying (attempt 2/8)")
+    expect(endsRoundRetry({ session: "s1", partStarted: { message: "m1", part: "p", kind: "text" } }, retry)).toBe(true)
+    expect(endsRoundRetry({ session: "s2", messageFinished: { message: "m2" } }, retry)).toBe(false)
+    expect(endsRoundRetry(ev, retry)).toBe(false)
 
     const lines = startupLines(
       {

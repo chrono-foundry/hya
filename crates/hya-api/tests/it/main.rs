@@ -62,6 +62,14 @@ fn cursor_and_wire_error_codes_round_trip() {
 
 #[test]
 fn timestamp_and_value_protojson_mapping() {
+    for (ms, seconds, nanos) in [
+        (-1001, -2, 999_000_000),
+        (-1, -1, 999_000_000),
+        (0, 0, 0),
+        (1234, 1, 234_000_000),
+    ] {
+        assert_eq!(Timestamp::from_millis(ms), Timestamp { seconds, nanos });
+    }
     let text = |seconds, nanos| serde_json::to_string(&Timestamp { seconds, nanos });
     assert_eq!(text(0, 0).unwrap(), r#""1970-01-01T00:00:00+00:00""#);
     assert_eq!(
@@ -646,6 +654,36 @@ async fn transport_encoding_errors_and_prompt_validation() {
         }};
     }
     path!(sdk.get_session(s), root);
+    path!(client.get_session(s), root);
+    path!(client.get_turn(s, t), format!("{root}/turns/{et}"));
+    path!(
+        client.cancel_turn_request(&pb::CancelTurnRequest {
+            session: s.into(),
+            turn: t.into(),
+            only_if_current: true,
+        }),
+        format!("{root}/turns/{et}/cancel")
+    );
+    path!(
+        client.list_interaction_members(&pb::ListInteractionMembersRequest {
+            request: s.into(),
+            page: None,
+        }),
+        format!("/v2/interactions/{es}/members")
+    );
+    let mut ask = pb::Interaction {
+        id: s.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.respond_permission_group(&ask, pb::PermissionGroupResponse::default()).await,
+        Err(ClientError::Api { code, .. }) if code == "failed_precondition"
+    ));
+    ask.group = Some(pb::PermissionGroupInfo::default());
+    path!(
+        client.respond_permission_group(&ask, pb::PermissionGroupResponse::default()),
+        format!("/v2/interactions/{es}/respond")
+    );
     path!(
         sdk.update_session(pb::UpdateSessionRequest {
             session: s.into(),

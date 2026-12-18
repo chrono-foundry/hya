@@ -13,15 +13,14 @@ Design principles:
      backend behavioral breaks are always caught, while skipping mock-backend
      `frontend` unit tests unless a cross-boundary contract/adapter path changed.
    - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
-     `hya-native-v3-wire` domain, `hya-backend` server/plugin/frontend/permission
+     `hya-domain`, `hya-backend` server/plugin/frontend/permission
      seams, `hya-plugin*`, `versions.toml`, generated contract files, or any
      new unmapped `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
-   - `public/**` (root landing page) and `docs/**` (Starlight documentation
-     mounted under `/docs/`, excluding generated `docs/protocol/*`) form one
-     unified GitHub Pages site (`dist-pages`) and run only the `docs` job
-     (`check_web.py` fast-fail + Starlight build + assembled Pages link check),
-     skipping all Rust/Frontend/TUI code builds.
+   - `public/**` and `docs/**` form one GitHub Pages site (`dist-pages`).
+     Static assets and site configuration run only the `docs` job. Markdown
+     under `docs/`, generated protocol files and embedded public schemas also
+     need Rust tests for TOML samples, code generation or config validation.
    - Pure repository meta-docs (`README.md`, `AGENTS.md`, `.agents/**`, etc.)
      skip all heavy jobs and let `ci-gate` pass immediately.
 3. Fail-safe default:
@@ -114,13 +113,17 @@ CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/src/server/",
-    "crates/hya-tools/src/plugin/",
+    "crates/hya-server/",
+    "crates/hya-plugin-host/src/plugin/",
+    "crates/hya-plugin-wire/src/",
     "crates/hya-backend/src/frontend.rs",
-    "crates/hya-tools/src/tool/permission/",
+    "crates/hya-tool-runtime/src/tool/permission/",
     "crates/hya-backend/tests/fixtures/plugin/",
+    "tests/fixtures/hook-wire.json",
+    "packages/hya-plugin-protocol/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
-    "crates/hya-native-v3-wire/src/domain/",
+    "crates/hya-domain/src/",
     ".github/actions/setup-bun/",
 )
 
@@ -131,8 +134,8 @@ CONTRACT_EXACT_FILES = {
     "packages/hya-tui/frontend-version.ts",
     "packages/hya-tui/src/operations.json",
     "crates/xtask/src/gen_api.rs",
-    "crates/hya-native-v3-wire/src/protojson.rs",
-    "crates/hya-native-v3-wire/src/protojson_gen.rs",
+    "crates/hya-protojson/src/lib.rs",
+    "crates/hya-proto-build/src/protojson.rs",
     "crates/xtask/src/gen_plugin.rs",
 }
 
@@ -149,23 +152,30 @@ ABI_V3_PREFIXES = (
     ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
+    "crates/hya-protojson/",
+    "crates/hya-proto-build/",
+    "crates/hya-domain/",
+    "crates/hya-native-v3-host/",
+    "crates/hya-native-v3-transport/",
     "crates/hya-abi-v3-conformance/",
-    "crates/hya-engine/src/tool_loader/",
-    "crates/hya-engine/tests/fixtures/build_v3.rs",
-    "crates/hya-engine/tests/fixtures/test_v3_bundle.c",
-    "crates/hya-engine/tests/fixtures/v3_exception.cc",
-    "crates/hya-engine/tests/fixtures/v3_extensions.c",
-    "crates/hya-engine/tests/fixtures/v3_prefix.",
-    "crates/hya-engine/tests/fixtures/v3_rpc.c",
-    "crates/hya-engine/tests/fixtures/v3_tool_fixture.c",
+    "crates/xtask/src/abi_v3/",
     "crates/hya-bundle-sdk/",
-    "crates/hya-backend/src/app/native_v3",
-    "crates/hya-store/src/bundle/native_v3",
+    "crates/hya-app/src/app/native_rpc",
+    "crates/hya-app/src/app/native_generation",
+    "crates/hya-app/tests/fixtures/test_v3_host_peer",
+    "crates/hya-app/tests/fixtures/test_v3_provider_peer",
+    "crates/hya-app/src/app/native_v3",
+    "crates/hya-app/src/app/host_runtime",
+    "crates/hya-tool-runtime/src/tool/host_runtime",
+    "crates/hya-backend/src/bundle_tooling/registry/",
+    "crates/hya-backend/tests/fixtures/cli-driver-example/",
+    "crates/hya-bundle-catalog/src/bundle/native_v3",
     ".github/actions/setup-rust/",
 )
 
 ABI_V3_FILES = {
     ".github/scripts/abi-v3-matrix.sh",
+    ".github/scripts/abi-v3-source.py",
     ".github/scripts/abi-v3-release-matrix.py",
     ".github/scripts/release_ci.py",
     ".github/workflows/release.yml",
@@ -174,7 +184,9 @@ ABI_V3_FILES = {
     "rust-toolchain.toml",
     "versions.toml",
     "crates/xtask/src/package_abi_v3_sdk.rs",
-    "proto/hya/codegen.rs",
+    "crates/xtask/src/gen_native.rs",
+    "crates/xtask/src/native_policy.rs",
+    "crates/xtask/src/workspace.rs",
 }
 
 # Pure Rust / backend directories and root files (internal changes still keep
@@ -243,7 +255,7 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             continue
 
         # 3. GitHub Pages site (`public/` landing page + `docs/` Starlight site).
-        # `public/schema/` is embedded into `hya-backend` via `include_str!`,
+        # `public/schema/` is embedded into `hya-app` via `include_str!`,
         # so schema edits must trigger both Rust and Docs.
         if path == "scripts/hya-install.sh":
             docs = True  # Also run the normal code checks below.
@@ -264,6 +276,10 @@ def classify_paths(paths: list[str]) -> ScopeResult:
             continue
         if path.startswith("docs/"):
             docs = True
+            # hya-backend's documented_samples_parse_and_validate walks all
+            # Markdown, including files added, renamed or removed by this PR.
+            if path.endswith(".md"):
+                rust = True
             continue
 
         # 6. Explicitly ignored non-CI meta files / directories.
@@ -273,8 +289,8 @@ def classify_paths(paths: list[str]) -> ScopeResult:
         # 7. Proto definitions generate Rust, TUI (`operations.json` + proto),
         #    and `docs/protocol/*` -> trigger Rust, Frontend, and Docs.
         if path.startswith(("proto/hya/v2/", "proto/hya/v1/")) or path in {
-            "proto/hya/codegen.rs",
-            "proto/hya/v2_contract.rs",
+            "crates/hya-proto-build/src/codegen.rs",
+            "crates/hya-proto-build/src/v2_contract.rs",
         }:
             rust = True
             frontend = True

@@ -1,8 +1,7 @@
 //! Version negotiation and the messages exchanged between daemon generations.
-use std::path::PathBuf;
 
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, SessionId};
-use hya_store::store::{
+use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
+use hya_session::store::{
     BundleClaim, BundleStateEntry, GuardedAppend, MigrationCompat, SavedPermission, StoreError,
 };
 use serde::{Deserialize, Serialize};
@@ -20,10 +19,13 @@ pub const HANDOFF_MAX_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_UPDATE_FREEZE_TTL_SECS: u64 = 60;
 /// Maximum allowed TTL (seconds) for [`ControlRequest::UpdateFreeze`].
 pub const MAX_UPDATE_FREEZE_TTL_SECS: u64 = 60;
+/// Local HTTP/1 polls on behalf of older generations reconnect between requests.
+pub const PINNED_POLL_RECONNECT: &str = "pinned_poll_reconnect";
 /// Handoff capabilities advertised by this binary during negotiation.
 pub const HANDOFF_CAPABILITIES: &[&str] = &[
     "update_freeze",
     "rehome_peers",
+    PINNED_POLL_RECONNECT,
     "tui_web_build_id",
     "migration_compat",
     "event_codec_version",
@@ -81,17 +83,7 @@ pub fn advertised_capabilities() -> Vec<String> {
         .map(|cap| (*cap).to_owned())
         .collect()
 }
-/// Serializable relay state transferred across Tier 2 binary upgrades so `hya://`
-/// links and ephemeral keys survive seamlessly without rotating rooms.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RelayHandoffState {
-    pub proxy_url: String,
-    pub transport: String,
-    pub extra_ca: Option<PathBuf>,
-    pub ephemeral: bool,
-    pub ephemeral_identity_json: Option<String>,
-}
+pub use hya_session::handoff::{RelayHandoffState, ReloadUnpinResult};
 
 /// Kind of file descriptor sent alongside [`ControlResponse::HandoffAccepted`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,111 +224,52 @@ pub enum ControlResponse {
     },
 }
 
-/// Serializable error mirror for [`StoreError`] over the drain UDS.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum IpcStoreError {
+// Keep the lossless store variants and both conversions in one list. The
+// tuple variant and the lossy fallback are deliberately handled separately.
+macro_rules! ipc_store_errors {
+    ($($kind:ident $( { $($field:ident: $ty:ty),+ } )?),+ $(,)?) => {
+        /// Serializable error mirror for [`StoreError`] over the drain UDS.
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub(super) enum IpcStoreError {
+            $($kind $( { $($field: $ty),+ } )?,)+
+            InvalidEvent { message: String },
+            StoreDegraded { reason: String },
+            Other { message: String },
+        }
+
+        impl From<StoreError> for IpcStoreError {
+            fn from(err: StoreError) -> Self {
+                match err {
+                    $(StoreError::$kind $( { $($field),+ } )? => Self::$kind $( { $($field),+ } )?,)+
+                    StoreError::InvalidEvent(message) => Self::InvalidEvent { message },
+                    StoreError::StoreDegraded { reason } => Self::StoreDegraded { reason },
+                    other => Self::Other { message: other.to_string() },
+                }
+            }
+        }
+
+        impl From<IpcStoreError> for StoreError {
+            fn from(err: IpcStoreError) -> Self {
+                match err {
+                    $(IpcStoreError::$kind $( { $($field),+ } )? => Self::$kind $( { $($field),+ } )?,)+
+                    IpcStoreError::InvalidEvent { message } => Self::InvalidEvent(message),
+                    IpcStoreError::StoreDegraded { reason }
+                    | IpcStoreError::Other { message: reason } => Self::StoreDegraded { reason },
+                }
+            }
+        }
+    };
+}
+
+ipc_store_errors! {
     RuntimeOwnerBusy,
     RuntimeOwnerClaimRequired,
-    BundleStateConflict {
-        bundle: String,
-        scope: String,
-        key: String,
-    },
-    BundleClaimConflict {
-        bundle: String,
-        claim_key: String,
-    },
-    StaleBundleClaim {
-        bundle: String,
-        claim_key: String,
-    },
-    BundleClaimUnavailable {
-        bundle: String,
-        claim_key: String,
-    },
-    StaleSessionSeq {
-        session: SessionId,
-        expected: u64,
-        actual: u64,
-    },
-    InvalidEvent {
-        message: String,
-    },
-    StoreDegraded {
-        reason: String,
-    },
-    Other {
-        message: String,
-    },
-}
-
-impl From<StoreError> for IpcStoreError {
-    fn from(err: StoreError) -> Self {
-        match err {
-            StoreError::RuntimeOwnerBusy => Self::RuntimeOwnerBusy,
-            StoreError::RuntimeOwnerClaimRequired => Self::RuntimeOwnerClaimRequired,
-            StoreError::BundleStateConflict { bundle, scope, key } => {
-                Self::BundleStateConflict { bundle, scope, key }
-            }
-            StoreError::BundleClaimConflict { bundle, claim_key } => {
-                Self::BundleClaimConflict { bundle, claim_key }
-            }
-            StoreError::StaleBundleClaim { bundle, claim_key } => {
-                Self::StaleBundleClaim { bundle, claim_key }
-            }
-            StoreError::BundleClaimUnavailable { bundle, claim_key } => {
-                Self::BundleClaimUnavailable { bundle, claim_key }
-            }
-            StoreError::StaleSessionSeq {
-                session,
-                expected,
-                actual,
-            } => Self::StaleSessionSeq {
-                session,
-                expected,
-                actual,
-            },
-            StoreError::InvalidEvent(message) => Self::InvalidEvent { message },
-            StoreError::StoreDegraded { reason } => Self::StoreDegraded { reason },
-            other => Self::Other {
-                message: other.to_string(),
-            },
-        }
-    }
-}
-
-impl From<IpcStoreError> for StoreError {
-    fn from(err: IpcStoreError) -> Self {
-        match err {
-            IpcStoreError::RuntimeOwnerBusy => Self::RuntimeOwnerBusy,
-            IpcStoreError::RuntimeOwnerClaimRequired => Self::RuntimeOwnerClaimRequired,
-            IpcStoreError::BundleStateConflict { bundle, scope, key } => {
-                Self::BundleStateConflict { bundle, scope, key }
-            }
-            IpcStoreError::BundleClaimConflict { bundle, claim_key } => {
-                Self::BundleClaimConflict { bundle, claim_key }
-            }
-            IpcStoreError::StaleBundleClaim { bundle, claim_key } => {
-                Self::StaleBundleClaim { bundle, claim_key }
-            }
-            IpcStoreError::BundleClaimUnavailable { bundle, claim_key } => {
-                Self::BundleClaimUnavailable { bundle, claim_key }
-            }
-            IpcStoreError::StaleSessionSeq {
-                session,
-                expected,
-                actual,
-            } => Self::StaleSessionSeq {
-                session,
-                expected,
-                actual,
-            },
-            IpcStoreError::InvalidEvent { message } => Self::InvalidEvent(message),
-            IpcStoreError::StoreDegraded { reason } => Self::StoreDegraded { reason },
-            IpcStoreError::Other { message } => Self::StoreDegraded { reason: message },
-        }
-    }
+    BundleStateConflict { bundle: String, scope: String, key: String },
+    BundleClaimConflict { bundle: String, claim_key: String },
+    StaleBundleClaim { bundle: String, claim_key: String },
+    BundleClaimUnavailable { bundle: String, claim_key: String },
+    StaleSessionSeq { session: SessionId, expected: u64, actual: u64 },
 }
 
 /// Request from draining $G_{old}$ to sole-writer $G_{new}$ over the persistent drain UDS.
@@ -432,15 +365,6 @@ pub(super) enum NewToOldReq {
         force_cancel: bool,
     },
     Ping,
-}
-
-/// Result of asking draining $G_{old}$ to unpin a session for reload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReloadUnpinResult {
-    pub unpinned: bool,
-    pub busy: bool,
-    pub unpinned_sessions: Vec<SessionId>,
 }
 
 /// Response from draining $G_{old}$ to $G_{new}$.

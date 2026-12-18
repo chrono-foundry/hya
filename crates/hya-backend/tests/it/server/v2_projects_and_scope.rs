@@ -23,15 +23,14 @@ use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy};
-use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use crate::server::harness::{
-    GatedProvider, assert_err, assert_error, create_session_id, create_session_with, del, enc,
-    engine_on, get_json, grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch,
-    ok_post, patch, post, send, send_raw, serve_server, state_of, state_with_provider,
+    GatedProvider, assert_bad, assert_err, assert_error, create_session_id, create_session_with,
+    del, enc, engine_on, get_json, grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get,
+    ok_patch, ok_post, patch, post, send, send_raw, serve_server, state_of, state_with_provider,
 };
 use crate::server::support::{self, AgentFixture};
 
@@ -74,6 +73,67 @@ async fn listed_session_ids(app: &axum::Router, query: &str) -> Vec<String> {
         .map_or_else(Vec::new, |rows| {
             rows.iter().map(|r| id_str(&r["id"])).collect()
         })
+}
+
+#[tokio::test]
+async fn project_commands_use_the_supplied_catalog_and_only_invalidate_changed_roots() {
+    use hya_app::app::service_storage::ServiceStorage;
+    use hya_backend::engine::ScopeKey;
+    use hya_engine::storage::StoragePorts;
+    let log = Arc::new(SessionStore::connect_memory().await.unwrap());
+    let projects = Arc::new(SessionStore::connect_memory().await.unwrap());
+    let (perm, _asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = Arc::new(SessionEngine::new(
+        StoragePorts {
+            log: log.clone(),
+            projects: projects.clone(),
+            preferences: log.clone(),
+        },
+        Arc::new(ProviderRouter::new()),
+        support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
+        perm,
+        EventBus::default(),
+    ));
+    let mut changes = engine.subscribe_catalog_scope_invalidations();
+    let storage = ServiceStorage::new(log.clone(), projects.clone(), log.clone(), log.clone());
+    let app = router(
+        AppState::builder(
+            storage,
+            engine.clone(),
+            crate::server::harness::default_agent(std::env::temp_dir()),
+        )
+        .build(),
+    );
+    let created = create_project(&app, "independent", &["/work/first"]).await;
+    let id = id_str(&created["id"]).parse().unwrap();
+    let path = format!("/v2/projects/{id}");
+    assert!(log.get_project(id).await.unwrap().is_none());
+    assert_eq!(
+        engine
+            .project_catalog()
+            .get_project(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "independent"
+    );
+    ok_patch(
+        &app,
+        &path,
+        json!({"name":"renamed", "roots":["/work/first/"]}),
+    )
+    .await;
+    assert!(changes.try_recv().is_err());
+    let (status, _) = patch(&app, &path, json!({"roots":["relative"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(changes.try_recv().is_err());
+    ok_patch(&app, &path, json!({"roots":["/work/second"]})).await;
+    assert_eq!(changes.try_recv().unwrap(), ScopeKey::Project(id));
+    assert_eq!(ok_get(&app, &path).await["roots"], json!(["/work/second"]));
+    let _ = ok_del(&app, &path).await;
+    assert_eq!(changes.try_recv().unwrap(), ScopeKey::Project(id));
+    assert!(projects.get_project(id).await.unwrap().is_none());
 }
 
 async fn project_crud_and_error_codes_over_http_and_grpc() {
@@ -119,15 +179,13 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
     );
 
     // An invalid half applies nothing; delete yields 404.
-    assert_err(
+    assert_bad(
         patch(
             &app,
             &format!("/v2/projects/{id}"),
             json!({"name": "lost", "roots": ["relative"]}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     assert_eq!(
         ok_get(&app, &format!("/v2/projects/{id}")).await["name"],
@@ -149,11 +207,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
         json!({"name": "x", "roots": ["relative/dir"]}),
         json!({"name": "x", "roots": ["/a/../b"]}),
     ] {
-        assert_err(
-            post(&app, "/v2/projects", body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(post(&app, "/v2/projects", body).await);
     }
     let missing = hya_native_v3_wire::domain::ProjectId::new().to_string();
     for (method, uri, body) in [
@@ -185,11 +239,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
             "not_found",
         );
     }
-    assert_err(
-        get_json(&app, "/v2/projects/not-an-id").await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(get_json(&app, "/v2/projects/not-an-id").await);
 
     // Delete refused while a live root session uses the Project; archiving lifts refusal.
     let busy_id = id_str(
@@ -310,16 +360,8 @@ async fn project_resolve_ensure_current_and_init_git() {
         .is_none()
     );
     assert_eq!(list_projects(&app).await.len(), 2, "resolve never creates");
-    assert_err(
-        get_json(&app, "/v2/projects/resolve?path=relative").await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
-    assert_err(
-        get_json(&app, "/v2/projects/resolve").await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(get_json(&app, "/v2/projects/resolve?path=relative").await);
+    assert_bad(get_json(&app, "/v2/projects/resolve").await);
 
     // Ensure creates or reuses containing project, handles `/`, rejects bad paths.
     let first = ok_post(&app, "/v2/projects/ensure", json!({"path": "/work/repo/"})).await;
@@ -346,11 +388,7 @@ async fn project_resolve_ensure_current_and_init_git() {
     )
     .await;
     for path in ["", "relative", "/a/../b"] {
-        assert_err(
-            post(&app, "/v2/projects/ensure", json!({"path": path})).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(post(&app, "/v2/projects/ensure", json!({"path": path})).await);
     }
 
     // Current project resolves directory scope; init-git runs in primary root.
@@ -364,11 +402,7 @@ async fn project_resolve_ensure_current_and_init_git() {
         StatusCode::NOT_FOUND,
         "not_found",
     );
-    assert_err(
-        get_json(&app, "/v2/projects/current").await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(get_json(&app, "/v2/projects/current").await);
 
     if support::git_available() {
         let dir = support::tempdir("project-init-git");
@@ -483,11 +517,7 @@ async fn temporary_session_scratch_dir_and_validation() {
         json!({"kind": "SESSION_KIND_TEMPORARY", "projectId": pid}),
         json!({"kind": "SESSION_KIND_TEMPORARY", "workdir": "/p"}),
     ] {
-        assert_err(
-            create_session_with(&app, bad).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(create_session_with(&app, bad).await);
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -523,11 +553,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
         "relative",
         "/multi/a/../c",
     ] {
-        assert_err(
-            create_session_with(&app, json!({"projectId": id, "workdir": bad})).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(create_session_with(&app, json!({"projectId": id, "workdir": bad})).await);
     }
 
     assert_err(
@@ -545,11 +571,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
         json!({"kind": "SESSION_KIND_PROJECT"}),
         json!({"workdir": "relative"}),
     ] {
-        assert_err(
-            create_session_with(&app, bad).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(create_session_with(&app, bad).await);
     }
 
     // Workdir without project ensures one and reuses it for subdirs.
@@ -587,11 +609,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
         json!({"parent": root_id, "kind": "SESSION_KIND_TEMPORARY"}),
         json!({"parent": "not-a-session"}),
     ] {
-        assert_err(
-            create_session_with(&app, bad).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(create_session_with(&app, bad).await);
     }
 
     // ListSessions projectId filter + validation.
@@ -620,11 +638,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
         .await
         .is_empty()
     );
-    assert_err(
-        get_json(&app, "/v2/sessions?projectId=bogus").await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(get_json(&app, "/v2/sessions?projectId=bogus").await);
     assert_eq!(
         ok_get(
             &app,
@@ -636,16 +650,15 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
 }
 
 async fn nonexistent_cwd_state() -> AppState {
-    let provider = FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("ok".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]);
-    let (engine, _) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        provider,
-        PermissionPolicy::default(),
-    );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 async fn send_scoped(
@@ -690,11 +703,7 @@ async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
             reply.to_string().contains("directory scope"),
             "{method} {uri}: {reply}"
         );
-        assert_err(
-            send_scoped(&app, method.clone(), uri, Some("."), body.clone()).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(send_scoped(&app, method.clone(), uri, Some("."), body.clone()).await);
         let (_, with) = send_scoped(&app, method.clone(), uri, Some(&scope), body).await;
         assert!(
             !with.to_string().contains("directory scope"),
@@ -706,7 +715,7 @@ async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
         }
     }
 
-    assert_err(
+    assert_bad(
         send_scoped(
             &app,
             Method::GET,
@@ -715,8 +724,6 @@ async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
             Value::Null,
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     let pty = ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": scope})).await;
     let _ = del(&app, &format!("/v2/pty/{}", pty["id"].as_str().unwrap())).await;
@@ -1284,14 +1291,12 @@ impl RuntimeCatalogRefresh for ProjectBundleRefresh {
 }
 
 async fn catalog_state() -> AppState {
-    let provider = FakeProvider::scripted_turns(vec![vec![
-        FakeStep::Text("ok".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]]);
+    let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(
         SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
+            store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
             support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
             perm,
@@ -1299,7 +1304,12 @@ async fn catalog_state() -> AppState {
         )
         .with_catalog_refresh(Arc::new(ProjectBundleRefresh)),
     );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 struct CatalogFixture {
@@ -1801,7 +1811,7 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
         .into_inner();
     assert!(get.trust.is_empty());
     assert_eq!(get.detected_artifacts, [".hya/config.toml"]);
-    assert_err(
+    assert_bad(
         send(
             &app,
             Method::PUT,
@@ -1809,8 +1819,6 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
             json!({"path": "/repo", "trust": "other"}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     assert_eq!(
         send(

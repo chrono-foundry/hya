@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::test_store::TestLog as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::engine::{EventBus, SessionEngine};
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_backend::store::SessionStore;
@@ -41,12 +42,7 @@ struct StreamingTextProvider {
 
 #[async_trait]
 impl Provider for StreamingTextProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         _: CompletionRequest,
@@ -61,30 +57,20 @@ impl Provider for StreamingTextProvider {
             });
         }
         let part = PartId::new();
-        let mut events = vec![Event::TextStart {
-            session,
-            message,
-            part,
-        }];
+        let mut events = vec![crate::events::text_start(session, message, part)];
         events.extend(CHUNKS.iter().map(|c| Event::TextDelta {
             session,
             message,
             part,
             delta: (*c).into(),
         }));
-        events.push(Event::TextEnd {
+        events.push(crate::events::text_end(session, message, part));
+        events.push(crate::events::finished(
             session,
             message,
-            part,
-        });
-        events.push(Event::MessageFinished {
-            session,
-            message,
-            role: Role::Assistant,
-            finish: FinishReason::Stop,
-            tokens: None,
-            cause: None,
-        });
+            Role::Assistant,
+            FinishReason::Stop,
+        ));
         Ok(Box::pin(futures::stream::iter(events).then(
             |ev| async move {
                 tokio::task::yield_now().await;
@@ -533,6 +519,345 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
     }
 }
 
+async fn delete_session_stops_background_job() {
+    let dir = support::tempdir("delete-job");
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "bash".into(),
+                input: json!({"command": "sleep 30", "background": true}),
+            },
+            FakeStep::Finish(FinishReason::ToolCalls),
+        ],
+        vec![
+            FakeStep::Text("done".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]);
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        provider,
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    let state = state.build();
+    let app = router(state.clone());
+    let id = create_session(&app, &dir).await;
+    let keep = create_session(&app, &dir).await;
+    run_prompt(&app, &id, "start job").await;
+    let session = id.parse().unwrap();
+    let hub = engine.job_hub();
+    assert_eq!(hub.running(session), 1);
+    // An independently assembled engine in the same process and working
+    // directory cannot see, wait on, or stop the first engine's job.
+    let (_other_state, _, other) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(vec![]),
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    assert!(other.job_hub().list(session).is_empty());
+    other.job_hub().shutdown().await;
+    assert_eq!(hub.running(session), 1);
+    public_delete(state, session, false).await.unwrap();
+    assert!(hub.list(session).is_empty());
+    assert!(engine.replay(session).await.unwrap().is_empty());
+    let listed = ok_get(&app, "/v2/sessions").await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], keep);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn cancel_turn(app: &axum::Router, session: &str, turn: &str) -> Value {
+    ok_post(
+        app,
+        &format!("/v2/sessions/{session}/turns/{turn}/cancel"),
+        json!({"onlyIfCurrent": true}),
+    )
+    .await
+}
+
+async fn turn_after(app: &axum::Router, session: &str, turn: &str, ms: u64) -> Value {
+    ok_post(
+        app,
+        &format!("/v2/sessions/{session}/turns/{turn}/wait?timeoutMs={ms}"),
+        Value::Null,
+    )
+    .await
+}
+
+/// Session service work (a title call holds a service lease) keeps a prompt's
+/// completion pending after its run ends. An editor's cancel, which only
+/// targets the current turn, must end that wait instead of being ignored.
+async fn cancel_ends_a_prompt_waiting_for_service_work() {
+    let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let state = state_with_provider(GatedProvider::with_entered(
+        Arc::clone(&gate),
+        Arc::clone(&entered),
+    ))
+    .await
+    .build();
+    let engine = state.engine.clone();
+    let app = router(state);
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let sid: SessionId = session.parse().unwrap();
+    let turn = start_turn(&app, &session, json!({"prompt": {"text": "hi"}})).await;
+    entered.acquire().await.unwrap().forget();
+    let lease = engine.acquire_service_lease(sid).await.unwrap();
+    gate.add_permits(10);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.turn_active(sid) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = turn_after(&app, &session, &turn, 100).await;
+    assert_eq!(pending["state"], json!("TURN_STATE_RUNNING"), "{pending}");
+    let cancelled = cancel_turn(&app, &session, &turn).await;
+    assert_eq!(
+        cancelled["state"],
+        json!("TURN_STATE_CANCELLED"),
+        "{cancelled}"
+    );
+    let done = turn_after(&app, &session, &turn, 5_000).await;
+    assert_eq!(done["state"], json!("TURN_STATE_CANCELLED"), "{done}");
+    drop(lease);
+}
+
+/// `awaitBackgroundWork` keeps the turn open while a finite background job it
+/// started runs; a cancel then ends the turn and stops the job.
+async fn awaited_background_job_holds_the_turn_until_cancel_stops_it() {
+    let dir = support::tempdir("await-job");
+    let job = |text: &str| {
+        vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({"command": "sleep 30", "background": true}),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text(text.into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+        ]
+    };
+    let mut turns = job("plain");
+    turns.extend(job("awaiting"));
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(turns),
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    let app = router(state.build());
+    let hub = engine.job_hub();
+
+    // Without the flag the turn ends with the model's reply.
+    let plain = create_session(&app, &dir).await;
+    run_prompt(&app, &plain, "start job").await;
+    let plain_id = plain.parse().unwrap();
+    assert_eq!(hub.running(plain_id), 1);
+    hub.stop(
+        plain_id,
+        None,
+        hya_native_v3_wire::domain::JobEndReason::Shutdown,
+    )
+    .await;
+
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+    let turn = start_turn(
+        &app,
+        &session,
+        json!({"prompt": {"text": "start job"}, "awaitBackgroundWork": true}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub.running(sid) == 0 || engine.turn_active(sid) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = turn_after(&app, &session, &turn, 300).await;
+    assert_eq!(pending["state"], json!("TURN_STATE_RUNNING"), "{pending}");
+    let current = ok_get(&app, &format!("/v2/sessions/{session}/turns/{turn}")).await;
+    assert_eq!(current["state"], json!("TURN_STATE_RUNNING"), "{current}");
+    let busy = start_turn_status(&app, &session).await;
+    assert_eq!(busy, StatusCode::CONFLICT);
+    let cancelled = cancel_turn(&app, &session, &turn).await;
+    assert_eq!(
+        cancelled["state"],
+        json!("TURN_STATE_CANCELLED"),
+        "{cancelled}"
+    );
+    let done = turn_after(&app, &session, &turn, 5_000).await;
+    assert_eq!(done["state"], json!("TURN_STATE_CANCELLED"), "{done}");
+    assert_eq!(hub.running(sid), 0);
+    assert!(hub.list(sid).iter().all(|j| j.status() == "stopped"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `awaitBackgroundWork` waits only for work of the turn itself: a session
+/// whose subagent sessions are old and idle ends the turn with the model's
+/// reply. A subagent the turn creates keeps it open while a turn is requested
+/// in the tree (a bundle waking the session), and briefly after that.
+async fn awaited_turn_waits_only_for_its_own_child_sessions() {
+    let dir = support::tempdir("await-subagent");
+    let reply = |text: &str| {
+        vec![
+            FakeStep::Text(text.into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]
+    };
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(vec![reply("one"), reply("two")]),
+        crate::common::policy(&[], &[]),
+        dir.clone(),
+    )
+    .await;
+    let app = router(state.build());
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+    let child = |app: axum::Router| {
+        let parent = session.clone();
+        async move { create_session_id(&app, json!({"parent": parent})).await }
+    };
+    child(app.clone()).await;
+    let awaiting = json!({"prompt": {"text": "go"}, "awaitBackgroundWork": true});
+
+    // An old, idle subagent session costs nothing.
+    let started = tokio::time::Instant::now();
+    let turn = start_turn(&app, &session, awaiting.clone()).await;
+    let done = wait_turn(&app, &session, &turn).await;
+    assert_eq!(done["state"], json!("TURN_STATE_FINISHED"), "{done}");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // A subagent created by the turn, then a turn requested on the session.
+    let requested = engine.note_bundle_activity(sid);
+    let turn = start_turn(&app, &session, awaiting).await;
+    child(app.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.turn_active(sid) || engine.turn_released_at(sid).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = turn_after(&app, &session, &turn, 800).await;
+    assert_eq!(pending["state"], json!("TURN_STATE_RUNNING"), "{pending}");
+    let released = tokio::time::Instant::now();
+    drop(requested);
+    let done = turn_after(&app, &session, &turn, 5_000).await;
+    assert_eq!(done["state"], json!("TURN_STATE_FINISHED"), "{done}");
+    assert!(
+        released.elapsed() >= Duration::from_millis(400),
+        "{:?}",
+        released.elapsed()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A bundle that reports a session's background work
+/// (`background_work` transient state, as the multi-agent supervisor does for
+/// a team lead's pending wake-up) decides when an awaiting turn ends: `true`
+/// holds it past the subagent quiet window, `false` ends it without that window.
+async fn awaited_turn_follows_a_bundles_background_work_signal() {
+    let dir = support::tempdir("await-signal");
+    let reply = |text: &str| {
+        vec![
+            FakeStep::Text(text.into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]
+    };
+    let (state, _, engine) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(vec![reply("one"), reply("two")]),
+        crate::common::policy(&[], &[]),
+        dir.clone(),
+    )
+    .await;
+    let app = router(state.build());
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+    let child = |app: axum::Router| {
+        let parent = session.clone();
+        async move { create_session_id(&app, json!({"parent": parent})).await }
+    };
+    let awaiting = json!({"prompt": {"text": "go"}, "awaitBackgroundWork": true});
+    let signal = |pending: Option<bool>| {
+        engine.set_transient_state(
+            "test/team",
+            sid,
+            hya_backend::engine::BACKGROUND_WORK_KEY,
+            pending.map(Value::Bool),
+        );
+    };
+    let settled = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.turn_active(sid) || engine.turn_released_at(sid).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    // Pending work holds the turn well past the quiet window.
+    signal(Some(true));
+    let turn = start_turn(&app, &session, awaiting.clone()).await;
+    child(app.clone()).await;
+    settled().await;
+    let pending = turn_after(&app, &session, &turn, 1_200).await;
+    assert_eq!(pending["state"], json!("TURN_STATE_RUNNING"), "{pending}");
+    let cleared = tokio::time::Instant::now();
+    signal(Some(false));
+    let done = turn_after(&app, &session, &turn, 5_000).await;
+    assert_eq!(done["state"], json!("TURN_STATE_FINISHED"), "{done}");
+    assert!(
+        cleared.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        cleared.elapsed()
+    );
+
+    // No pending work: the turn ends with the last activity in its tree,
+    // without the quiet window that applies when no bundle reports.
+    let requested = engine.note_bundle_activity(sid);
+    let turn = start_turn(&app, &session, awaiting).await;
+    child(app.clone()).await;
+    settled().await;
+    let pending = turn_after(&app, &session, &turn, 300).await;
+    assert_eq!(pending["state"], json!("TURN_STATE_RUNNING"), "{pending}");
+    let released = tokio::time::Instant::now();
+    drop(requested);
+    let done = turn_after(&app, &session, &turn, 5_000).await;
+    assert_eq!(done["state"], json!("TURN_STATE_FINISHED"), "{done}");
+    assert!(
+        released.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        released.elapsed()
+    );
+    signal(None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn start_turn_status(app: &axum::Router, session: &str) -> StatusCode {
+    crate::server::harness::post(
+        app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"prompt": {"text": "next"}}),
+    )
+    .await
+    .0
+}
+
 async fn delete_session_settles_inflight_root_turn() {
     for grpc in [false, true] {
         let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
@@ -862,14 +1187,15 @@ async fn shutdown_cancels_grpc_pty_input_blocked_on_stdin() {
 
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(support::hashline_tools()),
         perm,
         EventBus::default(),
     ));
-    state_of(engine, workdir).build()
+    state_of(store.clone(), engine, workdir).build()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -880,12 +1206,12 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![])))),
+        FakeProvider::scripted_turns(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         perm,
         bus.clone(),
     ));
-    let app = router(state_of(engine, dir.clone()).build());
+    let app = router(state_of(store.clone(), engine, dir.clone()).build());
     let root = create_session(&app, &dir).await;
     let child = create_session_id(&app, json!({"parent": root, "workdir": dir})).await;
     let leaf = create_session_id(&app, json!({"parent": child, "workdir": dir})).await;
@@ -908,7 +1234,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
         }
         let session = id.parse().unwrap();
         let envelopes = store
-            .append_events(
+            .append_batch_ok(
                 session,
                 vec![Event::UsageRecorded {
                     session,
@@ -923,8 +1249,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
                     cost,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
         for envelope in envelopes {
             bus.publish(envelope);
         }
@@ -995,10 +1320,7 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
     };
     let provider = FakeProvider::scripted_turns(vec![
         vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({"path": dir.join("a.txt")}),
-            },
+            FakeStep::tool("read", json!({"path": dir.join("a.txt")})),
             FakeStep::Usage(usage(100, 1000, 50, 20)),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
@@ -1078,31 +1400,16 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
 async fn todo_tool_calls_stream_and_fold_into_todo_read() {
     let dir = support::tempdir("status-todo");
     let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::ToolCall {
-                name: "todo".into(),
-                input: json!({"ops": []}),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("planned".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "add", "content": "first"}, {"op": "add", "content": "second"}]}),
+        ),
+        FakeStep::tool_round(
+            "todo",
+            json!({"ops": [{"op": "status", "id": "1", "status": "in_progress"}]}),
+        ),
+        FakeStep::tool_round("todo", json!({"ops": []})),
+        FakeStep::text_round("planned"),
     ]);
     let state = status_state(provider, dir.clone()).await;
     let app = router(state.clone());
@@ -1153,12 +1460,7 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let provider = FakeProvider::scripted_turns(
         ["one", "two", "summary-1", "three", "summary-2"]
             .into_iter()
-            .map(|t| {
-                vec![
-                    FakeStep::Text(t.into()),
-                    FakeStep::Finish(FinishReason::Stop),
-                ]
-            })
+            .map(FakeStep::text_round)
             .collect(),
     );
     let state = status_state(provider, dir.clone()).await;
@@ -1167,6 +1469,8 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     run_prompt(&app, &session, "first").await;
     run_prompt(&app, &session, "second").await;
 
+    let events = ok_get(&app, &format!("/v2/sessions/{session}/events")).await;
+    let cutoff = &events["events"].as_array().unwrap().last().unwrap()["seq"];
     let collector = collect_sse(
         &app,
         &format!("/v2/sessions/{session}/events/stream"),
@@ -1205,6 +1509,25 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
             "compactionApplied"
         ),
         applied
+    );
+
+    // The new summary sits between two turns that both started before the cutoff.
+    let fork = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/fork"),
+        json!({"untilSeq": cutoff}),
+    )
+    .await;
+    let fork_id = id_str(&fork["session"]["id"]);
+    let copied = ok_get(&app, &format!("/v2/sessions/{fork_id}/messages")).await;
+    assert_eq!(
+        copied["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| id_str(&m["role"]))
+            .collect::<Vec<_>>(),
+        ["ROLE_USER", "ROLE_ASSISTANT", "ROLE_USER", "ROLE_ASSISTANT"]
     );
 
     // gRPC CompactSession reports the same record.
@@ -1248,6 +1571,11 @@ async fn v2_streaming_and_shutdown_suite_1() {
     provider_failure_exposes_error_on_turn_message_stream_and_replay().await;
     global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc().await;
     delete_session_settles_inflight_root_turn().await;
+    delete_session_stops_background_job().await;
+    cancel_ends_a_prompt_waiting_for_service_work().await;
+    awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
+    awaited_turn_waits_only_for_its_own_child_sessions().await;
+    awaited_turn_follows_a_bundles_background_work_signal().await;
 }
 
 #[tokio::test]

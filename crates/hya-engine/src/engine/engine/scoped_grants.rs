@@ -1,17 +1,23 @@
-use super::permissions::LiveParentRoots;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LiveParentRoots {
+    pub(super) project: Option<ProjectId>,
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) workdir: Option<PathBuf>,
+}
+
 use crate::tool::ProjectScope;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
 };
-use hya_native_v3_wire::domain::permission::{
+use hya_domain::domain::permission::{
     PermissionGrant, PermissionGrantBinding, PermissionGrantRef, PermissionGrantScope,
     PermissionRevocation, PermissionSource,
 };
-use hya_native_v3_wire::domain::{Event, PermissionRequestId, ProjectId, SessionId, ToolCallId};
+use hya_domain::domain::{Event, PermissionRequestId, ProjectId, SessionId, ToolCallId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast};
 
 #[derive(Clone, Debug)]
 pub struct SessionGrantChange {
@@ -28,19 +34,11 @@ pub enum SessionGrantChangeKind {
     Updated,
 }
 
+#[derive(Default)]
 pub(super) struct ScopedGrants {
     state: Mutex<State>,
     mutations: Mutex<HashMap<SessionId, Weak<AsyncMutex<()>>>>,
-    events: tokio::sync::broadcast::Sender<SessionGrantChange>,
-}
-impl Default for ScopedGrants {
-    fn default() -> Self {
-        Self {
-            state: Mutex::default(),
-            mutations: Mutex::default(),
-            events: tokio::sync::broadcast::channel(4096).0,
-        }
-    }
+    events: OnceLock<broadcast::Sender<SessionGrantChange>>,
 }
 
 pub(super) struct GrantLifetime {
@@ -142,7 +140,7 @@ impl State {
 
 impl ScopedGrants {
     pub(super) fn mutation_for(&self, session: SessionId) -> Arc<AsyncMutex<()>> {
-        let mut locks = super::tool_completion::lock(&self.mutations);
+        let mut locks = super::locks::lock(&self.mutations);
         if let Some(lock) = locks.get(&session).and_then(Weak::upgrade) {
             return lock;
         }
@@ -183,8 +181,10 @@ impl ScopedGrants {
     pub(super) fn pending_budget_root(&self, s: SessionId) -> Option<SessionId> {
         self.state().pending_budget.get(&s).copied()
     }
-    pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SessionGrantChange> {
-        self.events.subscribe()
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<SessionGrantChange> {
+        self.events
+            .get_or_init(|| broadcast::channel(4096).0)
+            .subscribe()
     }
     /// Undecodable records are skipped (fail closed): one bad record must not block the session.
     pub(super) fn restore(
@@ -538,8 +538,10 @@ impl ScopedGrants {
             .collect()
     }
     fn publish(&self, session: SessionId, e: &Entry, kind: SessionGrantChangeKind) {
-        if e.grant.scope != ApprovalScope::Call {
-            let _ = self.events.send(SessionGrantChange {
+        if e.grant.scope != ApprovalScope::Call
+            && let Some(events) = self.events.get()
+        {
+            let _ = events.send(SessionGrantChange {
                 session,
                 id: e.id,
                 grant: e.grant.clone(),
@@ -603,7 +605,7 @@ mod tests {
         let held = grants.mutation_for(live);
         drop(grants.mutation_for(dead));
         let _next = grants.mutation_for(next);
-        let table = super::super::tool_completion::lock(&grants.mutations);
+        let table = super::super::locks::lock(&grants.mutations);
         assert_eq!(table.len(), 2);
         assert!(!table.contains_key(&dead));
         assert!(Arc::ptr_eq(&held, &table[&live].upgrade().unwrap()));
@@ -641,5 +643,8 @@ mod tests {
         let listed = grants.list(session);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].1.pattern, "git status *");
+        let mut first = grants.subscribe();
+        grants.remove(&[session]);
+        assert_eq!(first.try_recv().unwrap().id, listed[0].0);
     }
 }

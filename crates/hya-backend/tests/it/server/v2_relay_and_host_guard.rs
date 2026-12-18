@@ -460,11 +460,38 @@ impl Drop for Backend {
     }
 }
 
+#[tokio::test]
+async fn relay_binding_releases_the_server_and_engine() {
+    use crate::provider_test_support::FakeProvider;
+    use crate::server::harness::state_with_rules;
+    let relay = RelayHost::new(RelayHostConfig::default());
+    let (builder, _asks, engine) = state_with_rules(
+        FakeProvider::scripted(vec![]),
+        hya_backend::tool::PermissionPolicy::default(),
+        std::env::temp_dir(),
+    )
+    .await;
+    let weak = Arc::downgrade(&engine);
+    drop(engine);
+    let state = builder.with_relay_host(relay.clone()).build();
+    let server = build(state.clone());
+    relay.set_service(&server);
+    state.shutdown().await;
+    drop(state);
+    assert!(weak.upgrade().is_some());
+    drop(server);
+    assert!(
+        weak.upgrade().is_none(),
+        "an idle relay must not retain server state"
+    );
+    relay.shutdown().await;
+}
+
 async fn backend(config: RelayHostConfig) -> Backend {
     let relay = RelayHost::new(config);
     let state = base_state().await.with_relay_host(relay.clone()).build();
     let server = build(state.clone());
-    relay.set_service(server.clone());
+    relay.set_service(&server);
     let (addr, _task) = serve_server(&server, std::future::pending()).await;
     Backend {
         state,
@@ -1044,20 +1071,27 @@ async fn relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots() 
     let _ = ok_h1(&mut first, "GET", "/v2/health", None).await;
 
     let client = RelayClient::from_link(&link, ClientConfig::default()).unwrap();
-    let stalled_a = tokio::time::timeout(WAIT, client.open(link.room_id()))
+    // Dropping a sender only asks the HTTP task to close. The next handshake
+    // needs a free serving slot when its notification arrives at the host.
+    let open_stalled = || async {
+        tokio::time::timeout(WAIT, async {
+            while backend.relay.status().active_streams != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.open(link.room_id()).await
+        })
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+    };
+    let stalled_a = open_stalled().await;
     let mut second = tokio::time::timeout(Duration::from_secs(5), http_tunnel(&link))
         .await
         .expect("serving slot free");
     let _ = ok_h1(&mut second, "GET", "/v2/health", None).await;
     drop(second);
 
-    let stalled_b = tokio::time::timeout(WAIT, client.open(link.room_id()))
-        .await
-        .unwrap()
-        .unwrap();
+    let stalled_b = open_stalled().await;
     let _ = ok_h1(&mut first, "GET", "/v2/health", None).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut third = http_tunnel(&link).await;
@@ -1083,6 +1117,25 @@ async fn v2_relay_and_host_guard_suite_2() {
     relay_connect_disconnect_status_and_identity_persistence().await;
     relay_reregisters_after_proxy_restart_and_shutdown_sends_server_stopping().await;
     relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots().await;
+}
+
+async fn visitor_channel(
+    device: &hya_backend::relay_net::device::Device,
+    ticket: &str,
+) -> tonic::transport::Channel {
+    let slot = Arc::new(std::sync::Mutex::new(Some(
+        device.open(ticket).await.unwrap(),
+    )));
+    tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let io = slot.lock().unwrap().take();
+            async move {
+                io.map(TokioIo::new)
+                    .ok_or_else(|| std::io::Error::other("used"))
+            }
+        }))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1126,9 +1179,7 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
         .unwrap();
     let device = Device::new("Test".into()).unwrap();
     let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
-    let slot = Arc::new(std::sync::Mutex::new(Some(
-        device.open(&grant.ticket).await.unwrap(),
-    )));
+    let channel = visitor_channel(&device, &grant.ticket).await;
     assert!(
         Device::new("Other".into())
             .unwrap()
@@ -1136,16 +1187,6 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
             .await
             .is_err()
     );
-    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
-        .connect_with_connector(tower::service_fn(move |_| {
-            let io = slot.lock().unwrap().take();
-            async move {
-                io.map(TokioIo::new)
-                    .ok_or_else(|| std::io::Error::other("used"))
-            }
-        }))
-        .await
-        .unwrap();
     let mut remote = pb::remote_access_client::RemoteAccessClient::new(channel.clone());
     let me = remote
         .get_remote_principal(pb::RemoteEmpty {})
@@ -1233,6 +1274,148 @@ async fn paired_visitor_grpc_uses_the_same_scope_as_rest() {
     sdk.set_remote_settings(&pb::RemoteSettings::default())
         .await
         .unwrap();
+    b.relay.shutdown().await;
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn project_visitor_receives_only_its_own_deletions() {
+    use hya_api::sdk::Sdk;
+    use hya_backend::relay_net::device::Device;
+    use pb::{stream_event::Payload, stream_frame::Frame};
+
+    let proxy = Relay::start().await;
+    let b = backend(host_config(None)).await;
+    let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
+    sdk.set_remote_settings(&pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let create = |dir: &std::path::Path| {
+        sdk.create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(dir.to_string_lossy().into()),
+            ..Default::default()
+        })
+    };
+    let keep = create(&b.dir).await.unwrap();
+    let doomed = create(&b.dir).await.unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let outside = create(other.path()).await.unwrap();
+    assert!(!keep.project_id.is_empty());
+    assert_eq!(keep.project_id, doomed.project_id);
+    assert_ne!(outside.project_id, doomed.project_id);
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::ProjectId(keep.project_id)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Test".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+    let channel = visitor_channel(&device, &grant.ticket).await;
+    let mut stream = pb::events_client::EventsClient::new(channel)
+        .stream_global_events(pb::StreamGlobalEventsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+
+    // The ordered notice stream must skip the first deletion and deliver the second.
+    sdk.delete_session(&outside.id).await.unwrap();
+    sdk.delete_session(&doomed.id).await.unwrap();
+    let first = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = stream.message().await.unwrap().unwrap();
+            if let Some(Frame::Event(ev)) = frame.frame
+                && matches!(ev.payload, Some(Payload::SessionDeleted(_)))
+            {
+                break ev.session;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, doomed.id);
+    b.relay.shutdown().await;
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn editing_a_disabled_grant_does_not_open_a_room() {
+    use hya_api::sdk::Sdk;
+    use hya_backend::relay_net::device::Device;
+
+    let proxy = Relay::start().await;
+    // Use normal reconnect timing. The accelerated fixture can make the
+    // retiring host reconnect while its replacement is starting.
+    let b = backend(RelayHostConfig::default()).await;
+    let sdk = Sdk::for_local_daemon(&b.local, "").unwrap();
+    let settings = pb::RemoteSettings {
+        enabled: true,
+        relay_provider: "server".into(),
+        endpoint: proxy.url(),
+        ..Default::default()
+    };
+    sdk.set_remote_settings(&settings).await.unwrap();
+    let session = sdk
+        .create_session(pb::CreateSessionRequest {
+            agent: "build".into(),
+            model: "fake".into(),
+            workdir: Some(b.dir.to_string_lossy().into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let offer = sdk
+        .create_pairing(&pb::CreatePairingRequest {
+            role: pb::RemoteRole::Visitor as i32,
+            scope: Some(pb::RemoteScope {
+                resource: Some(pb::remote_scope::Resource::SessionId(session.id)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let device = Device::new("Test".into()).unwrap();
+    let grant = device.claim(&offer.offer, |_| {}).await.unwrap();
+    drop(device.open(&grant.ticket).await.unwrap());
+    sdk.set_remote_settings(&pb::RemoteSettings::default())
+        .await
+        .unwrap();
+    let before = sdk.remote_devices().await.unwrap().grants.remove(0);
+    let update = pb::UpdateGrantRequest {
+        id: grant.id,
+        expected_revision: before.revision,
+        allow_bash: Some(true),
+        ..Default::default()
+    };
+    let changed = sdk.update_remote_grant(&update).await.unwrap();
+    assert_eq!(changed.revision, before.revision + 1);
+    assert!(changed.allow_bash);
+    assert!(sdk.update_remote_grant(&update).await.is_err());
+    let status = sdk.remote_status().await.unwrap();
+    assert!(!status.enabled);
+    assert_eq!(status.connected_rooms, 0);
+    sdk.set_remote_settings(&settings).await.unwrap();
+    assert_eq!(sdk.remote_devices().await.unwrap().grants, vec![changed]);
+    // Enabling access starts the host loop before the restored room is online.
+    tokio::time::timeout(WAIT, async {
+        while sdk.remote_status().await.unwrap().connected_rooms != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the restored room never connected");
+    drop(device.open(&grant.ticket).await.unwrap());
     b.relay.shutdown().await;
     proxy.stop().await;
 }

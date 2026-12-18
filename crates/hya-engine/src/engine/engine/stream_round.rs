@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
+use hya_domain::domain::{ActorClaim, Event, SessionId};
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionEngine, events::CachedObserverChains};
+use super::{SessionEngine, observers::CachedObserverChains};
 use crate::core_kernel::{CoreError, kernel::Emit};
 use crate::engine::{hooks::activation_hook_generation, store_bridge::SessionStoreExt as _};
 

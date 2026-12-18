@@ -30,9 +30,9 @@ use hya_native_v3_wire::domain::{
 use serde_json::{Value, json};
 
 use crate::server::harness::{
-    assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel, grpc_code, grpc_json,
-    id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
-    state_with_provider,
+    assert_bad, assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel,
+    grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send,
+    state_of, state_with_provider,
 };
 use crate::server::support;
 
@@ -67,11 +67,8 @@ async fn provider_state() -> AppState {
         FakeStep::Text("h".into()),
         FakeStep::Finish(FinishReason::Length),
     ]]);
-    let (engine, _) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        provider,
-        PermissionPolicy::default(),
-    );
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
     engine.publish_provider_catalog(
         engine.provider_router(),
         Arc::new(ProviderCatalogSnapshot::build(
@@ -122,6 +119,7 @@ async fn provider_state() -> AppState {
         )),
     );
     AppState::builder(
+        store.clone(),
         engine,
         Arc::new(AgentSpec {
             name: AgentName::new("build"),
@@ -269,11 +267,7 @@ async fn providers_models_validation_and_test_probe() {
         (Method::PUT, "/v2/auth/bad..id", json!({"apiKey": "x"})),
         (Method::PUT, "/v2/auth/acme", json!({"apiKey": "  "})),
     ] {
-        assert_err(
-            send(&app, method, uri, body).await,
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        );
+        assert_bad(send(&app, method, uri, body).await);
     }
     for (method, uri, body) in [
         (Method::PUT, "/v2/auth/acme", json!({"apiKey": "k"})),
@@ -383,14 +377,14 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
         EventBus::default(),
     ));
     let owner = if claimed { owner } else { OwnerRunId::new() };
-    let control = PersistentAgentModelControl::load(store, owner, runtime, engine.clone())
+    let control = PersistentAgentModelControl::load(store.clone(), owner, runtime, engine.clone())
         .await
         .unwrap()
         .with_configuration(AgentModelConfigFiles::new(config.to_path_buf()))
         .await
         .unwrap();
     router(
-        state_of(engine, std::env::temp_dir())
+        state_of(store.clone(), engine, std::env::temp_dir())
             .with_agent_model_control(control)
             .build(),
     )
@@ -453,25 +447,21 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
     );
 
     // Scope read from PUT body, not query string.
-    assert_err(
+    assert_bad(
         put(
             &app,
             "/v2/agent-models/general",
             json!({"directory": "relative/dir", "preference": offline}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
-    assert_err(
+    assert_bad(
         put(
             &app,
             "/v2/agent-models/general",
             json!({"session": "not-a-session", "preference": offline}),
         )
         .await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
     );
     let _ = ok_put(
         &app,
@@ -586,11 +576,7 @@ async fn optional_bodies_reject_malformed_json_instead_of_clearing() {
 
     let effort = "/v2/model-effort-preferences/hya/offline";
     let _ = ok_put(&app, effort, json!({"effort": "high"})).await;
-    assert_err(
-        put(&app, effort, json!({"effort": 5})).await,
-        StatusCode::BAD_REQUEST,
-        "invalid_argument",
-    );
+    assert_bad(put(&app, effort, json!({"effort": 5})).await);
     assert_eq!(
         ok_get(&app, "/v2/model-effort-preferences").await["preferences"][0]["effort"],
         json!("high")
@@ -666,11 +652,7 @@ async fn catalog_puts_reject_non_object_json_without_clearing_state() {
 
     for (uri, _) in &settings {
         for body in [json!(["high"]), json!("high"), json!(5), json!(true)] {
-            assert_err(
-                put(&app, uri, body).await,
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-            );
+            assert_bad(put(&app, uri, body).await);
             assert_eq!(read().await, before, "invalid PUT {uri} changed state");
         }
         // The harness sends Value::Null as an absent body, so send literal null.
@@ -688,16 +670,7 @@ struct EffortProvider(Arc<Mutex<Vec<CompletionRequest>>>);
 
 #[async_trait]
 impl Provider for EffortProvider {
-    fn id(&self) -> &str {
-        "effort"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(Capabilities {
-            streaming_tool_calls: true,
-            reasoning_request: true,
-            ..Capabilities::default()
-        })
-    }
+    crate::doubles::provider!("effort", streaming_tool_calls: true, reasoning_request: true);
     fn reasoning_default(&self, model: &ModelRef) -> Option<ReasoningEffort> {
         let base = model
             .as_str()
@@ -716,14 +689,7 @@ impl Provider for EffortProvider {
     ) -> Result<EventStream, ProviderError> {
         self.0.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter([Ok(
-            Event::MessageFinished {
-                session,
-                message,
-                role: Role::Assistant,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
         )])))
     }
 }
@@ -745,7 +711,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         )
         .with_global_reasoning(Some(ReasoningEffort::High)),
     );
-    let app = router(state_of(Arc::clone(&engine), dir.clone()).build());
+    let app = router(state_of(store.clone(), Arc::clone(&engine), dir.clone()).build());
     let session = id_str(
         &ok_post(
             &app,
@@ -795,12 +761,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
 struct EchoAttributionProvider;
 #[async_trait]
 impl Provider for EchoAttributionProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
+    crate::doubles::provider!("fake", default_caps());
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -810,22 +771,14 @@ impl Provider for EchoAttributionProvider {
         let part = PartId::new();
         Ok(Box::pin(futures::stream::iter(
             [
-                Event::TextStart {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::text_start(session, message, part),
                 Event::TextDelta {
                     session,
                     message,
                     part,
                     delta: format!("answered by {}", req.model),
                 },
-                Event::TextEnd {
-                    session,
-                    message,
-                    part,
-                },
+                crate::events::text_end(session, message, part),
                 Event::MessageFinished {
                     session,
                     message,
@@ -856,8 +809,9 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         ..AgentModelConfiguration::default()
     });
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(EchoAttributionProvider))),
         runtime,
         perm,
@@ -865,6 +819,7 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
     ));
     let app = router(
         AppState::builder(
+            store.clone(),
             engine,
             Arc::new(AgentSpec {
                 name: AgentName::new("build"),

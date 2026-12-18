@@ -108,6 +108,7 @@ impl Tx {
         let req = pb::CreateTurnRequest {
             session: s.into(),
             kind,
+            await_background_work: false,
         };
         let p = format!("/v2/sessions/{}/turns", enc(s));
         let r: pb::CreateTurnResponse =
@@ -134,6 +135,22 @@ impl Tx {
         }
         let p = format!("/v2/interactions/{}/respond", enc(id));
         self.send(Method::POST, &p, None, Some(r), false).await
+    }
+
+    async fn respond_permission_group(
+        &self,
+        i: &pb::Interaction,
+        r: pb::PermissionGroupResponse,
+    ) -> CRes<pb::RespondInteractionResponse> {
+        let req = pb::RespondInteractionRequest {
+            request: i.id.clone(),
+            response: Some(Ir::PermissionGroup(r)),
+        };
+        let err = (
+            "failed_precondition",
+            "interaction does not advertise grouped approvals",
+        );
+        self.respond(&i.id, &req, i.group.is_none(), err).await
     }
 }
 
@@ -260,6 +277,14 @@ impl Client {
         self.0.respond(id, r, bad, err).await
     }
 
+    pub async fn respond_permission_group(
+        &self,
+        i: &pb::Interaction,
+        r: pb::PermissionGroupResponse,
+    ) -> CRes<pb::RespondInteractionResponse> {
+        self.0.respond_permission_group(i, r).await
+    }
+
     bundle_api! { session 0, ClientError; invoke_session_bundle_api => false; }
     bundle_api! { global 0, ClientError, false; invoke_global_bundle_api => false; }
 
@@ -274,8 +299,15 @@ impl Client {
         ensure_project_for_path(p: &str) -> pb::EnsureProjectForPathResponse : POST "/v2/projects/ensure", b = &pb::EnsureProjectForPathRequest { path: p.into() };
         list_sessions() -> pb::ListSessionsResponse : GET "/v2/sessions";
         list_project_sessions(p: &str) -> pb::ListSessionsResponse : GET "/v2/sessions", q = Some(format!("projectId={}", enc(p)));
+        get_session(id: &str) -> pb::SessionInfo : GET format!("/v2/sessions/{}", enc(id));
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::CreateTurnResponse : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r;
+        get_turn(id: &str, turn: &str) -> pb::TurnInfo : GET format!("/v2/sessions/{}/turns/{}", enc(id), enc(turn));
+        cancel_turn_request(r: &pb::CancelTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns/{}/cancel", enc(&r.session), enc(&r.turn)), b = r;
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
+        list_session_grants_request(r: &pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = jq([Some(format!("session={}", enc(&r.session))), r.page.as_ref().map(pq)]);
+        revoke_session_grant_request(r: &pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse : DELETE format!("/v2/permissions/grants/{}", enc(&r.grant)), q = Some(format!("session={}", enc(&r.session)));
+        list_interaction_members(r: &pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(&r.request)), q = r.page.as_ref().map(pq);
+        list_interactions_request(r: &pb::ListInteractionsRequest) -> pb::ListInteractionsResponse : GET "/v2/interactions", q = jq([(!r.session.is_empty()).then(|| format!("session={}", enc(&r.session))), (r.r#type != 0).then(|| format!("type={}", r.r#type().as_str_name())), r.page.as_ref().map(pq)]);
         list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
@@ -287,7 +319,12 @@ impl Client {
 }
 
 mod remote;
-pub use remote::RemoteTarget;
+/// Endpoint returned by a supervised `hya remote bridge --json` child.
+/// This type intentionally has no debug or serialization implementation.
+pub struct RemoteTarget {
+    base: String,
+    http: Http,
+}
 
 pub struct Sdk(String, Tx);
 
@@ -410,6 +447,15 @@ impl Sdk {
     bundle_api! { session 1, SdkError; invoke_session_bundle_api => false; invoke_session_bundle_api_unbounded => true; }
     bundle_api! { global 1, SdkError, true; invoke_global_bundle_api => false; invoke_global_bundle_api_unbounded => true; }
 
+    /// Check for a pending permission or question in this session, even when
+    /// other sessions fill the first page of the daemon's interaction list.
+    pub async fn has_pending_interactions(&self, session: &str) -> SRes<bool> {
+        let query = format!("session={}&page.limit=1", enc(session));
+        let page: pb::ListInteractionsResponse =
+            self.1.get("/v2/interactions", Some(&query)).await?;
+        Ok(!page.interactions.is_empty())
+    }
+
     pub async fn respond_interaction(&self, id: &str, r: Ir) -> SRes<bool> {
         let bad = matches!(r, Ir::PermissionGroup(_));
         let req = pb::RespondInteractionRequest {
@@ -428,19 +474,7 @@ impl Sdk {
         i: &pb::Interaction,
         r: pb::PermissionGroupResponse,
     ) -> SRes<bool> {
-        let req = pb::RespondInteractionRequest {
-            request: i.id.clone(),
-            response: Some(Ir::PermissionGroup(r)),
-        };
-        let err = (
-            "failed_precondition",
-            "interaction does not advertise grouped approvals",
-        );
-        Ok(self
-            .1
-            .respond(&i.id, &req, i.group.is_none(), err)
-            .await?
-            .applied)
+        Ok(self.1.respond_permission_group(i, r).await?.applied)
     }
 
     pub async fn stream_session(&self, id: &str, since: u64) -> SRes<FrameStream> {
@@ -493,7 +527,8 @@ impl Sdk {
         delete_project(p: &str) -> () : DELETE format!("/v2/projects/{}", enc(p)) => pb::DeleteProjectResponse, drop;
         resolve_project(p: &str) -> Option<pb::ProjectInfo> : GET "/v2/projects/resolve", q = Some(format!("path={}", enc(p))) => pb::ResolveProjectResponse, field.project;
         ensure_project_for_path(p: &str) -> pb::EnsureProjectForPathResponse : POST "/v2/projects/ensure", b = &pb::EnsureProjectForPathRequest { path: p.into() };
-        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind) } => pb::CreateTurnResponse, opt.turn;
+        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false } => pb::CreateTurnResponse, opt.turn;
+        create_turn_request(r: &pb::CreateTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r => pb::CreateTurnResponse, opt.turn;
         list_messages(id: &str) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id));
         list_messages_page(id: &str, p: &pb::PageRequest) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = Some(pq(p));
         fork_session(id: &str) -> pb::SessionInfo : POST format!("/v2/sessions/{}/fork", enc(id)), b = &pb::ForkSessionRequest { session: id.into(), ..Default::default() } => pb::ForkSessionResponse, opt.session;

@@ -1,11 +1,13 @@
-use super::{View, rewrite::CRITERIA_CHECKPOINT};
+use super::transcript::{
+    AGENT, CRITERIA_CHECKPOINT, View, is_completion_check, is_empty_turn_notice,
+};
 use crate::{
     core_kernel::CoreError,
-    provider::{COMPACT_CONTEXT_MARKER, CompletionRequest, ReasoningEffort},
+    provider::{CompletionRequest, ReasoningEffort},
     store::TranscriptChange,
     tool::rewrite::ModelWindow,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, FinishReason, Message, MessageId, MessageProjection, ModelRef, Part as P, PartId,
     PartProjection as PP, Projection, Role, ToolPartState as TS, ToolSchema,
     context::{
@@ -94,8 +96,7 @@ fn render_projection(
     let latest_a = proj.session.messages.iter().rfind(is_a);
     let vis_a = msgs.iter().rfind(is_a).map(|r| r.id);
     let marker = head_marker(msgs);
-    let bare =
-        agent.as_str() == super::AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
+    let bare = agent.as_str() == AGENT && latest_a.is_some_and(|r| r.config_generation.is_none());
     let a_floor = latest_a.map(|a| {
         sent_parts(a)
             .iter()
@@ -104,7 +105,7 @@ fn render_projection(
     let mut last_sup = None;
     for l in msgs.iter().filter(|l| l.role == Role::System) {
         let t = collect_text(&l.parts);
-        if super::is_empty_turn_notice(&t) || super::is_completion_check(&t) {
+        if is_empty_turn_notice(&t) || is_completion_check(&t) {
             last_sup = Some(last_sup.map_or(l.id, |m| l.id.max(m)));
         }
     }
@@ -224,10 +225,10 @@ fn is_bare_transient(t: &str) -> bool {
             .iter()
             .any(|k| r.starts_with(k))
     });
-    headless || super::is_completion_check(t)
+    headless || is_completion_check(t)
 }
 fn is_kernel_notice(t: &str) -> bool {
-    super::is_empty_turn_notice(t)
+    is_empty_turn_notice(t)
         || t.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
@@ -265,34 +266,9 @@ pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
     }
     out
 }
-pub(super) fn sent_parts(m: &MessageProjection) -> &[PP] {
-    &m.parts[m.folded_parts..]
-}
-pub fn compacted_messages(p: &Projection) -> &[MessageProjection] {
-    let i = p.session.messages.iter().rposition(is_marker).unwrap_or(0);
-    &p.session.messages[i..]
-}
-pub(crate) fn is_marker(m: &MessageProjection) -> bool {
-    m.role == Role::System && collect_text(&m.parts).starts_with(COMPACT_CONTEXT_MARKER)
-}
-pub(super) fn head_marker(msgs: &[MessageProjection]) -> Option<&MessageProjection> {
-    msgs.first().filter(|r| is_marker(r))
-}
-pub(crate) fn usage_in_current_context(
-    message: &MessageProjection,
-    marker: Option<&MessageProjection>,
-) -> bool {
-    marker.is_none_or(|marker| message.context_seq > marker.context_seq)
-}
-pub(super) fn collect_text(parts: &[PP]) -> String {
-    let mut out = String::new();
-    for p in parts {
-        if let PP::Text { text, .. } = p {
-            out.push_str(text);
-        }
-    }
-    out
-}
+pub use super::transcript::compacted_messages;
+pub(super) use super::transcript::{collect_text, head_marker, sent_parts};
+pub(crate) use super::transcript::{is_marker, usage_in_current_context};
 fn str_k<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
@@ -519,7 +495,7 @@ impl ActionViews {
                 else {
                     continue;
                 };
-                if name.as_str() != super::tools::BASH {
+                if name.as_str() != crate::tool::standard::BASH {
                     continue;
                 }
                 let Some(text) = action_capture(output) else {
@@ -739,19 +715,16 @@ impl RequestTokenEstimate {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{
-        AgentName, CompactionStrategy, Envelope, Event, EventSeq, FinishReason, MessageId, Part,
-        SessionId, TokenUsage, ToolCallId, ToolName, ToolSchema,
+    use hya_domain::domain::context::COMPACT_CONTEXT_MARKER;
+    use hya_domain::domain::{
+        AgentName, CompactionStrategy, Event, EventSeq, FinishReason, MessageId, Part, SessionId,
+        TokenUsage, ToolCallId, ToolName,
     };
     use serde_json::json;
 
     fn apply_ev(proj: &mut Projection, event: Event) {
         let seq = EventSeq(proj.last_seq + 1);
-        proj.apply(&Envelope {
-            seq,
-            ts_millis: 1,
-            event,
-        });
+        proj.apply(&crate::events::envelope(seq, 1, event));
     }
 
     fn capture(text: &str) -> Value {
@@ -940,13 +913,7 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         for name in ["bash", "write"] {
             let (part, call) = (PartId::new(), ToolCallId::new());
@@ -1007,13 +974,7 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         let (part, call) = (PartId::new(), ToolCallId::new());
         let raw = serde_json::to_string_pretty(&long_table()).unwrap();
@@ -1112,6 +1073,80 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_provider_view_can_quote_a_short_visible_request() {
+        use super::super::recovery::{
+            fixtures::{error, project},
+            notice,
+        };
+        const RECALL: &str = " Recheck the original command contract.";
+        use super::super::round::system_message_events;
+        use hya_domain::domain::{Message, Part as P, PartProjection as Part};
+        let session = SessionId::new();
+        let (mut p, m) = project(vec![vec![error()]]);
+        let mut user = p.session.messages[0].clone();
+        user.id = MessageId::new();
+        user.role = Role::User;
+        user.step_starts.clear();
+        user.parts = vec![Part::Text {
+            id: PartId::new(),
+            text: "Use python3 service.py get EXAMPLE".into(),
+        }];
+        p.session.messages.insert(0, user);
+        let hint = notice(&p, m, &[]).unwrap();
+        assert!(hint.ends_with(RECALL));
+        assert!(!hint.contains("EXAMPLE"));
+        for event in system_message_events(session, MessageId::new(), hint) {
+            p.apply(&crate::events::envelope(EventSeq(p.last_seq + 1), 2, event));
+        }
+        let args = (
+            &"build".into(),
+            &"test/model".into(),
+            &AttachmentData::new(),
+        );
+        let quoted = |view: Vec<Message>| {
+            matches!(view.last(),Some(Message::User { parts, .. }) if matches!(
+                parts.as_slice(), [P::Text { text, .. }] if text.contains("EXAMPLE") && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
+            ))
+        };
+        assert!(quoted(projection_to_messages(args.0, &p, args.1, args.2)));
+        assert!(!quoted(projection_to_transcript(
+            args.0, &p, args.1, args.2
+        )));
+        for finish in [
+            hya_domain::domain::FinishReason::Refusal,
+            hya_domain::domain::FinishReason::Stop,
+        ] {
+            let mut closed = p.clone();
+            closed.session.messages[1].finish = Some(finish);
+            let view = projection_to_messages(args.0, &closed, args.1, args.2);
+            assert!(
+                view.iter()
+                    .all(|row| !matches!(row, Message::User { parts, .. }
+                if matches!(parts.as_slice(), [P::Text { text, .. }]
+                    if text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX))))
+            );
+        }
+        let mut redirected = p.clone();
+        let mut next = redirected.session.messages[0].clone();
+        next.id = MessageId::new();
+        redirected.session.messages.insert(2, next);
+        assert!(notice(&redirected, m, &[]).is_none());
+        assert!(!quoted(projection_to_messages(
+            args.0,
+            &redirected,
+            args.1,
+            args.2
+        )));
+        p.session.messages[1].parts.push(error());
+        assert_eq!(projection_to_messages(args.0, &p, args.1, args.2).len(), 2);
+        p.session.messages[0].parts = vec![Part::Text {
+            id: PartId::new(),
+            text: format!("python3 service.py {}", "x".repeat(4096)),
+        }];
+        assert!(!notice(&p, m, &[]).unwrap().ends_with(RECALL));
+    }
+
+    #[test]
     fn optional_advice_preserves_window_signed_turns_and_real_user_messages() {
         let session = SessionId::new();
         let id = MessageId::new();
@@ -1171,24 +1206,13 @@ mod tests {
         let mut p = Projection::default();
         apply_ev(
             &mut p,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, message, Role::Assistant),
         );
         let mut ids = vec![];
         for (step, count) in [1, 1, 3, 1].into_iter().enumerate() {
             apply_ev(
                 &mut p,
-                Event::StepStarted {
-                    session,
-                    message,
-                    step: step as u32,
-                    view: None,
-                },
+                crate::events::step_started(session, message, step as u32),
             );
             for _ in 0..count {
                 let part = PartId::new();
@@ -1206,14 +1230,7 @@ mod tests {
                     },
                 );
                 if step == 1 {
-                    apply_ev(
-                        &mut p,
-                        Event::PartDeleted {
-                            session,
-                            message,
-                            part,
-                        },
-                    );
+                    apply_ev(&mut p, crate::events::part_deleted(session, message, part));
                 } else {
                     ids.push(call);
                     apply_ev(
@@ -1325,12 +1342,11 @@ mod tests {
     fn request_sha256_sorts_object_keys_recursively_and_ignores_non_digest_fields() {
         let mut req = request_with_messages(
             "sys",
-            vec![ToolSchema {
-                name: "t".into(),
-                description: "d".into(),
-                input_schema: json!({"z": 1, "a": {"y": 2, "b": [3, 1]}}),
-                output_schema: None,
-            }],
+            vec![crate::tool_schema::tool(
+                "t",
+                "d",
+                json!({"z": 1, "a": {"y": 2, "b": [3, 1]}}),
+            )],
             &ModelRef::new("p/m1"),
             vec![Message::User {
                 id: MessageId::new(),
@@ -1354,16 +1370,7 @@ mod tests {
         let session = SessionId::new();
         let mut proj = Projection::default();
         let (u1, p_att) = (MessageId::new(), PartId::new());
-        apply_ev(
-            &mut proj,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        );
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
         apply_ev(
             &mut proj,
             Event::UserPromptContextRecorded {
@@ -1378,39 +1385,14 @@ mod tests {
         );
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: u1,
-                part: PartId::new(),
-            },
+            crate::events::text_start(session, u1, PartId::new()),
         );
         let (m1, mp) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, m1, Role::System));
+        apply_ev(&mut proj, crate::events::text_start(session, m1, mp));
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: m1,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextStart {
-                session,
-                message: m1,
-                part: mp,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: m1,
-                part: mp,
-                delta: format!("{COMPACT_CONTEXT_MARKER}summary"),
-            },
+            crate::events::text_delta(session, m1, mp, format!("{COMPACT_CONTEXT_MARKER}summary")),
         );
         apply_ev(
             &mut proj,
@@ -1429,13 +1411,7 @@ mod tests {
         let (a1, ap) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: a1,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, a1, Role::Assistant),
         );
         apply_ev(
             &mut proj,
@@ -1452,30 +1428,12 @@ mod tests {
         let (notice, np) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: notice,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, notice, Role::System),
         );
+        apply_ev(&mut proj, crate::events::text_start(session, notice, np));
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: notice,
-                part: np,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: notice,
-                part: np,
-                delta: super::super::COMPLETION_CHECK.into(),
-            },
+            crate::events::text_delta(session, notice, np, super::super::COMPLETION_CHECK.into()),
         );
 
         let msgs = projection_to_messages(
@@ -1498,32 +1456,11 @@ mod tests {
         let session = SessionId::new();
         let mut proj = Projection::default();
         let (u1, up) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up));
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: u1,
-                role: Role::User,
-                agent: None,
-                model: None,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextStart {
-                session,
-                message: u1,
-                part: up,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: u1,
-                part: up,
-                delta: "hello world".into(),
-            },
+            crate::events::text_delta(session, u1, up, "hello world".into()),
         );
         let (agent, model, att) = (
             AgentName::new("build"),
@@ -1538,30 +1475,12 @@ mod tests {
         let (a1, ap) = (MessageId::new(), PartId::new());
         apply_ev(
             &mut proj,
-            Event::MessageStarted {
-                session,
-                message: a1,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
+            crate::events::started(session, a1, Role::Assistant),
         );
+        apply_ev(&mut proj, crate::events::text_start(session, a1, ap));
         apply_ev(
             &mut proj,
-            Event::TextStart {
-                session,
-                message: a1,
-                part: ap,
-            },
-        );
-        apply_ev(
-            &mut proj,
-            Event::TextDelta {
-                session,
-                message: a1,
-                part: ap,
-                delta: "reply".into(),
-            },
+            crate::events::text_delta(session, a1, ap, "reply".into()),
         );
         apply_ev(
             &mut proj,

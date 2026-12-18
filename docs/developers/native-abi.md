@@ -51,6 +51,20 @@ mkdir -p sdk && tar -xzf dist-sdk/hya-abi-v3-sdk-*.tar.gz -C sdk
 cp sdk/Cargo.lock.abi sdk/Cargo.lock
 ```
 
+Keep the unpacked workspace together. In `abi-manifest.json`, an absent `sdk_layout`
+or a value of `1` denotes the two original crates. Layout `2` includes `hya-domain`
+as a sibling of `hya-native-v3-wire`. Layout `3` also includes `hya-protojson`
+as a runtime dependency of the wire crate and `hya-proto-build` as its build
+dependency. Use a host that supports the archive's layout. The ABI major stays
+at 3. The host checks the target, ABI major, workspace members, lock entries
+and resolved runtime and build dependencies before building a bundle.
+Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
+Both paths refer to the same Rust types. The host and SDK use
+`hya_native_v3_wire::codec` with their respective `CodecAttachment` implementations.
+When encoding a list of messages, share one inline text budget across the packet.
+The loader checks the response size before a write, including possible host
+pricing of title and compaction usage.
+
 *(When iterating locally beside a Hya checkout, you can also point Cargo straight at `crates/hya-bundle-sdk`.)*
 
 ### 2. Write a minimal native tool crate
@@ -269,6 +283,22 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 | `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
+
+#### Report work a prompt waits for
+
+A client can ask the host to keep a prompt turn open until the background
+work it leaves behind has been reported (`CreateTurnRequest.await_background_work`,
+which `hya acp` sets). The host sees jobs and turns in the session tree, but
+not work a bundle does between turns. A bundle that will start a turn in a
+session later, such as the multi-agent supervisor waking a team lead after a
+child's mail, reports this through `BundleStorage` transient state: it sets
+the key `background_work` on that session to `true` while it owes such a
+turn or runs work that can lead to one, and to `false` once it owes none.
+The host keeps the turn open while any bundle reports `true`. A `false`
+ends the wait as soon as the session tree is idle. When no bundle sets the
+key, the host waits about half a second after the last turn in the tree
+instead. Clear the key (`None`) when the bundle stops. Hosts that predate
+`await_background_work` ignore the key.
 
 #### Tool steps in a projection
 

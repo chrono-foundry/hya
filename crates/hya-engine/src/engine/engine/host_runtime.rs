@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::core_kernel::CoreError;
 use crate::engine::store_bridge::{SessionStoreExt as _, claim_to_bundle};
-use crate::store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
+use crate::store::{BundleClaim, ClaimRequest, GuardedAppend, StoreError};
 use crate::tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError,
     SessionSummaryMeta,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
     SessionId, ToolCallId, now_millis,
 };
@@ -121,6 +121,31 @@ pub(super) fn subscribe_transient(
         .subscribe()
 }
 
+/// Transient state key a bundle sets on a session to `true` while it owes
+/// that session work a turn awaiting background work must wait for (such as
+/// the multi-agent supervisor's wake-up turn for a team lead), and to `false`
+/// once it owes none (`SessionEngine::bundle_background_work`).
+pub const BACKGROUND_WORK_KEY: &str = "background_work";
+
+/// [`BACKGROUND_WORK_KEY`] of `s` across bundles: `true` when any bundle
+/// reports pending work, `false` when the bundles that report any have none,
+/// `None` when no bundle reports it.
+pub(super) fn background_work(st: &TransientState, s: SessionId) -> Option<bool> {
+    let map = st.read().unwrap_or_else(PoisonError::into_inner);
+    let mut out = None;
+    for ((session, _, key), value) in map.iter() {
+        if *session != s || key != BACKGROUND_WORK_KEY {
+            continue;
+        }
+        match *value.borrow() {
+            Some(Value::Bool(true)) => return Some(true),
+            Some(Value::Bool(false)) => out = Some(false),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub(super) fn sweep_transient(st: &TransientState, ss: &[SessionId]) {
     let mut map = st.write().unwrap_or_else(PoisonError::into_inner);
     map.retain(|(s, _, _), tx| {
@@ -136,7 +161,7 @@ pub(super) fn sweep_staged(st: &StagedEvents, ss: &[SessionId]) {
 
 #[derive(Clone)]
 pub struct StoreHostAdapter {
-    store: SessionStore,
+    store: Arc<dyn crate::storage::HostStorage>,
     runtime_owner: OwnerRunId,
 }
 
@@ -150,9 +175,12 @@ macro_rules! store_delegate {
 }
 
 impl StoreHostAdapter {
-    pub fn new(store: SessionStore, runtime_owner: OwnerRunId) -> Self {
+    pub fn new(
+        store: impl crate::storage::HostStorage + 'static,
+        runtime_owner: OwnerRunId,
+    ) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
             runtime_owner,
         }
     }
@@ -292,37 +320,16 @@ impl StoreHostAdapter {
         })
     }
     pub async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
-        let mut roots = BTreeSet::new();
-        let projects = self
-            .store
-            .list_projects()
-            .await
-            .map_err(|e| HostError::Storage(e.to_string()))?;
-        for sum in projects {
-            roots.extend(
-                sum.project
-                    .roots
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute()),
-            );
-        }
-        let sessions = self
-            .store
-            .list_sessions()
-            .await
-            .map_err(|e| HostError::Storage(e.to_string()))?;
-        for info in sessions {
-            if let Ok(p) = self.store.read_projection_core(info.session).await
-                && !p.session.is_archived()
-                && let Some(wd) = p.session.workdir.as_deref()
-            {
-                let path = PathBuf::from(wd);
-                if path.is_absolute() {
-                    roots.insert(path);
-                }
-            }
-        }
+        let storage = |e: StoreError| HostError::Storage(e.to_string());
+        let projects = self.store.list_projects().await.map_err(storage)?;
+        let workdirs = self.store.unarchived_workdirs().await.map_err(storage)?;
+        let roots: BTreeSet<_> = projects
+            .into_iter()
+            .flat_map(|sum| sum.project.roots)
+            .chain(workdirs)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect();
         Ok(roots.into_iter().collect())
     }
     pub async fn get_state(
@@ -414,5 +421,31 @@ fn map_core_err(e: CoreError) -> HostError {
             HostError::Unavailable(t.to_string())
         }
         other => HostError::Internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod background_work_tests {
+    use super::{BACKGROUND_WORK_KEY, TransientState, background_work, set_transient};
+    use hya_domain::domain::SessionId;
+    use serde_json::json;
+
+    #[test]
+    fn any_bundle_reporting_pending_work_wins_and_none_reporting_is_unknown() {
+        let st = TransientState::default();
+        let (s, other) = (SessionId::new(), SessionId::new());
+        assert_eq!(background_work(&st, s), None);
+        set_transient(&st, "a/one", s, "unrelated", Some(json!(true)));
+        set_transient(&st, "a/one", other, BACKGROUND_WORK_KEY, Some(json!(true)));
+        assert_eq!(background_work(&st, s), None);
+        set_transient(&st, "a/one", s, BACKGROUND_WORK_KEY, Some(json!(false)));
+        assert_eq!(background_work(&st, s), Some(false));
+        set_transient(&st, "a/two", s, BACKGROUND_WORK_KEY, Some(json!(true)));
+        assert_eq!(background_work(&st, s), Some(true));
+        set_transient(&st, "a/two", s, BACKGROUND_WORK_KEY, None);
+        assert_eq!(background_work(&st, s), Some(false));
+        // A value other than a boolean reports nothing.
+        set_transient(&st, "a/one", s, BACKGROUND_WORK_KEY, Some(json!("yes")));
+        assert_eq!(background_work(&st, s), None);
     }
 }

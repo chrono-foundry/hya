@@ -15,17 +15,19 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::cli_args::{BridgeArgs, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags};
-use crate::daemon::{self, DiscoveredRelay};
+use crate::cli_args::{
+    BridgeArgs, LinkSource, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags, parse_transport,
+};
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
-use crate::relay_net::device::Device;
+use crate::relay_net::device::{Device, Ticket};
 use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
 use crate::relay_net::proto::RelayErrorCode;
 use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
-use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
+use hya_daemon::discovery::DiscoveredRelay;
+use hya_relay_host::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 
 pub(crate) const LINK_ENV: &str = "HYA_RELAY_LINK";
 pub(crate) const TOKEN_HEADER: &str = "x-hya-bridge-token";
@@ -38,26 +40,7 @@ const IDLE_SCOPE: &str = "Doctor sends no application traffic between health pro
 
 pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) fn stderr_log() -> Log {
-    Arc::new(|l| eprintln!("hya bridge: {}", crate::server::display_text(l)))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkSource {
-    Arg(String),
-    Stdin,
-    Env,
-}
-impl LinkSource {
-    pub(crate) fn from_arg(arg: Option<&str>) -> Self {
-        match arg.map(str::trim) {
-            Some("-") => Self::Stdin,
-            None | Some("") => Self::Env,
-            Some(l) => Self::Arg(l.to_owned()),
-        }
-    }
-}
-pub(crate) fn exposed_in_argv(s: &LinkSource) -> bool {
-    matches!(s, LinkSource::Arg(_))
+    Arc::new(|l| eprintln!("hya bridge: {}", hya_relay_host::display_text(l)))
 }
 
 pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
@@ -82,20 +65,11 @@ pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
 pub(crate) fn read_target_line(prompt: &str) -> Result<String> {
     let (stdin, mut line) = (std::io::stdin(), String::new());
     if stdin.is_terminal() {
-        crate::admin::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
+        crate::cli_io::read_secret_prompt(&format!("{prompt} (input hidden): "), &mut line)?;
     } else {
         stdin.lock().read_line(&mut line)?;
     }
     Ok(line)
-}
-
-pub(crate) fn parse_transport(t: &str) -> Result<Transport> {
-    match t {
-        "auto" => Ok(Transport::Auto),
-        "grpc" => Ok(Transport::Grpc),
-        "ws" => Ok(Transport::Ws),
-        o => bail!("--transport {o:?}: expected auto, grpc, or ws"),
-    }
 }
 
 pub(crate) fn with_transport(l: RelayLink, t: Option<Transport>) -> RelayLink {
@@ -184,7 +158,7 @@ trait BridgeIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BridgeIo for T {}
 struct Shared {
     session: [u8; 32],
-    device: Option<(Device, String)>,
+    device: Option<(Device, Ticket)>,
     client: RelayClient,
     link: RelayLink,
     log: Log,
@@ -197,7 +171,7 @@ impl Shared {
     async fn open(&self) -> Result<Box<dyn BridgeIo>, (u8, String)> {
         if let Some((device, ticket)) = &self.device {
             return device
-                .open_in(ticket, &self.session)
+                .open_in(ticket, &self.client, &self.session)
                 .await
                 .map(|t| Box::new(t) as Box<dyn BridgeIo>)
                 .map_err(|e| (3, format!("paired tunnel: {e}")));
@@ -280,7 +254,8 @@ impl Bridge {
     }
 
     pub(crate) async fn paired(device: Device, ticket: String) -> Result<Self> {
-        let link = crate::relay_net::device::Ticket::parse(&ticket, false)?.route()?;
+        let ticket = Ticket::parse(&ticket, false)?;
+        let link = ticket.route()?;
         Self::start_inner(
             link,
             BridgeOptions::default(),
@@ -293,7 +268,7 @@ impl Bridge {
         link: RelayLink,
         opts: BridgeOptions,
         log: Log,
-        device: Option<(Device, String)>,
+        device: Option<(Device, Ticket)>,
     ) -> Result<Self> {
         check_loopback(opts.listen)?;
         let lis = TcpListener::bind(opts.listen).await?;
@@ -302,8 +277,12 @@ impl Bridge {
         let proxy = red
             .rsplit_once('/')
             .map_or(red.clone(), |(p, _)| p.to_owned());
-        let client = RelayClient::from_link(&link, opts.client)
-            .map_err(|e| anyhow::anyhow!("relay {proxy}: {e}"))?;
+        // Paired streams share the ticket's client and its relay connection.
+        let client = match &device {
+            Some((_, ticket)) => ticket.client()?,
+            None => RelayClient::from_link(&link, opts.client)
+                .map_err(|e| anyhow::anyhow!("relay {proxy}: {e}"))?,
+        };
         let ch = client
             .binding()
             .await
@@ -319,7 +298,7 @@ impl Bridge {
         );
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let sh = Arc::new(Shared {
-            session: crate::private_store::random()?,
+            session: hya_relay_host::profiles::random()?,
             device,
             client,
             link,
@@ -457,7 +436,7 @@ async fn serve_conn(mut tcp: TcpStream, sh: &Shared) {
     let mut tunnel = match sh.open().await {
         Ok(t) => t,
         Err((h, m)) => {
-            let msg = crate::server::display_text(&m);
+            let msg = hya_relay_host::display_text(&m);
             sh.report(h, &msg).await;
             send_err(tcp, "503 Service Unavailable", "unavailable", &msg).await;
             return;
@@ -527,7 +506,7 @@ pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
     let listen = parse_listen(&args.listen)?;
     let transport = args.transport.as_deref().map(parse_transport).transpose()?;
     let (log, src) = (stderr_log(), LinkSource::from_arg(args.link.as_deref()));
-    if exposed_in_argv(&src) {
+    if src.exposed_in_argv() {
         log(ARGV_WARNING);
     }
     let link = with_transport(read_link(&src, "hya bridge")?, transport);
@@ -559,7 +538,7 @@ pub(crate) async fn serve_bridge(
     json: bool,
     stdin_closed: CancellationToken,
 ) -> Result<()> {
-    let mut signals = crate::headless::HangupSignals::install()?;
+    let mut signals = crate::signals::Signals::install()?;
     if json {
         println!(
             "{}",
@@ -615,7 +594,7 @@ pub(crate) async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     }
     let prefix = cfg.prefix().to_owned();
     let (addr, serve) = RelayServer::bind(cfg, async {
-        match crate::headless::HangupSignals::install() {
+        match crate::signals::Signals::install() {
             Ok(mut s) => {
                 s.recv_sig().await;
             }
@@ -728,7 +707,7 @@ pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
     if args.json {
         let ij =
             idle.map(|(s, c)| jobj! { "survived_secs": s, "cut_secs": c, "scope": IDLE_SCOPE });
-        crate::admin::print_json(
+        crate::cli_io::print_json(
             &jobj! { "target": shown, "secure": addr.is_secure(), "reachable": reach, "grpc": pj(&grpc), "ws": pj(&ws), "prefix_ok": prefix_ok, "recommended_transport": rec, "advice": advice, "idle": ij },
         )?;
     } else {
@@ -915,7 +894,7 @@ pub(crate) fn settings(f: &RelayFlags) -> Result<Option<RelaySettings>> {
 }
 pub(crate) fn host_config(db: &str, f: &RelayFlags) -> RelayHostConfig {
     let mut cfg = RelayHostConfig {
-        identity_path: daemon::paths(db).map(|p| p.relay_identity),
+        identity_path: hya_daemon::discovery::paths(db).map(|p| p.relay_identity),
         ..Default::default()
     };
     if let Some(s) = f.relay_heartbeat {
@@ -995,7 +974,7 @@ fn print_status(st: &Value) {
     let txt = |k: &str| {
         st[k]
             .as_str()
-            .map(|v| crate::server::display_text(v).replace('\n', " "))
+            .map(|v| hya_relay_host::display_text(v).replace('\n', " "))
             .filter(|v| !v.is_empty())
     };
     println!("relay {word}");
@@ -1035,7 +1014,7 @@ fn print_status(st: &Value) {
 }
 
 pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
-    let Some(found) = daemon::running(db).await else {
+    let Some(found) = crate::discovery::running(db).await else {
         eprintln!("no hya server is running on {db}");
         std::process::exit(1);
     };
@@ -1087,7 +1066,7 @@ pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
         Err(e) => {
             eprintln!(
                 "hya relay: {}",
-                crate::server::display_text(&format!("{e:#}"))
+                hya_relay_host::display_text(&format!("{e:#}"))
             );
             std::process::exit(1);
         }

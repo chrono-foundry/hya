@@ -1,13 +1,13 @@
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{
+use hya_domain::domain::{
     AgentName, FinishReason, MessageId, Role, SessionId, ToolCallId, ToolName,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::admission::text_message_events;
-use super::tool_completion::lock;
+use super::locks::lock;
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine, TurnLease};
 use crate::core_kernel::CoreError;

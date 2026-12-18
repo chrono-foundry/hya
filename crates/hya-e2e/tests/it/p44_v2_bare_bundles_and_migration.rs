@@ -48,7 +48,12 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     let isolated_bin_dir = scratch.0.join("isolated-prefix/bin");
     std::fs::create_dir_all(&isolated_bin_dir).unwrap();
     let isolated_hya = isolated_bin_dir.join("hya");
-    std::fs::copy(default_backend_bin(), &isolated_hya).unwrap();
+    // Only the installation prefix changes. A symlink would resolve back to
+    // the original prefix. Reuse the same executable when the volume permits.
+    let binary = default_backend_bin().canonicalize().unwrap();
+    if std::fs::hard_link(&binary, &isolated_hya).is_err() {
+        std::fs::copy(&binary, &isolated_hya).unwrap();
+    }
     assert!(
         !scratch.0.join("isolated-prefix/bundles").exists(),
         "isolated bare prefix must have zero bundles/"
@@ -106,9 +111,9 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         std::fs::read_to_string(headless.backend.project().join("bare_notes.txt")).unwrap();
     assert_eq!(edited_disk, "alpha\nBARE_EDITED\ngamma\n");
 
-    let exec_reqs = headless.fake.requests().unwrap();
+    let exec_reqs = headless.fake.requests();
     // Bare loads no `hya/session-title`, so no session is titled.
-    assert!(headless.fake.title_requests().unwrap().is_empty());
+    assert!(headless.fake.title_requests().is_empty());
     assert!(!exec_reqs.is_empty());
     let exec_tools = offered_tool_names(&exec_reqs[0]);
     for core_tool in [
@@ -191,8 +196,8 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     );
     assert_eq!(turn.state, pb::TurnState::Finished as i32);
 
-    let serve_reqs = serve_env.fake.requests().unwrap();
-    assert!(serve_env.fake.title_requests().unwrap().is_empty());
+    let serve_reqs = serve_env.fake.requests();
+    assert!(serve_env.fake.title_requests().is_empty());
     let serve_tools = offered_tool_names(&serve_reqs[0]);
     for core_tool in [
         "read", "write", "edit", "bash", "grep", "job", "todo", "rewrite",

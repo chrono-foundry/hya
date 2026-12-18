@@ -2,12 +2,22 @@
 //! flushes. EVFILT_VNODE queues changes synchronously, including same-stamp
 //! edits. Directory notes identify only the parent, so diff just its immediate
 //! entries and attach new subtrees before advancing the reader's cut.
-use super::*;
+use super::tracking::{
+    Failed, MAX_ENTRIES, Reader, ScanDeadline, allowed, backing_off, opt, record_failure, remap,
+};
+use crate::core_kernel::kernel::file_stamp;
+use hashlink::LinkedHashMap;
+use hya_domain::domain::{SessionId, event::FileStamp};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
+    fs, io,
+    os::fd::{AsRawFd as _, FromRawFd as _},
     os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 const REPLACED: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
@@ -26,6 +36,15 @@ const EMPTY: libc::kevent = libc::kevent {
 fn revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) sessions: HashMap<(PathBuf, SessionId), Reader>,
+    pub(super) roots: HashMap<PathBuf, Watch>,
+    // Roots whose watch could not be built, and when to try again. Until then
+    // callers fall back to polling known files.
+    pub(super) failed: Failed,
 }
 
 type Children = HashMap<OsString, u64>;
@@ -54,7 +73,7 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    fn new(root: &Path, exclusions: &[PathBuf]) -> io::Result<Self> {
+    fn new(root: &Path, exclusions: &[PathBuf], deadline: &ScanDeadline) -> io::Result<Self> {
         // SAFETY: kqueue returns a new descriptor on success.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
@@ -85,7 +104,7 @@ impl Watch {
             floor: rev,
             log: LinkedHashMap::new(),
         };
-        watch.attach(root, root)?;
+        watch.attach(root, root, deadline)?;
         Ok(watch)
     }
 
@@ -102,7 +121,7 @@ impl Watch {
             let meta = meta?;
             if meta.is_file()
                 && p.to_str().is_some()
-                && let Some(s) = file_snapshot::stamp_metadata(&remap(p, root, dir), Ok(meta))
+                && let Some(s) = file_stamp::stamp_metadata(&remap(p, root, dir), Ok(meta))
             {
                 files.push(s);
             }
@@ -163,9 +182,10 @@ impl Watch {
         Ok(entries)
     }
 
-    fn attach(&mut self, root: &Path, start: &Path) -> io::Result<()> {
+    fn attach(&mut self, root: &Path, start: &Path, deadline: &ScanDeadline) -> io::Result<()> {
         let mut todo = vec![start.to_owned()];
         while let Some(p) = todo.pop() {
+            deadline.check()?;
             if self.handles.len() + self.overflow.len() >= MAX_ENTRIES {
                 return Err(io::Error::other("entry budget exceeded"));
             }
@@ -336,13 +356,13 @@ impl Watch {
                 }
             }
         }
-        let mut last: Option<PathBuf> = None;
+        let (mut last, deadline) = (None::<PathBuf>, ScanDeadline::start());
         for p in replace {
             if last.as_ref().is_some_and(|parent| p.starts_with(parent)) {
                 continue;
             }
             self.detach(&p);
-            self.attach(root, &p)?;
+            self.attach(root, &p, &deadline)?;
             last = Some(p);
         }
         for p in changed {
@@ -358,6 +378,27 @@ impl Watch {
 }
 
 impl Registry {
+    // Building a watch walks and registers the whole tree. Bound that walk and
+    // back off after a failure so later rounds do not repeat it.
+    fn build(&mut self, root: &Path, ex: &[PathBuf]) -> io::Result<Watch> {
+        if backing_off(&self.failed, root) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace watch is backing off after a failure",
+            ));
+        }
+        match Watch::new(root, ex, &ScanDeadline::start()) {
+            Ok(watch) => {
+                self.failed.remove(root);
+                Ok(watch)
+            }
+            Err(e) => {
+                record_failure(&mut self.failed, root);
+                Err(e)
+            }
+        }
+    }
+
     pub(super) fn fence(&mut self, root: &Path, path: Option<&Path>) -> io::Result<u64> {
         let watch = self.roots.get_mut(root).ok_or(io::ErrorKind::NotFound)?;
         let result = watch.fence(root, path);
@@ -396,12 +437,15 @@ impl Registry {
         known: &BTreeMap<String, FileStamp>,
     ) -> io::Result<Snapshot> {
         if self.roots.get(root).is_none_or(|w| w.exclusions != ex) {
-            self.roots.insert(root.to_owned(), Watch::new(root, ex)?);
+            self.roots.remove(root);
+            let watch = self.build(root, ex)?;
+            self.roots.insert(root.to_owned(), watch);
         }
         let rev = match self.fence(root, None) {
             Ok(rev) => rev,
             Err(_) => {
-                self.roots.insert(root.to_owned(), Watch::new(root, ex)?);
+                let watch = self.build(root, ex)?;
+                self.roots.insert(root.to_owned(), watch);
                 self.fence(root, None)?
             }
         };

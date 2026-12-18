@@ -5,16 +5,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy,
 };
-use hya_backend::app::project_bundles::{ProjectBundleError, load_project_bundles};
+use hya_backend::app::project_bundles::load_project_bundles;
 use hya_backend::bundle::SourceFile;
 use hya_backend::bundle_tooling::project_install::{
-    install_project_bundle, plan_project_install, project_bundles, remove_project_bundle,
+    ProjectInstallError, install_project_bundle, plan_project_install, project_bundles,
+    remove_project_bundle,
 };
 use hya_backend::engine::RuntimeCatalogRefresh as _;
 
@@ -22,16 +21,7 @@ const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;
 const OVERWRITE: NamespaceInstallPolicy = NamespaceInstallPolicy::OverwriteConflicts;
 
 fn temp_project() -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "hya-project-install-{}-{nanos}-{id}",
-        std::process::id()
-    ));
+    let root = crate::common::fixture_path!("hya-project-install-{pid}-{nanos}-{id}");
     std::fs::create_dir_all(&root).unwrap();
     root
 }
@@ -114,14 +104,14 @@ fn install_upgrade_conflicts_namespace_takeover_and_config_preservation() {
     let v1_down = bundle_files("acme/tools", "shared", "1.0.0", "One.");
     assert!(matches!(
         plan_project_install(&dir, &v1_down, &[], DENY),
-        Err(ProjectBundleError::Registry(
+        Err(ProjectInstallError::Registry(
             BundleRegistryError::BundleDowngradeRequired { .. }
         ))
     ));
     let v2_edit = bundle_files("acme/tools", "shared", "2.0.0", "Edited.");
     assert!(matches!(
         plan_project_install(&dir, &v2_edit, &[], DENY),
-        Err(ProjectBundleError::Registry(
+        Err(ProjectInstallError::Registry(
             BundleRegistryError::BundleContentConflict { .. }
         ))
     ));
@@ -135,7 +125,7 @@ fn install_upgrade_conflicts_namespace_takeover_and_config_preservation() {
     let rival = bundle_files("acme/rival", "shared", "1.0.0", "Rival.");
     assert!(matches!(
         plan_project_install(&dir, &rival, &[], DENY),
-        Err(ProjectBundleError::Registry(
+        Err(ProjectInstallError::Registry(
             BundleRegistryError::NamespaceConflict { .. }
         ))
     ));
@@ -156,7 +146,7 @@ fn reserved_agent_occupied_dir_and_remove_by_id() {
 
     assert!(matches!(
         plan_project_install(&dir, &files, &["acme-tools-lead"], DENY),
-        Err(ProjectBundleError::Registry(
+        Err(ProjectInstallError::Registry(
             BundleRegistryError::BundleAgentIdReserved { .. }
         ))
     ));
@@ -165,7 +155,7 @@ fn reserved_agent_occupied_dir_and_remove_by_id() {
     std::fs::write(dir.join("acme__tools/notes.txt"), "hand written").unwrap();
     assert!(matches!(
         plan_project_install(&dir, &files, &[], OVERWRITE),
-        Err(ProjectBundleError::DirectoryOccupied { .. })
+        Err(ProjectInstallError::DirectoryOccupied { .. })
     ));
     assert_eq!(
         std::fs::read_to_string(dir.join("acme__tools/notes.txt")).unwrap(),
@@ -181,7 +171,7 @@ fn reserved_agent_occupied_dir_and_remove_by_id() {
     }
     assert!(matches!(
         remove_project_bundle(&dir, "acme/missing"),
-        Err(ProjectBundleError::Registry(
+        Err(ProjectInstallError::Registry(
             BundleRegistryError::BundleNotFound { .. }
         ))
     ));
@@ -217,7 +207,7 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
     )
     .unwrap();
     let refresh = hya_backend::app::ProjectScopeRefresh::new(Arc::new(
-        hya_backend::app::InstalledBundleRefresh::new(root.join("registry.db"))
+        hya_backend::app::installed_bundle_refresh(root.join("registry.db"))
             .with_config_file(config),
     ));
     let scope = hya_backend::engine::CatalogScope::Project {

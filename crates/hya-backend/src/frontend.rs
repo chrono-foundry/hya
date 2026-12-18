@@ -14,7 +14,11 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::{daemon, relay};
+use crate::{
+    cli_args::{AttachArgs, AttachTarget, Cli, LinkSource, Resume},
+    daemon, relay,
+};
+use hya_app::app::files::env_path;
 
 const WEB_READY: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(8);
@@ -43,7 +47,7 @@ fn resolve_asset(
     root: &Path,
 ) -> Result<PathBuf> {
     let has = |d: &Path| d.join("src/main.ts").is_file();
-    let dir = if let Some(d) = crate::env_path(env) {
+    let dir = if let Some(d) = env_path(env) {
         ensure!(
             has(&d),
             "{env}={} has no src/main.ts: the {lbl} frontend is unavailable; install it with `hya update` or set {env} to a frontend directory",
@@ -102,13 +106,6 @@ struct BackendLink {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Resume {
-    Continue,
-    Pick,
-    Session(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttachResumeTarget {
     Http(String),
     Stdin,
@@ -137,7 +134,7 @@ pub(crate) struct ResumeLaunchSpec {
 }
 
 impl ResumeLaunchSpec {
-    pub(crate) fn from_bare_cli(cli: &crate::cli_args::Cli) -> Self {
+    pub(crate) fn from_bare_cli(cli: &Cli) -> Self {
         let non_empty = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -162,11 +159,7 @@ impl ResumeLaunchSpec {
         }
     }
 
-    pub(crate) fn from_attach_cli(
-        cli: &crate::cli_args::Cli,
-        args: &crate::cli_args::AttachArgs,
-        target: &crate::cli_args::AttachTarget,
-    ) -> Self {
+    pub(crate) fn from_attach_cli(cli: &Cli, args: &AttachArgs, target: &AttachTarget) -> Self {
         let non_empty = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -174,15 +167,15 @@ impl ResumeLaunchSpec {
                 .map(str::to_owned)
         };
         let (resume_target, is_relay) = match target {
-            crate::cli_args::AttachTarget::Http(u) if is_safe_attach_url(u) => {
+            AttachTarget::Http(u) if is_safe_attach_url(u) => {
                 (AttachResumeTarget::Http(u.clone()), false)
             }
-            crate::cli_args::AttachTarget::Http(_) => (AttachResumeTarget::Omitted, false),
-            crate::cli_args::AttachTarget::Relay {
-                source: relay::LinkSource::Stdin,
+            AttachTarget::Http(_) => (AttachResumeTarget::Omitted, false),
+            AttachTarget::Relay {
+                source: LinkSource::Stdin,
                 ..
             } => (AttachResumeTarget::Stdin, true),
-            crate::cli_args::AttachTarget::Relay { .. } => (AttachResumeTarget::Omitted, true),
+            AttachTarget::Relay { .. } => (AttachResumeTarget::Omitted, true),
         };
         Self {
             config: cli
@@ -409,7 +402,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) db: String,
     pub(crate) backend: Option<String>,
     pub(crate) resume: Option<Resume>,
-    pub(crate) flags: crate::headless::RunFlags,
+    pub(crate) flags: hya_app::app::RunFlags,
     pub(crate) state_dir: PathBuf,
     /// The profile that chose `db`; the TUI uses it for its own state and for `/reconnect`.
     pub(crate) profile: Option<String>,
@@ -523,9 +516,9 @@ impl LaunchCtx {
             &self.bun,
             &self.tui,
             b.hya.as_deref(),
-            crate::env_path("BUN").is_some(),
-            crate::env_path("HYA_TUI_DIR").is_some(),
-            crate::env_path("HYA_TUI_WEB_DIR").is_some(),
+            env_path("BUN").is_some(),
+            env_path("HYA_TUI_DIR").is_some(),
+            env_path("HYA_TUI_WEB_DIR").is_some(),
         );
         let mut a: Vec<OsString> = vec![
             self.bun.clone().into(),
@@ -562,7 +555,7 @@ impl LaunchCtx {
             &self.web_slot,
         )
         .await;
-        crate::app::startup_trace::mark("frontend_web_ready", None);
+        hya_app::app::startup_trace::mark("frontend_web_ready", None);
         let (msg, val) = match res {
             Ok(u) => (format!("hya: WebUI Ready({u:?})"), json!({ "url": u })),
             Err(r) => (format!("hya: WebUI Failed({r:?})"), json!({ "error": r })),
@@ -580,11 +573,11 @@ fn frontend_env(cmd: &mut std::process::Command, b: &BackendLink, profile: Optio
     if let Some(p) = profile {
         cmd.env("HYA_STATE_PROFILE", p);
     }
-    if let Some(p) = crate::app::config::cli_profile() {
+    if let Some(p) = hya_app::app::config::cli_profile() {
         cmd.env("HYA_PROFILE", p);
     }
     // A server the TUI starts must read the same config, and so the same profiles.
-    if let Some(c) = crate::app::config::selected_config_path() {
+    if let Some(c) = hya_app::app::config::selected_config_path() {
         cmd.env("HYA_CONFIG", std::path::absolute(&c).unwrap_or(c));
     }
     match &b.token {
@@ -625,9 +618,9 @@ pub(crate) async fn run_with_bridge(
     req: LaunchRequest,
     paired: Option<relay::Bridge>,
 ) -> Result<()> {
-    crate::app::startup_trace::mark("frontend_launch", None);
+    hya_app::app::startup_trace::mark("frontend_launch", None);
     let exec_state = take_frontend_exec_state();
-    let bun = check_bun(crate::app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
+    let bun = check_bun(hya_app::app::plugins::find_bun()).map_err(anyhow::Error::msg)?;
     let exe = std::env::current_exe().context("find the hya binary")?;
     let current_link = crate::install_layout::active_current_link();
     let m = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -683,7 +676,7 @@ pub(crate) async fn run_with_bridge(
         let safe_url = sanitize_url_for_log(url);
         let safe_base = safe_url.trim_end_matches('/');
         ensure!(
-            daemon::probe(url, Duration::from_secs(2)).await,
+            crate::discovery::probe(url, Duration::from_secs(2)).await,
             "no hya server answers at {safe_base} (GET {safe_base}/v2/health); start one (`hya server start`) or check the URL"
         );
         (
@@ -697,8 +690,20 @@ pub(crate) async fn run_with_bridge(
             vec![format!("hya: attached to {safe_base}")],
         )
     } else {
-        crate::app::config::first_run_config_bootstrap(true)?;
-        let _ = crate::app::builtin_selection_for(
+        if let Some(path) = hya_app::app::config::first_run_config_bootstrap()? {
+            eprintln!(
+                "hya: created default config at {}\nhya: edit the starter config to add a provider",
+                path.display()
+            );
+            let home = env_path("HOME");
+            let cwd = std::env::current_dir().ok();
+            if let Some(hint) =
+                crate::migrate::first_run_migration_hint(home.as_deref(), cwd.as_deref())
+            {
+                eprintln!("hya: {hint}");
+            }
+        }
+        let _ = hya_app::app::builtin_selection_for(
             req.flags.runtime.bare,
             req.flags.runtime.bundles.as_deref(),
         )?;
@@ -707,7 +712,7 @@ pub(crate) async fn run_with_bridge(
             "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
             req.db
         );
-        if let Some(d) = daemon::running(&req.db).await {
+        if let Some(d) = crate::discovery::running(&req.db).await {
             let r = daemon::Ready {
                 discovery: d,
                 started: false,
@@ -740,7 +745,7 @@ pub(crate) async fn run_with_bridge(
 
     let log_file = req.state_dir.join("hya.log");
     let log = std::fs::create_dir_all(&req.state_dir).and_then(|()| daemon::open_log(&log_file))?;
-    let mut signals = crate::headless::HangupSignals::install()?;
+    let mut signals = crate::signals::Signals::install()?;
     let launch_dir = tempfile::Builder::new().prefix("hya-launch-").tempdir()?;
     #[cfg(unix)]
     {
@@ -776,7 +781,7 @@ pub(crate) async fn run_with_bridge(
             sanitize_url_for_log(&bl.url)
         );
         notes.iter().for_each(|n| eprintln!("{n}"));
-        crate::app::startup_trace::mark("frontend_backend_ready", None);
+        hya_app::app::startup_trace::mark("frontend_backend_ready", None);
         let (c2, b2) = (Arc::clone(&ctx), bl.clone());
         (bl, None, tokio::spawn(async move { c2.run_web(&b2).await }))
     } else {
@@ -793,7 +798,7 @@ pub(crate) async fn run_with_bridge(
         let bg = tokio::spawn(async move {
             match daemon::start(&spec, daemon::START_WAIT).await {
                 Ok(r) => {
-                    crate::app::startup_trace::mark("frontend_backend_ready", None);
+                    hya_app::app::startup_trace::mark("frontend_backend_ready", None);
                     atomic_json(&bsr, &daemon::ready_json(&r, &bdb));
                     daemon_notes(&r, &bdb).iter().for_each(|n| eprintln!("{n}"));
                     let bl = BackendLink {
@@ -1162,7 +1167,7 @@ async fn run_tui(
     b: &BackendLink,
     profile: Option<&str>,
     web_slot: &Arc<tokio::sync::Mutex<Option<Child>>>,
-    signals: &mut crate::headless::HangupSignals,
+    signals: &mut crate::signals::Signals,
     tmp: &Path,
 ) -> Result<TuiRunOutcome> {
     ensure!(
@@ -1178,7 +1183,7 @@ async fn run_tui(
     let _cleanup_exit = CleanupFile(&ef);
     let mut reloaded = initial_rstate.is_some();
     let (mut cur, mut rstate) = (argv.to_vec(), initial_rstate);
-    crate::app::startup_trace::mark("tui_supervisor_entry", None);
+    hya_app::app::startup_trace::mark("tui_supervisor_entry", None);
     loop {
         match std::fs::remove_file(&ef) {
             Ok(()) => {}
@@ -1269,8 +1274,8 @@ async fn run_tui(
                         active_root.as_deref(),
                         &prefix,
                         &cur_dir,
-                        crate::env_path("BUN").is_some(),
-                        crate::env_path("HYA_TUI_DIR").is_some(),
+                        env_path("BUN").is_some(),
+                        env_path("HYA_TUI_DIR").is_some(),
                     );
                     prefix = next_prefix;
                     cur_dir = next_dir;

@@ -1,78 +1,24 @@
 #![allow(clippy::unwrap_used)]
+use crate::store::error::sqlite;
 
-use super::*;
+use super::{
+    StoreError, StoreHealth, durable_write::DurableWrite, projection_cache::ProjectionCache,
+};
 use crate::store::SessionStore;
 use crate::test_alloc::ALLOCATED;
-use hya_native_v3_wire::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
-use std::cell::RefCell;
+use crate::test_store::TestLog as _;
+use hya_domain::domain::{Envelope, Event, EventSeq, Projection, SessionId};
+use hya_domain::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
 use std::hint::black_box;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const SAMPLES: usize = 5;
 
-// Track Rust allocation requests on the current-thread test runtime. SQLite
-// and SQLx worker threads use a separate workload and are outside this count.
-thread_local! {
-    static COMMITS: RefCell<Option<Vec<Commit>>> = const { RefCell::new(None) };
-}
-
-pub(super) fn count_allocations(run: impl FnOnce()) -> u64 {
-    ALLOCATED.set(Some((0, 0)));
-    run();
-    ALLOCATED.replace(None).unwrap().1
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Commit {
-    seconds: f64,
-    writer_seconds: f64,
-    wal_pages: i32,
-    checkpoint: bool,
-}
-
-static WAL_PAGES: AtomicI32 = AtomicI32::new(0);
-static CHECKPOINT_NS: AtomicU64 = AtomicU64::new(0);
-static CHECKPOINT_LIMIT: AtomicI32 = AtomicI32::new(0);
-
-unsafe extern "C" fn wal_probe(
-    _: *mut std::ffi::c_void,
-    db: *mut libsqlite3_sys::sqlite3,
-    name: *const std::ffi::c_char,
-    pages: i32,
-) -> i32 {
-    WAL_PAGES.store(pages, Ordering::Relaxed);
-    let limit = CHECKPOINT_LIMIT.load(Ordering::Relaxed);
-    if limit > 0 && pages >= limit {
-        let start = Instant::now();
-        // SQLite's default autocheckpoint uses PASSIVE on the committing database.
-        unsafe {
-            libsqlite3_sys::sqlite3_wal_checkpoint_v2(
-                db,
-                name,
-                libsqlite3_sys::SQLITE_CHECKPOINT_PASSIVE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-        }
-        CHECKPOINT_NS.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-    libsqlite3_sys::SQLITE_OK
-}
-
-pub(super) fn record_commit(writer: Instant, commit: Instant) {
-    let end = Instant::now();
-    COMMITS.with_borrow_mut(|rows| {
-        if let Some(rows) = rows {
-            rows.push(Commit {
-                seconds: (end - commit).as_secs_f64(),
-                writer_seconds: (end - writer).as_secs_f64(),
-                wal_pages: WAL_PAGES.swap(0, Ordering::Relaxed),
-                checkpoint: CHECKPOINT_NS.swap(0, Ordering::Relaxed) != 0,
-            });
-        }
-    });
-}
+use super::test_metrics::{CHECKPOINT_LIMIT, COMMITS, wal_probe};
 
 struct Db(std::path::PathBuf);
 impl Db {
@@ -116,22 +62,11 @@ fn created(session: SessionId, project: Option<ProjectId>) -> Event {
 }
 
 fn started(session: SessionId, message: MessageId) -> Event {
-    Event::MessageStarted {
-        session,
-        message,
-        role: Role::Assistant,
-        agent: None,
-        model: None,
-    }
+    crate::events::started(session, message, Role::Assistant)
 }
 
 fn delta(session: SessionId, message: MessageId, part: PartId, bytes: usize) -> Event {
-    Event::TextDelta {
-        session,
-        message,
-        part,
-        delta: "x".repeat(bytes),
-    }
+    crate::events::text_delta(session, message, part, "x".repeat(bytes))
 }
 
 fn percentile(values: &[f64], p: f64) -> f64 {
@@ -148,23 +83,18 @@ async fn read_in_code_wal_tail() {
             let message = MessageId::new();
             let part = PartId::new();
             store
-                .append_events(
+                .append_batch_ok(
                     session,
                     vec![
                         created(session, None),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ],
                 )
-                .await
-                .unwrap();
+                .await;
             // This historical experiment compares the old autocheckpoint modes
             // in isolation from the production background worker.
-            store.write_queue.as_ref().unwrap().0.0.wal.stop();
+            store.write_queue.as_ref().unwrap().checkpointer().stop();
             let mut conn = store.writer_pool.acquire().await.unwrap();
             sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
                 .execute(&mut *conn)
@@ -241,11 +171,7 @@ async fn read_in_code_projection_cache() {
                 [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                 ]
                 .into_iter()
                 .chain((0..24).map(move |_| delta(session, message, part, 256)))
@@ -326,11 +252,7 @@ fn read_in_code_projection_cow() {
                 for (i, event) in [
                     created(session, None),
                     started(session, message),
-                    Event::TextStart {
-                        session,
-                        message,
-                        part,
-                    },
+                    crate::events::text_start(session, message, part),
                     delta(session, message, part, bytes),
                 ]
                 .into_iter()
@@ -338,11 +260,7 @@ fn read_in_code_projection_cow() {
                 {
                     cache.apply_envelope(
                         session,
-                        &Envelope {
-                            seq: EventSeq(i as u64 + 1),
-                            ts_millis: 0,
-                            event,
-                        },
+                        &crate::events::envelope(EventSeq(i as u64 + 1), 0, event),
                         true,
                     );
                 }
@@ -353,11 +271,7 @@ fn read_in_code_projection_cow() {
                     let event = Envelope {
                         seq: EventSeq(seq),
                         ts_millis: 0,
-                        event: Event::TextEnd {
-                            session,
-                            message,
-                            part,
-                        },
+                        event: crate::events::text_end(session, message, part),
                     };
                     ALLOCATED.set(Some((0, 0)));
                     let start = Instant::now();
@@ -443,7 +357,7 @@ async fn pre_index_db() -> (Db, sqlx::SqliteConnection) {
     .await
     .unwrap();
     // Migrations 1-4 only: the schema before the project-change indexes.
-    crate::store::embedded_migrator(&crate::store::connect::STORE_MIGRATIONS[..4])
+    crate::store::embedded_migrator(&crate::store::migration_compat::STORE_MIGRATIONS[..4])
         .await
         .unwrap()
         .run(&mut conn)
@@ -469,12 +383,12 @@ fn changed(session: SessionId, paths: &[(&str, bool)]) -> Event {
         call: None,
         files: paths
             .iter()
-            .map(|(path, created)| hya_native_v3_wire::domain::FileChange {
+            .map(|(path, created)| hya_domain::domain::FileChange {
                 path: (*path).into(),
                 before: if *created {
-                    hya_native_v3_wire::domain::FileState::Absent
+                    hya_domain::domain::FileState::Absent
                 } else {
-                    hya_native_v3_wire::domain::FileState::Stored {
+                    hya_domain::domain::FileState::Stored {
                         hash: "hash".into(),
                         size: 1,
                     }
@@ -530,8 +444,8 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
         store: &SessionStore,
         project: ProjectId,
         exclude: Option<SessionId>,
-    ) -> hya_native_v3_wire::domain::ProjectChanges {
-        hya_native_v3_wire::domain::ProjectChanges {
+    ) -> hya_domain::domain::ProjectChanges {
+        hya_domain::domain::ProjectChanges {
             sessions: store
                 .project_session_changes(project, 30, 200, exclude)
                 .await
@@ -584,10 +498,7 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
         );
     }
 
-    let (_, appended_at) = writer
-        .append_event(a, &changed(a, &[("/shared", true)]))
-        .await
-        .unwrap();
+    let (_, appended_at) = writer.append_ok(a, &changed(a, &[("/shared", true)])).await;
     // A later sequence with an older timestamp must lose to the newest timestamp.
     let mut tx = writer
         .writer_pool
@@ -615,7 +526,7 @@ async fn project_changes_migrates_v2_and_preserves_read_only_results() {
     writer.delete_session(a).await.unwrap();
     assert_eq!(
         results(&reader, project, None).await,
-        hya_native_v3_wire::domain::ProjectChanges::default()
+        hya_domain::domain::ProjectChanges::default()
     );
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM session_file_change")
         .fetch_one(&reader.read_pool)
@@ -649,10 +560,7 @@ async fn seed_project(
             let path = format!("/bench/{i}");
             insert_log(&mut tx, session, &changed(session, &[(&path, true)]), 100).await;
         }
-        let title = Event::SessionTitled {
-            session,
-            title: "bench".into(),
-        };
+        let title = crate::events::title(session, "bench".into());
         sqlx::query(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
              INSERT INTO event_log (session_id, payload, ts)
@@ -724,6 +632,15 @@ async fn indexed_project_queries_ignore_non_file_event_volume() {
         let writer = SessionStore::connect(path).await.unwrap();
         let migrated = SessionStore::connect_read_only(path).await.unwrap();
         let after = measure_project_queries(&migrated, project).await;
+
+        // All 40 timestamps tie. The writer's in-memory page must match SQLite's top two keys.
+        let page = async |s: &SessionStore| {
+            s.list_sessions_in_since(project, 100, 2, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(page(&writer).await, page(&migrated).await);
+        assert!(writer.session_index.is_enabled());
         println!(
             "non_file_events={} legacy_vm_steps={before:?} indexed_vm_steps={after:?}",
             40 * events_per_session
@@ -756,15 +673,19 @@ async fn read_timeout_interrupts_only_its_own_connection() {
         let started = Notify::new();
         let long = store.run_read_with_timeout("long", Duration::from_secs(60), async |conn| {
             started.notify_one();
-            Ok(sqlx::query_scalar::<_, i64>(LONG).fetch_one(conn).await?)
+            sqlx::query_scalar::<_, i64>(LONG)
+                .fetch_one(conn)
+                .await
+                .map_err(sqlite)
         });
         let overdue = async {
             started.notified().await;
             store
                 .run_read_with_timeout("overdue", Duration::from_millis(20), async |conn| {
-                    Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                    sqlx::query_scalar::<_, i64>(RUNAWAY)
                         .fetch_one(conn)
-                        .await?)
+                        .await
+                        .map_err(sqlite)
                 })
                 .await
         };
@@ -800,9 +721,10 @@ async fn dropped_read_releases_its_interactive_connection() {
             "abandoned",
             Duration::from_secs(60),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>(RUNAWAY)
+                sqlx::query_scalar::<_, i64>(RUNAWAY)
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         )));
         // Let the statement start, then drop the caller well before its bound.
@@ -818,9 +740,10 @@ async fn dropped_read_releases_its_interactive_connection() {
             "probe",
             Duration::from_secs(5),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                sqlx::query_scalar::<_, i64>("SELECT 1")
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         ))
         .await;
@@ -849,18 +772,18 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
         Duration::from_secs(5),
         async |conn| {
             {
-                let mut handle = conn.lock_handle().await?;
+                let mut handle = conn.lock_handle().await.map_err(sqlite)?;
                 handle.create_collation("worker_gate", move |left, right| {
                     worker_gate.notify_one();
                     if let Ok(gate) = gate.lock() {
                         let _ = gate.recv();
                     }
                     left.cmp(right)
-                })?;
+                }).map_err(sqlite)?;
                 handle.create_collation("abandoned_work", move |left, right| {
                     worker_worked.store(true, Ordering::Relaxed);
                     left.cmp(right)
-                })?;
+                }).map_err(sqlite)?;
             }
             // Occupy the worker with one statement so the next can be queued
             // but cannot start until after the caller drops the read.
@@ -882,12 +805,12 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
                 )
                 .fetch_one(conn),
             );
-            Ok(poll_fn(|cx| {
+            poll_fn(|cx| {
                 let result = query.as_mut().poll(cx);
                 dispatched.notify_one();
                 result
             })
-            .await?)
+            .await.map_err(sqlite)
         },
     )));
     tokio::select! {
@@ -902,9 +825,10 @@ async fn dropped_read_interrupts_a_dispatched_statement_before_stepping() {
             "probe",
             Duration::from_secs(3),
             async |conn| {
-                Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                sqlx::query_scalar::<_, i64>("SELECT 1")
                     .fetch_one(conn)
-                    .await?)
+                    .await
+                    .map_err(sqlite)
             },
         ))
         .await;
@@ -938,11 +862,7 @@ async fn read_in_code_project_changes() {
                     [
                         created(session, Some(project)),
                         started(session, message),
-                        Event::TextStart {
-                            session,
-                            message,
-                            part,
-                        },
+                        crate::events::text_start(session, message, part),
                     ]
                     .into_iter()
                     .map(|event| (session, event)),
@@ -956,9 +876,9 @@ async fn read_in_code_project_changes() {
                                 session,
                                 message,
                                 call: None,
-                                files: vec![hya_native_v3_wire::domain::revert::FileChange {
+                                files: vec![hya_domain::domain::revert::FileChange {
                                     path: format!("/bench/{index}/{event}"),
-                                    before: hya_native_v3_wire::domain::revert::FileState::Absent,
+                                    before: hya_domain::domain::revert::FileState::Absent,
                                     observed: false,
                                     pinned: false,
                                 }],
@@ -1086,7 +1006,7 @@ async fn read_in_code_degraded_memory() {
                     .unwrap();
                 black_box(&mut tx);
                 if !waiting {
-                    queue.0.0.state().degraded = Some("baseline stall".to_owned());
+                    queue.stall_for_baseline();
                 }
                 let session = SessionId::new();
                 let event = delta(session, MessageId::new(), PartId::new(), 128);
@@ -1103,21 +1023,11 @@ async fn read_in_code_degraded_memory() {
                         store.append_event(session, &event).await.unwrap();
                     }
                 }
-                while queue.0.0.state().queue.len() < count {
+                while queue.queued_count() < count {
                     tokio::task::yield_now().await;
                 }
                 let net = ALLOCATED.take().unwrap().0;
-                {
-                    let mut state = queue.0.0.state();
-                    assert_eq!(state.queue.len(), count);
-                    assert!(
-                        state
-                            .queue
-                            .iter()
-                            .all(|entry| entry.waiter.is_some() == waiting)
-                    );
-                    state.queue.clear();
-                }
+                queue.finish_baseline(count, waiting);
                 println!(
                     "memory sample={sample} ops={count} waiting={waiting} allocated_bytes_per_op={:.3}",
                     net as f64 / count as f64
@@ -1207,15 +1117,13 @@ async fn read_in_code_writer_fanout() {
                                 };
                                 let (child_event, acquire) = if round == 0 {
                                     (
-                                        Event::SessionCreated {
-                                            session: child,
-                                            parent: Some(session),
-                                            agent: "build".into(),
-                                            model: "fake".into(),
-                                            workdir: ".".into(),
-                                            project: None,
-                                            kind: SessionKind::Project,
-                                        },
+                                        crate::events::project_session(
+                                            child,
+                                            Some(session),
+                                            "build",
+                                            "fake",
+                                            ".",
+                                        ),
                                         vec![ClaimRequest {
                                             bundle: "bench/placement".into(),
                                             claim_key: child.to_string(),
@@ -1364,7 +1272,7 @@ async fn read_in_code_writer_fanout() {
 #[test]
 fn projection_estimator_matches_heap_through_growth_and_pruning() {
     use crate::store::projection_size;
-    use hya_native_v3_wire::domain::{TodoItem, TodoStatus};
+    use hya_domain::domain::{TodoItem, TodoStatus};
     use serde_json::json;
 
     let session = SessionId::new();
@@ -1376,11 +1284,7 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
     let mut max_error = 0_f64;
     let mut fold = |event| {
         seq += 1;
-        let envelope = Envelope {
-            seq: EventSeq(seq),
-            ts_millis: 0,
-            event,
-        };
+        let envelope = crate::events::envelope(EventSeq(seq), 0, event);
         ALLOCATED.set(Some((0, 0)));
         projection_size::apply(
             Arc::get_mut(&mut projection).unwrap(),
@@ -1415,17 +1319,13 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             agent: Some("build".into()),
             model: Some("fake/model".into()),
         });
-        fold(Event::TextStart {
+        fold(crate::events::text_start(session, message, part));
+        growth = fold(crate::events::text_delta(
             session,
             message,
             part,
-        });
-        growth = fold(Event::TextDelta {
-            session,
-            message,
-            part,
-            delta: "x".repeat(2_153 + index * 32),
-        });
+            "x".repeat(2_153 + index * 32),
+        ));
     }
     fold(Event::TodosUpdated {
         session,
@@ -1437,16 +1337,16 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
             })
             .collect(),
     });
-    fold(Event::Extension {
+    fold(crate::events::extension(
         session,
-        bundle: "test/prune".into(),
-        kind: "grow".into(),
-        payload: json!(
+        "test/prune".into(),
+        "grow".into(),
+        json!(
             (0..80)
                 .map(|_| json!({"text": "a".repeat(900)}))
                 .collect::<Vec<_>>()
         ),
-    });
+    ));
     for _ in 0..20 {
         fold(Event::Extension {
             session,
@@ -1456,18 +1356,14 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         });
     }
     let (message, part) = messages[0];
-    fold(Event::TextReplace {
+    fold(crate::events::text_replace(
         session,
         message,
         part,
-        text: "replacement".into(),
-    });
+        "replacement".into(),
+    ));
     let (message, part) = messages[1];
-    fold(Event::PartDeleted {
-        session,
-        message,
-        part,
-    });
+    fold(crate::events::part_deleted(session, message, part));
     let (message, _) = messages[5];
     let reverted = fold(Event::SessionReverted {
         session,
@@ -1483,13 +1379,11 @@ fn projection_estimator_matches_heap_through_growth_and_pruning() {
         message,
         files: vec![],
     });
-    fold(Event::MessageStarted {
+    fold(crate::events::started(
         session,
-        message: MessageId::new(),
-        role: Role::User,
-        agent: None,
-        model: None,
-    });
+        MessageId::new(),
+        Role::User,
+    ));
     let shrunk = fold(Event::TodosUpdated {
         session,
         todos: vec![],

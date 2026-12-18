@@ -3,7 +3,8 @@
 //! Migration 0005 adds SQLite insert triggers for Project activity so bulk
 //! inserts derive the same indexes as appends through this module.
 
-use hya_native_v3_wire::domain::{Event, MessageId, Role, SessionId};
+use crate::store::error::sqlite;
+use hya_domain::domain::{Event, MessageId, Role, SessionId};
 use sqlx::Sqlite;
 
 use crate::store::StoreError;
@@ -61,7 +62,8 @@ pub(crate) async fn materialize_event_side_tables(
             // The insert trigger ran before the session placement existed.
             .bind(session.storage_key())
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         Event::MessageStarted {
             message,
@@ -75,7 +77,8 @@ pub(crate) async fn materialize_event_side_tables(
             .bind(root_key)
             .bind(open_message_key(*message)?)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         Event::MessageFinished { message, .. } => {
             sqlx::query(
@@ -84,7 +87,8 @@ pub(crate) async fn materialize_event_side_tables(
             .bind(root_key)
             .bind(open_message_key(*message)?)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         }
         _ => {}
     }
@@ -113,7 +117,8 @@ pub(crate) async fn update_session_activity(
     .bind(session.storage_key())
     .bind(ts_millis)
     .execute(&mut **tx)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     Ok(())
 }
 
@@ -147,203 +152,7 @@ pub(crate) async fn update_session_activity_batch(
         for (session, ts_millis) in chunk {
             query = query.bind(session.storage_key()).bind(*ts_millis);
         }
-        query.execute(&mut **tx).await?;
+        query.execute(&mut **tx).await.map_err(sqlite)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
-    use crate::store::SessionStore;
-    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
-    use sqlx::Row;
-
-    #[tokio::test]
-    async fn failed_batch_rolls_back_events_and_materialization() {
-        let store = SessionStore::connect_memory().await.unwrap();
-        let session = SessionId::new();
-        let message = MessageId::new();
-        sqlx::query(
-            "CREATE TRIGGER reject_finish BEFORE INSERT ON event_log \
-            WHEN json_extract(NEW.payload, '$.type') = 'message_finished' \
-            BEGIN SELECT RAISE(ABORT, 'test failure'); END",
-        )
-        .execute(&store.writer_pool)
-        .await
-        .unwrap();
-        let result = store
-            .append_events(
-                session,
-                vec![
-                    Event::MessageStarted {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        agent: None,
-                        model: None,
-                    },
-                    Event::MessageFinished {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        finish: hya_native_v3_wire::domain::FinishReason::Stop,
-                        tokens: None,
-                        cause: None,
-                    },
-                ],
-            )
-            .await;
-        assert!(result.is_err());
-        assert!(store.replay(session).await.unwrap().is_empty());
-        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM open_assistant_message")
-            .fetch_one(&store.read_pool)
-            .await
-            .unwrap();
-        assert_eq!(open, 0);
-    }
-
-    #[tokio::test]
-    async fn session_created_materializes_project_and_kind() {
-        let store = SessionStore::connect_memory().await.unwrap();
-        let root = SessionId::new();
-        let child = SessionId::new();
-        let project = hya_native_v3_wire::domain::ProjectId::new();
-        store
-            .append_event(
-                root,
-                &Event::Extension {
-                    session: root,
-                    bundle: "hya/multi-agent".into(),
-                    kind: "agent_registered".into(),
-                    payload: serde_json::json!({
-                        "agent_session": child,
-                        "handle": "general-1",
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM session")
-            .fetch_one(&store.read_pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            sessions, 0,
-            "extension events must not create placeholder sessions"
-        );
-        for (session, parent, kind) in [
-            (root, None, hya_native_v3_wire::domain::SessionKind::Project),
-            (
-                child,
-                Some(root),
-                hya_native_v3_wire::domain::SessionKind::Project,
-            ),
-        ] {
-            store
-                .append_event(
-                    session,
-                    &Event::SessionCreated {
-                        session,
-                        parent,
-                        agent: AgentName::new("build"),
-                        model: ModelRef::new("fake"),
-                        workdir: "/repo".into(),
-                        project: Some(project),
-                        kind,
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        let temp = SessionId::new();
-        store
-            .append_event(
-                temp,
-                &Event::SessionCreated {
-                    session: temp,
-                    parent: None,
-                    agent: AgentName::new("build"),
-                    model: ModelRef::new("fake"),
-                    workdir: "/scratch".into(),
-                    project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Temporary,
-                },
-            )
-            .await
-            .unwrap();
-
-        for (session, expected_project, expected_kind) in [
-            (root, Some(project.to_string()), "project"),
-            (child, Some(project.to_string()), "project"),
-            (temp, None, "temporary"),
-        ] {
-            let row = sqlx::query("SELECT project_id, kind FROM session WHERE id = ?")
-                .bind(session.storage_key())
-                .fetch_one(&store.read_pool)
-                .await
-                .unwrap();
-            assert_eq!(
-                row.try_get::<Option<String>, _>("project_id").unwrap(),
-                expected_project
-            );
-            assert_eq!(row.try_get::<String, _>("kind").unwrap(), expected_kind);
-        }
-    }
-
-    // A bundle-appended second SessionCreated must not make the projection
-    // disagree with the first-wins session row and project listing.
-    #[tokio::test]
-    async fn duplicate_session_created_keeps_projection_and_session_row_in_agreement() {
-        let store = SessionStore::connect_memory().await.unwrap();
-        let (root, child) = (SessionId::new(), SessionId::new());
-        let (p1, p2) = (
-            hya_native_v3_wire::domain::ProjectId::new(),
-            hya_native_v3_wire::domain::ProjectId::new(),
-        );
-        let created = |session, parent, workdir: &str, project| Event::SessionCreated {
-            session,
-            parent,
-            agent: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: workdir.into(),
-            project: Some(project),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-        };
-        store
-            .append_event(root, &created(root, None, "/repo", p1))
-            .await
-            .unwrap();
-        store
-            .append_event(child, &created(child, Some(root), "/repo", p1))
-            .await
-            .unwrap();
-        store
-            .append_events(child, vec![created(child, None, "/other", p2)])
-            .await
-            .unwrap();
-        let proj = store.read_projection(child).await.unwrap();
-        let row = sqlx::query("SELECT workdir FROM session WHERE id = ?")
-            .bind(child.storage_key())
-            .fetch_one(&store.read_pool)
-            .await
-            .unwrap();
-        let store = &store;
-        let listed = |p| async move {
-            store
-                .list_sessions_in(Some(p))
-                .await
-                .unwrap()
-                .iter()
-                .any(|i| i.session == child)
-        };
-        assert_eq!(proj.session.parent, Some(root));
-        assert_eq!(proj.session.project, Some(p1));
-        assert_eq!(
-            proj.session.workdir.as_deref(),
-            Some(row.try_get::<String, _>("workdir").unwrap().as_str())
-        );
-        assert!(listed(p1).await && !listed(p2).await);
-    }
 }

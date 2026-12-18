@@ -15,6 +15,7 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use hya_daemon::discovery::{DiscoveredLaunch, ProfileLaunchSource};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -31,8 +32,8 @@ use crate::app::bundle_registry::{
 use crate::bundle::{PreparedRuntimeKind, TrustTier};
 use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, select as select_bundle,
-    source_build::BuildOptions, stage_native_replacement,
+    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, install::stage_native_replacement,
+    select as select_bundle, source_build::BuildOptions,
 };
 use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::{
@@ -41,6 +42,7 @@ use crate::cli_args::{
 use crate::install_layout::{
     self, COMPLETE_MARKER, LEASE_FILE, RELEASE_MANIFEST_FILE, ReleaseManifest, STAGING_PREFIX,
 };
+use crate::release::{UpdateProgressLine, previous_release, versions_differ};
 
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
 const PROCEED: u8 = 1;
@@ -55,16 +57,6 @@ const HYA_TOOL_OWNER_ENV: &str = "HYA_TOOL_OWNER";
 // ---------------------------------------------------------------------------
 // Progress & Check Output
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-struct UpdateProgressLine<'a> {
-    phase: &'a str,
-    percent: u32,
-    version: &'a str,
-    detail: &'a str,
-    done: bool,
-    error: Option<&'a str>,
-}
 
 struct ProgressEmitter {
     json_progress: bool,
@@ -83,6 +75,14 @@ impl ProgressEmitter {
         self.version = version.into();
     }
 
+    fn step(&self, phase: &str, percent: u32, detail: &str) {
+        self.emit(phase, percent, detail, false, None);
+    }
+
+    fn complete(&self, detail: &str) {
+        self.emit("complete", 100, detail, true, None);
+    }
+
     fn emit(&self, phase: &str, percent: u32, detail: &str, done: bool, error: Option<&str>) {
         if !self.json_progress {
             return;
@@ -90,7 +90,7 @@ impl ProgressEmitter {
         let line = UpdateProgressLine {
             phase,
             percent: percent.min(100),
-            version: &self.version,
+            version: self.version.as_str(),
             detail,
             done,
             error,
@@ -769,6 +769,23 @@ fn find_reusable_opentui(prefix: &Path, target: &str) -> Option<PathBuf> {
     None
 }
 
+/// Replace damaged pool files without truncating an inode in use by a running TUI.
+fn pool_opentui_file(src: &Path, dir: &Path, digest: &str) -> Result<()> {
+    let dst = dir.join(src.file_name().context("missing OpenTUI file name")?);
+    if dst.is_file() && sha256_file_hex(&dst).is_ok_and(|actual| actual == digest) {
+        return Ok(());
+    }
+    let tmp = NamedTempFile::new_in(dir)?;
+    fs::copy(src, tmp.path())?;
+    ensure!(
+        sha256_file_hex(tmp.path())? == digest,
+        "OpenTUI file changed while pooling {}",
+        src.display()
+    );
+    tmp.persist(&dst)?;
+    Ok(())
+}
+
 /// Deduplicates `lib/hya/bin/bun` and `lib/hya/tui/node_modules/@opentui/<pkg>` inside a staged
 /// release into `<prefix>/lib/hya/runtimes/{bun,opentui}/...` with `.lease` files and relative
 /// symlinks.
@@ -818,26 +835,27 @@ fn deduplicate_staged_runtimes(prefix: &Path, staged_dir: &Path, target: &str) -
         {
             let ot_ver = parse_pin_version(staged_dir, "opentui_version")
                 .unwrap_or_else(|| "0.5.12".to_owned());
-            let sha16 = &sha256_file_hex(&ot_lib)?[..16];
-            let rt_id = format!("{ot_ver}-{pkg_name}-{sha16}");
+            let digest = sha256_file_hex(&ot_lib)?;
+            let rt_id = format!("{ot_ver}-{pkg_name}-{}", &digest[..16]);
             let rt_dir = rt_root.join("opentui").join(&rt_id);
-            if !rt_dir.join(lib_name).is_file() {
-                fs::create_dir_all(&rt_dir)?;
-                for ent in fs::read_dir(&ot_dir)? {
-                    let ent = ent?;
-                    if ent.file_type()?.is_file() {
-                        let dst = rt_dir.join(ent.file_name());
-                        if !dst.exists() {
-                            fs::copy(ent.path(), &dst)?;
-                        }
-                    }
-                }
-            }
-            let _ = File::options()
+            fs::create_dir_all(&rt_dir)?;
+            File::options()
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(rt_dir.join(LEASE_FILE));
+                .open(rt_dir.join(LEASE_FILE))?;
+            // A library is the pool's completion marker. Publish it last and
+            // leave the staged copy intact if any part of the repair fails.
+            for ent in fs::read_dir(&ot_dir)? {
+                let ent = ent?;
+                if ent.file_type()?.is_file()
+                    && ent.file_name() != lib_name
+                    && ent.file_name() != LEASE_FILE
+                {
+                    pool_opentui_file(&ent.path(), &rt_dir, &sha256_file_hex(&ent.path())?)?;
+                }
+            }
+            pool_opentui_file(&ot_lib, &rt_dir, &digest)?;
             fs::remove_dir_all(&ot_dir)?;
             std::os::unix::fs::symlink(
                 format!("../../../../../../../runtimes/opentui/{rt_id}"),
@@ -1041,7 +1059,7 @@ async fn freeze_running_daemons(servers: &[Running], ttl_secs: u64) {
         "ttl_secs": ttl_secs,
     });
     for s in servers {
-        let Some(paths) = crate::daemon::paths(&s.db) else {
+        let Some(paths) = hya_daemon::discovery::paths(&s.db) else {
             continue;
         };
         if !paths.control_socket.exists() {
@@ -1074,7 +1092,7 @@ async fn freeze_running_daemons(servers: &[Running], ttl_secs: u64) {
 async fn thaw_running_daemons(servers: &[Running]) {
     let frame = serde_json::json!({ "type": "update_thaw" });
     for s in servers {
-        let Some(paths) = crate::daemon::paths(&s.db) else {
+        let Some(paths) = hya_daemon::discovery::paths(&s.db) else {
             continue;
         };
         if !paths.control_socket.exists() {
@@ -1090,20 +1108,20 @@ async fn thaw_running_daemons(servers: &[Running]) {
 
 #[derive(Clone)]
 struct Running {
-    launch: crate::daemon::DiscoveredLaunch,
+    launch: DiscoveredLaunch,
     db: String,
     pid: u32,
 }
 
-fn legacy_launch(profile: Option<String>) -> Result<crate::daemon::DiscoveredLaunch> {
+fn legacy_launch(profile: Option<String>) -> Result<DiscoveredLaunch> {
     let config = crate::app::config::selected_config_path()
         .map(|c| std::path::absolute(&c))
         .transpose()?;
-    Ok(crate::daemon::DiscoveredLaunch {
+    Ok(DiscoveredLaunch {
         profile_source: if profile.is_some() {
-            crate::daemon::ProfileLaunchSource::Cli
+            ProfileLaunchSource::Cli
         } else {
-            crate::daemon::ProfileLaunchSource::Base
+            ProfileLaunchSource::Base
         },
         explicit_profile: profile,
         config,
@@ -1113,13 +1131,12 @@ fn legacy_launch(profile: Option<String>) -> Result<crate::daemon::DiscoveredLau
 async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
     let dbs = match db {
         Some(d) => vec![(
-            crate::app::config::cli_profile()
-                .or_else(|| std::env::var("HYA_PROFILE").ok().filter(|p| !p.is_empty())),
-            crate::absolute_db(d.to_owned()),
+            crate::app::config::cli_profile().or_else(crate::app::config::env_profile),
+            crate::app::config::state::absolute_db(d.to_owned()),
         )],
         None => {
             let base = crate::app::config::base_profile()?;
-            crate::profile_dbs()?
+            crate::app::config::state::profile_dbs()?
                 .into_iter()
                 .map(|(p, d)| ((p != base).then_some(p), d))
                 .collect()
@@ -1127,7 +1144,7 @@ async fn running_servers(db: Option<&str>) -> Result<Vec<Running>> {
     };
     let mut out = Vec::new();
     for (fallback_profile, db) in dbs {
-        if let Some(f) = crate::daemon::running(&db).await {
+        if let Some(f) = crate::discovery::running(&db).await {
             let launch = match f.launch {
                 Some(l) => l,
                 None => legacy_launch(fallback_profile)?,
@@ -1150,10 +1167,10 @@ fn build_daemon_command(exe: &Path, s: &Running) -> Result<Command> {
         cmd.arg("--config").arg(std::path::absolute(c)?);
     }
     match (s.launch.profile_source, &s.launch.explicit_profile) {
-        (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+        (ProfileLaunchSource::Cli, Some(p)) => {
             cmd.args(["--profile", p]);
         }
-        (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+        (ProfileLaunchSource::Env, Some(p)) => {
             cmd.env("HYA_PROFILE", p);
         }
         _ => {}
@@ -1183,10 +1200,10 @@ fn spawn_detached_restart(exe: &Path, s: &Running) -> Result<()> {
         cmd.arg("--config-file").arg(std::path::absolute(c)?);
     }
     match (s.launch.profile_source, &s.launch.explicit_profile) {
-        (crate::daemon::ProfileLaunchSource::Cli, Some(p)) => {
+        (ProfileLaunchSource::Cli, Some(p)) => {
             cmd.args(["--profile-name", p]);
         }
-        (crate::daemon::ProfileLaunchSource::Env, Some(p)) => {
+        (ProfileLaunchSource::Env, Some(p)) => {
             cmd.args(["--profile-name", p, "--profile-via-env"]);
         }
         _ => {}
@@ -1327,7 +1344,7 @@ async fn reverse_hot_rollback_servers(
 ) -> Result<()> {
     let mut errs = Vec::new();
     for s in servers.iter().rev() {
-        let state = crate::daemon::running(&s.db).await;
+        let state = crate::discovery::running(&s.db).await;
         match state {
             Some(f) if f.pid == s.pid => continue,
             Some(_) => {
@@ -1531,7 +1548,7 @@ async fn preflight_plan(
         .bundles
         .iter()
         .filter(|l| {
-            let b = &l.prepared.bundles()[0];
+            let b = l.prepared.bundle();
             b.runtime().is_some_and(|rt| {
                 rt.kind == PreparedRuntimeKind::Native
                     && (rt.abi_version != Some(v3)
@@ -1601,8 +1618,14 @@ async fn preflight_plan(
             .collect();
         for (i, l) in incompatible_native.into_iter().enumerate() {
             let out_path = staging_dir.join(format!("native-{i}.hyabundle"));
-            match stage_native_replacement(&clients, &l.record, &opts, args.from_source, &out_path)
-                .await
+            match stage_native_replacement(
+                &clients,
+                (&l.record).into(),
+                &opts,
+                args.from_source,
+                &out_path,
+            )
+            .await
             {
                 Ok((_, prov)) => {
                     planned_ids.insert(l.record.bundle_id.clone());
@@ -1722,7 +1745,7 @@ async fn preflight_plan(
                                 continue;
                             }
                         };
-                        let repl = &public.prepared.bundles()[0];
+                        let repl = public.prepared.bundle();
                         if selected.check_bundle_identity(repl).is_err() {
                             continue;
                         }
@@ -1917,7 +1940,7 @@ async fn prepare_native_legacy(
         .bundles
         .iter()
         .filter(|l| {
-            let b = &l.prepared.bundles()[0];
+            let b = l.prepared.bundle();
             b.runtime().is_some_and(|rt| {
                 rt.kind == PreparedRuntimeKind::Native
                     && (rt.abi_version != Some(v3)
@@ -1955,7 +1978,7 @@ async fn prepare_native_legacy(
     for (i, l) in native.into_iter().enumerate() {
         match stage_native_replacement(
             &clients,
-            &l.record,
+            (&l.record).into(),
             &opts,
             args.from_source,
             &staging.path().join(format!("{i}.hyabundle")),
@@ -2029,13 +2052,7 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
         None => fetch_mirror_sums_and_manifest(&requested, &target).await?,
     };
 
-    let update_available = match (
-        Version::parse(&current_version),
-        Version::parse(&target_version),
-    ) {
-        (Ok(cur), Ok(tgt)) => tgt != cur,
-        _ => target_version != current_version,
-    };
+    let update_available = versions_differ(&current_version, &target_version);
     let online_handoff = manifest
         .as_ref()
         .is_none_or(|m| m.store_schema.migration_class != "breaking_requires_drain");
@@ -2046,18 +2063,10 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
             .and_then(|e| e.canonicalize().ok())
             .and_then(|e| resolve_install_prefix(&e).ok())
     });
-    let previous_version = prefix
-        .as_deref()
-        .and_then(|p| install_layout::previous_link(p).canonicalize().ok())
-        .filter(|d| d.is_dir() && d.join("bin/hya").is_file())
-        .and_then(|d| {
-            install_layout::read_release_manifest(&d)
-                .ok()
-                .flatten()
-                .map(|m| m.version)
-                .filter(|v| !v.is_empty())
-                .or_else(|| detect_staged_version(&d).ok())
-        });
+    let previous_version = prefix.as_deref().and_then(|p| {
+        let (dir, version) = previous_release(p)?;
+        version.or_else(|| detect_staged_version(&dir).ok())
+    });
     let rollback_available = previous_version.is_some();
 
     let bundles_summary = format!("mode={}", bundles_mode.as_str());
@@ -2073,7 +2082,7 @@ async fn run_check(args: &ReleaseInstallArgs, bundles_mode: UpdateBundlesMode) -
     };
 
     if args.json || args.json_progress {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli_io::print_json(&report)?;
     } else if report.update_available {
         println!(
             "Update available: hya {} -> {} (online_handoff={}, bundles={})",
@@ -2487,6 +2496,78 @@ fn activate_immutable_release(prefix: &Path, release_id: &str) -> Result<()> {
     activate_release_at(prefix, &new_target, &release_dir)
 }
 
+/// Only restore a snapshot after a successful write or removal. In particular a
+/// failed backup must leave the original in place, even on a read-only volume.
+struct SnapshotBackup<'a> {
+    path: &'a Path,
+    backup: PathBuf,
+    had_prior: bool,
+    modified: bool,
+}
+
+impl SnapshotBackup<'_> {
+    fn save(&mut self, action: &str) -> Result<()> {
+        if ensure_regular_snapshot_path(self.path, action)?.is_some() {
+            let _ = fs::remove_file(&self.backup);
+            if fs::hard_link(self.path, &self.backup).is_err() {
+                fs::copy(self.path, &self.backup).with_context(|| {
+                    format!(
+                        "backup prior rollback snapshot {} -> {}",
+                        self.path.display(),
+                        self.backup.display()
+                    )
+                })?;
+            }
+            self.had_prior = true;
+        }
+        Ok(())
+    }
+
+    fn remove_stale(&mut self) -> Result<()> {
+        if self.had_prior {
+            fs::remove_file(self.path).with_context(|| {
+                format!(
+                    "remove stale registry rollback snapshot {}",
+                    self.path.display()
+                )
+            })?;
+            self.modified = true;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        write_private_bytes_atomic(self.path, bytes)?;
+        self.modified = true;
+        Ok(())
+    }
+}
+
+fn activate_with_snapshot(
+    path: &Path,
+    activate: impl FnOnce(&mut SnapshotBackup<'_>) -> Result<()>,
+) -> Result<()> {
+    let backup = path.with_added_extension(format!("bak.{}", std::process::id()));
+    let mut snapshot = SnapshotBackup {
+        path,
+        backup,
+        had_prior: false,
+        modified: false,
+    };
+    let result = activate(&mut snapshot);
+    if result.is_err() && snapshot.modified {
+        if snapshot.had_prior {
+            if fs::rename(&snapshot.backup, path).is_err() {
+                let _ = fs::copy(&snapshot.backup, path);
+            }
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let _ = fs::remove_file(&snapshot.backup);
+    result
+}
+
 /// Rolls back `<prefix>/lib/hya/current` to `<prefix>/lib/hya/previous` using reverse Tier 2
 /// online handoff and optional registry snapshot restoration.
 async fn run_rollback(
@@ -2494,7 +2575,7 @@ async fn run_rollback(
     db: Option<&str>,
     progress: &mut ProgressEmitter,
 ) -> Result<()> {
-    progress.emit("rollback", 10, "acquiring update lock", false, None);
+    progress.step("rollback", 10, "acquiring update lock");
     let prep = prepare_release_prefix(args.prefix.as_deref())?;
     let prev_link = install_layout::previous_link(&prep.prefix);
     let cur_link = install_layout::current_link(&prep.prefix);
@@ -2642,7 +2723,7 @@ async fn run_rollback(
 
     let running = running_servers(db).await?;
     if !running.is_empty() {
-        progress.emit("freezing", 25, "freezing running daemons", false, None);
+        progress.step("freezing", 25, "freezing running daemons");
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
@@ -2652,13 +2733,7 @@ async fn run_rollback(
     // the snapshot file.
     let mut inverse_registry_rb: Option<UpdateRegistryRollback> = None;
     if let Some(rb) = snapshot_to_apply {
-        progress.emit(
-            "rollback",
-            40,
-            "restoring bundle registry snapshot",
-            false,
-            None,
-        );
+        progress.step("rollback", 40, "restoring bundle registry snapshot");
         let apply_res = async {
             if let Some(reg) = admin::existing_registry().await? {
                 match reg.rollback_update_plan_checked(&rb).await? {
@@ -2735,12 +2810,10 @@ async fn run_rollback(
     };
 
     if !running.is_empty() {
-        progress.emit(
+        progress.step(
             "handoff",
             60,
             "switching running daemons back to previous release",
-            false,
-            None,
         );
         if let Err((err, switched)) = canary_upgrade_servers(
             &prev_exe,
@@ -2778,57 +2851,17 @@ async fn run_rollback(
         }
     }
 
-    progress.emit(
-        "activating",
-        85,
-        "swapping current and previous symlinks",
-        false,
-        None,
-    );
-    let saved_rb_bak = prep
-        .prefix
-        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_had_prior = false;
-    let mut saved_rb_replaced = false;
-    let activate_res = (|| -> Result<()> {
+    progress.step("activating", 85, "swapping current and previous symlinks");
+    let activate_res = activate_with_snapshot(&saved_rb_path, |snapshot| {
         if let Some(ref inv) = inverse_registry_rb {
             let bytes = serde_json::to_vec_pretty(inv)
                 .context("serialize inverse registry rollback snapshot")?;
-            if ensure_regular_snapshot_path(
-                &saved_rb_path,
-                "persist inverse registry rollback snapshot",
-            )?
-            .is_some()
-            {
-                let _ = fs::remove_file(&saved_rb_bak);
-                if fs::hard_link(&saved_rb_path, &saved_rb_bak).is_err() {
-                    fs::copy(&saved_rb_path, &saved_rb_bak).with_context(|| {
-                        format!(
-                            "backup prior rollback snapshot {} -> {}",
-                            saved_rb_path.display(),
-                            saved_rb_bak.display()
-                        )
-                    })?;
-                }
-                saved_rb_had_prior = true;
-            }
-            write_private_bytes_atomic(&saved_rb_path, &bytes)?;
-            saved_rb_replaced = true;
+            snapshot.save("persist inverse registry rollback snapshot")?;
+            snapshot.write(&bytes)?;
         }
-        activate_release_at(&prep.prefix, &prev_target, &prev_dir)?;
-        Ok(())
-    })();
+        activate_release_at(&prep.prefix, &prev_target, &prev_dir)
+    });
     if let Err(err) = activate_res {
-        if saved_rb_replaced {
-            if saved_rb_had_prior {
-                if fs::rename(&saved_rb_bak, &saved_rb_path).is_err() {
-                    let _ = fs::copy(&saved_rb_bak, &saved_rb_path);
-                }
-            } else {
-                let _ = fs::remove_file(&saved_rb_path);
-            }
-        }
-        let _ = fs::remove_file(&saved_rb_bak);
         let mut comp_errs = Vec::new();
         if let Err(e) = compensate_registry(inverse_registry_rb, saved_rb_path.clone()).await {
             comp_errs.push(format!("compensate bundle registry: {e:#}"));
@@ -2852,17 +2885,10 @@ async fn run_rollback(
         }
         return Err(err.context(comp_errs.join("; ")));
     }
-    let _ = fs::remove_file(&saved_rb_bak);
     if inverse_registry_rb.is_none() {
         let _ = fs::remove_file(&saved_rb_path);
     }
-    progress.emit(
-        "complete",
-        100,
-        &format!("rolled back to hya {prev_version}"),
-        true,
-        None,
-    );
+    progress.complete(&format!("rolled back to hya {prev_version}"));
     if !args.json_progress {
         println!("Rolled back to hya {prev_version}");
     }
@@ -2943,18 +2969,40 @@ async fn rebase_prior_rollback_after_compensation(
     })
 }
 
+fn preflight_command(new_exe: &Path) -> Result<Command> {
+    let mut cmd = Command::new(new_exe);
+    if let Some(c) = crate::app::config::selected_config_path() {
+        cmd.arg("--config").arg(std::path::absolute(&c)?);
+    }
+    cmd.arg("update-preflight");
+    Ok(cmd)
+}
+
+fn append_install_options(cmd: &mut Command, args: &ReleaseInstallArgs) {
+    if let Some(r) = &args.registry {
+        cmd.args(["--registry", r]);
+    }
+    for (on, f) in [
+        (args.from_source, "--from-source"),
+        (args.auto_toolchain, "--auto-toolchain"),
+        (args.yes, "--yes"),
+    ] {
+        if on {
+            cmd.arg(f);
+        }
+    }
+}
+
 async fn run_upgrade(
     args: &ReleaseInstallArgs,
     db: Option<&str>,
     bundles_mode: UpdateBundlesMode,
     progress: &mut ProgressEmitter,
 ) -> Result<()> {
-    progress.emit(
+    progress.step(
         "checking",
         5,
         "preparing install prefix and verifying release",
-        false,
-        None,
     );
     let prep = prepare_release_prefix(args.prefix.as_deref())?;
     let requested = args
@@ -2969,21 +3017,15 @@ async fn run_upgrade(
         progress.set_version(v.version.strip_prefix('v').unwrap_or(&v.version));
     }
 
-    progress.emit(
-        "staging",
-        20,
-        "staging immutable release directory",
-        false,
-        None,
-    );
+    progress.step("staging", 20, "staging immutable release directory");
     let staged = stage_immutable_release(&prep.prefix, &requested, args.force, verified.as_ref())?;
     // Do this before preflight takes its generation snapshot, including on a no-op update.
     if args.prefix.is_none() && bundles_mode != UpdateBundlesMode::None {
         crate::bundle_tooling::cli::retirement::check(
             None,
             args.registry.as_deref(),
-            &crate::resolve_default_db(db)?,
-            &crate::daemon::find_backend,
+            &crate::app::config::state::resolve_default_db(db)?,
+            &crate::bundle_tooling::cli::find_backend,
         )
         .await;
     }
@@ -3004,7 +3046,7 @@ async fn run_upgrade(
             preflight_plan(&pf_args, &plan_path, bundles_mode).await?;
             preflight_commit(&plan_path, None, false).await?;
         }
-        progress.emit("complete", 100, "already up to date", true, None);
+        progress.complete("already up to date");
         return Ok(());
     };
     progress.set_version(&staged.version);
@@ -3021,18 +3063,15 @@ async fn run_upgrade(
 
     // Phase 2: Lock-free `update-preflight --plan` (with automatic fallback to legacy 1-byte UDS
     // when downgrading to an older release binary that predates `--plan`).
-    progress.emit("preflight", 40, "planning bundle upgrades", false, None);
+    progress.step("preflight", 40, "planning bundle upgrades");
     let pf_tmp = tempfile::tempdir()?;
     let plan_path = pf_tmp.path().join("plan.json");
     let rb_path = pf_tmp.path().join("rollback.json");
     let bundle_stage_dir = pf_tmp.path().join("staged-bundles");
 
-    let mut plan_cmd = Command::new(&new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        plan_cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
+    let mut plan_cmd = preflight_command(&new_exe)?;
     plan_cmd
-        .args(["update-preflight", "--plan"])
+        .arg("--plan")
         .arg(&plan_path)
         .args(["--bundles", bundles_mode.as_str()])
         .arg("--staging-dir")
@@ -3041,18 +3080,7 @@ async fn run_upgrade(
     if manifest_in_release.is_file() {
         plan_cmd.arg("--manifest").arg(&manifest_in_release);
     }
-    if let Some(r) = &args.registry {
-        plan_cmd.args(["--registry", r]);
-    }
-    for (on, f) in [
-        (args.from_source, "--from-source"),
-        (args.auto_toolchain, "--auto-toolchain"),
-        (args.yes, "--yes"),
-    ] {
-        if on {
-            plan_cmd.arg(f);
-        }
-    }
+    append_install_options(&mut plan_cmd, args);
 
     let plan_out = plan_cmd
         .output()
@@ -3111,34 +3139,17 @@ async fn run_upgrade(
 
     // Phase 3: Freeze running daemons, then execute microsecond CAS `update-preflight --commit`.
     if !running.is_empty() {
-        progress.emit(
-            "freezing",
-            55,
-            "freezing running daemon reloaders",
-            false,
-            None,
-        );
+        progress.step("freezing", 55, "freezing running daemon reloaders");
         freeze_running_daemons(&running, UPDATE_FREEZE_TTL_SECS).await;
     }
 
-    progress.emit(
-        "committing",
-        62,
-        "committing bundle registry plan",
-        false,
-        None,
-    );
-    let mut commit_cmd = Command::new(&new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        commit_cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
-    commit_cmd
-        .args(["update-preflight", "--commit"])
+    progress.step("committing", 62, "committing bundle registry plan");
+    let commit_out = preflight_command(&new_exe)?
+        .arg("--commit")
         .arg(&plan_path)
         .arg("--rollback-out")
         .arg(&rb_path)
-        .arg("--defer-archive-gc");
-    let commit_out = commit_cmd
+        .arg("--defer-archive-gc")
         .output()
         .await
         .context("run staged hya update-preflight --commit")?;
@@ -3153,55 +3164,30 @@ async fn run_upgrade(
     }
     let has_registry_rollback = rb_path.is_file();
 
-    // Phase 4: Staged Canary Handoff — upgrade all running daemons BEFORE flipping `current`!
-    if !running.is_empty() {
-        progress.emit(
-            "handoff",
-            75,
-            "performing zero-downtime Tier 2 daemon handoff",
-            false,
-            None,
-        );
-        if let Err((err, _switched)) = canary_upgrade_servers(
-            &new_exe,
-            &running,
-            Duration::from_secs(args.drain_timeout),
-            args.allow_restart_in_session,
-            args.json_progress,
-        )
-        .await
-        {
-            progress.emit(
-                "rollback",
-                80,
-                "handoff failed; rolling back daemons and bundle registry",
-                false,
-                None,
-            );
-            let mut rb_errs = Vec::new();
-            if has_registry_rollback {
-                let mut rb_cmd = Command::new(&new_exe);
-                if let Some(c) = crate::app::config::selected_config_path() {
-                    rb_cmd.arg("--config").arg(std::path::absolute(&c)?);
-                }
-                rb_cmd
-                    .args(["update-preflight", "--rollback"])
-                    .arg(&rb_path);
-                match rb_cmd.status().await {
-                    Ok(st) if st.success() => {
-                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-                        if let Err(e) = rebase_prior_rollback_after_compensation(
-                            &saved_rb, &plan_path, &rb_path,
-                        )
-                        .await
-                        {
-                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
-                        }
+    // Both failures after commit use the same recovery order. Rebase after
+    // restoring the registry, then reverse the handoff and thaw the daemons.
+    let compensate = async || -> Result<Vec<String>> {
+        let mut rb_errs = Vec::new();
+        if has_registry_rollback {
+            match preflight_command(&new_exe)?
+                .arg("--rollback")
+                .arg(&rb_path)
+                .status()
+                .await
+            {
+                Ok(st) if st.success() => {
+                    if let Err(e) =
+                        rebase_prior_rollback_after_compensation(&saved_rb, &plan_path, &rb_path)
+                            .await
+                    {
+                        rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
                     }
-                    Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
-                    Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
                 }
+                Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
+                Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
             }
+        }
+        if !running.is_empty() {
             if let Some(ref prev_bin) = old_exe {
                 if let Err(e) = reverse_hot_rollback_servers(
                     prev_bin,
@@ -3217,6 +3203,32 @@ async fn run_upgrade(
                 rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
             }
             thaw_running_daemons(&running).await;
+        }
+        Ok(rb_errs)
+    };
+
+    // Phase 4: Staged Canary Handoff — upgrade all running daemons BEFORE flipping `current`!
+    if !running.is_empty() {
+        progress.step(
+            "handoff",
+            75,
+            "performing zero-downtime Tier 2 daemon handoff",
+        );
+        if let Err((err, _switched)) = canary_upgrade_servers(
+            &new_exe,
+            &running,
+            Duration::from_secs(args.drain_timeout),
+            args.allow_restart_in_session,
+            args.json_progress,
+        )
+        .await
+        {
+            progress.step(
+                "rollback",
+                80,
+                "handoff failed; rolling back daemons and bundle registry",
+            );
+            let rb_errs = compensate().await?;
             if rb_errs.is_empty() {
                 return Err(err.context("restored previous hya release and bundle registry"));
             }
@@ -3226,38 +3238,14 @@ async fn run_upgrade(
 
     // Phase 5: Durably persist any registry rollback snapshot, migrate any legacy flat prefix,
     // and atomically flip `previous`, `current`, `bin/*`, and shipped `bundles/`.
-    progress.emit(
+    progress.step(
         "activating",
         90,
         "atomically switching active release symlinks",
-        false,
-        None,
     );
-    let saved_rb_bak = prep
-        .prefix
-        .join(format!("{LAST_ROLLBACK_FILE}.bak.{}", std::process::id()));
-    let mut saved_rb_had_prior_file = false;
-    let mut saved_rb_modified = false;
-    let activate_res = (|| -> Result<()> {
+    let activate_res = activate_with_snapshot(&saved_rb, |snapshot| {
         let _ = install_layout::migrate_legacy_prefix_if_needed(&prep.prefix)?;
-        if ensure_regular_snapshot_path(
-            &saved_rb,
-            "cannot replace or remove registry rollback snapshot",
-        )?
-        .is_some()
-        {
-            let _ = fs::remove_file(&saved_rb_bak);
-            if fs::hard_link(&saved_rb, &saved_rb_bak).is_err() {
-                fs::copy(&saved_rb, &saved_rb_bak).with_context(|| {
-                    format!(
-                        "backup prior rollback snapshot {} -> {}",
-                        saved_rb.display(),
-                        saved_rb_bak.display()
-                    )
-                })?;
-            }
-            saved_rb_had_prior_file = true;
-        }
+        snapshot.save("cannot replace or remove registry rollback snapshot")?;
         if has_registry_rollback {
             let old_cur_target = fs::read_link(install_layout::current_link(&prep.prefix)).ok();
             let raw = fs::read(&rb_path)
@@ -3268,87 +3256,26 @@ async fn run_upgrade(
             rb.previous_release_target = old_cur_target.map(|p| p.to_string_lossy().into_owned());
             let bytes = serde_json::to_vec_pretty(&rb)
                 .context("serialize bound registry rollback snapshot")?;
-            write_private_bytes_atomic(&saved_rb, &bytes)?;
-            saved_rb_modified = true;
-        } else if saved_rb_had_prior_file {
-            fs::remove_file(&saved_rb).with_context(|| {
-                format!(
-                    "remove stale registry rollback snapshot {}",
-                    saved_rb.display()
-                )
-            })?;
-            saved_rb_modified = true;
+            snapshot.write(&bytes)?;
+        } else {
+            snapshot.remove_stale()?;
         }
-        activate_immutable_release(&prep.prefix, &staged.release_id)?;
-        Ok(())
-    })();
+        activate_immutable_release(&prep.prefix, &staged.release_id)
+    });
     if let Err(err) = activate_res {
-        if saved_rb_modified {
-            if saved_rb_had_prior_file {
-                if fs::rename(&saved_rb_bak, &saved_rb).is_err() {
-                    let _ = fs::copy(&saved_rb_bak, &saved_rb);
-                }
-            } else {
-                let _ = fs::remove_file(&saved_rb);
-            }
-        }
-        let _ = fs::remove_file(&saved_rb_bak);
         if has_registry_rollback || !running.is_empty() {
-            progress.emit(
+            progress.step(
                 "rollback",
                 92,
                 "activation failed; rolling back daemons and bundle registry",
-                false,
-                None,
             );
-            let mut rb_errs = Vec::new();
-            if has_registry_rollback {
-                let mut rb_cmd = Command::new(&new_exe);
-                if let Some(c) = crate::app::config::selected_config_path() {
-                    rb_cmd.arg("--config").arg(std::path::absolute(&c)?);
-                }
-                rb_cmd
-                    .args(["update-preflight", "--rollback"])
-                    .arg(&rb_path);
-                match rb_cmd.status().await {
-                    Ok(st) if st.success() => {
-                        let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-                        if let Err(e) = rebase_prior_rollback_after_compensation(
-                            &saved_rb, &plan_path, &rb_path,
-                        )
-                        .await
-                        {
-                            rb_errs.push(format!("refresh prior rollback snapshot: {e:#}"));
-                        }
-                    }
-                    Ok(st) => rb_errs.push(format!("restore bundle registry ({st})")),
-                    Err(e) => rb_errs.push(format!("restore bundle registry: {e:#}")),
-                }
-            }
-            if !running.is_empty() {
-                if let Some(ref prev_bin) = old_exe {
-                    if let Err(e) = reverse_hot_rollback_servers(
-                        prev_bin,
-                        &running,
-                        args.allow_restart_in_session,
-                        args.json_progress,
-                    )
-                    .await
-                    {
-                        rb_errs.push(format!("{e:#}"));
-                    }
-                } else {
-                    rb_errs.push("previous binary unavailable for reverse rollback".to_owned());
-                }
-                thaw_running_daemons(&running).await;
-            }
+            let rb_errs = compensate().await?;
             if !rb_errs.is_empty() {
                 return Err(err.context(rb_errs.join("; ")));
             }
         }
         return Err(err);
     }
-    let _ = fs::remove_file(&saved_rb_bak);
     staged.committed = true;
 
     // Phase 6/7: Lease-gated GC (releases + unreferenced runtimes + deferred archives if no leases).
@@ -3361,13 +3288,7 @@ async fn run_upgrade(
             .await;
     }
 
-    progress.emit(
-        "complete",
-        100,
-        &format!("updated to hya {}", staged.version),
-        true,
-        None,
-    );
+    progress.complete(&format!("updated to hya {}", staged.version));
     if !args.json_progress {
         println!(
             "Updated hya to {} ({})",
@@ -3392,23 +3313,9 @@ async fn finish_with_legacy_preflight(
     let tmp = tempfile::tempdir()?;
     let spath = tmp.path().join("update.sock");
     let lis = UnixListener::bind(&spath)?;
-    let mut cmd = Command::new(new_exe);
-    if let Some(c) = crate::app::config::selected_config_path() {
-        cmd.arg("--config").arg(std::path::absolute(&c)?);
-    }
-    cmd.arg("update-preflight").arg(&spath);
-    if let Some(r) = &args.registry {
-        cmd.args(["--registry", r]);
-    }
-    for (on, f) in [
-        (args.from_source, "--from-source"),
-        (args.auto_toolchain, "--auto-toolchain"),
-        (args.yes, "--yes"),
-    ] {
-        if on {
-            cmd.arg(f);
-        }
-    }
+    let mut cmd = preflight_command(new_exe)?;
+    cmd.arg(&spath);
+    append_install_options(&mut cmd, args);
     let mut child = cmd.spawn().context("start legacy staged hya preflight")?;
     let (mut sock, _) = tokio::select! {
         r = lis.accept() => r?,
@@ -3452,13 +3359,7 @@ async fn finish_with_legacy_preflight(
             activate_immutable_release(&prep.prefix, &staged.release_id)?;
             staged.committed = true;
             let _ = install_layout::gc_releases_locked(&prep.prefix);
-            progress.emit(
-                "complete",
-                100,
-                &format!("updated to hya {}", staged.version),
-                true,
-                None,
-            );
+            progress.complete(&format!("updated to hya {}", staged.version));
             Ok(())
         }
         Err((err, _switched)) => {
@@ -3478,14 +3379,49 @@ async fn finish_with_legacy_preflight(
 }
 
 #[cfg(test)]
-#[path = "../tests/fixtures/sigstore.rs"]
-#[allow(clippy::unwrap_used)]
-mod sigstore_fixture;
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_opentui_repairs_a_truncated_pool_entry_before_linking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let target = "x86_64-unknown-linux-gnu";
+        let (pkg, lib) = opentui_pkg_info(target).unwrap();
+        let bytes = b"complete staged library";
+        let digest = hex::encode(Sha256::digest(bytes));
+        let pooled = install_layout::runtimes_dir(prefix)
+            .join("opentui")
+            .join(format!("0.5.12-{pkg}-{}", &digest[..16]));
+        fs::create_dir_all(&pooled).unwrap();
+        fs::write(pooled.join(LEASE_FILE), b"lease").unwrap();
+        let lease = fs::metadata(pooled.join(LEASE_FILE)).unwrap().ino();
+        fs::write(pooled.join(lib), &bytes[..4]).unwrap();
+        fs::write(pooled.join("package.json"), b"{").unwrap();
+        let old_link = prefix.join("old-library");
+        fs::hard_link(pooled.join(lib), &old_link).unwrap();
+
+        let stage = |name: &str| {
+            let root = install_layout::releases_dir(prefix).join(name);
+            let path = root.join(opentui_lib_rel(target).unwrap());
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::write(dir.join("package.json"), b"{}").unwrap();
+            deduplicate_staged_runtimes(prefix, &root, target).unwrap();
+            assert!(dir.is_symlink());
+            assert_eq!(dir.canonicalize().unwrap(), pooled.canonicalize().unwrap());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(fs::read(pooled.join("package.json")).unwrap(), b"{}");
+            assert_eq!(fs::metadata(pooled.join(LEASE_FILE)).unwrap().ino(), lease);
+            fs::metadata(pooled.join(lib)).unwrap().ino()
+        };
+
+        let repaired = stage("first");
+        assert_eq!(fs::read(old_link).unwrap(), &bytes[..4]);
+        assert_eq!(stage("second"), repaired);
+    }
 
     #[test]
     fn failed_binary_activation_leaves_hya_runnable() {
@@ -3592,7 +3528,8 @@ mod tests {
             (14, tag.as_str()),
             (11, "github-hosted"),
         ];
-        let (root, bundle) = sigstore_fixture::signed_fixture(sums, claims, dsse);
+        let (root, bundle) = crate::sigstore_fixture::signed_fixture(sums, claims, dsse);
+        let root = serde_json::from_str(&root).unwrap();
         (BundleVerifier::new(&root).unwrap(), bundle)
     }
 
@@ -3777,8 +3714,8 @@ mod tests {
     #[tokio::test]
     async fn in_session_cold_restart_is_blocked_without_opt_in() {
         let dummy = Running {
-            launch: crate::daemon::DiscoveredLaunch {
-                profile_source: crate::daemon::ProfileLaunchSource::Base,
+            launch: DiscoveredLaunch {
+                profile_source: ProfileLaunchSource::Base,
                 explicit_profile: None,
                 config: None,
             },

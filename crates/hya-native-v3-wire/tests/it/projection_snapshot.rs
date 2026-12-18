@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-#[path = "support/event_script.rs"]
+#[path = "../../../../tests/fixtures/event_script.rs"]
 mod event_script;
 
 use std::sync::Arc;
@@ -19,11 +19,7 @@ fn envelopes(events: Vec<Event>) -> Vec<Envelope> {
     events
         .into_iter()
         .enumerate()
-        .map(|(index, event)| Envelope {
-            seq: EventSeq(index as u64 + 1),
-            ts_millis: 0,
-            event,
-        })
+        .map(|(index, event)| crate::events::envelope(EventSeq(index as u64 + 1), 0, event))
         .collect()
 }
 

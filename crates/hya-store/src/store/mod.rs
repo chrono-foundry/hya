@@ -1,5 +1,5 @@
 //! `hya-store` — SQLite event log + replay; projection folded on read via the
-//! shared `hya_native_v3_wire::domain::Projection` reducer (one reducer, no SQL/reducer
+//! shared `hya_domain::domain::Projection` reducer (one reducer, no SQL/reducer
 //! divergence). Folds are cached in-process and as durable snapshots
 //! (`projection_cache`), a pure cache of that reducer: a read folds only the
 //! events after the cached projection and always equals a full replay.
@@ -7,6 +7,17 @@
 //! NOTE: PRAGMAs (WAL etc.) are set via connect options, NOT a migration — `WAL`
 //! cannot run inside the transaction sqlx wraps migrations in.
 
+use crate::store::error::sqlite;
+mod claim_sql;
+mod commit;
+mod event_sql;
+mod io;
+mod placement_query;
+mod preference_cache;
+use event_sql::{
+    bind_event_insert, decode_event, decode_session_key, expect_last_seqs_on,
+    insert_event_in_tx_opts, validate_event_for_append,
+};
 mod bundle_claim;
 mod bundle_state;
 mod connect;
@@ -14,100 +25,80 @@ mod durable_write;
 /// Typed store errors for the session store.
 pub mod error;
 mod file_blob;
+mod handle;
 mod handoff;
 mod materialize;
+#[cfg(test)]
+mod materialize_tests;
 mod migration_compat;
+#[cfg(test)]
+mod migration_compat_tests;
 pub mod paths;
 mod permission;
+mod ports;
 mod preferences;
 mod project;
 mod projection_cache;
+#[cfg(test)]
+mod projection_cache_tests;
 mod projection_size;
+#[cfg(test)]
+mod read_in_code_tests;
 mod recovery;
 mod reducer_pins;
 mod runtime_owner;
 mod session_index;
 mod session_placement;
+#[cfg(test)]
+mod session_placement_tests;
+mod successor;
+#[cfg(test)]
+mod test_metrics;
 mod wal;
 mod write_queue;
+#[cfg(test)]
+mod write_queue_tests;
+mod write_routing;
 mod writer_handoff;
+#[cfg(test)]
+mod writer_handoff_tests;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis,
-};
+use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
-use sqlx::{Connection as _, Row, SqliteConnection};
-pub use stateful_reducer::{
-    ReducerBatch, ReducerRegistry, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle,
-    StatefulReducer,
-};
-
-use connect::MemoryFallbackInfo;
-pub(crate) use connect::run_on_detached_thread;
-pub use connect::{EmbeddedMigrations, embedded_migrator};
-use preferences::PreferenceCache;
-use runtime_owner::RuntimeOwnerState;
+#[cfg(test)]
+mod stateful_reducer_tests;
+pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
+use io::run_on_detached_thread;
+use preference_cache::PreferenceCache;
 use session_index::SessionSummaryIndex;
+use sqlx::{Connection as _, Row, SqliteConnection};
 
-pub use bundle_claim::BundleClaim;
-pub use bundle_state::BundleStateEntry;
-pub use durable_write::{ClaimRequest, GuardedAppend};
-pub use error::StoreError;
-pub use file_blob::FileBlob;
-pub use handoff::PendingResume;
-pub use hya_native_v3_wire::domain::OwnerRunId;
+pub use handle::SessionStore;
+pub use hya_domain::domain::OwnerRunId;
+pub use hya_install_layout::database::{DatabasePaths, database_paths, validate_database_arg};
+pub use hya_session::store::{
+    AgentEffortPreference, AgentModelPreference, BundleClaim, BundleStateEntry, ClaimRequest,
+    FileBlob, GuardedAppend, INTERRUPTED_REASON, InterruptedTurnRecovery, ModelEffortPreference,
+    PendingResume, Project, ProjectSummary, ReducerBatch, ReducerRegistry, ReducerState,
+    STATEFUL_REDUCER_BATCH_EVENTS, SavedPermission, StateHandle, StatefulReducer, StoreError,
+    normalize_project_path,
+};
 pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
 pub use paths::user_cache_dir;
-pub use permission::SavedPermission;
-pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
-pub use project::{Project, ProjectSummary, normalize_project_path};
 pub use projection_cache::{
     DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard, TranscriptChange, TranscriptChanges,
 };
-pub use recovery::{INTERRUPTED_REASON, InterruptedTurnRecovery};
-pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use session_placement::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,
     WriteQueueConfig, WriteQueueMetrics,
 };
 pub use writer_handoff::{DelegatedWriteTransport, HandoffQuiesceGuard};
-
-/// SQLite-backed session event log, bundle storage/claims, and related tables.
-///
-/// Construct with [`SessionStore::connect`] (file) or [`SessionStore::connect_memory`].
-/// Projection is folded on read via `hya_native_v3_wire::domain::Projection` — there is no separate
-/// materialized read model; folds are cached (in-process and as durable
-/// snapshots) as a pure cache of that reducer, shared by every clone.
-#[derive(Clone)]
-pub struct SessionStore {
-    writer_pool: sqlx::SqlitePool,
-    read_pool: sqlx::SqlitePool,
-    interactive_reads: sqlx::SqlitePool,
-    write_queue: Option<write_queue::WriteQueue>,
-    read_timeout: Duration,
-    runtime_owner: Arc<RuntimeOwnerState>,
-    projections: Arc<ProjectionCache>,
-    placements: Arc<session_placement::PlacementFeed>,
-    session_index: Arc<SessionSummaryIndex>,
-    preferences: Arc<PreferenceCache>,
-    pending_resume_nonempty: Arc<AtomicBool>,
-    read_only: bool,
-    project_changes_indexed: bool,
-    memory_fallback: Option<Arc<MemoryFallbackInfo>>,
-    exit_reported: Arc<std::sync::atomic::AtomicBool>,
-    handoff: Arc<writer_handoff::WriterHandoffState>,
-    /// In-memory stores only: an idle connection that keeps the database
-    /// alive. SQLite drops an in-memory database with its last connection,
-    /// and the pool closes its one connection when a query future is dropped
-    /// mid-flight (a cancelled turn), reconnecting to a fresh, empty database.
-    _memory_keeper: Option<Arc<Mutex<sqlx::SqliteConnection>>>,
-}
 
 tokio::task_local! {
     static PROJECTION_READS: std::cell::Cell<usize>;
@@ -125,21 +116,8 @@ pub async fn count_projection_reads<T>(check: impl std::future::Future<Output = 
         .await
 }
 
-/// One session row from `list_sessions`: id, time bounds, and event count.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionInfo {
-    /// Session identity.
-    pub session: SessionId,
-    /// Earliest event timestamp in the log (unix millis).
-    pub started_millis: i64,
-    /// Latest event timestamp in the log (unix millis).
-    pub updated_millis: i64,
-    /// Number of rows in `event_log` for this session.
-    pub events: u64,
-}
-tokio::task_local! {
-    static INTERACTIVE_READ: ();
-}
+pub use hya_session::store::SessionInfo;
+use hya_session::store::application::{interactive_read, with_interactive_reads};
 
 /// Raw handle of a reader connection, used only for `sqlite3_interrupt`.
 struct RawSqliteHandle(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
@@ -168,6 +146,13 @@ impl Drop for BoundedReader {
             self.conn.close_on_drop();
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum DeleteCondition {
+    Tree,
+    TreeAt(EventSeq),
+    LeafAt(EventSeq),
 }
 
 impl SessionStore {
@@ -210,7 +195,7 @@ impl SessionStore {
         &self,
         future: impl std::future::Future<Output = T>,
     ) -> T {
-        INTERACTIVE_READ.scope((), future).await
+        with_interactive_reads(future).await
     }
 
     /// Read the immutable parent link from the in-memory session summary index
@@ -245,7 +230,12 @@ impl SessionStore {
 
     /// Begin a writer transaction for composing event appends with auxiliary rows.
     /// Publish appended envelopes only after committing the returned transaction.
+    /// A draining predecessor returns [`StoreError::WriterDelegated`]. For
+    /// atomic event batches that must follow the writer use [`Self::append_guarded`].
     pub async fn begin_transaction(&self) -> Result<StoreTransaction<'_>, StoreError> {
+        if self.handoff.delegated_or_wait().await.is_some() {
+            return Err(StoreError::WriterDelegated);
+        }
         let (tx, guard, memory_guard) = if let Some(queue) = &self.write_queue {
             let (tx, guard) = queue.acquire_raw_transaction().await?;
             (tx, Some(guard), None)
@@ -254,7 +244,10 @@ impl SessionStore {
                 .lock_owned()
                 .await;
             (
-                self.writer_pool.begin_with("BEGIN IMMEDIATE").await?,
+                self.writer_pool
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(sqlite)?,
                 None,
                 Some(guard),
             )
@@ -281,7 +274,7 @@ impl SessionStore {
         let mut envelopes = self.append_events(session, vec![event.clone()]).await?;
         let envelope = envelopes
             .pop()
-            .ok_or_else(|| StoreError::from(sqlx::Error::RowNotFound))?;
+            .ok_or_else(|| sqlite(sqlx::Error::RowNotFound))?;
         Ok((envelope.seq, envelope.ts_millis))
     }
 
@@ -330,14 +323,6 @@ impl SessionStore {
         Ok(envelopes)
     }
 
-    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
-    pub async fn append_events_batch(
-        &self,
-        batch: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, StoreError> {
-        self.append_batch_with_blobs(Vec::new(), batch).await
-    }
-
     /// Load all envelopes for a session in sequence order (payload JSON decoded to `Event`).
     pub async fn replay(&self, session: SessionId) -> Result<Vec<Envelope>, StoreError> {
         self.replay_page(session, 0, 0).await
@@ -346,6 +331,74 @@ impl SessionStore {
     /// Replay a root and all its descendants in durable global sequence order,
     /// including acknowledged writes still waiting for SQLite.
     pub async fn replay_tree(&self, root: SessionId) -> Result<Vec<Envelope>, StoreError> {
+        self.read_tree(
+            root,
+            "replay_tree",
+            "seq, session_id, ts, payload",
+            |row, session, seq| {
+                Ok(Envelope {
+                    seq: EventSeq(seq.max(0) as u64),
+                    ts_millis: row.try_get("ts").map_err(sqlite)?,
+                    event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
+                })
+            },
+            Envelope::clone,
+            |env| env.seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay_tree`] would return, without
+    /// reading or decoding payloads.
+    pub async fn tree_event_seqs(&self, root: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        self.read_tree(
+            root,
+            "tree_event_seqs",
+            "seq, session_id",
+            |_, _, seq| Ok(EventSeq(seq.max(0) as u64)),
+            |env| env.seq,
+            |seq| *seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay`] would return, without
+    /// reading or decoding payloads.
+    pub async fn event_seqs(&self, session: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        let queued_tail = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.queued_envelopes_for(session, 0));
+        let mut seqs: Vec<EventSeq> = self
+            .run_read_bounded("event_seqs", async |conn| {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT seq FROM event_log WHERE session_id = ? ORDER BY seq",
+                )
+                .bind(session.storage_key())
+                .fetch_all(conn)
+                .await
+                .map_err(sqlite)
+            })
+            .await?
+            .into_iter()
+            .map(|seq| EventSeq(seq.max(0) as u64))
+            .collect();
+        if let Some(tail) = queued_tail {
+            let disk_max = seqs.last().copied().unwrap_or(EventSeq(0));
+            seqs.extend(tail.iter().map(|env| env.seq).filter(|seq| *seq > disk_max));
+        }
+        Ok(seqs)
+    }
+
+    async fn read_tree<T>(
+        &self,
+        root: SessionId,
+        operation: &'static str,
+        columns: &str,
+        from_row: impl Fn(&sqlx::sqlite::SqliteRow, SessionId, i64) -> Result<T, StoreError>,
+        from_queue: impl Fn(&Envelope) -> T,
+        seq_of: impl Fn(&T) -> EventSeq,
+    ) -> Result<Vec<T>, StoreError> {
         // Capture the queue first: a concurrent flush can overlap the SELECT,
         // but cannot remove an envelope from both snapshots.
         let queued = self
@@ -353,61 +406,34 @@ impl SessionStore {
             .as_ref()
             .map(|q| q.acknowledged_batches())
             .unwrap_or_default();
-        let (rows, mut known_sessions) = self
-            .run_read_bounded("replay_tree", async |conn| {
-                let mut read = conn.begin().await?;
-                let rows = sqlx::query(
-                    "WITH RECURSIVE tree(id) AS (
+        let sql = format!(
+            "WITH RECURSIVE tree(id) AS (
                 SELECT ? UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id
-            ) SELECT seq, session_id, ts, payload FROM event_log
-              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq",
-                )
-                .bind(root.storage_key())
-                .fetch_all(&mut *read)
-                .await?;
-                let creates: std::collections::HashSet<_> = queued
-                    .iter()
-                    .flat_map(|batch| &batch.events)
-                    .filter_map(|(_, envelope, _)| match envelope.event {
-                        Event::SessionCreated { session, .. } => Some(session),
-                        _ => None,
-                    })
-                    .collect();
-                let mut known = std::collections::HashSet::new();
+            ) SELECT {columns} FROM event_log
+              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq"
+        );
+        let (rows, mut known_sessions) = self
+            .run_read_bounded(operation, async |conn| {
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let rows = sqlx::query(&sql)
+                    .bind(root.storage_key())
+                    .fetch_all(&mut *read)
+                    .await
+                    .map_err(sqlite)?;
                 // Read both tables at one snapshot even if the queue flushes meanwhile.
-                let ids: Vec<_> = creates.into_iter().collect();
-                for chunk in ids.chunks(500) {
-                    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT id FROM session WHERE id IN (",
-                    );
-                    let mut values = query.separated(",");
-                    for id in chunk {
-                        values.push_bind(id.storage_key());
-                    }
-                    query.push(")");
-                    for key in query
-                        .build_query_scalar::<Vec<u8>>()
-                        .fetch_all(&mut *read)
-                        .await?
-                    {
-                        known.insert(decode_session_key(&key)?);
-                    }
-                }
-                read.commit().await?;
+                let known = known_queued_sessions(&mut read, &queued).await?;
+                read.commit().await.map_err(sqlite)?;
                 Ok((rows, known))
             })
             .await?;
         let mut sessions = std::collections::HashSet::from([root]);
         let mut envelopes = Vec::with_capacity(rows.len());
         for row in rows {
-            let session = decode_session_key(row.try_get::<&[u8], _>("session_id")?)?;
-            let seq: i64 = row.try_get("seq")?;
+            let session =
+                decode_session_key(row.try_get::<&[u8], _>("session_id").map_err(sqlite)?)?;
+            let seq: i64 = row.try_get("seq").map_err(sqlite)?;
             sessions.insert(session);
-            envelopes.push(Envelope {
-                seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts")?,
-                event: decode_event(row.try_get("payload")?, session, seq)?,
-            });
+            envelopes.push(from_row(&row, session, seq)?);
         }
         if !queued.is_empty() {
             // Queued creates are in submission order, with parents before
@@ -430,11 +456,11 @@ impl SessionStore {
                         .events
                         .iter()
                         .filter(|(session, _, _)| sessions.contains(session))
-                        .map(|(_, envelope, _)| envelope.clone()),
+                        .map(|(_, envelope, _)| from_queue(envelope)),
                 );
             }
-            envelopes.sort_unstable_by_key(|env| env.seq);
-            envelopes.dedup_by_key(|env| env.seq);
+            envelopes.sort_unstable_by_key(&seq_of);
+            envelopes.dedup_by_key(|env| seq_of(env));
         }
         Ok(envelopes)
     }
@@ -459,16 +485,16 @@ impl SessionStore {
         .bind(if limit == 0 { -1 } else { i64::from(limit) });
         let rows = self
             .run_read_bounded("replay_page", async |conn| {
-                query.fetch_all(conn).await.map_err(StoreError::from)
+                query.fetch_all(conn).await.map_err(sqlite)
             })
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let payload: String = row.try_get("payload")?;
+            let seq: i64 = row.try_get("seq").map_err(sqlite)?;
+            let payload: String = row.try_get("payload").map_err(sqlite)?;
             out.push(Envelope {
                 seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts")?,
+                ts_millis: row.try_get("ts").map_err(sqlite)?,
                 event: decode_event(&payload, session, seq)?,
             });
         }
@@ -528,7 +554,8 @@ impl SessionStore {
                 )
                 .bind(session.storage_key())
                 .fetch_one(conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
                 Ok(exists != 0)
             })
             .await;
@@ -558,7 +585,7 @@ impl SessionStore {
                 .bind(parent.storage_key())
                 .fetch_all(conn)
                 .await
-                .map_err(StoreError::from)
+                .map_err(sqlite)
             })
             .await?;
         let mut children = Vec::with_capacity(rows.len());
@@ -588,10 +615,77 @@ impl SessionStore {
         Ok(children)
     }
 
+    /// Return every descendant of `root` with its parent, in creation order,
+    /// with one recursive query instead of one per tree node. Merges
+    /// acknowledged queued `SessionCreated` events like `replay_tree`.
+    pub async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let queued = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.acknowledged_batches())
+            .unwrap_or_default();
+        async fn rows(
+            conn: &mut SqliteConnection,
+            root: SessionId,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+            sqlx::query_as(
+                "WITH RECURSIVE tree(id, parent_id, rid) AS (
+                SELECT id, parent_id, rowid FROM session WHERE parent_id = ?
+                UNION SELECT s.id, s.parent_id, s.rowid FROM session s JOIN tree t ON s.parent_id = t.id
+            ) SELECT id, parent_id FROM tree ORDER BY rid",
+            )
+            .bind(root.storage_key())
+            .fetch_all(conn)
+            .await
+            .map_err(sqlite)
+        }
+        let (rows, mut known_sessions) = self
+            .run_read_bounded("list_descendant_sessions", async |conn| {
+                if queued.is_empty() {
+                    return Ok((rows(conn, root).await?, Default::default()));
+                }
+                // Read both tables at one snapshot even if the queue flushes meanwhile.
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let tree = rows(&mut read, root).await?;
+                let known = known_queued_sessions(&mut read, &queued).await?;
+                read.commit().await.map_err(sqlite)?;
+                Ok((tree, known))
+            })
+            .await?;
+        let mut tree = Vec::with_capacity(rows.len());
+        let mut sessions = std::collections::HashSet::from([root]);
+        for (id, parent) in rows {
+            let session = decode_session_key(&id)?;
+            if sessions.insert(session) {
+                tree.push((session, decode_session_key(&parent)?));
+            }
+        }
+        // Queued creates are in submission order, with parents before children.
+        for batch in &queued {
+            for (_, envelope, _) in &batch.events {
+                if let Event::SessionCreated {
+                    session, parent, ..
+                } = envelope.event
+                    && known_sessions.insert(session)
+                    && let Some(parent) = parent.filter(|p| sessions.contains(p))
+                {
+                    sessions.insert(session);
+                    tree.push((session, parent));
+                }
+            }
+        }
+        Ok(tree)
+    }
+
     /// Delete all state owned by a session and every descendant in one
     /// transaction; returns whether the root itself had event rows.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, StoreError> {
-        let (deleted, _) = self.delete_session_where(session, None).await?;
+        let (deleted, _) = self
+            .delete_session_where(session, DeleteCondition::Tree)
+            .await?;
         Ok(deleted)
     }
 
@@ -601,49 +695,61 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
-        self.delete_session_where(session, None).await
+        self.delete_session_where(session, DeleteCondition::Tree)
+            .await
     }
 
     /// Conditional tree deletion with the removed session IDs for live indexes.
-    /// Uses the same sequence comparison as [`Self::delete_session_at`].
+    /// Only delete the tree if its root is still at `last_seq`.
     pub async fn delete_session_tree_at(
         &self,
         session: SessionId,
         last_seq: EventSeq,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
-        self.delete_session_where(session, Some(last_seq)).await
+        self.delete_session_where(session, DeleteCondition::TreeAt(last_seq))
+            .await
+    }
+
+    /// Reaping must never cascade into a child created after the idle check.
+    pub async fn delete_session_leaf_at(
+        &self,
+        session: SessionId,
+        last_seq: EventSeq,
+    ) -> Result<bool, StoreError> {
+        let (deleted, _) = self
+            .delete_session_where(session, DeleteCondition::LeafAt(last_seq))
+            .await?;
+        Ok(deleted)
     }
 
     async fn delete_session_where(
         &self,
         session: SessionId,
-        last_seq: Option<EventSeq>,
+        condition: DeleteCondition,
     ) -> Result<(bool, Vec<SessionId>), StoreError> {
         let key = session.storage_key();
         let mut tx = self.begin_transaction().await?;
         // The event log goes first: its conditional delete is the check (and
         // takes the write lock), so the cascade below only goes with it.
-        let result = match last_seq {
-            None => {
-                sqlx::query("DELETE FROM event_log WHERE session_id = ?")
-                    .bind(key.clone())
-                    .execute(&mut *tx)
-                    .await?
-            }
-            Some(last_seq) => {
-                sqlx::query(
-                    "DELETE FROM event_log WHERE session_id = ? \
-                     AND (SELECT MAX(seq) FROM event_log WHERE session_id = ?) = ?",
-                )
+        let result = match condition {
+            DeleteCondition::Tree => sqlx::query("DELETE FROM event_log WHERE session_id = ?")
                 .bind(key.clone())
-                .bind(key.clone())
-                .bind(i64::try_from(last_seq.0).unwrap_or(i64::MAX))
                 .execute(&mut *tx)
-                .await?
-            }
+                .await
+                .map_err(sqlite)?,
+            DeleteCondition::TreeAt(last_seq) | DeleteCondition::LeafAt(last_seq) => sqlx::query(
+                "DELETE FROM event_log WHERE session_id = ? \
+                     AND (SELECT MAX(seq) FROM event_log WHERE session_id = ?) = ?",
+            )
+            .bind(key.clone())
+            .bind(key.clone())
+            .bind(i64::try_from(last_seq.0).unwrap_or(i64::MAX))
+            .execute(&mut *tx)
+            .await
+            .map_err(sqlite)?,
         };
         let deleted = result.rows_affected() > 0;
-        if !deleted && last_seq.is_some() {
+        if !deleted && !matches!(condition, DeleteCondition::Tree) {
             tx.rollback().await?;
             return Ok((false, Vec::new()));
         }
@@ -662,7 +768,15 @@ impl SessionStore {
         )
         .bind(key)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
+        // The root's sequence can stay unchanged when a child is inserted.
+        // We hold the write lock. Roll back the tentative log delete before
+        // touching any descendant or invalidating live indexes.
+        if matches!(condition, DeleteCondition::LeafAt(_)) && tree_keys.len() != 1 {
+            tx.rollback().await?;
+            return Ok((false, Vec::new()));
+        }
         let sessions = tree_keys
             .iter()
             .map(|key| decode_session_key(key))
@@ -679,7 +793,8 @@ impl SessionStore {
                 sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                     .bind(tree_key.as_slice())
                     .execute(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             }
         }
         // Remove the complete tree in one statement to satisfy the self FK.
@@ -690,7 +805,8 @@ impl SessionStore {
         )
         .bind(session.storage_key())
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let sessions = tx.commit_inner(sessions).await?;
         if self.write_queue.is_none() {
             self.projections.remove_all(sessions.iter().copied());
@@ -766,21 +882,16 @@ impl SessionStore {
         };
         require_durable_view()?;
         self.run_read_bounded("find_sessions_with_extension", async |conn| {
-            let rows = sqlx::query(
-                "SELECT DISTINCT session_id FROM event_log \
-                 WHERE json_extract(payload, '$.type') = 'extension' \
-                   AND json_extract(payload, '$.bundle') = ? \
-                   AND json_extract(payload, '$.kind') = ? \
-                 ORDER BY session_id",
-            )
-            .bind(bundle)
-            .bind(kind)
-            .fetch_all(&mut *conn)
-            .await?;
+            let rows = sqlx::query(EXTENSION_SESSIONS)
+                .bind(bundle)
+                .bind(kind)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(sqlite)?;
             require_durable_view()?;
             rows.into_iter()
                 .map(|row| {
-                    let key: Vec<u8> = row.try_get("session_id")?;
+                    let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
                     decode_session_key(&key)
                 })
                 .collect()
@@ -834,7 +945,7 @@ impl SessionStore {
     {
         match &self.write_queue {
             Some(queue) if bounded => {
-                write_queue::run_with_timeout(operation, queue.write_timeout(), fut).await
+                io::run_with_timeout(operation, queue.write_timeout(), fut).await
             }
             _ => fut.await,
         }
@@ -844,7 +955,7 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
         }
-        Ok(if INTERACTIVE_READ.try_with(|()| ()).is_ok() {
+        Ok(if interactive_read() {
             &self.interactive_reads
         } else {
             &self.read_pool
@@ -879,8 +990,8 @@ impl SessionStore {
         let interrupt = self.write_queue.is_some() || self.read_only;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
-            let mut conn = pool.acquire().await?;
-            let mut locked = conn.lock_handle().await?;
+            let mut conn = pool.acquire().await.map_err(sqlite)?;
+            let mut locked = conn.lock_handle().await.map_err(sqlite)?;
             let interrupt_on_drop = interrupt.then(|| {
                 let abandoned = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&abandoned);
@@ -942,7 +1053,7 @@ impl SessionStore {
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
         self.projections
-            .render_async(session, &self.cached_base(session).await?)
+            .render_async(session, &mut self.cached_base(session).await?)
             .await
     }
 
@@ -956,10 +1067,10 @@ impl SessionStore {
         session: SessionId,
     ) -> Result<projection_cache::Base, StoreError> {
         loop {
-            let reg_id = self.projections.registry_for(session).id();
+            let reg_id = self.projections.registry_id(session);
             let epoch = self.projections.reducers_epoch();
             let result = self.cached_projection_at_epoch(session, epoch).await;
-            if self.projections.registry_for(session).id() == reg_id {
+            if self.projections.registry_id(session) == reg_id {
                 return result;
             }
         }
@@ -975,7 +1086,7 @@ impl SessionStore {
         {
             return Ok(projection);
         }
-        let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
+        let (mut projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
                     .run_read_bounded("read_projection", async |conn| {
@@ -1057,7 +1168,7 @@ impl SessionStore {
         };
         let last_seq = projection.projection.last_seq;
         let can_snapshot = allow_snapshot
-            && INTERACTIVE_READ.try_with(|()| ()).is_err()
+            && !interactive_read()
             && !self.read_only
             && !self
                 .write_queue
@@ -1091,10 +1202,10 @@ impl SessionStore {
                     if self.projections.reducers_epoch() == reducers_epoch {
                         let payload = self
                             .projections
-                            .render_async(session, &projection)
+                            .render_async(session, &mut projection)
                             .await?
                             .encode_snapshot_with(&self.projections.signature())?;
-                        let mut conn = self.writer_pool.acquire().await?;
+                        let mut conn = self.writer_pool.acquire().await.map_err(sqlite)?;
                         if projection_cache::persist_snapshot(
                             &mut conn, session, last_seq, &payload,
                         )
@@ -1128,31 +1239,22 @@ impl SessionStore {
         sessions
     }
 
-    /// Sessions present in the event log, newest-updated first.
-    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(None) {
-                return Ok(sessions);
+    async fn session_listing_index(&self) -> Result<Option<&SessionSummaryIndex>, StoreError> {
+        if self.handoff.is_delegated() {
+            return Ok(None);
+        }
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded(&self.read_pool).await;
             }
         }
-        let rows = self
-            .run_read_bounded("list_sessions", async |conn| {
-                Ok(sqlx::query(
-                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
-             FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
-                )
-                .fetch_all(conn)
-                .await?)
-            })
-            .await?;
-        session_infos(rows)
+        Ok(Some(&self.session_index))
+    }
+
+    /// Sessions present in the event log, newest-updated first.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
+        self.list_sessions_in(None).await
     }
 
     /// [`SessionStore::list_sessions`], optionally narrowed to the sessions
@@ -1162,34 +1264,31 @@ impl SessionStore {
         &self,
         project: Option<ProjectId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        let Some(project) = project else {
-            return self.list_sessions().await;
-        };
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) = index.list_sessions(project)
+        {
+            return Ok(sessions);
         }
-        let rows = self
-            .run_read_bounded("list_sessions_in", async |conn| {
-                Ok(sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
-             FROM event_log e JOIN session s ON s.id = e.session_id \
-             WHERE s.project_id = ? \
-             GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
-        )
-        .bind(project.to_string())
-        .fetch_all(conn)
-        .await?)
-            })
-            .await?;
+        let operation = if project.is_some() {
+            "list_sessions_in"
+        } else {
+            "list_sessions"
+        };
+        let rows = self.run_read_bounded(operation, async |conn| {
+            let query = match project {
+                None => sqlx::query(
+                    "SELECT session_id, MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
+                     FROM event_log GROUP BY session_id ORDER BY updated DESC, session_id DESC",
+                ),
+                Some(id) => sqlx::query(
+                    "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
+                     FROM event_log e JOIN session s ON s.id = e.session_id \
+                     WHERE s.project_id = ? \
+                     GROUP BY e.session_id ORDER BY updated DESC, e.session_id DESC",
+                ).bind(id.to_string()),
+            };
+            query.fetch_all(conn).await.map_err(sqlite)
+        }).await?;
         session_infos(rows)
     }
 
@@ -1203,25 +1302,16 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if !self.handoff.is_delegated() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
-                if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled()
-                {
-                    let _ = queue.ensure_session_index_seeded().await;
-                }
-            }
-            if let Some(sessions) =
-                self.session_index
-                    .list_sessions_in_since(project, since_millis, limit, exclude)
-            {
-                return Ok(sessions);
-            }
+        if let Some(index) = self.session_listing_index().await?
+            && let Some(sessions) =
+                index.list_sessions_in_since(project, since_millis, limit, exclude)
+        {
+            return Ok(sessions);
         }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self
             .run_read_bounded("list_sessions_in_since", async |conn| {
-                Ok(sqlx::query(
+                sqlx::query(
                 "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n \
                  FROM event_log e JOIN session s ON s.id = e.session_id \
                  WHERE s.project_id = ? AND e.session_id IS NOT ? \
@@ -1233,7 +1323,7 @@ impl SessionStore {
             .bind(since_millis)
             .bind(limit)
             .fetch_all(conn)
-            .await?)
+            .await.map_err(sqlite)
             })
             .await?;
         session_infos(rows)
@@ -1247,13 +1337,13 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectSessionChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::domain::ProjectSessionChange>, StoreError> {
         if !self.project_changes_indexed {
             return Ok(self
                 .list_sessions_in_since(project, since_millis, limit, exclude)
                 .await?
                 .into_iter()
-                .map(|row| hya_native_v3_wire::domain::ProjectSessionChange {
+                .map(|row| hya_domain::domain::ProjectSessionChange {
                     session: row.session,
                     updated_ms: row.updated_millis,
                 })
@@ -1271,10 +1361,11 @@ impl SessionStore {
             .bind(exclude.map(|s| s.storage_key()))
             .bind(limit.clamp(1, 200) as i64)
             .fetch_all(conn)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             rows.into_iter()
                 .map(|(key, updated_ms)| {
-                    Ok(hya_native_v3_wire::domain::ProjectSessionChange {
+                    Ok(hya_domain::domain::ProjectSessionChange {
                         session: decode_session_key(&key)?,
                         updated_ms,
                     })
@@ -1299,7 +1390,7 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectFileChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::domain::ProjectFileChange>, StoreError> {
         let query = if self.project_changes_indexed {
             "SELECT session_id, ts, path, created FROM ( \
                SELECT f.session_id, f.ts, f.path, f.created, \
@@ -1329,10 +1420,11 @@ impl SessionStore {
                 .bind(exclude.map(|s| s.storage_key()))
                 .bind(limit.clamp(1, 200) as i64)
                 .fetch_all(conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             rows.into_iter()
                 .map(|(key, changed_ms, path, created)| {
-                    Ok(hya_native_v3_wire::domain::ProjectFileChange {
+                    Ok(hya_domain::domain::ProjectFileChange {
                         path,
                         session: decode_session_key(&key)?,
                         changed_ms,
@@ -1360,123 +1452,27 @@ impl SessionStore {
         }
         let row = self
             .run_read_bounded("session_info", async |conn| {
-                Ok(sqlx::query(
+                sqlx::query(
                     "SELECT MIN(ts) AS started, MAX(ts) AS updated, COUNT(*) AS n \
              FROM event_log WHERE session_id = ?",
                 )
                 .bind(session.storage_key())
                 .fetch_one(conn)
-                .await?)
+                .await
+                .map_err(sqlite)
             })
             .await?;
-        let n: i64 = row.try_get("n")?;
+        let n: i64 = row.try_get("n").map_err(sqlite)?;
         if n == 0 {
             return Ok(None);
         }
         Ok(Some(SessionInfo {
             session,
-            started_millis: row.try_get("started")?,
-            updated_millis: row.try_get("updated")?,
+            started_millis: row.try_get("started").map_err(sqlite)?,
+            updated_millis: row.try_get("updated").map_err(sqlite)?,
             events: n.max(0) as u64,
         }))
     }
-}
-
-pub(crate) fn validate_event_for_append(event: &Event) -> Result<(), StoreError> {
-    if let Event::Extension { bundle, kind, .. } = event
-        && (bundle.trim().is_empty() || kind.trim().is_empty())
-    {
-        return Err(StoreError::InvalidEvent(
-            "extension event `bundle` and `kind` must be non-empty".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn bind_event_insert<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    session: SessionId,
-    seq: Option<u64>,
-    ts: i64,
-    payload: &'q str,
-) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, StoreError> {
-    let seq = seq.map(i64::try_from).transpose().map_err(|_| {
-        StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
-    })?;
-    Ok(query
-        .bind(seq)
-        .bind(session.storage_key())
-        .bind(payload)
-        .bind(ts))
-}
-
-pub(crate) async fn insert_event_in_tx_opts(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    session: SessionId,
-    event: &Event,
-    fixed: Option<(u64, i64, &str)>,
-    update_activity: bool,
-    pending_resume_nonempty: Option<&AtomicBool>,
-) -> Result<(EventSeq, i64), StoreError> {
-    let owned_payload;
-    let (expected, ts_millis, payload) = match fixed {
-        Some((seq, ts, payload)) => (Some(seq), ts, payload),
-        None => {
-            validate_event_for_append(event)?;
-            owned_payload = serde_json::to_string(event)?;
-            (None, now_millis(), owned_payload.as_str())
-        }
-    };
-    let seq: i64 = bind_event_insert(
-        sqlx::query("INSERT INTO event_log (seq, session_id, payload, ts) VALUES (?, ?, ?, ?) RETURNING seq"),
-        session,
-        expected,
-        ts_millis,
-        payload,
-    )?
-    .fetch_one(&mut **tx)
-    .await?
-    .try_get(0)?;
-    materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
-    if update_activity {
-        materialize::update_session_activity(tx, session, ts_millis).await?;
-    }
-    match event {
-        Event::MessageStarted {
-            role: hya_native_v3_wire::domain::Role::Assistant,
-            ..
-        } => {
-            if pending_resume_nonempty.is_none_or(|flag| flag.load(Ordering::Acquire)) {
-                sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
-                    .bind(session.storage_key())
-                    .execute(&mut **tx)
-                    .await?;
-            }
-        }
-        Event::MessageFinished {
-            message,
-            role: hya_native_v3_wire::domain::Role::Assistant,
-            finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
-            cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
-            ..
-        } if session_placement::is_unarchived_root(tx, session).await? => {
-            sqlx::query(
-                "INSERT INTO pending_resume (session_id, message_id, created_at) VALUES (?, ?, ?) \
-                 ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id, \
-                 prompt_message_id = NULL, created_at = excluded.created_at",
-            )
-            .bind(session.storage_key())
-            .bind(message.to_string())
-            .bind(ts_millis)
-            .execute(&mut **tx)
-            .await?;
-            if let Some(flag) = pending_resume_nonempty {
-                flag.store(true, Ordering::Release);
-            }
-        }
-        _ => {}
-    }
-    Ok((EventSeq(seq.max(0) as u64), ts_millis))
 }
 
 /// Active writer database transaction synchronized with the append queue.
@@ -1587,7 +1583,8 @@ impl<'a> StoreTransaction<'a> {
                     .bind(env.ts_millis)
                     .bind(serde_json::to_string(&env.event)?)
                     .fetch_one(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
                     if exists {
                         surviving.push((session, env));
                     }
@@ -1615,22 +1612,22 @@ impl<'a> StoreTransaction<'a> {
                         .resolve_commit(&committed_events, &deleted, raw_sql)
                         .await?
                     {
-                        return Err(StoreError::from(error));
+                        return Err(sqlite(error));
                     }
                 }
-                (Err(error), None) => return Err(StoreError::from(error)),
+                (Err(error), None) => return Err(sqlite(error)),
             }
             drop(memory_guard);
             Ok((deleted, on_commit.await))
         });
-        handle.await.map_err(|err| {
-            StoreError::from(sqlx::Error::Protocol(format!("commit task failed: {err}")))
-        })?
+        handle
+            .await
+            .map_err(|err| sqlite(sqlx::Error::Protocol(format!("commit task failed: {err}"))))?
     }
 
     /// Roll back the transaction and invalidate watermarks for sessions it touched.
     pub async fn rollback(mut self) -> Result<(), StoreError> {
-        self.tx.rollback().await?;
+        self.tx.rollback().await.map_err(sqlite)?;
         drop(self.guard.take());
         Ok(())
     }
@@ -1652,28 +1649,6 @@ pub async fn append_event_in_transaction(
     };
     tx.record_event(session, envelope.clone());
     Ok(envelope)
-}
-
-async fn expect_last_seqs_on(
-    conn: &mut sqlx::SqliteConnection,
-    expect: &[(SessionId, EventSeq)],
-) -> Result<(), StoreError> {
-    for (session, expected) in expect {
-        let actual: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE session_id = ?")
-                .bind(session.storage_key())
-                .fetch_one(&mut *conn)
-                .await?;
-        let actual = u64::try_from(actual).unwrap_or_default();
-        if actual != expected.0 {
-            return Err(StoreError::StaleSessionSeq {
-                session: *session,
-                expected: expected.0,
-                actual,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Fold one Session log inside an existing writer transaction.
@@ -1714,10 +1689,10 @@ pub(crate) async fn replay_projection(
 fn session_infos(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SessionInfo>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let key: Vec<u8> = r.try_get("session_id")?;
-        let started: i64 = r.try_get("started")?;
-        let updated: i64 = r.try_get("updated")?;
-        let n: i64 = r.try_get("n")?;
+        let key: Vec<u8> = r.try_get("session_id").map_err(sqlite)?;
+        let started: i64 = r.try_get("started").map_err(sqlite)?;
+        let updated: i64 = r.try_get("updated").map_err(sqlite)?;
+        let n: i64 = r.try_get("n").map_err(sqlite)?;
         let session = decode_session_key(&key)?;
         out.push(SessionInfo {
             session,
@@ -1729,26 +1704,6 @@ fn session_infos(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SessionInfo>,
     Ok(out)
 }
 
-pub(crate) fn decode_session_key(key: &[u8]) -> Result<SessionId, StoreError> {
-    let raw = std::str::from_utf8(key).map_err(|error| {
-        StoreError::SessionKeyData(format!("invalid UTF-8 key {key:?}: {error}"))
-    })?;
-    raw.parse()
-        .map_err(|error| StoreError::SessionKeyData(format!("invalid key {raw:?}: {error}")))
-}
-
-pub(crate) fn decode_event(
-    payload: &str,
-    session: SessionId,
-    seq: i64,
-) -> Result<Event, StoreError> {
-    serde_json::from_slice(payload.as_bytes()).map_err(|source| StoreError::EventDecode {
-        session,
-        seq,
-        source: Arc::new(source),
-    })
-}
-
 /// Serialize unit tests in this binary that open file-backed `SessionStore`s
 /// so the process-wide SQLite trace counters observe only the benchmark
 /// test's own statements.
@@ -1758,6 +1713,49 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
     LOCK.lock().await
 }
 
+/// Sessions holding an `Event::Extension` of `(bundle, kind)`. The `GLOB`
+/// prefix (serde writes the tag first) skips JSON parsing of other events.
+const EXTENSION_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_log \
+     WHERE payload GLOB '{\"type\":\"extension\",*' \
+       AND json_extract(payload, '$.bundle') = ? AND json_extract(payload, '$.kind') = ? \
+     ORDER BY session_id";
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod event_contract_tests;
+
+/// Sessions created by queued batches that SQLite already holds, read in the
+/// caller's snapshot: a queued create for a known session does not move it.
+async fn known_queued_sessions(
+    read: &mut SqliteConnection,
+    queued: &[Arc<write_queue::QueuedOp>],
+) -> Result<std::collections::HashSet<SessionId>, StoreError> {
+    let ids: std::collections::HashSet<_> = queued
+        .iter()
+        .flat_map(|batch| &batch.events)
+        .filter_map(|(_, envelope, _)| match envelope.event {
+            Event::SessionCreated { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let mut known = std::collections::HashSet::new();
+    for chunk in ids.chunks(500) {
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM session WHERE id IN (");
+        let mut values = query.separated(",");
+        for id in chunk {
+            values.push_bind(id.storage_key());
+        }
+        query.push(")");
+        for key in query
+            .build_query_scalar::<Vec<u8>>()
+            .fetch_all(&mut *read)
+            .await
+            .map_err(sqlite)?
+        {
+            known.insert(decode_session_key(&key)?);
+        }
+    }
+    Ok(known)
+}

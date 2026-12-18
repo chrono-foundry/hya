@@ -13,7 +13,7 @@ use crate::tool::{
 };
 use agent_client_protocol::{Channel, ConnectTo, TransportFrame};
 use futures::{StreamExt as _, future::BoxFuture};
-use hya_native_v3_wire::domain::{FinishReason, ToolName, ToolSchema};
+use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -26,12 +26,7 @@ impl Tool for AskTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "Ask test questions".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-        }
+        crate::fixtures::object_tool(self.name(), "Ask test questions")
     }
 
     fn execute<'a>(
@@ -89,13 +84,7 @@ async fn ask(
     mut reply: impl FnMut(&Value) -> Value,
 ) -> (usize, Value) {
     let workdir = tempfile::tempdir().unwrap();
-    let provider = FakeProvider::scripted(vec![
-        FakeStep::ToolCall {
-            name: "test_question".into(),
-            input: json!({}),
-        },
-        FakeStep::Finish(FinishReason::ToolCalls),
-    ]);
+    let provider = FakeProvider::scripted(FakeStep::tool_round("test_question", json!({})));
     let (interaction, rx) = InteractionPlane::new();
     let (permission, _) =
         PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass));
@@ -109,8 +98,9 @@ async fn ask(
     );
     let runtime = RuntimeRegistry::new(registry, crate::app::builtin_agent_catalog().unwrap())
         .with_pure_skills(true);
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         Arc::new(runtime),
         permission,
@@ -119,6 +109,7 @@ async fn ask(
     .with_interaction(interaction)
     .with_pure_context(true);
     let state = AppState::builder(
+        store.clone(),
         Arc::new(engine),
         Arc::new(crate::app::agent_base_with_model("fake/model", None)),
     )
@@ -227,12 +218,13 @@ async fn acp_question_batch_uses_one_form_with_custom_and_multi_select() {
                 .unwrap()
                 .contains("A: First option")
         );
-        assert_eq!(properties["q0_custom"]["type"], "string");
+        assert_eq!(properties["q0_other"]["type"], "string");
+        assert!(properties.get("q0_custom").is_none());
         assert_eq!(properties["q1"]["type"], "array");
         assert_eq!(properties["q1"]["items"]["enum"], json!(["A", "B"]));
         assert_eq!(properties["q2"]["default"], "default note");
         assert_eq!(schema["required"], json!(["q1"]));
-        json!({"action": "accept", "content": {"q0": "B", "q0_custom": "other", "q1": ["B", "A"]}})
+        json!({"action": "accept", "content": {"q0": "B", "q0_other": "other", "q1": ["B", "A"]}})
     })
     .await;
     assert_eq!(requests, 1, "{outcome}");
@@ -240,6 +232,26 @@ async fn acp_question_batch_uses_one_form_with_custom_and_multi_select() {
     assert_eq!(
         outcome["content"][0]["content"]["text"],
         r#"[FreeText("other"), SelectedMany([1, 0]), FreeText("default note")]"#
+    );
+}
+
+#[tokio::test]
+async fn acp_other_fields_pair_with_single_and_multi_select() {
+    let questions = vec![select("One?", false, true), select("Many?", true, true)];
+    let (requests, outcome) = ask(questions, json!({"elicitation": {"form": {}}}), |frame| {
+        let schema = &frame["params"]["requestedSchema"];
+        let properties = &schema["properties"];
+        assert_eq!(properties.as_object().unwrap().len(), 4);
+        assert_eq!(properties["q0_other"]["type"], "string");
+        assert_eq!(properties["q1_other"]["type"], "string");
+        assert!(schema["required"].as_array().is_none_or(Vec::is_empty));
+        json!({"action": "accept", "content": {"q0_other": " X ", "q1_other": "Y"}})
+    })
+    .await;
+    assert_eq!(requests, 1);
+    assert_eq!(
+        outcome["content"][0]["content"]["text"],
+        r#"[FreeText("X"), FreeText("Y")]"#
     );
 }
 
@@ -363,7 +375,7 @@ async fn acp_large_form_keeps_questions_and_custom_fields_in_order() {
                 [
                     (format!("q{i:02}"), format!("Question {i}?")),
                     (
-                        format!("q{i:02}_custom"),
+                        format!("q{i:02}_other"),
                         format!("Question {i}? (other / custom)"),
                     ),
                 ]
@@ -372,7 +384,7 @@ async fn acp_large_form_keeps_questions_and_custom_fields_in_order() {
         assert_eq!(actual, expected);
         let mut content: serde_json::Map<_, _> =
             (0..11).map(|i| (format!("q{i:02}"), json!("A"))).collect();
-        content.insert("q01_custom".into(), json!("other"));
+        content.insert("q01_other".into(), json!("other"));
         content.insert("q10".into(), json!("B"));
         json!({"action": "accept", "content": content})
     })
@@ -392,11 +404,11 @@ async fn acp_large_form_keeps_questions_and_custom_fields_in_order() {
 async fn acp_form_trims_custom_answers_and_ignores_blank_text() {
     for (content, status, text) in [
         (
-            json!({"q0": "B", "q0_custom": " \t "}),
+            json!({"q0": "B", "q0_other": " \t "}),
             "completed",
             "[Selected(1)]",
         ),
-        (json!({"q0_custom": "   "}), "failed", "cancelled"),
+        (json!({"q0_other": "   "}), "failed", "cancelled"),
         (
             json!({"q0": "B", "q0_custom": "  other  "}),
             "completed",

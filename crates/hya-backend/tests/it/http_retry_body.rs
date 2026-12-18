@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::engine::support;
+use crate::fixtures::TestTurn as _;
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn serializes_once_across_oauth_and_engine_round_retries() {
     let (route, requests) = oauth_round_retry_route("fixture").await;
-    let router = Arc::new(ProviderRouter::new().with_http(Arc::new(route)));
+    let router = Arc::new(ProviderRouter::new().with(Arc::new(route)));
     let engine = support::engine_with_router_and_runtime(
         router,
         support::builtin_test_runtime(),
@@ -25,10 +26,7 @@ async fn serializes_once_across_oauth_and_engine_round_retries() {
     let workdir = dir.path().to_str().unwrap();
     let session = support::create_root_session(&engine, "build", "fixture", dir.path()).await;
     let agent = support::agent_spec("build", "fixture", workdir);
-    engine
-        .admit_user_prompt(session, "go".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "go".into()).await;
 
     let result = engine
         .run_turn(session, &agent, CancellationToken::new())

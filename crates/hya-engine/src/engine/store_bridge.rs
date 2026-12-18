@@ -1,15 +1,16 @@
 use crate::core_kernel::CoreError;
 use crate::store::{
-    BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
-    append_event_in_transaction,
+    BundleClaim, FileBlob, GuardedAppend, StoreError,
+    ports::{ClaimFence, EventWriter},
 };
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, SessionId, now_millis};
+use hya_domain::domain::{ActorClaim, Envelope, Event, SessionId};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) fn claim_to_bundle(c: &ActorClaim) -> BundleClaim {
     BundleClaim {
-        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+        bundle: hya_domain::domain::SESSION_FENCE_CLAIMS.into(),
         claim_key: c.actor_id.to_string(),
         owner: c.owner_run_id.as_uuid().to_string(),
         epoch: c.epoch.get(),
@@ -34,7 +35,7 @@ pub trait SessionStoreExt {
         results: Vec<ToolResultBatch>,
     ) -> Result<Vec<Envelope>, CoreError>;
     async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         claim: Option<&ActorClaim>,
         s: SessionId,
         results: Vec<ToolResultBatch>,
@@ -48,7 +49,7 @@ pub trait SessionStoreExt {
     ) -> Result<Vec<Envelope>, CoreError>;
     /// Commit a round's events before its tool calls run. Without a claim this
     /// is a plain durability barrier that waits out a transient storage stall
-    /// (see [`SessionStore::append_durable_barrier`]); a fenced commit still
+    /// (see [`EventWriter::append_durable_barrier`]); a fenced commit still
     /// fails closed while the store is degraded.
     async fn commit_before_tools(
         &self,
@@ -67,7 +68,7 @@ pub trait SessionStoreExt {
     ) -> Result<Vec<Envelope>, CoreError>;
 }
 
-impl SessionStoreExt for SessionStore {
+impl<S: EventWriter + ClaimFence + ?Sized + 'static> SessionStoreExt for S {
     async fn commit_tool_results(
         &self,
         claim: Option<&ActorClaim>,
@@ -102,13 +103,13 @@ impl SessionStoreExt for SessionStore {
         }
     }
     async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         claim: Option<&ActorClaim>,
         s: SessionId,
         results: Vec<ToolResultBatch>,
         publish: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
     ) -> Result<(), CoreError> {
-        let (store, claim) = (self.clone(), claim.copied());
+        let (store, claim) = (Arc::clone(self), claim.copied());
         tokio::spawn(async move {
             let envs = store
                 .commit_tool_results(claim.as_ref(), s, results)
@@ -176,7 +177,7 @@ fn tool_result_events(
 ) -> Result<(Vec<FileBlob>, SessionEvents), CoreError> {
     let (mut blobs, mut events, mut seen, mut obs) =
         (Vec::new(), Vec::new(), HashSet::new(), BTreeMap::new());
-    let flush = |obs: &mut BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
+    let flush = |obs: &mut BTreeMap<String, hya_domain::domain::event::FileStamp>,
                  events: &mut SessionEvents| {
         if let Some(ev) = crate::core_kernel::kernel::file_snapshot::observation(
             s,
@@ -229,7 +230,7 @@ fn tool_result_events(
 }
 
 pub(crate) async fn commit_permission_change<T: Send + 'static>(
-    store: &SessionStore,
+    store: &Arc<impl EventWriter + ?Sized + 'static>,
     claim: Option<&ActorClaim>,
     s: SessionId,
     events: Vec<Event>,
@@ -245,19 +246,28 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
             )
         })
         .collect();
-    let (tx, envs) = prepare_durable(store, claim, s, Vec::new(), events).await?;
+    // Keep submission and publication together even if the caller goes away.
+    // A guarded append carries the actor fence and any parent grant events
+    // through the delegated transport during a live upgrade.
+    let (store, claim) = (store.clone(), claim.copied());
     let act = crate::engine::hooks::activation_hook_for(s);
-    Ok(tx
-        .commit_then(crate::engine::hooks::scope_optional_activation_hooks(
+    tokio::spawn(async move {
+        let envs = append_durably(store.as_ref(), claim.as_ref(), s, Vec::new(), events).await?;
+        Ok(crate::engine::hooks::scope_optional_activation_hooks(
             s,
             act,
             async move { on_commit(envs) },
-        ))
-        .await?)
+        )
+        .await)
+    })
+    .await
+    .map_err(|e| {
+        crate::tool::ToolError::Other(format!("permission publication task failed: {e}"))
+    })?
 }
 
 pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + 'static>(
-    store: &SessionStore,
+    store: &Arc<impl EventWriter + ?Sized + 'static>,
     claim: Option<&ActorClaim>,
     s: SessionId,
     results: Vec<ToolResultBatch>,
@@ -266,7 +276,7 @@ pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + '
     let (blobs, events) = tool_result_events(claim, s, results)?;
     let (store, claim) = (store.clone(), claim.copied());
     tokio::spawn(async move {
-        let envs = append_durably(&store, claim.as_ref(), s, blobs, events).await?;
+        let envs = append_durably(store.as_ref(), claim.as_ref(), s, blobs, events).await?;
         on_commit(envs).await;
         Ok(())
     })
@@ -298,7 +308,7 @@ fn validate_fenced_events(
 }
 
 async fn append_durably(
-    store: &SessionStore,
+    store: &(impl EventWriter + ?Sized),
     claim: Option<&ActorClaim>,
     s: SessionId,
     blobs: Vec<FileBlob>,
@@ -316,34 +326,12 @@ async fn append_durably(
         .0)
 }
 
-async fn prepare_durable<'a>(
-    store: &'a SessionStore,
-    claim: Option<&ActorClaim>,
-    s: SessionId,
-    blobs: Vec<FileBlob>,
-    events: SessionEvents,
-) -> Result<(StoreTransaction<'a>, Vec<Envelope>), CoreError> {
-    let mut tx = store.begin_transaction().await?;
-    if let Some(c) = claim {
-        SessionStore::fence_bundle_claim_in_tx_at(&mut tx, &claim_to_bundle(c), now_millis())
-            .await?;
-    }
-    for (h, c) in blobs {
-        tx.put_file_blob(s, &h, &c).await?;
-    }
-    let mut envs = Vec::with_capacity(events.len());
-    for (t, e) in events {
-        envs.push(append_event_in_transaction(&mut tx, t, e).await?);
-    }
-    Ok((tx, envs))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::store::{ExitDrainReport, StoreHealth, WriteQueueConfig};
-    use hya_native_v3_wire::domain::{
+    use crate::store::{ExitDrainReport, SessionStore, StoreHealth, WriteQueueConfig};
+    use hya_domain::domain::{
         FileChange, FileState, MessageId, OwnerRunId, ToolCallId, event::FileStamp,
     };
     use std::num::{NonZeroU16, NonZeroU32};
@@ -381,10 +369,7 @@ mod tests {
                 },
             ],
             staged: if stage {
-                vec![Event::SessionTitled {
-                    session,
-                    title: "barrier".into(),
-                }]
+                vec![crate::events::title(session, "barrier".into())]
             } else {
                 vec![]
             },
@@ -413,37 +398,25 @@ mod tests {
         let store = SessionStore::connect(dir.path().join("test.db").to_str().unwrap())
             .await
             .unwrap();
-        let seed = Event::SessionTitled {
-            session,
-            title: "seed".into(),
-        };
+        let seed = crate::events::title(session, "seed".into());
         assert_eq!(store.append_event(session, &seed).await.unwrap().0.0, 1);
         let first = || ToolResultBatch {
             blobs: vec![("snapshot".into(), b"before".to_vec())],
-            events: vec![Event::SessionTitled {
-                session,
-                title: "first".into(),
-            }],
-            staged: vec![Event::SessionTitled {
-                session: other,
-                title: "staged".into(),
-            }],
+            events: vec![crate::events::title(session, "first".into())],
+            staged: vec![crate::events::title(other, "staged".into())],
         };
         let second = || ToolResultBatch {
             blobs: Vec::new(),
-            events: vec![Event::SessionTitled {
-                session,
-                title: "second".into(),
-            }],
+            events: vec![crate::events::title(session, "second".into())],
             staged: Vec::new(),
         };
         let mut invalid = second();
-        invalid.staged.push(Event::Extension {
-            session: other,
-            bundle: "".into(),
-            kind: "invalid".into(),
-            payload: Value::Null,
-        });
+        invalid.staged.push(crate::events::extension(
+            other,
+            "".into(),
+            "invalid".into(),
+            Value::Null,
+        ));
         assert!(matches!(
             store
                 .commit_tool_results(None, session, vec![first(), invalid])
@@ -477,6 +450,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permission_commits_use_guarded_writes_and_publish_only_after_success() {
+        use hya_domain::domain::permission::{
+            PermissionGrant, PermissionGrantScope, PermissionSource,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            SessionStore::connect(dir.path().join("permission.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let (session, parent) = (SessionId::new(), SessionId::new());
+        let owner = OwnerRunId::new();
+        let lease = store
+            .acquire_bundle_claim(
+                hya_domain::domain::SESSION_FENCE_CLAIMS,
+                &session.to_string(),
+                &owner.as_uuid().to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let claim = ActorClaim {
+            actor_id: session,
+            owner_run_id: owner,
+            epoch: hya_domain::domain::ActorEpoch::from_storage(lease.epoch),
+        };
+        let event = Event::PermissionGrantIssued {
+            session: parent,
+            grant: PermissionGrant {
+                id: "grant".into(),
+                source: PermissionSource::User,
+                scope: PermissionGrantScope::Session,
+                pattern: "read".into(),
+                snapshot_generation: 1,
+                binding: None,
+                budget: Some(1),
+            },
+        };
+        let envs =
+            commit_permission_change(&store, Some(&claim), session, vec![event.clone()], |envs| {
+                envs
+            })
+            .await
+            .unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].seq, store.replay(parent).await.unwrap()[0].seq);
+        assert_eq!(store.write_queue_metrics().unwrap().raw_tx_requests, 0);
+        store.release_bundle_claim(&lease).await.unwrap();
+        let err = commit_permission_change(&store, Some(&claim), session, vec![event], |_| {
+            panic!("published a stale charge")
+        })
+        .await;
+        assert!(matches!(
+            err,
+            Err(CoreError::Store(StoreError::StaleBundleClaim { .. }))
+        ));
+        assert_eq!(store.replay(parent).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn fenced_writes_stay_durable_under_bulk_overload() {
         let (session, dir) = (SessionId::new(), tempfile::tempdir().unwrap());
         let db = dir.path().join("test.db");
@@ -496,7 +531,7 @@ mod tests {
         let owner = OwnerRunId::new();
         let lease = store
             .acquire_bundle_claim(
-                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                hya_domain::domain::SESSION_FENCE_CLAIMS,
                 &session.to_string(),
                 &owner.as_uuid().to_string(),
                 None,
@@ -507,7 +542,7 @@ mod tests {
         let claim = ActorClaim {
             actor_id: session,
             owner_run_id: owner,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::domain::ActorEpoch::from_storage(lease.epoch),
         };
         const ROUNDS: usize = 12;
         let title = || Event::SessionTitled {

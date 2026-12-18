@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 import io
 import json
 import os
 import pathlib
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -61,10 +61,12 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_classify_paths_table(self) -> None:
         exact_cases: list[tuple[list[str], ScopeResult]] = [
             (["public/index.html", "public/style.css", "public/assets/hya-logo.png"], ScopeResult(docs=True)),
-            (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(docs=True)),
-            (["docs/extend/native-abi-compatibility.md"], ScopeResult(docs=True)),
+            (["docs/site/astro.config.mjs", "docs/assets/guide.svg"], ScopeResult(docs=True)),
+            (["docs/guide/workflows.md", "docs/site/astro.config.mjs"], ScopeResult(rust=True, docs=True)),
+            (["docs/extend/native-abi-compatibility.md"], ScopeResult(rust=True, docs=True)),
+            (["docs/reference/config.md"], ScopeResult(rust=True, docs=True)),
             (["scripts/hya-install.sh"], ScopeResult(rust=True, docs=True)),
-            (["public/index.html", "docs/README.md"], ScopeResult(docs=True)),
+            (["public/index.html", "docs/README.md"], ScopeResult(rust=True, docs=True)),
             ([".github/workflows/docs.yml"], ScopeResult(docs=True)),
             ([".github/scripts/check_web.py"], ScopeResult(docs=True)),
             (
@@ -85,13 +87,13 @@ class ClassifyPathsTests(unittest.TestCase):
             (["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"], ScopeResult(rust=True)),
             (["crates/hya-store/src/store/mod.rs"], ScopeResult(rust=True)),
             (["crates/hya-engine/src/engine/mod.rs"], ScopeResult(rust=True)),
-            (["crates/hya-tools/src/provider/anthropic.rs"], ScopeResult(rust=True)),
+            (["crates/hya-providers/src/provider/anthropic.rs"], ScopeResult(rust=True)),
             (["crates/hya-backend/src/main.rs"], ScopeResult(rust=True)),
-            (["crates/hya-tools/src/code_mode/mod.rs"], ScopeResult(rust=True)),
+            (["crates/hya-code-mode/src/code_mode/mod.rs"], ScopeResult(rust=True)),
             (["CHANGELOG.md"], ScopeResult(rust=True)),
             (["proto/hya/v2/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
-            (["proto/hya/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
-            (["proto/hya/v2_contract.rs"], ScopeResult(rust=True, frontend=True, docs=True)),
+            (["crates/hya-proto-build/src/codegen.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
+            (["crates/hya-proto-build/src/v2_contract.rs"], ScopeResult(rust=True, frontend=True, docs=True, abi_v3=True)),
             (["proto/hya/v1/session.proto"], ScopeResult(rust=True, frontend=True, docs=True)),
             (["proto/hya/native/v3/host.proto"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
             (["crates/hya-native-v3-wire/include/hya_bundle.h"], ScopeResult(rust=True, frontend=True, abi_v3=True)),
@@ -107,15 +109,17 @@ class ClassifyPathsTests(unittest.TestCase):
                 self.assertEqual(classify_paths(paths), expected)
 
         for contract_path in [
-            "crates/hya-backend/src/server/v2/session.rs",
+            "crates/hya-backend/src/server/assembly.rs",
+            "crates/hya-server/src/server/v2/core.rs",
             "crates/hya-api/src/lib.rs",
-            "crates/hya-native-v3-wire/src/protojson.rs",
-            "crates/hya-native-v3-wire/src/protojson_gen.rs",
-            "crates/hya-native-v3-wire/src/domain/event.rs",
+            "crates/hya-protojson/src/lib.rs",
+            "crates/hya-proto-build/src/protojson.rs",
+            "crates/hya-domain/src/domain/event.rs",
             "crates/hya-backend/src/frontend.rs",
-            "crates/hya-tools/src/plugin/messages.rs",
-            "crates/hya-tools/src/tool/permission/mod.rs",
-            "crates/hya-backend/tests/fixtures/plugin/hook-wire.json",
+            "crates/hya-plugin-wire/src/messages.rs",
+            "crates/hya-tool-runtime/src/tool/permission/mod.rs",
+            "tests/fixtures/hook-wire.json",
+            "packages/hya-plugin-protocol/src/stdio.ts",
             "crates/hya-plugin-bun/adapter/src/main.ts",
             "crates/hya-plugin-claude/adapter/src/main.ts",
             "versions.toml",
@@ -129,17 +133,35 @@ class ClassifyPathsTests(unittest.TestCase):
         for abi_path in [
             "crates/hya-abi-v3-conformance/src/bin/hya-abi-v3-conformance.rs",
             "crates/hya-abi-v3-conformance/tests/it/main.rs",
-            "crates/hya-engine/src/tool_loader/v3/conduit/abi.rs",
+            "crates/hya-domain/src/domain/event.rs",
+            "crates/hya-native-v3-host/src/tool_loader/v3/host_services.rs",
+            "crates/hya-native-v3-transport/src/conduit.rs",
+            "crates/hya-native-v3-host/tests/fixtures/v3_rpc.c",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
-            "crates/hya-backend/src/app/native_v3.rs",
-            "crates/hya-store/src/bundle/native_v3.rs",
+            "crates/hya-app/src/app/native_rpc.rs",
+            "crates/hya-app/src/app/native_generation.rs",
+            "crates/hya-app/tests/fixtures/test_v3_host_peer.rs",
+            "crates/hya-app/tests/fixtures/test_v3_provider_peer.rs",
+            "crates/hya-app/src/app/native_v3.rs",
+            "crates/hya-app/src/app/host_runtime.rs",
+            "crates/hya-app/src/app/host_runtime/turns.rs",
+            "crates/hya-tool-runtime/src/tool/host_runtime.rs",
+            "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs",
+            "crates/hya-bundle-catalog/src/bundle/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
+            ".github/scripts/abi-v3-source.py",
+            "crates/hya-backend/src/bundle_tooling/registry/source_build/sdk.rs",
+            "crates/hya-backend/tests/fixtures/cli-driver-example/native/src/lib.rs",
             ".github/scripts/abi-v3-release-matrix.py",
             ".github/scripts/release_ci.py",
             ".github/workflows/release.yml",
             ".github/actions/setup-rust/action.yml",
             "crates/xtask/src/package_abi_v3_sdk.rs",
+            "crates/xtask/src/gen_native.rs",
+            "crates/xtask/src/native_policy.rs",
+            "crates/xtask/src/abi_v3/mod.rs",
+            "crates/xtask/src/workspace.rs",
             "Cargo.lock",
             "rust-toolchain.toml",
         ]:
@@ -186,10 +208,10 @@ class HeadShaFallbackTests(unittest.TestCase):
             self.assertEqual(
                 outputs,
                 {
-                    "rust": "false",
+                    "rust": "true",
                     "frontend": "false",
-                    "build_bin": "false",
-                    "tui": "false",
+                    "build_bin": "true",
+                    "tui": "true",
                     "docs": "true",
                     "abi_v3": "false",
                     "rust_hash": "a" * 32,
@@ -565,6 +587,8 @@ class WorkflowTests(unittest.TestCase):
         release_text = repo_text(".github/workflows/release.yml")
         smoke_doc = yaml.safe_load(repo_text(".github/workflows/install-smoke.yml"))
         release_doc = yaml.safe_load(release_text)
+        self.assertNotIn("gh release upload", release_text)
+        self.assertNotIn(">> SHA256SUMS", release_text)
         release_script_src = repo_text(".github/scripts/release_ci.py")
         self.assertNotIn("import tomllib", release_script_src)
         compile(release_script_src, ".github/scripts/release_ci.py", "exec")
@@ -651,11 +675,114 @@ class WorkflowTests(unittest.TestCase):
     def test_frontend_only_changes_run_the_xtask_guards_that_scan_packages(self) -> None:
         guards = "cargo test --locked -p xtask --bin xtask -- repo_rules boundary"
         self.assertIn(guards, job_block(repo_text(".github/workflows/ci.yml"), "frontend"))
-        spec = importlib.util.spec_from_file_location("check_changed", REPO / "scripts/check-changed.py")
-        check_changed = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(check_changed)
-        cmds = [cmd for _, cmd in check_changed.commands(["packages/hya-tui/src/app.tsx"])]
+        commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
+        cmds = [cmd for _, cmd in commands(["packages/hya-tui/src/app.tsx"])]
         self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
+
+    def test_local_checks_cover_embedded_build_and_test_inputs(self) -> None:
+        commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
+        cases = {
+            "crates/removed-package/Cargo.toml": set(),
+            "crates/removed-package/src/lib.rs": set(),
+            "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
+            "crates/hya-bundle-registry/bundle_migrations/0005_listing_cache.sql": {"hya-bundle-registry"},
+            "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
+            "crates/hya-code-mode/src/code_mode/bridge.js": {"hya-code-mode"},
+            "crates/hya-tool-runtime/src/tool/host_runtime/ports.rs": {
+                "hya-tool-runtime", "hya-engine", "hya-native-v3-host", "hya-app", "hya-backend", "hya-runtime-catalog",
+            },
+            "crates/hya-native-v3-transport/src/conduit.rs": {
+                "hya-native-v3-transport", "hya-native-v3-host", "hya-abi-v3-conformance",
+            },
+            "crates/hya-native-v3-host/src/tool_loader/v3/handshake.rs": {
+                "hya-native-v3-host", "hya-app", "hya-backend",
+            },
+            "crates/hya-abi-v3-conformance/src/conformance.rs": {
+                "hya-abi-v3-conformance", "hya-backend",
+            },
+            "crates/hya-native-v3-host/tests/fixtures/v3_rpc.c": {"hya-native-v3-host"},
+            "crates/hya-domain/src/domain/event.rs": {"hya-domain", "hya-native-v3-wire", "xtask"},
+            "crates/hya-native-v3-wire/src/codec/values/views.rs": {
+                "hya-native-v3-wire", "hya-native-v3-host", "hya-abi-v3-conformance",
+                "hya-native-v3-transport",
+            },
+            "crates/hya-native-v3-wire/src/codec.rs": {
+                "hya-native-v3-wire", "hya-native-v3-host", "hya-abi-v3-conformance",
+                "hya-native-v3-transport",
+            },
+            "public/schema/v3/config.json": {"hya-app", "hya-backend"},
+            "scripts/hya-install.sh": {"hya-backend", "xtask"},
+            "versions.toml": {"hya-version", "xtask"},
+            "crates/hya-native-v3-wire/include/hya_bundle.h": {
+                "hya-native-v3-wire", "hya-native-v3-host", "hya-abi-v3-conformance",
+                "hya-native-v3-transport", "xtask",
+            },
+            "tests/fixtures/bundle_source.rs": {"hya-backend", "hya-bundle-package"},
+            "tests/fixtures/counting_allocator.rs": {"hya-builtins", "hya-store"},
+            "tests/fixtures/hook-wire.json": {"hya-backend"},
+            "tests/fixtures/event_script.rs": {"hya-backend", "hya-native-v3-wire"},
+            "tests/fixtures/stand_ins.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog"},
+            "crates/hya-protojson/src/lib.rs": {"hya-api", "hya-native-v3-wire", "hya-protojson"},
+            "crates/hya-proto-build/src/dispatch.rs": {"hya-proto-build", "hya-native-v3-wire", "xtask"},
+            "tests/fixtures/sigstore.rs": {"hya-bundle-registry", "hya-backend"},
+            "tests/fixtures/offline_catalogs.rs": {"hya-app", "hya-backend", "hya-server"},
+            "tests/fixtures/native_package.rs": {"hya-bundle-registry", "hya-backend", "hya-bundle-package"},
+            "tests/fixtures/tool_schema.rs": {
+                "hya-app", "hya-backend", "hya-engine", "hya-native-v3-host", "hya-runtime-catalog",
+            },
+            "tests/fixtures/catalogs.rs": {"hya-backend", "hya-engine", "hya-runtime-catalog", "hya-store"},
+            "tests/fixtures/memory_journal.rs": {"hya-app", "hya-engine", "hya-server"},
+            "tests/fixtures/memory_application.rs": {"hya-app", "hya-server"},
+            "tests/fixtures/engine.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/engine_session.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/engine_agents.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
+            "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
+            "tests/fixtures/provider_test_support.rs": {"hya-app", "hya-backend"},
+            "tests/fixtures/fake_provider.rs": {"hya-app", "hya-backend", "hya-engine"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                cmds = [cmd for _, cmd in commands([path]) if cmd.startswith("cargo fmt")]
+                self.assertCountEqual([cmd.split()[3] for cmd in cmds], expected)
+        bun, claude = "crates/hya-plugin-bun/adapter", "crates/hya-plugin-claude/adapter"
+        for name in ("wire.gen", "protocol", "stdio"):
+            changed = commands([f"packages/hya-plugin-protocol/src/{name}.ts"])
+            self.assertEqual([d for d, _ in changed if d != "."], [bun, claude])
+            self.assertTrue(any("cargo test -p xtask --all-features" in cmd for _, cmd in changed))
+            self.assertIn((".", "bash tests/install_script.sh"), changed)
+            self.assertEqual([d for d, _ in commands([f"{bun}/src/{name}.ts"]) if d != "."], [bun])
+        for path in ("install.sh", "tests/install_script.sh", f"{bun}/src/index.ts", f"{claude}/src/main.ts"):
+            cmds = commands([path])
+            self.assertIn((".", "bash tests/install_script.sh"), cmds)
+            self.assertFalse(any("test -p hya-backend" in cmd for _, cmd in cmds))
+            self.assertNotIn((".", "bash tests/install_script.sh"),
+                             commands([path, "crates/hya-backend/src/main.rs"]))
+        self.assertEqual([d for d, _ in commands([f"{bun}/src/index.ts"]) if d != "."], [bun])
+        for package in ("hya-app", "hya-server"):
+            cmds = [cmd for _, cmd in commands([f"crates/{package}/src/lib.rs"])]
+            self.assertTrue(any(f"cargo test -p {package} --no-default-features" in cmd for cmd in cmds))
+        app = [cmd for _, cmd in commands(["crates/hya-app/src/app/native_v3_tests.rs"])]
+        self.assertTrue(any("cargo test -p hya-app --no-default-features --features native-v3" in cmd
+                            for cmd in app))
+        self.assertTrue(any("cargo test -p hya-bundle-catalog --all-features" in cmd
+                            for _, cmd in commands(["crates/hya-bundle-catalog/src/bundle/tool_descriptor.rs"])))
+        codec = "crates/hya-native-v3-wire/src/codec.rs"
+        self.assertTrue(any("hya-native-v3-wire --features bundle-runtime --test it" in cmd
+                            for _, cmd in commands([codec])))
+        header = "crates/hya-native-v3-wire/include/hya_bundle.h"
+        for path in (header, "crates/xtask/src/native_policy.rs", "crates/xtask/src/gen_native.rs",
+                     "crates/xtask/src/abi_v3/mod.rs", "crates/hya-native-v3-wire/src/lifecycle.json"):
+            with self.subTest(path=path):
+                cmds = commands([path])
+                for task in ("check-native", "check-abi-v3"):
+                    self.assertIn((".", f"cargo run -p xtask -- {task}"), cmds)
+        page = "docs/reference/config.md"
+        self.assertTrue(any("documented_samples_parse_and_validate" in cmd for _, cmd in commands([page])))
+        self.assertFalse(any("documented_samples_parse_and_validate" in cmd
+                             for _, cmd in commands([page, "public/schema/v3/config.json"])))
+        self.assertEqual(commands(["public/index.html", "docs/site/astro.config.mjs"]), [])
+        self.assertEqual(commands(["versions.toml", "versions.toml"]), commands(["versions.toml"]))
 
     def test_generated_code_drift_check_covers_relay(self) -> None:
         build = job_block(repo_text(".github/workflows/ci.yml"), "build-bin")
@@ -821,6 +948,16 @@ class ReleaseCiTests(unittest.TestCase):
                 zf.writestr(kit_name, kit_b)
                 zf.writestr(sdk_name, sdk_b)
                 zf.writestr(man_name, man_b)
+                zf.writestr(f"release-manifest-{t}.json", json.dumps({
+                    "schema_version": 1,
+                    "version": version,
+                    "tag": f"v{version}",
+                    "targets": {t: {
+                        "archive": arch_name,
+                        "sha256": hashlib.sha256(arch_b).hexdigest(),
+                        "size_bytes": len(arch_b),
+                    }},
+                }))
                 zf.writestr(f"SHA256SUMS-{t}", sha_txt)
                 zf.writestr(f"ABI-SDK-SHA256SUMS-{t}", abi_txt)
                 zf.writestr(f"build-provenance-{t}.json", json.dumps(prov))
@@ -1313,25 +1450,45 @@ class ReleaseCiTests(unittest.TestCase):
             notes = t / "RELEASE_NOTES.md"
             notes.write_text("# 0.64.0\n\nNotes.\n", encoding="utf-8")
 
-            file_bytes: dict[str, bytes] = {}
-            sha_lines, abi_lines = [], []
-            for target in release_ci.TARGETS:
-                arch = f"hya-{version}-{target}.tar.xz"
-                kit = f"hya-abi-v3-kit-{abi_v}-{target}.tar.gz"
-                sdk = f"hya-abi-v3-sdk-{sdk_v}-{target}.tar.gz"
-                man = f"abi-manifest-{target}.json"
-                file_bytes[arch] = f"arch-{target}".encode()
-                file_bytes[kit] = f"kit-{target}".encode()
-                file_bytes[sdk] = self._make_sdk_targz(target)
-                file_bytes[man] = self._make_standalone_manifest(target, abi_v)
-                sha_lines.extend([f"{hashlib.sha256(file_bytes[arch]).hexdigest()}  ./{arch}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}"])
-                abi_lines.extend([f"{hashlib.sha256(file_bytes[sdk]).hexdigest()}  ./{sdk}", f"{hashlib.sha256(file_bytes[kit]).hexdigest()}  ./{kit}", f"{hashlib.sha256(file_bytes[man]).hexdigest()}  ./{man}"])
-            file_bytes["SHA256SUMS"] = ("\n".join(sha_lines) + "\n").encode()
-            file_bytes["ABI-SDK-SHA256SUMS"] = ("\n".join(abi_lines) + "\n").encode()
-            for sig_name, target_name in sig_pairs:
-                file_bytes[sig_name] = self._sign_bundle(file_bytes[target_name])
-            for name, raw in file_bytes.items():
-                (dist / name).write_bytes(raw)
+            artifacts = t / "artifacts"
+            for name, payload in self._make_donor_zips(
+                version=version, abi_version=abi_v, sdk_version=sdk_v, tree_sha=sha,
+                wf_sha256="b" * 64, script_sha256=self.script_sha256, event_name="push",
+            ).items():
+                release_ci.safe_extract_zip(payload, str(artifacts / name))
+
+            def assemble() -> None:
+                release_ci.assemble_dist_from_artifacts(str(artifacts), str(dist), version, abi_v, sdk_v)
+
+            target = release_ci.TARGETS[0]
+            source = artifacts / f"release-assets-{target}" / f"release-manifest-{target}.json"
+            original = source.read_bytes()
+            invalid = json.loads(original)
+            invalid["targets"][target]["sha256"] = "0" * 64
+            source.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError, "release-manifest"):
+                assemble()
+            source.write_bytes(original)
+            assemble()
+            self.assertCountEqual((p.name for p in dist.iterdir()), data_files)
+            manifest = dist / "release-manifest.json"
+            self.assertCountEqual(json.loads(manifest.read_bytes())["targets"], release_ci.TARGETS)
+            checksums = (dist / "SHA256SUMS").read_text().splitlines()
+            self.assertEqual(len(checksums), 7)
+            self.assertIn(f"{release_ci.sha256_file(str(manifest))}  ./release-manifest.json", checksums)
+
+            # Exercise the actual signing target selection without contacting Sigstore.
+            bundles = {name: self._sign_bundle((dist / name).read_bytes()) for _, name in sig_pairs}
+
+            def sign(cmd: list[str], **kwargs: Any) -> Any:
+                self.assertEqual(cmd[:2], ["cosign", "sign-blob"])
+                pathlib.Path(cmd[-2]).write_bytes(bundles[pathlib.Path(cmd[-1]).name])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            versions = {"VERSION": version, "ABI_VERSION": abi_v, "SDK_VERSION": sdk_v}
+            with mock.patch.dict(os.environ, versions), mock.patch.object(subprocess, "run", side_effect=sign):
+                self.assertEqual(release_ci.main(["sign", "--signing-config", "unused", "--dist-dir", str(dist)]), 0)
+            self.assertEqual(len(list(dist.glob("*.sigstore.json"))), 8)
 
             # In-memory GitHub release store.
             store: dict[str, Any] = {
@@ -1405,6 +1562,11 @@ class ReleaseCiTests(unittest.TestCase):
                     return rec
                 if method == "PATCH" and key.startswith("releases/"):
                     rid = int(key.split("/", 1)[1])
+                    if payload.get("draft") is False:
+                        assets = [asset["name"] for asset in store["releases"][rid]["assets"]]
+                        self.assertEqual(len(assets), 23)
+                        self.assertIn("release-manifest.json", assets)
+                        self.assertIn("release-manifest.json.sigstore.json", assets)
                     if store["force_422_race"]:
                         store["force_422_race"] = False
                         raise release_ci.GitHubAPIError("already_exists", status_code=422)
@@ -1437,7 +1599,7 @@ class ReleaseCiTests(unittest.TestCase):
                 c.routes.get = lambda k: get_route(k, "json")
                 return c
 
-            # 1. Fresh publish: 1 POST draft, 21 uploads, 1 atomic PATCH with draft=False & make_latest="true"!
+            # 1. Fresh publish: 1 POST draft, 23 uploads, 1 atomic PATCH with draft=False & make_latest="true"!
             c1 = make_client()
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c1):
                 self.assertEqual(release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)]), 0)
@@ -1457,15 +1619,27 @@ class ReleaseCiTests(unittest.TestCase):
             self.assertEqual([m for m in c2.mutations if m[0] == "PATCH"], [("PATCH", "releases/100", {"make_latest": "true"})])
             self.assertEqual(store["latest_id"], 100)
 
-            # 3. Existing unhealthy/partial public release (19/21 assets): fails closed with 0 mutations!
+            # 3. A missing manifest, missing signature or foreign asset remains unhealthy.
             saved_assets = list(store["releases"][100]["assets"])
-            store["releases"][100]["assets"] = saved_assets[:19]
-            c3 = make_client()
-            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c3):
-                with self.assertRaises(SystemExit):
-                    release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)])
-            self.assertEqual(c3.mutations, [], "unhealthy public release must fail closed with 0 mutations")
+            for missing in ("release-manifest.json", "release-manifest.json.sigstore.json", None):
+                with self.subTest(missing=missing):
+                    store["releases"][100]["assets"] = (
+                        [a for a in saved_assets if a["name"] != missing] if missing else
+                        [*saved_assets, make_asset_record(999, "foreign.txt", b"unexpected")]
+                    )
+                    c3 = make_client()
+                    with mock.patch.dict(os.environ, env), mock.patch.object(release_ci, "client_from_env", return_value=c3):
+                        with self.assertRaises(SystemExit):
+                            release_ci.main(["publish", "--notes-path", str(notes), "--dist-dir", str(dist)])
+                    self.assertEqual(c3.mutations, [])
             store["releases"][100]["assets"] = saved_assets
+            sig = next(a for a in saved_assets if a["name"] == "release-manifest.json.sigstore.json")
+            with mock.patch.dict(store["asset_blobs"], {sig["id"]: b"bad signature"}):
+                broken = make_client()
+                with mock.patch.dict(os.environ, env), mock.patch.object(release_ci, "client_from_env", return_value=broken):
+                    with self.assertRaises(SystemExit):
+                        release_ci.main(["check-existing"])
+                self.assertEqual(broken.mutations, [])
 
             # 4. Higher stable release behind >100 prereleases prevents make_latest="true" on fresh publish!
             store["releases"] = {

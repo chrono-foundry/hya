@@ -5,6 +5,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support::{self, TestDir};
+use crate::fixtures::TestTurn as _;
+use crate::test_store::TestLog as _;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,7 +36,7 @@ use hya_backend::tool::{
 };
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolName, ToolPartState, ToolSchema,
+    SessionKind, ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -116,22 +118,18 @@ impl ScriptedHook {
 }
 
 impl NativeHook for ScriptedHook {
-    fn id(&self) -> &str {
-        "ScriptedHook"
-    }
-    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
-        &[
-            hya_backend::tool::host_runtime::HookPoint::EventObserve,
-            hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::TextComplete,
-            hya_backend::tool::host_runtime::HookPoint::MessageUserBefore,
-            hya_backend::tool::host_runtime::HookPoint::ChatParams,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
-            hya_backend::tool::host_runtime::HookPoint::SessionStart,
-            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
-        ]
-    }
+    crate::doubles::hook!(
+        "ScriptedHook",
+        EventObserve,
+        CommandExecuteBefore,
+        TextComplete,
+        MessageUserBefore,
+        ChatParams,
+        ToolExecuteBefore,
+        ToolExecuteAfter,
+        SessionStart,
+        SessionEnd
+    );
 
     fn on_event(&self, envelope: &Envelope) {
         self.counts.event.fetch_add(1, Ordering::SeqCst);
@@ -266,10 +264,7 @@ fn path_text(path: &Path) -> String {
 }
 
 fn tool_step(name: &str, input: Value) -> FakeStep {
-    FakeStep::ToolCall {
-        name: name.to_string(),
-        input,
-    }
+    FakeStep::tool(name, input)
 }
 
 fn tool_then_stop(name: &str, input: Value, final_text: Option<&str>) -> Vec<Vec<FakeStep>> {
@@ -286,14 +281,9 @@ fn tool_then_stop(name: &str, input: Value, final_text: Option<&str>) -> Vec<Vec
     ]
 }
 
-async fn make_project(engine: &SessionEngine, name: &str, roots: &[&Path]) -> ProjectId {
+async fn make_project(store: &SessionStore, name: &str, roots: &[&Path]) -> ProjectId {
     let paths: Vec<String> = roots.iter().map(|p| path_text(p)).collect();
-    engine
-        .store()
-        .create_project(name, &paths)
-        .await
-        .unwrap()
-        .id
+    store.create_project(name, &paths).await.unwrap().id
 }
 
 async fn create_sess(
@@ -353,18 +343,10 @@ async fn run_prompt(
     workdir: &Path,
     prompt: &str,
 ) -> FinishReason {
+    engine.admit_ok(session, prompt.to_string()).await;
     engine
-        .admit_user_prompt(session, prompt.to_string())
+        .run_turn_ok(session, &support::agent_spec(agent, "fake", workdir))
         .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec(agent, "fake", workdir),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
 }
 
 async fn completed_tool_output(engine: &SessionEngine, session: SessionId, name: &str) -> Value {
@@ -416,10 +398,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         })),
     );
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "run shell".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "run shell".into()).await;
 
     let runner = Arc::clone(&engine);
     let task_agent = support::agent_spec("hya-main", "fake", dir.path());
@@ -449,10 +428,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     let file = dir.path().join("foo.txt");
     tokio::fs::write(&file, "42 lines").await.unwrap();
     let mut turns = tool_then_stop("read", json!({ "path": path_text(&file) }), Some("done"));
-    turns.push(vec![
-        FakeStep::Text("child".into()),
-        FakeStep::Finish(FinishReason::Stop),
-    ]);
+    turns.push(FakeStep::text_round("child"));
     let counts = Arc::new(HookCounts::default());
     let lineage = Arc::new(Mutex::new(Vec::new()));
     let engine = support::engine_with_provider(
@@ -637,10 +613,7 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
             tool_step("bash", json!({"command": "true"})),
             FakeStep::Finish(FinishReason::ToolCalls),
         ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
+        FakeStep::text_round("done"),
     ]);
     let engine =
         support::engine_with_provider(Arc::new(provider), crate::common::policy(&["Bash"], &[]))
@@ -788,20 +761,14 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
             .is_empty()
     );
 
-    let pinned_msg = engine
-        .admit_user_prompt(session, "pinned".into())
-        .await
-        .unwrap();
+    let pinned_msg = engine.admit_ok(session, "pinned".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), pinned_msg),
         "pinned/old"
     );
     engine.refresh_session_bundles(session).await.unwrap();
 
-    let fresh_msg = engine
-        .admit_user_prompt(session, "fresh".into())
-        .await
-        .unwrap();
+    let fresh_msg = engine.admit_ok(session, "fresh".into()).await;
     assert_eq!(
         text_of(&engine.read_projection(session).await.unwrap(), fresh_msg),
         "fresh"
@@ -889,6 +856,7 @@ impl RuntimeCatalogRefresh for PluginRefresh {
 }
 
 struct ScopeHookHarness {
+    store: SessionStore,
     engine: SessionEngine,
     refresh: Arc<PluginRefresh>,
     config: Arc<ScopeProbe>,
@@ -897,18 +865,20 @@ struct ScopeHookHarness {
 async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHookHarness {
     let refresh = Arc::new(PluginRefresh::default());
     let config = Arc::new(ScopeProbe::default());
-    let mut engine = support::engine_with_router_and_runtime(
+    let (engine, store) = support::engine_and_store(
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
         PermissionPolicy::default(),
     )
-    .await
-    .with_hooks(Arc::new(ScriptedHook::for_scope(Arc::clone(&config))))
-    .with_catalog_refresh(refresh.clone());
+    .await;
+    let mut engine = engine
+        .with_hooks(Arc::new(ScriptedHook::for_scope(Arc::clone(&config))))
+        .with_catalog_refresh(refresh.clone());
     if let Some(cache) = cache {
         engine = engine.with_catalog_scope_cache(cache);
     }
     ScopeHookHarness {
+        store,
         engine,
         refresh,
         config,
@@ -916,10 +886,7 @@ async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHook
 }
 
 async fn admit_hi(engine: &SessionEngine, session: SessionId) {
-    engine
-        .admit_user_prompt(session, "hi".into())
-        .await
-        .unwrap();
+    engine.admit_ok(session, "hi".into()).await;
     engine.flush_event_observers().await;
 }
 
@@ -929,7 +896,7 @@ async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     // Part A: Single session swaps cleanly on respawn and emits session.end only on delete.
     let root = subdir(&dir, "a");
     let h = scope_hook_harness(None).await;
-    let project_id = make_project(&h.engine, "demo", &[&root]).await;
+    let project_id = make_project(&h.store, "demo", &[&root]).await;
     let session = proj_sess(&h.engine, "hya-main", &root, project_id).await;
     let old = h.refresh.process(0);
     assert_eq!(old.starts(session), 1);
@@ -966,7 +933,7 @@ async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     // Part B: Each session follows its own newly bound chain.
     let root_b = subdir(&dir, "b");
     let h2 = scope_hook_harness(None).await;
-    let project_b = make_project(&h2.engine, "demo-b", &[&root_b]).await;
+    let project_b = make_project(&h2.store, "demo-b", &[&root_b]).await;
     let idle = proj_sess(&h2.engine, "hya-main", &root_b, project_b).await;
     let busy = proj_sess(&h2.engine, "hya-main", &root_b, project_b).await;
     let old_b = h2.refresh.process(0);
@@ -1000,7 +967,7 @@ async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
     // Part A: Explicit invalidation releases idle hooks immediately without waiting for a bind.
     let root_inv = subdir(&dir, "invalidate");
     let h_inv = scope_hook_harness(None).await;
-    let id_inv = make_project(&h_inv.engine, "inv", &[&root_inv]).await;
+    let id_inv = make_project(&h_inv.store, "inv", &[&root_inv]).await;
     let sess_inv = proj_sess(&h_inv.engine, "hya-main", &root_inv, id_inv).await;
     let old_inv = h_inv.refresh.process(0);
     assert!(old_inv.alive());
@@ -1023,7 +990,7 @@ async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
         idle_ttl: Duration::from_millis(35),
     }))
     .await;
-    let id_evict = make_project(&h_evict.engine, "evict", &[&root_evict]).await;
+    let id_evict = make_project(&h_evict.store, "evict", &[&root_evict]).await;
     let sess_evict = proj_sess(&h_evict.engine, "hya-main", &root_evict, id_evict).await;
     let old_evict = h_evict.refresh.process(0);
     tokio::time::sleep(Duration::from_millis(70)).await;
@@ -1057,17 +1024,10 @@ struct ContextSample {
 struct ContextProbe(Arc<Mutex<Vec<ContextSample>>>);
 
 impl Tool for ContextProbe {
-    fn name(&self) -> &str {
-        "context_probe"
-    }
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: ToolName::new(self.name()),
-            description: "records ToolCtx workdir, roots, and permission grant scope".into(),
-            input_schema: json!({ "type": "object" }),
-            output_schema: None,
-        }
-    }
+    crate::doubles::object_tool!(
+        "context_probe",
+        "records ToolCtx workdir, roots, and permission grant scope"
+    );
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
@@ -1085,6 +1045,7 @@ impl Tool for ContextProbe {
 }
 
 struct ProbeHarness {
+    store: SessionStore,
     engine: SessionEngine,
     seen: Arc<Mutex<Vec<ContextSample>>>,
 }
@@ -1098,13 +1059,17 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
     tools
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
-    let engine = support::engine_with_router_and_runtime(
-        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(scripts)))),
+    let (engine, store) = support::engine_and_store(
+        FakeProvider::scripted_turns(scripts).router(),
         support::test_runtime(Arc::new(tools)),
         crate::common::policy(&["Tool(context_probe)"], &[]),
     )
     .await;
-    ProbeHarness { engine, seen }
+    ProbeHarness {
+        store,
+        engine,
+        seen,
+    }
 }
 
 async fn run_probe(harness: &ProbeHarness, session: SessionId, workdir: &Path) -> ContextSample {
@@ -1133,7 +1098,7 @@ async fn grant_scope_uses_project_for_project_roots_and_subagents() {
     let dir = TestDir::new("grant-scope-project");
     let a = subdir(&dir, "a");
     let h = probe_harness(2).await;
-    let project_id = make_project(&h.engine, "demo", &[&a]).await;
+    let project_id = make_project(&h.store, "demo", &[&a]).await;
     let root = proj_sess(&h.engine, "build", &a, project_id).await;
     let child = child_sess(&h.engine, root, "build", &a).await;
 
@@ -1151,8 +1116,8 @@ async fn grant_scope_falls_back_to_session_for_temporary_unassigned_and_deleted_
         subdir(&dir, "unassigned"),
         subdir(&dir, "deleted"),
     );
-    let deleted_id = make_project(&h.engine, "gone", &[&deleted_dir]).await;
-    assert!(h.engine.store().delete_project(deleted_id).await.unwrap());
+    let deleted_id = make_project(&h.store, "gone", &[&deleted_dir]).await;
+    assert!(h.store.delete_project(deleted_id).await.unwrap());
 
     for (label, workdir, project, kind) in [
         ("temporary", &scratch, None, SessionKind::Temporary),
@@ -1210,7 +1175,7 @@ async fn append_root_event(
     let root = SessionId::new();
     engine
         .store()
-        .append_event(
+        .append_ok(
             root,
             &Event::SessionCreated {
                 session: root,
@@ -1222,8 +1187,7 @@ async fn append_root_event(
                 kind,
             },
         )
-        .await
-        .unwrap();
+        .await;
     root
 }
 
@@ -1301,7 +1265,7 @@ async fn project_session_roots_respect_order_nested_and_external_workdirs() {
     let (a, b) = (subdir(&dir, "a"), subdir(&dir, "b"));
     let (nested, outside) = (subdir(&dir, "b/src"), subdir(&dir, "elsewhere"));
     let h = probe_harness(3).await;
-    let project_id = make_project(&h.engine, "demo", &[&a, &b]).await;
+    let project_id = make_project(&h.store, "demo", &[&a, &b]).await;
 
     for (label, workdir, expected) in [
         ("in-order", &a, vec![a.clone(), b.clone()]),
@@ -1330,8 +1294,8 @@ async fn session_roots_fallback_to_workdir_without_active_project() {
         subdir(&dir, "scratch"),
     );
     let h = probe_harness(3).await;
-    let deleted_id = make_project(&h.engine, "deleted", &[&a, &b]).await;
-    assert!(h.engine.store().delete_project(deleted_id).await.unwrap());
+    let deleted_id = make_project(&h.store, "deleted", &[&a, &b]).await;
+    assert!(h.store.delete_project(deleted_id).await.unwrap());
 
     for (label, workdir, project, kind) in [
         (
@@ -1356,7 +1320,7 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
     let dir = TestDir::new("roots-subagent-refresh");
     let (a, b, c) = (subdir(&dir, "a"), subdir(&dir, "b"), subdir(&dir, "c"));
     let h = probe_harness(3).await;
-    let project_id = make_project(&h.engine, "demo", &[&a, &b]).await;
+    let project_id = make_project(&h.store, "demo", &[&a, &b]).await;
     let root = proj_sess(&h.engine, "build", &a, project_id).await;
     let child = child_sess(&h.engine, root, "build", &a).await;
 
@@ -1366,8 +1330,7 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
     );
     assert_eq!(run_probe(&h, child, &a).await.roots, vec![a.clone(), b]);
 
-    h.engine
-        .store()
+    h.store
         .update_project(project_id, None, Some(&[path_text(&a), path_text(&c)]))
         .await
         .unwrap();
