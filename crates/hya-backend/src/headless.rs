@@ -756,6 +756,7 @@ pub(crate) struct ExecRun {
     pub(crate) actions: Option<crate::cli_args::ActionOutput>,
     pub(crate) output: ExecOutput,
     pub(crate) time_budget: Option<u64>,
+    pub(crate) oneshot: bool,
     pub(crate) trust_override: bool,
     pub(crate) session: Option<String>,
     pub(crate) continue_session: bool,
@@ -865,14 +866,24 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
             let context =
                 crate::tool::deadline::RunContext::new(run.time_budget.map(Duration::from_secs));
             context
-                .scope(cmd_exec(
-                    run.prompt,
-                    store,
-                    flags,
-                    run.output,
-                    existing,
-                    run.actions,
-                ))
+                .scope(async {
+                    let exec = cmd_exec(
+                        run.prompt,
+                        store,
+                        flags,
+                        run.output,
+                        existing,
+                        run.actions,
+                        run.oneshot,
+                    );
+                    if run.oneshot {
+                        let clock = crate::tool::deadline::current()
+                            .context("--oneshot requires --time-budget")?;
+                        crate::app::oneshot::run(clock, exec).await
+                    } else {
+                        exec.await
+                    }
+                })
                 .await
         }
     }
@@ -885,6 +896,7 @@ async fn cmd_exec(
     output: ExecOutput,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
+    oneshot: bool,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let es = store.clone();
@@ -910,6 +922,17 @@ async fn cmd_exec(
     };
     let body = async {
         let engine = rt.built.engine();
+        if oneshot {
+            let binding = engine.bind_session_runtime(session, &rt.agent.workdir).await?;
+            let id = crate::app::oneshot::BUNDLE;
+            ensure!(
+                !binding.project_bundle_dirs().contains_key(id)
+                    && binding.bundle_catalog().bundles().iter().any(|b| b.identity().id == id
+                        && ["chat.params", "tool.execute.before", "tool.execute.after"].iter()
+                            .all(|name| b.hooks().iter().any(|h| h.local_id == *name))),
+                "--oneshot requires a working installed {id} bundle. Install the benchmark profile and check Bun is available."
+            );
+        }
         let focused =
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);

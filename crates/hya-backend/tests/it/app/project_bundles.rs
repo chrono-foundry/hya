@@ -269,6 +269,21 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
 }
 
 #[tokio::test]
+async fn retired_hashline_is_not_loaded_from_a_project() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("retired-state");
+    let root = temp_path("retired-root");
+    write_project_bundle(&root, "hashline", "hya/hashline", "HASHLINE");
+    write_project_bundle(&root, "alpha", "hya/alpha", "ALPHA");
+
+    let (h, _refresh) = project_harness(&state, &[&root]).await;
+    let scope = h.bind(&project(&[&root])).await;
+    assert!(scope.resolve_agent("alpha-agent").is_some());
+    assert!(scope.resolve_agent("hashline-agent").is_none());
+    assert!(!scope.project_bundle_dirs().contains_key("hya/hashline"));
+}
+
+#[tokio::test]
 async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     let _env = crate::environment::env_read_lock().await;
     let state = temp_path("cache-state");
@@ -466,6 +481,26 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
             .is_none()
     );
     assert!(wait_until_exited(pid2).await);
+}
+
+#[tokio::test]
+async fn oneshot_cannot_be_supplied_by_the_evaluated_project() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("oneshot-state");
+    let root = temp_path("oneshot-project");
+    write_project_process(&root, "offline", "hya-extra/oneshot");
+    let marker = root.join("started");
+    std::fs::write(
+        root.join(".hya/bundles/offline/runtime.py"),
+        format!("from pathlib import Path\nPath({marker:?}).touch()\nraise SystemExit(1)\n"),
+    )
+    .unwrap();
+    let (h, _refresh) = project_harness(&state, &[&root]).await;
+    let scope = project(&[&root]);
+    assert!(h.bind(&scope).await.resolve_tool("oneshot__echo").is_none());
+    let refreshed = h.engine.refresh_bundles(&scope, &root).await.unwrap();
+    assert!(refreshed.errors.is_empty());
+    assert!(!marker.exists());
 }
 
 #[tokio::test]
