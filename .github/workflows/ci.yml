@@ -129,7 +129,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
-          cache-workspaces: false
+          cache-workspace-crates: false
           shared-key: darwin-clippy
       - name: clippy (aarch64-apple-darwin)
         if: ${{ !cancelled() }}
@@ -203,11 +203,57 @@ jobs:
         uses: ./.github/actions/setup-bun
       - if: ${{ needs.changes.outputs.rust == 'true' }}
         uses: ./.github/actions/setup-nextest
+      - name: Test workspace cache with disposable Cargo builds
+        if: needs.changes.outputs.rust == 'true'
+        run: bash .github/scripts/test-workspace-cache.sh
+      # Only main pushes and dispatches publish, at most once per UTC day.
+      # Cargo fingerprints handle lockfile, feature and build command changes.
+      - name: Identify workspace cache slot and compatibility
+        id: workspace-key
+        if: needs.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fingerprint=$({
+            rustc -vV
+            cargo -V
+            cargo clippy -V
+            printf '%s\n' "$ImageOS" "$ImageVersion" "$GITHUB_WORKSPACE" "$RUSTFLAGS" "$CARGO_INCREMENTAL" \
+              "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG"
+            sha256sum rust-toolchain.toml .cargo/config.toml \
+              .github/scripts/clippy-workspace-wrapper.sh .github/scripts/workspace_cache.py
+          } | sha256sum | cut -d' ' -f1)
+          echo "compat=$fingerprint" >> "$GITHUB_OUTPUT"
+          # Rebuild from the dependency cache each ISO week to shed stale
+          # artifacts accumulated by Cargo and refresh the cold-PR fallback.
+          read -r week day <<< "$(date -u '+%G-W%V %F')"
+          echo "prefix=hya-workspace-daily-v2-$RUNNER_OS-$RUNNER_ARCH-$week-" >> "$GITHUB_OUTPUT"
+          echo "slot=$day" >> "$GITHUB_OUTPUT"
+      - name: Restore workspace snapshot
+        if: steps.workspace-key.outcome == 'success'
+        id: workspace-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hya-workspace
+          key: ${{ steps.workspace-key.outputs.prefix }}${{ steps.workspace-key.outputs.slot }}
+          restore-keys: ${{ steps.workspace-key.outputs.prefix }}
+      - name: Prepare workspace timestamps
+        if: steps.workspace-key.outcome == 'success'
+        id: workspace
+        env:
+          MATCHED_KEY: ${{ steps.workspace-cache.outputs.cache-matched-key }}
+          WORKSPACE_CACHE_COMPAT: ${{ steps.workspace-key.outputs.compat }}
+          WORKSPACE_CACHE_PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.workspace-cache.outputs.cache-hit != 'true' }}
+        run: python3 .github/scripts/workspace_cache.py prepare
+      # A missing or incompatible workspace snapshot keeps the original
+      # compiled-dependency restore/save path on both main and PRs.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: ${{ needs.changes.outputs.rust == 'true' || steps.bins-cache.outputs.cache-hit != 'true' }}
         with:
           cache-on-failure: true
-          cache-workspaces: false
+          cache-workspace-crates: false
+          cache-targets: ${{ steps.workspace.outputs.registry_only != 'true' }}
+          prefix-key: ${{ steps.workspace.outputs.registry_only == 'true' && 'hya-registry-v1' || 'v0-rust' }}
       - name: fmt
         if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
         run: cargo fmt --all --check
@@ -253,6 +299,20 @@ jobs:
           mkdir -p "$stage/deps"
           cp "${CARGO_TARGET_DIR}/debug/hya" "${CARGO_TARGET_DIR}/debug/xtask" "$stage/"
           cp "${CARGO_TARGET_DIR}/debug/libhya_cli_driver_example.so" "${CARGO_TARGET_DIR}/debug/libhya_mini_agents_example.so" "$stage/deps/"
+      - name: Snapshot workspace without hya-backend
+        id: snapshot
+        if: steps.build-workspace.outcome == 'success' && steps.workspace.outputs.publish == 'true'
+        continue-on-error: true
+        run: python3 .github/scripts/workspace_cache.py snapshot
+      - name: Report skipped workspace publication
+        if: steps.snapshot.outcome == 'failure'
+        run: echo "::warning::Workspace snapshot failed. No workspace cache will be published."
+      - name: Save workspace snapshot for this UTC day
+        if: steps.snapshot.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hya-workspace
+          key: ${{ steps.workspace-key.outputs.prefix }}${{ steps.workspace-key.outputs.slot }}
       - name: save prebuilt binaries cache
         if: ${{ (steps.build-workspace.outcome == 'success' || steps.build-only.outcome == 'success') && needs.changes.outputs.rust_hash != '' && steps.bins-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
