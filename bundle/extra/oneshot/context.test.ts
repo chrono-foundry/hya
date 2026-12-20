@@ -30,7 +30,7 @@ function output(messages: unknown[], message = 0, part = 0) {
   return (parts[part] as ReturnType<typeof receipt>).state.output.output;
 }
 
-test("compacts earlier receipts across wire batches without changing the canonical history or latest output", () => {
+test("compacts later identical receipts across wire batches and keeps the earliest output verbatim", () => {
   const user = { role: "user", id: uuid(501), parts: [{ type: "text", id: uuid(502), text: content }] };
   const old = receipt(1), current = receipt(4);
   const signed = { type: "reasoning", id: uuid(3), text: "reasoning", provider_data: { signature: "opaque" } };
@@ -39,46 +39,40 @@ test("compacts earlier receipts across wire batches without changing the canonic
   const patched = compactContext(request.messages)!;
   expect(JSON.stringify(request)).toEqual(original);
   expect(patched[0]).toBe(user);
-  const marker = output(patched, 1);
+  expect(patched[1]).toBe(request.messages[1]);
+  expect(output(patched, 1)).toBe(content);
+  const marker = output(patched, 2, 1);
   expect(marker).toContain("identical output");
-  expect(marker).toContain("2 tool call(s) later");
-  expect(marker).toContain(current.call_id);
-  expect(output(patched, 2)).toContain(current.call_id);
-  expect(output(patched, 2, 1)).toBe(content);
-  expect(patched[1]).toEqual(assistant({
-    ...old, state: { ...old.state, output: { ...old.state.output, output: marker } },
-  }, signed));
-  expect((patched[2] as ReturnType<typeof assistant>).parts[1]).toBe(current);
+  expect(marker).toContain("2 tool call(s) earlier");
+  expect(marker).toContain(old.call_id);
+  expect(output(patched, 2)).toContain("1 tool call(s) earlier");
   expect(compactContext(patched)).toBeUndefined();
   const after = JSON.stringify({ ...request, messages: patched });
   const saved = Buffer.byteLength(original) - Buffer.byteLength(after);
-  const expected = 2 * Buffer.byteLength(JSON.stringify(content))
-    - Buffer.byteLength(JSON.stringify(marker)) - Buffer.byteLength(JSON.stringify(output(patched, 2)));
-  expect(saved).toBe(expected);
+  expect(saved).toBe(2 * Buffer.byteLength(JSON.stringify(content))
+    - Buffer.byteLength(JSON.stringify(marker)) - Buffer.byteLength(JSON.stringify(output(patched, 2))));
   expect(saved).toBeGreaterThan(8_000);
 });
 
-test("reverse splice reconstructs historical bytes across edits, including CRLF, quotes and EOF", () => {
-  const variants = [
-    [content + 'old"\\\r\n' + content, content + "new\nnew\n" + content],
-    [content, content.slice(0, -1)],
-    [content.slice(0, -1), content],
-    [content, "added\n" + content],
-    ["removed\n" + content, content],
-    [content + "尾行", content + "新行"],
-  ];
-  for (const [earlier, newest] of variants) {
+test("appending history never rewrites an output that was already sent", () => {
+  const parts = [receipt(1), receipt(2, "other\n" + content), receipt(3), receipt(4, content, "bash"),
+    receipt(5, content, "bash"), receipt(6)];
+  let previous: unknown[] | undefined;
+  for (let n = 1; n <= parts.length; n++) {
+    const messages = [assistant(...parts.slice(0, n))];
+    const projected = (compactContext(messages) ?? messages) as ReturnType<typeof assistant>[];
+    if (previous) {
+      const before = (previous[0] as ReturnType<typeof assistant>).parts;
+      expect(projected[0].parts.slice(0, before.length)).toEqual(before);
+    }
+    previous = projected;
+  }
+});
+
+test("changed reads are never rewritten", () => {
+  for (const [earlier, newest] of [[content, "added\n" + content], [content + "尾行", content + "新行"]]) {
     const write = { ...receipt(2), name: "edit" };
-    const messages = [assistant(receipt(1, earlier), write), assistant(receipt(3, newest))];
-    const patch = compactContext(messages)!;
-    expect(output(patch, 1)).toBe(newest);
-    expect(patch[1]).toBe(messages[1]);
-    expect((patch[0] as ReturnType<typeof assistant>).parts[1]).toBe(write);
-    const marker = output(patch);
-    const [, first, middle, last] = /first (\d+) lines, insert (.*), keep its last (\d+) lines/s.exec(marker)!;
-    const lines = newest.split("\n");
-    const restored = [...lines.slice(0, Number(first)), ...JSON.parse(middle), ...lines.slice(lines.length - Number(last))];
-    expect(restored.join("\n")).toBe(earlier);
+    expect(compactContext([assistant(receipt(1, earlier), write), assistant(receipt(3, newest))])).toBeUndefined();
   }
 });
 
@@ -86,9 +80,9 @@ test("only successful identical foreground command captures shrink and retain vi
   const earlier = receipt(1, content, "bash"), newest = receipt(2, content, "bash");
   const batch = assistant(earlier, newest);
   const patch = compactContext([batch])!;
-  expect(output(patch)).toContain(newest.call_id);
-  expect(output(patch)).toEndWith("[exit code: 0]");
-  expect(output(patch, 0, 1)).toBe(newest.state.output.output);
+  expect(output(patch, 0, 1)).toContain(earlier.call_id);
+  expect(output(patch, 0, 1)).toEndWith("[exit code: 0]");
+  expect(output(patch)).toBe(earlier.state.output.output);
   for (const change of [
     { exit_code: 1 }, { timed_out: "deadline" }, { status: "partial" },
     { output: content }, { output: "different\n" + content + "[exit code: 0]" },

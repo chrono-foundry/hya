@@ -31,19 +31,6 @@ function safeHistory(messages: unknown[]): boolean {
 type Anchor = { id: string; index: number; text: string };
 const MARKER = "[oneshot history: ";
 
-// A reverse line splice keeps the newest file verbatim. Split on LF, retaining
-// CRs and a trailing empty line, so even an EOF newline change is reversible.
-function earlierRead(old: string, current: string, source: string): string | undefined {
-  const a = old.split("\n"), b = current.split("\n");
-  let first = 0, last = 0;
-  const limit = Math.min(a.length, b.length);
-  while (first < limit && a[first] === b[first]) first++;
-  while (first + last < limit && a[a.length - 1 - last] === b[b.length - 1 - last]) last++;
-  if (!first && !last) return;
-  const middle = JSON.stringify(a.slice(first, a.length - last));
-  return `${MARKER}earlier version of ${source}. Split that output on LF, keep its first ${first} lines, insert ${middle}, keep its last ${last} lines, then join with LF.]`;
-}
-
 function compactPart(part: Row, index: number, anchors: Map<string, Anchor>): Row | undefined {
   const { name, state, call_id: id } = part;
   if ((name !== "read" && name !== "bash") || typeof id !== "string" ||
@@ -71,16 +58,14 @@ function compactPart(part: Row, index: number, anchors: Map<string, Anchor>): Ro
   }
   const key = JSON.stringify([name, location, input]);
   const anchor = anchors.get(key);
-  if (anchor && text.length >= 1024 && anchor.id !== id) {
-    const source = `${name} result ${index - anchor.index} tool call(s) later (${anchor.id})`;
-    let ref: string | undefined;
-    if (text === anchor.text) {
-      ref = `${MARKER}identical output to ${source}.]` + (name === "bash" ? "\n[exit code: 0]" : "");
-    } else if (name === "read" && anchor.text.length <= text.length * 4) {
-      ref = earlierRead(text, anchor.text, source);
-    }
-    // Compare encoded sizes because the JSON splice itself can contain escapes.
-    if (ref && Buffer.byteLength(JSON.stringify(ref)) + 256 < Buffer.byteLength(JSON.stringify(text))) {
+  // Only the later of two identical outputs is replaced, by a reference to the
+  // earlier one. Output already sent to the provider is never rewritten, so the
+  // provider's prompt-prefix cache stays valid.
+  if (anchor && text.length >= 1024 && anchor.id !== id && text === anchor.text) {
+    const source = `${name} result ${index - anchor.index} tool call(s) earlier (${anchor.id})`;
+    const ref = `${MARKER}identical output to ${source}.]` + (name === "bash" ? "\n[exit code: 0]" : "");
+    // Compare encoded sizes because the output can contain escapes.
+    if (Buffer.byteLength(JSON.stringify(ref)) + 256 < Buffer.byteLength(JSON.stringify(text))) {
       return { ...part, state: { ...state, output: { ...output, output: ref } } };
     }
   }
@@ -94,7 +79,7 @@ export function compactContext(messages: unknown[]): unknown[] | undefined {
   const anchors = new Map<string, Anchor>();
   let result: unknown[] | undefined;
   let turn: string | undefined, index = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (!row(message) || message.role !== "assistant" ||
         typeof message.id !== "string" || !Array.isArray(message.parts)) {
@@ -105,7 +90,7 @@ export function compactContext(messages: unknown[]): unknown[] | undefined {
     if (turn !== message.id) anchors.clear();
     turn = message.id;
     let parts: unknown[] | undefined;
-    for (let j = message.parts.length - 1; j >= 0; j--) {
+    for (let j = 0; j < message.parts.length; j++) {
       const part = message.parts[j];
       if (!row(part) || part.type !== "tool") continue;
       const update = compactPart(part, ++index, anchors);
