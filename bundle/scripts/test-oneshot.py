@@ -91,6 +91,9 @@ def exercise(hya, registry, root, server):
         print(json.dumps(record), flush=True)
         assert record["rules"] == record["delivery"] == record["veto"] == record["review"] == active
         assert ('"oneshot_timing"' in trace.read_text()) == active
+        # Providers cache by prompt prefix: one-off notes must not change the leading system message.
+        heads = {json.dumps(call["messages"][0], sort_keys=True) for call in server.calls}
+        assert len(heads) == 1, sorted(heads)
         assert marker.exists() != active, (result.stdout[-500:], result.stderr[-500:])
 
     def check_receipts():
@@ -115,6 +118,8 @@ def exercise(hya, registry, root, server):
                       difference="expected 9, observed 2" in raw, compacted="identical output to" in raw)
         print(json.dumps(record), flush=True)
         assert record["shortened"] == 1 and record["early"] and record["difference"] and record["compacted"], result.stdout[-600:]
+        heads = {json.dumps(call["messages"][0], sort_keys=True) for call in server.calls}
+        assert len(heads) == 1, sorted(heads)
 
     def check_job():
         server.calls = []

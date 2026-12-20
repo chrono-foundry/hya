@@ -53,9 +53,15 @@ export class Oneshot {
         const advice = this.evidence.chat(request, {
           jobsPending: budget.jobsPending(), elapsedFraction: budget.elapsedFraction(),
         });
-        patch.system = [request.system, rules, time, advice].filter(Boolean).join("\n\n");
+        // Providers cache by prompt prefix. Keep the system prompt byte-stable for
+        // the whole run and send one-off notes as a trailing system message, so a
+        // note never invalidates the history that precedes it.
+        patch.system = [request.system, rules].filter(Boolean).join("\n\n");
+        const note = [time, advice].filter(Boolean).join("\n\n");
         const messages = compactContext(request.messages);
-        if (messages) patch.messages = messages;
+        if (note) {
+          patch.messages = [...(messages ?? request.messages), { role: "system", id: crypto.randomUUID(), content: note }];
+        } else if (messages) patch.messages = messages;
       }
       return { outcome: "continue", patch };
     }

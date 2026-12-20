@@ -59,3 +59,24 @@ test("benchmark preflight only checks actual actions of the active session", () 
   expect(rejection("write", { path: "main.py", content: 'subprocess.run(["gnuchess"])' })).toBeDefined();
   expect(rejection("edit", { path: "x.py", old: "Stockfish()", new: "solve()" })).toBeUndefined();
 });
+
+test("the system prompt stays byte-stable and one-off notes trail the history", () => {
+  const run = new Oneshot(new RunBudget(900));
+  const user = { role: "user", id: "01955d63-7f08-7725-81f9-000000000001", parts: [{ type: "text", text: "Write out.txt" }] };
+  const reply = { role: "assistant", id: "01955d63-7f08-7725-81f9-000000000002", agent: "a", model: "m/x", parts: [] };
+  const call = (messages: unknown[]) => run.handle(chat, { ...initial, request: { system: "host rules", messages } }) as
+    { patch: { system: string; messages?: { role: string; content?: string }[] } };
+  const first = call([user]).patch;
+  expect(first.system).toBe("host rules\n\n" + rules);
+  expect(first.messages?.at(-1)).toMatchObject({ role: "system" });
+  expect(first.messages?.at(-1)?.content).toContain("first validated");
+  expect(first.messages?.slice(0, -1)).toEqual([user]);
+  run.handle(before, { session: "s", tool: "write", call: "w", input: { path: "out.txt", content: "x" } });
+  run.handle(after, { session: "s", tool: "write", call: "w", input: { path: "out.txt", content: "x" }, result: { status: "ok", output: { ok: true } } });
+  const second = call([user, reply]).patch;
+  expect(second.system).toBe(first.system);
+  expect(second.messages?.at(-1)?.content).toContain("receipt alone");
+  const third = call([user, reply]).patch;
+  expect(third.system).toBe(first.system);
+  expect(third.messages).toBeUndefined();
+});
