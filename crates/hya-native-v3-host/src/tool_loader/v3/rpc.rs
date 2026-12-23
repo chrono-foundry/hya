@@ -44,6 +44,12 @@ pub(super) fn call_opts(interface_id: u32, method_id: u32, encoding: u32) -> Cal
     }
 }
 
+/// One-shot prepared extension event capability redeemable in `SessionStore.AppendBatch`.
+pub(super) struct Prepared {
+    pub(super) issuer: Weak<Mutex<()>>,
+    pub(super) event: hya_domain::domain::Event,
+}
+
 /// A terminal reply. Status detail uses the original call's encoding.
 #[derive(Debug)]
 pub struct Reply {
@@ -151,6 +157,23 @@ pub struct HostRpc {
     pub interfaces: Vec<(&'static str, u32, u32)>,
     /// Handler for granted interfaces.
     pub dispatch: Option<Arc<HostDispatch>>,
+    /// Per-generation prepared-event issuer shared across `SessionStore`,
+    /// `ExtensionRegistry`, and `CapabilityDirectory`.
+    pub(super) prepared_commit: Arc<Mutex<()>>,
+}
+
+impl HostRpc {
+    /// Create a new [`HostRpc`] with a fresh prepared-event commit issuer.
+    pub fn new(
+        interfaces: Vec<(&'static str, u32, u32)>,
+        dispatch: Option<Arc<HostDispatch>>,
+    ) -> Self {
+        Self {
+            interfaces,
+            dispatch,
+            prepared_commit: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -301,19 +324,46 @@ impl Incoming {
 
     /// A reverse hya-bus request borrows the scope of a live session call
     /// on this very endpoint. Neither the payload nor the plugin supplies its session.
+    #[cfg(test)]
     pub(super) fn bus_context(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(false)
+    }
+
+    /// Build a [`BusContext`] for `CapabilityDirectory` dispatch.
+    ///
+    /// Unknown or expired non-zero `context_token`s are always rejected with
+    /// `STATUS_PERMISSION_DENIED`. Sessionless calls (`context_token == 0` or
+    /// a live scope with `session == None`) produce `BusContext { session: None, .. }`
+    /// so `16@2` system-mount calls (`hya.api/*`, `hya.hook/*`) work from
+    /// `Service::start()` and global handlers while exact-contract / session-scoped
+    /// methods still require `Some(session)`.
+    pub(super) fn bus_context_opt(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(true)
+    }
+
+    fn bus_context_inner(&self, allow_sessionless: bool) -> Result<super::BusContext, CallError> {
         let token = self.options.context_token;
-        if token == 0 {
-            return Err(ffi::STATUS_PERMISSION_DENIED.into());
-        }
-        let (session, parent_deadline, cancel) = {
+        let (session, parent_deadline, cancel, stack_cursor, mount_point) = if token == 0 {
+            if !allow_sessionless {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
+            (None, 0, CancellationToken::new(), 0, None)
+        } else {
             let mut scopes = lock(&self.endpoint.scopes);
             let scope = scopes
                 .get_mut(&token)
                 .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
-            let session = scope.session.ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+            if !allow_sessionless && scope.session.is_none() {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
             let cancel = scope.bus_lifetime.get_or_insert_default().child_token();
-            (session, scope.deadline_mono_ns, cancel)
+            (
+                scope.session,
+                scope.deadline_mono_ns,
+                cancel,
+                scope.stack_cursor,
+                scope.mount_point.clone(),
+            )
         };
         let mut st = lock(&self.inner.state);
         if st.cancelled || st.terminal {
@@ -329,6 +379,8 @@ impl Incoming {
             session,
             deadline_mono_ns,
             cancel,
+            stack_cursor,
+            mount_point,
         })
     }
 
@@ -444,6 +496,48 @@ impl Incoming {
 
     pub(crate) fn host_handle(&self, id: ffi::Handle) -> Option<HostObject> {
         self.inner.handles.get(id)
+    }
+
+    /// Mint a one-shot [`PreparedEvent`] capability redeemable in `SessionStore.AppendBatch`.
+    pub(super) fn mint_prepared_event<M>(
+        &self,
+        prepared_commit: &Arc<Mutex<()>>,
+        out: &mut Packet<M, super::Attachment>,
+        event: hya_domain::domain::Event,
+    ) -> Result<hya_native_v3_wire::wire::host::PreparedEvent, CallError> {
+        let hya_domain::domain::Event::Extension { session, .. } = &event else {
+            return Err(CallError {
+                code: ffi::STATUS_INVALID_ARGUMENT,
+                message: "only extension events may be offered".into(),
+                detail: Vec::new(),
+            });
+        };
+        let encoded = hya_native_v3_wire::codec::encode_event(out, &event)?;
+        let ts = session.to_string();
+        let grant = Prepared {
+            issuer: Arc::downgrade(prepared_commit),
+            event,
+        };
+        let tok = self
+            .export_handle(Arc::new(grant))
+            .ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        Ok(hya_native_v3_wire::wire::host::PreparedEvent {
+            event: Some(encoded),
+            capability: Some(hya_native_v3_wire::wire::PreparedEventCapability {
+                token: tok.handle_id,
+            }),
+            session: ts,
+        })
+    }
+
+    /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    pub(super) fn open_bus_conduit(
+        &self,
+        cfg: ffi::ConduitConfig,
+    ) -> Result<(ffi::ConduitHandle, super::Conduit), ffi::StatusCode> {
+        let id = self.endpoint.conduits.reserve(cfg)?;
+        let conduit = self.endpoint.conduits.take(id)?;
+        Ok((id, conduit))
     }
 
     /// Wait for advisory cancellation.
@@ -958,11 +1052,35 @@ impl Outbound {
     pub(super) fn invoke_scoped(
         self: &Arc<Self>,
         id: u64,
+        opts: CallOptions,
+        payload: Payload,
+        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
+        scope: Option<Scope>,
+        teardown: bool,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with_mode(id, opts, payload, frame, scope, teardown, false)
+    }
+
+    pub(super) fn invoke_scoped_capability(
+        self: &Arc<Self>,
+        id: u64,
+        opts: CallOptions,
+        payload: Payload,
+        scope: Scope,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.invoke_with_mode(id, opts, payload, None, Some(scope), false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_with_mode(
+        self: &Arc<Self>,
+        id: u64,
         mut opts: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
         scope: Option<Scope>,
         teardown: bool,
+        allow_scoped_capability: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let run = crate::tool::deadline::context();
         scope::apply_run(&mut opts, run.deadline());
@@ -980,8 +1098,11 @@ impl Outbound {
             }
             let req = EncodedPayload::new(payload, &self.slabs)?;
             // Publish the scope before making the call visible to cancel/close.
+            // Pure CapabilityProvider calls receive EXECUTE_ONLY; Scoped mounts
+            // receive a session-scoped context_token inheriting write-set fence.
             let scope = if opts.interface_id
                 == hya_native_v3_wire::dispatch::bundle::capability_provider::ID
+                && !allow_scoped_capability
             {
                 opts.context_token = EXECUTE_ONLY | id;
                 None

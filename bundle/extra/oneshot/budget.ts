@@ -11,6 +11,15 @@ function wait(input: unknown): input is { op: "wait"; timeout?: number; ids?: st
     && (input.ids === undefined || Array.isArray(input.ids) && input.ids.every(id => typeof id === "string"));
 }
 
+function foregroundBash(input: unknown): input is Row & { command: string; timeout?: number } {
+  return row(input) && input.background !== true && !input.service && !input.tty
+    && typeof input.command === "string"
+    && keys(input, ["command", "background", "tty", "service", "timeout", "cwd", "notify"])
+    && (input.cwd === undefined || typeof input.cwd === "string")
+    && (input.notify === undefined || input.notify === "")
+    && (input.timeout === undefined || (integer(input.timeout) && input.timeout >= 1 && input.timeout <= 86400));
+}
+
 // Compare exact invocations. Never rewrite shell text or conflate cwd, terminal,
 // service, notification or lifetime settings. The key lives only in this process.
 function launchKey(input: unknown): string | undefined {
@@ -65,6 +74,12 @@ function estimate(samples: Sample[], now: number): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
+function appendNote(output: Row, note: string): Row {
+  if (typeof output.output !== "string") return output;
+  const sep = output.output.length > 0 && !output.output.endsWith("\n") ? "\n" : "";
+  return { ...output, output: output.output + sep + note };
+}
+
 export class RunBudget {
   private readonly origin: number;
   private readonly reserve: number;
@@ -80,6 +95,7 @@ export class RunBudget {
   private toolMs = 0;
   private overlapMs = 0;
   private shortened = 0;
+  private shortenedFg = 0;
   private duplicates = 0;
   private completed = 0;
   private warned = false;
@@ -116,7 +132,26 @@ export class RunBudget {
     // one fifth to two fifths, so preserve the *original* implicit cap.
     const host = Math.floor(this.totalSeconds / 5 * (explicit ? 2 : 1));
     const limit = Math.max(0, Math.min(120, host, remaining - this.reserve));
-    return { remaining, limit };
+    return { remaining, host, limit };
+  }
+
+  private syncRunningJobs(runningJobs: unknown, active: Set<string>) {
+    if (!Array.isArray(runningJobs)) return;
+    const liveIds = new Set(runningJobs.filter((id): id is string => typeof id === "string"));
+    this.uncertainJobs = [...liveIds].some(id => !this.jobs.has(id));
+    for (const id of [...this.jobs.keys()]) {
+      if (!liveIds.has(id) && this.jobs.delete(id)) {
+        this.completed++;
+        active.delete(id);
+      }
+    }
+  }
+
+  private takeReserveWarning(at: number): string | undefined {
+    const { remaining } = this.limits(at);
+    if (this.warned || remaining > this.reserve) return;
+    this.warned = true;
+    return `[oneshot] Only ${remaining}s remain. Check existing outputs, finish corrections and verify delivery now. Avoid new long jobs.`;
   }
 
   before(tool: string, input: unknown, call?: string): { input: unknown; veto?: string } {
@@ -143,12 +178,24 @@ export class RunBudget {
         adjusted = { ...input, timeout: limit };
         this.shortened++;
       }
+    } else if (tool === "bash" && foregroundBash(input)) {
+      const { remaining, host } = this.limits(at, input.timeout !== undefined);
+      if (remaining > 0) {
+        const hostCap = Math.max(1, host);
+        const fgCap = remaining > this.reserve
+          ? Math.max(1, Math.min(hostCap, Math.max(Math.min(15, remaining), remaining - this.reserve)))
+          : Math.max(1, Math.min(30, hostCap, Math.max(1, Math.floor(remaining / 2))));
+        if ((input.timeout ?? 120) > fgCap) {
+          adjusted = { ...input, timeout: fgCap };
+          this.shortenedFg++;
+        }
+      }
     }
     if (call) this.calls.set(call, { waiting, launch });
     return { input: adjusted };
   }
 
-  after(tool: string, input: unknown, output: unknown, call?: string): unknown {
+  after(tool: string, input: unknown, output: unknown, call?: string, runningJobs?: unknown): unknown {
     const at = this.tick();
     this.firstResult ??= at;
     this.lastResult = at;
@@ -156,25 +203,29 @@ export class RunBudget {
     const background = tool === "bash" && row(input) && input.background === true && !input.service;
     if (!row(output) || !row(output.metadata) || typeof output.output !== "string") {
       if (background && output !== undefined) this.uncertainJobs = true;
+      this.syncRunningJobs(runningJobs, new Set());
       return output;
     }
+    let result: Row = output;
     const data = output.metadata;
+    const active = new Set<string>();
     if (tool === "read") {
       for (const job of this.jobs.values()) {
         if (job.path === data.path) observeLog(job, data, output.output, at);
       }
-      return output;
+      this.syncRunningJobs(runningJobs, active);
+      const warn = this.takeReserveWarning(at);
+      return warn ? appendNote(result, warn) : result;
     }
-    const active = new Set<string>();
     if (tool === "bash") {
       const key = launchKey(input), id = data.jobId;
-      if (!key || data.background !== true || data.tty !== false || data.service !== false
-        || typeof data.logPath !== "string" || typeof id !== "string" || !id || output.job_id !== id) {
-        if (background) this.uncertainJobs = true;
-        return output;
+      if (key && data.background === true && data.tty === false && data.service === false
+          && typeof data.logPath === "string" && typeof id === "string" && id && output.job_id === id) {
+        this.jobs.set(id, { key, path: data.logPath, offset: 1, samples: [] });
+        active.add(id);
+      } else if (background) {
+        this.uncertainJobs = true;
       }
-      this.jobs.set(id, { key, path: data.logPath, offset: 1, samples: [] });
-      active.add(id);
     } else if (tool === "job" && row(input) && (input.op === "list" || input.op === "stop" || input.op === "wait")
         && Array.isArray(data.jobs)) {
       if (input.op === "list") this.uncertainJobs = false;
@@ -190,17 +241,22 @@ export class RunBudget {
         } else if (entry.running === true) active.add(entry.id);
       }
     }
-    if (!active.size) return output;
-    const { remaining, limit } = this.limits(at);
-    const summaries = [...active].map(id => {
-      const job = this.jobs.get(id)!;
-      const progress = job.samples.at(-1)?.percent;
-      const eta = estimate(job.samples, at);
-      const forecast = eta === null ? "unknown" : `~${eta}s${eta > remaining - this.reserve ? " (past reserve)" : ""}`;
-      return `${id} read offset=${job.offset}, progress=${progress === undefined ? "unknown" : progress + "%"}, ETA=${forecast}`;
-    });
-    const receipt = `[oneshot] ${remaining}s left, reserve ${this.reserve}s for delivery, next wait at most ${limit}s. ${summaries.join("; ")}. Check saved outputs before waiting. Progress does not verify delivery.`;
-    return { ...output, output: output.output + "\n" + receipt };
+    this.syncRunningJobs(runningJobs, active);
+    if (active.size) {
+      const { remaining, limit } = this.limits(at);
+      const summaries = [...active].map(id => {
+        const job = this.jobs.get(id)!;
+        const progress = job.samples.at(-1)?.percent;
+        const eta = estimate(job.samples, at);
+        const forecast = eta === null ? "unknown" : `~${eta}s${eta > remaining - this.reserve ? " (past reserve)" : ""}`;
+        return `${id} read offset=${job.offset}, progress=${progress === undefined ? "unknown" : progress + "%"}, ETA=${forecast}`;
+      });
+      const receipt = `[oneshot] ${remaining}s left, reserve ${this.reserve}s for delivery, next wait at most ${limit}s. ${summaries.join("; ")}. Check saved outputs before waiting. Progress does not verify delivery.`;
+      result = appendNote(result, receipt);
+    }
+    const warn = this.takeReserveWarning(at);
+    if (warn) result = appendNote(result, warn);
+    return result;
   }
 
   jobsPending(): boolean | undefined {
@@ -212,16 +268,19 @@ export class RunBudget {
     return Math.min(1, this.tick() / (1000 * this.totalSeconds));
   }
 
-  checkpoint(): string {
+  onChat(): void {
     const at = this.tick();
     this.firstChat ??= at;
     // A later hook may have vetoed a call without an after hook. The next
     // model round ends the pending-launch scope. Confirmed jobs persist.
     this.calls.clear();
-    const { remaining } = this.limits(at);
-    if (this.warned || remaining > this.reserve) return "";
-    this.warned = true;
-    return `Only ${remaining}s remain. Check existing outputs, finish corrections and verify delivery now. Avoid new long jobs.`;
+  }
+
+  checkpoint(): string {
+    const at = this.tick();
+    this.firstChat ??= at;
+    this.calls.clear();
+    return this.takeReserveWarning(at) ?? "";
   }
 
   // Monotonic milestones from run start, disjoint wall time and overlap.
@@ -239,7 +298,8 @@ export class RunBudget {
       ...(this.lastResult === undefined || this.calls.size ? {} : { sinceLastResultMs: at - this.lastResult }),
       toolMs: this.toolMs, waitMs: this.waitMs, overlapMs: this.overlapMs,
       outsideToolsMs: at - this.elapsedMs - this.toolMs - this.waitMs,
-      shortenedWaits: this.shortened, duplicateLaunchesAvoided: this.duplicates,
+      shortenedWaits: this.shortened, shortenedForegroundTimeouts: this.shortenedFg,
+      duplicateLaunchesAvoided: this.duplicates,
       observedCompletions: this.completed, unconfirmedJobs: this.jobs.size,
     };
   }

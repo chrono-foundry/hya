@@ -18,7 +18,10 @@ use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
-use hya_engine::core_kernel::kernel::round_retry::{self as retry, RoundRetry};
+use hya_engine::core_kernel::kernel::{
+    effort_fallback::{self as effort_fb, EffortFallback},
+    round_retry::{self as retry, RoundRetry},
+};
 
 const POLL: Duration = Duration::from_millis(250);
 struct HeadlessRt {
@@ -435,15 +438,23 @@ pub(crate) async fn create_turn_awaiting_work(
     sdk: &Sdk,
     session: &str,
     kind: pb::create_turn_request::Kind,
+    client_message_id: Option<String>,
 ) -> std::result::Result<Option<pb::TurnInfo>, SdkError> {
     let req = pb::CreateTurnRequest {
         session: session.into(),
         kind: Some(kind),
         await_background_work: true,
+        client_message_id,
     };
     match sdk.create_turn_request(&req).await {
+        // Only the field such a daemon names as unknown counts: its message
+        // lists every field it knows after that, so another unknown field
+        // mentions this one too.
         Err(SdkError::Api { code, message })
-            if code == "invalid_argument" && message.contains("awaitBackgroundWork") =>
+            if code == "invalid_argument"
+                && ["awaitBackgroundWork", "await_background_work"]
+                    .iter()
+                    .any(|f| message.contains(&format!("unknown field `{f}`"))) =>
         {
             Ok(None)
         }
@@ -551,30 +562,45 @@ fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
     else {
         return None;
     };
-    RoundRetry::parse(bundle, kind, payload)
-        .filter(|_| *s == session)
-        .map(retry_text)
+    if *s != session {
+        return None;
+    }
+    if let Some(r) = RoundRetry::parse(bundle, kind, payload) {
+        return Some(retry_text(r));
+    }
+    EffortFallback::parse(bundle, kind, payload).map(|fb| format!("hya: {}", fb.summary()))
 }
 
 fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
     let Some(pb::stream_event::Payload::ExtensionEvent(x)) = &ev.payload else {
         return None;
     };
-    if x.bundle != retry::BUNDLE || x.kind != retry::KIND {
-        return None;
-    }
     let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
-    RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text)
+    if x.bundle == retry::BUNDLE && x.kind == retry::KIND {
+        return RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text);
+    }
+    if x.bundle == effort_fb::BUNDLE && x.kind == effort_fb::KIND {
+        return EffortFallback::parse(&x.bundle, &x.kind, &payload)
+            .map(|fb| format!("hya: {}", fb.summary()));
+    }
+    None
 }
 
-/// Prints retry lines for `session` from the live bus until aborted.
+/// Prints retry lines for `session` from the live bus until `done`, then the
+/// ones already queued.
 fn print_retries(
     mut rx: broadcast::Receiver<Envelope>,
     session: SessionId,
+    done: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let event = tokio::select! {
+                biased;
+                e = rx.recv() => e,
+                () = done.cancelled() => break,
+            };
+            match event {
                 Ok(e) => {
                     if let Some(l) = retry_line(&e, session) {
                         eprintln!("{l}");
@@ -585,6 +611,18 @@ fn print_retries(
             }
         }
     })
+}
+
+/// Prints the retry lines `session` recorded after `since` and returns the
+/// next cursor.
+async fn print_remote_retries(sdk: &Sdk, session: &str, since: u64) -> u64 {
+    let Ok(r) = sdk.list_events(session, since).await else {
+        return since;
+    };
+    for l in r.events.iter().filter_map(remote_retry_line) {
+        eprintln!("{l}");
+    }
+    r.next_seq.max(since)
 }
 
 async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>, u64)> {
@@ -607,6 +645,7 @@ async fn routed_exec(
     cont: bool,
 ) -> Result<()> {
     let (sdk, wd) = sdk_client(url)?;
+    let created = session.is_none() && !cont;
     let id = if let Some(ex) = session {
         ex
     } else if cont {
@@ -644,9 +683,12 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
-    // Text mode reports only this run's retries, not a resumed session's history.
+    // Text mode reports only this run's retries, not a resumed session's
+    // history. Creating the session can already lower its effort.
     let mut retries_since = if json {
         None
+    } else if created {
+        Some(0)
     } else {
         Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
     };
@@ -657,7 +699,7 @@ async fn routed_exec(
     // The server keeps the turn open until the jobs and subagents it starts
     // have reported, as `exec` waits for them in process; an older daemon
     // ends it with the model's reply.
-    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone())
+    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone(), None)
         .await
         .map_err(sdk_err)?
     {
@@ -675,13 +717,8 @@ async fn routed_exec(
             }
             p.out.flush()?;
             since = next;
-        } else if let Some(from) = retries_since
-            && let Ok(r) = sdk.list_events(&id, from).await
-        {
-            for l in r.events.iter().filter_map(remote_retry_line) {
-                eprintln!("{l}");
-            }
-            retries_since = Some(r.next_seq.max(from));
+        } else if let Some(from) = retries_since {
+            retries_since = Some(print_remote_retries(&sdk, &id, from).await);
         }
         asks.reject_pending(&sdk).await;
         tokio::select! {
@@ -707,6 +744,9 @@ async fn routed_exec(
             }
         }
     };
+    if let Some(from) = retries_since {
+        print_remote_retries(&sdk, &id, from).await;
+    }
     let failed = info.state == pb::TurnState::Failed as i32;
     if let Some(mut p) = printer.take() {
         for e in &replay_remote(&sdk, &id, since).await?.0 {
@@ -949,10 +989,10 @@ async fn cmd_exec(
             let rx = eng
                 .bus()
                 .subscribe_filtered(std::sync::Arc::new(move |e: &Envelope| {
-                    matches!(&e.event, Event::Extension { session: s, bundle, kind, .. }
-                    if *s == session && bundle == retry::BUNDLE && kind == retry::KIND)
+                    retry_line(e, session).is_some()
                 }));
-            print_retries(rx, session)
+            let done = CancellationToken::new();
+            (print_retries(rx, session, done.clone()), done)
         });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
@@ -960,8 +1000,9 @@ async fn cmd_exec(
                 run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
             })
             .await;
-        if let Some(t) = retries {
-            t.abort();
+        if let Some((task, done)) = retries {
+            done.cancel();
+            let _ = task.await;
         }
         let stopped = stop.is_some();
         sigs.guard_drain(&es, stopped, shutdown_background_jobs)

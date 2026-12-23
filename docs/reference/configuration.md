@@ -57,7 +57,7 @@ reasoning = "medium"
 | `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
 | `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
 | `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
-| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. |
 | `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
 | `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
 | `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |
@@ -65,6 +65,7 @@ reasoning = "medium"
 | `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). Use `roles`; top-level `categories` is not accepted. |
 | `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
+| `bus` | `table` | `{mounts = {}, routes = []}` | Unified `hya-bus` mount policy (`[bus.mounts."<point>"]` owner/priority/order/disable and `[[bus.routes]]` cross-bundle route rules). |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
 | `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`) and optional Jev classifier settings. |
@@ -100,6 +101,41 @@ disable = ["hya/network", "hya/session-title"]
 ### `bundles.session_idle_secs`
 
 `bundles.session_idle_secs` (`u64`, default `3600`) sets how many seconds a session tree must remain idle before its next root turn automatically activates newly published stateless bundles (`0` activates after any idle pause; `/reload` activates immediately when idle).
+
+### `bus`
+
+Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges recursively across base `config.toml`, `profiles/*.toml`, and trusted project `.hya/config.toml` / `.hya/config.local.toml` and hot-reloads on save. When `$HYA_BUS_POLICY` points to an absolute JSON policy file on the host, its rules act as the highest-priority administrator lock above `[bus]`.
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+# 1. Target-level ExclusiveStack ownership & priority
+[bus.mounts."hya.tool/read"]
+owner = "acme/semantic-read"
+priority = { "acme/semantic-read" = 100, "other/fast-read" = 50 }
+
+# 2. OrderedPipeline ordering & provider disabling
+[bus.mounts."hya.hook/tool.execute.before"]
+order = ["hya/direct-shell", "acme/audit-guard"]
+disable = ["noisy/plugin"]
+
+# 3. Cross-bundle route overrides (manifest-declared consumes are allowed by default)
+[[bus.routes]]
+caller = "acme/inspector"
+target = "hya.api/workspace-files"
+action = "allow" # "allow" | "deny" | "discover_only"
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `bus.mounts."<point>".owner` | `string` | — | Explicitly pin a provider ID (`publisher/name` or `builtin`) to the top of an `ExclusiveStack` mount point. |
+| `bus.mounts."<point>".priority` | `map<string, i32>` | `{}` | Per-provider priority overrides within an `ExclusiveStack` mount point (higher wins). |
+| `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit execution order for an `OrderedPipeline` mount point. |
+| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs disabled on this mount point. |
+| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or glob pattern. |
+| `bus.routes[].target` | `string` | **Required** | Target mount point or glob pattern. |
+| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision (`deny` pierces active session snapshots immediately). |
 
 ### Roles & `agents.<id>`
 
@@ -237,6 +273,26 @@ ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,
 end the turn at once with the provider's message.
 
+A request rejected because the model does not support its thinking effort is
+sent again at once with the next lower level, without using up a retry. The
+session records a `hya/engine` `effort_fallback` event: the TUI shows a warning
+in the transcript, ACP editors receive a warning notice, and `hya exec` prints a
+line to stderr. See
+[Unsupported effort levels](../guide/models-and-auth.md#unsupported-effort-levels).
+
+#### `effort_fallback` event
+
+Clients receive it as a `StreamEvent.extensionEvent` with the payload
+`{ model, requested_effort, effective_effort, reason }`: the model reference
+without its `#effort` suffix, the requested level, the level sent instead
+(`none` when no effort is sent and the provider's default applies), and the
+provider's error (at most 300 characters), or a fixed text when the model's
+catalog row excludes the level. `model` can be a failover model rather than the session's own.
+Creating or updating a session with an effort its model does not list records
+it too. `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` records no
+event: its response has the level that was saved. In Rust, read the event with
+`hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
+
 ### `catalog_scopes`
 
 Bound cached Directory/Project catalog overlays and in-memory folded session projections (see [Limits & Tuning](../advanced/tuning.md)):
@@ -330,7 +386,7 @@ webfetch = { enabled = false }
 ### Project `.hya/config.toml` & `.hya/config.local.toml`
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project):
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, `bus`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
   - Neither file can select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`. A bypass preset set in your own base config still applies when a Project file selects a profile without a preset.

@@ -5,6 +5,7 @@ pub(crate) mod bundle_sessions;
 #[cfg(test)]
 mod event_publication_tests;
 mod events;
+mod executions;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
@@ -36,9 +37,15 @@ mod session_hooks;
 mod session_instructions_tests;
 pub(super) mod session_state;
 mod sidecars;
+#[cfg(test)]
+mod steer_answer_tests;
+#[cfg(test)]
+mod steer_key_tests;
 pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 pub(super) mod shell;
+mod steering;
+pub use steering::SteerOutcome;
 mod stream_governor;
 mod stream_round;
 mod summary;
@@ -57,6 +64,7 @@ mod effort;
 mod history;
 mod model_probe;
 mod services;
+mod unbound_stream;
 
 use crate::core_kernel::{CoreError, kernel::round::CompleteText};
 use crate::engine::generation::publish_generation;
@@ -165,6 +173,8 @@ impl SessionEngine {
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
+        let executions = Arc::new(executions::ExecutionSupervisor::default());
+        turn_gate.jobs.bind_executions(executions.clone());
         let providers = ProviderSnapshot::initial(providers);
         let hooks = Arc::new(HookChain::default());
         let model_categories = Arc::new(CategoryRegistry::default());
@@ -235,6 +245,7 @@ impl SessionEngine {
             fenced_sidecars: Arc::default(),
             runtime_owner: OwnerRunId::new(),
             turn_gate,
+            executions,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
@@ -341,6 +352,22 @@ impl SessionEngine {
             })
         });
         previous.id + 1
+    }
+
+    /// Publish updated `[bus.mounts]` policies into the live `BusMountTable` and
+    /// advance catalog invalidations so idle sessions pick up the new
+    /// `SnapshotDirectory` / `BusMountTable` atomically at their next turn-idle
+    /// boundary while active turns remain strictly pinned.
+    pub fn publish_bus_policy_reload(
+        &self,
+        policies: std::collections::BTreeMap<
+            String,
+            crate::engine::mount_table::MountPolicyOverride,
+        >,
+    ) -> Result<hya_domain::domain::ConfigGeneration, crate::engine::RuntimeRefreshError> {
+        let gen_ = self.runtime.publish_bus_policies(policies)?;
+        self.scope_invalidations.advance();
+        Ok(gen_)
     }
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
         self.model_fallbacks = model_fallbacks(f);

@@ -18,6 +18,8 @@ test("protocol checks and old hosts have no opt-in, regardless of prompt or ambi
     expect(disabled.handle(before, job)).toEqual({ outcome: "continue", input });
   }
   expect(offlineBudget(["--offline-run", "900", "123"])?.timing().startupMs).toBeGreaterThanOrEqual(123);
+  const init = new Oneshot().handle("initialize") as { mounts: unknown[] };
+  expect(init.mounts.length).toBe(3);
 });
 
 test("only one fresh root can activate, other roots and children pass through", () => {
@@ -28,13 +30,14 @@ test("only one fresh root can activate, other roots and children pass through", 
   const first = JSON.stringify(run.handle(chat, initial));
   expect(first).toContain("host rules");
   expect(first).toContain("Offline benchmark rules");
-  expect(first).toContain("first validated");
+  expect(first).toContain("first validated version");
+  expect(first).toContain("receipt alone cannot confirm delivery");
   expect(run.handle(chat, { ...initial, root_session: "s2", session: "s2" })).toEqual(passthrough);
   expect(run.handle(before, { ...job, session: "child" })).toEqual({ outcome: "continue", input });
   expect(run.handle(before, job)).toEqual({ outcome: "continue", input: { ...input, timeout: 120 } });
   const failure = { status: "err", message: "cancelled" };
   expect(run.handle(after, { ...job, result: failure })).toEqual({ outcome: "continue", result: failure });
-  expect(rules).toContain("Serialize dependent");
+  expect(rules).toContain("Serialize dependent".toLowerCase());
 });
 
 test("benchmark preflight only checks actual actions of the active session", () => {
@@ -60,23 +63,61 @@ test("benchmark preflight only checks actual actions of the active session", () 
   expect(rejection("edit", { path: "x.py", old: "Stockfish()", new: "solve()" })).toBeUndefined();
 });
 
-test("the system prompt stays byte-stable and one-off notes trail the history", () => {
+test("zero retroactive message mutation across turns, tool receipts, and completion-check persistence", () => {
   const run = new Oneshot(new RunBudget(900));
-  const user = { role: "user", id: "01955d63-7f08-7725-81f9-000000000001", parts: [{ type: "text", text: "Write out.txt" }] };
-  const reply = { role: "assistant", id: "01955d63-7f08-7725-81f9-000000000002", agent: "a", model: "m/x", parts: [] };
-  const call = (messages: unknown[]) => run.handle(chat, { ...initial, request: { system: "host rules", messages } }) as
-    { patch: { system: string; messages?: { role: string; content?: string }[] } };
+  const user = { role: "user", id: "01955d63-7f08-7725-81f9-000000000001", parts: [{ type: "text", text: "out.txt must be exactly 4 bytes." }] };
+  const reply1 = { role: "assistant", id: "01955d63-7f08-7725-81f9-000000000002", agent: "a", model: "m/x", parts: [] };
+  const cc = {
+    role: "system",
+    id: "01955d63-7f08-7725-81f9-000000000003",
+    content: "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n1. Re-read...",
+  };
+  const reply2 = { role: "assistant", id: "01955d63-7f08-7725-81f9-000000000004", agent: "a", model: "m/x", parts: [] };
+
+  const call = (messages: unknown[]) => run.handle(chat, { ...initial, request: { system: "host rules", tools: [{ name: "bash" }], messages } }) as
+    { patch: { system: string; messages?: { role: string; id?: string; content?: string }[] } };
+
+  // Request 1: static system prompt only; zero transient opening messages appended!
   const first = call([user]).patch;
   expect(first.system).toBe("host rules\n\n" + rules);
-  expect(first.messages?.at(-1)).toMatchObject({ role: "system" });
-  expect(first.messages?.at(-1)?.content).toContain("first validated");
-  expect(first.messages?.slice(0, -1)).toEqual([user]);
-  run.handle(before, { session: "s", tool: "write", call: "w", input: { path: "out.txt", content: "x" } });
-  run.handle(after, { session: "s", tool: "write", call: "w", input: { path: "out.txt", content: "x" }, result: { status: "ok", output: { ok: true } } });
-  const second = call([user, reply]).patch;
+  expect(first.messages).toBeUndefined();
+
+  // Read receipt produces verification delta inside tool.execute.after (persisted by host), never a transient chat.params note.
+  run.handle(before, { session: "s", tool: "read", call: "r1", input: { path: "out.txt" } });
+  const afterRead = run.handle(after, {
+    session: "s",
+    tool: "read",
+    call: "r1",
+    input: { path: "out.txt" },
+    running_jobs: [],
+    result: {
+      status: "ok",
+      output: {
+        output: "ab",
+        metadata: { path: "/work/out.txt", lineStart: 1, lineEnd: 1, totalLines: 1, truncated: false, nextOffset: null },
+      },
+    },
+  }) as { result: { output: { output: string } } };
+  expect(afterRead.result.output.output).toContain("expected 4, observed 2");
+
+  // Request 2: still zero transient messages, prefix diagnostics show 0 resets.
+  const second = call([user, reply1]).patch;
   expect(second.system).toBe(first.system);
-  expect(second.messages?.at(-1)?.content).toContain("receipt alone");
-  const third = call([user, reply]).patch;
-  expect(third.system).toBe(first.system);
-  expect(third.messages).toBeUndefined();
+  expect(second.messages).toBeUndefined();
+
+  // Request 3 (completion check): advice inserted deterministically after `cc`.
+  const third = call([user, reply1, cc]).patch;
+  expect(third.messages?.length).toBe(4);
+  expect(third.messages?.[3]?.content).toContain("Limit further checks");
+
+  // Request 4 (post-completion-check follow-up): advice remains at index 3 with identical id & content!
+  const fourth = call([user, reply1, cc, reply2]).patch;
+  expect(fourth.messages?.slice(0, 4)).toEqual(third.messages);
+  expect(run.prefixDiagnostics()).toMatchObject({
+    chatCalls: 4,
+    prefixReset: false,
+    prefixResetsTotal: 0,
+    systemStable: true,
+    toolsStable: true,
+  });
 });

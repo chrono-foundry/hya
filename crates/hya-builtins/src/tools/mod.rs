@@ -13,6 +13,8 @@ mod darwin;
 mod grep;
 mod job;
 #[cfg(unix)]
+mod oom;
+#[cfg(unix)]
 pub mod process_group;
 #[cfg(unix)]
 mod process_identity;
@@ -118,6 +120,53 @@ pub fn job_tool() -> Arc<dyn Tool> {
 pub fn skill_tool() -> Arc<dyn Tool> {
     Arc::new(Registered(StandardTool::Skill))
 }
+/// Metadata describing a host built-in tool mounted at `ScopeTier::Builtin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinToolMount {
+    /// Logical mount point (`hya.tool/<name>`).
+    pub point: &'static str,
+    /// Canonical tool name.
+    pub tool_name: &'static str,
+    /// Static maximum effect class for `EffectCeilingGuard`.
+    pub effect_class: EffectClass,
+}
+
+/// Core built-in tools registered as `ScopeTier::Builtin` base nodes.
+///
+/// Reserved kernel tools (`todo` and `rewrite`) are intentionally excluded
+/// because they remain unoverridable kernel-owned operations.
+#[must_use]
+pub fn builtin_tool_mounts() -> Vec<BuiltinToolMount> {
+    use StandardTool::*;
+    [Read, Write, Edit, Bash, Grep, Job, Skill]
+        .into_iter()
+        .filter(|t| !is_reserved(t.name()))
+        .map(|t| {
+            let (point, tool_name, effect_class) = match t {
+                Read => ("hya.tool/read", "read", EffectClass::ReadOnly),
+                Grep => ("hya.tool/grep", "grep", EffectClass::ReadOnly),
+                Skill => ("hya.tool/skill", "skill", EffectClass::ReadOnly),
+                Write => ("hya.tool/write", "write", EffectClass::WorkspaceWrite),
+                Edit => ("hya.tool/edit", "edit", EffectClass::WorkspaceWrite),
+                Bash => ("hya.tool/bash", "bash", EffectClass::ProcessExec),
+                Job => ("hya.tool/job", "job", EffectClass::SessionControl),
+                Todo | Rewrite => unreachable!("reserved kernel tools filtered above"),
+            };
+            BuiltinToolMount {
+                point,
+                tool_name,
+                effect_class,
+            }
+        })
+        .collect()
+}
+
+/// Core internal URI schemes registered as `ScopeTier::Builtin` base nodes.
+#[must_use]
+pub fn builtin_uri_mounts() -> Vec<(&'static str, &'static str)> {
+    vec![("hya.uri/artifact", "artifact"), ("hya.uri/local", "local")]
+}
+
 #[must_use]
 pub fn standard_registry() -> ToolRegistry {
     let reg = ToolRegistry::default();
@@ -175,8 +224,14 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         n => unreachable!("no effects declaration for standard tool {n}"),
     };
     let alias = (tool.name() == BASH).then_some(("shell", AliasVisibility::Hidden));
+    let control = tool.name() == JOB;
+    let resolved = ResolvedTool::new(tool, perm).with_effects(eff);
     registry.register_resolved_builtin(
-        ResolvedTool::new(tool, perm).with_effects(eff),
+        if control {
+            resolved.with_execution_control()
+        } else {
+            resolved
+        },
         alias,
         "hya/bare",
         None,
@@ -571,7 +626,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
-        for (size, blocked) in [(4096, false), (4097, false), (4097, true)] {
+        for (size, blocked) in [(8192, false), (8400, false), (8400, true)] {
             let body = "x".repeat(size);
             fs::write(dir.path().join("log"), &body).unwrap();
             if blocked {
@@ -585,12 +640,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if size == 4096 || blocked {
+            if size == 8192 || blocked {
                 assert_eq!(out["output"], format!("{body}\n[exit code: 0]"));
                 assert!(out["metadata"].get("artifact").is_none());
             } else {
-                assert_eq!(out["metadata"]["originalBytes"], 4097);
-                assert_eq!(out["metadata"]["compressionStrategy"], "ranked");
+                assert_eq!(out["metadata"]["originalBytes"], 8400);
+                assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             }
         }
     }
@@ -644,7 +699,7 @@ mod tests {
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
         let mut ids = Vec::new();
-        for n in [200, 3000] {
+        for n in [400, 3000] {
             let body = (0..n)
                 .map(|i| {
                     if i == n / 2 {
@@ -670,11 +725,14 @@ mod tests {
                 .unwrap();
             let text = out["output"].as_str().unwrap();
             assert!(
-                text.contains("payment timeout") && text.ends_with("[exit code: 3]"),
+                text.starts_with("INFO job=0 payment completed\n")
+                    && text.contains(&format!("INFO job={} payment completed\n", n - 1))
+                    && text.ends_with("[exit code: 3]"),
                 "{text}"
             );
-            assert!(text.len() < 500);
+            assert!(text.len() < 9000);
             assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             let uri = out["metadata"]["artifact"].as_str().unwrap();
             ids.push(uri.strip_prefix("artifact://").unwrap().to_owned());
             let path = out["metadata"]["outputPath"].as_str().unwrap();

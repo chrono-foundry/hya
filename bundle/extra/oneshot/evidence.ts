@@ -13,13 +13,11 @@ function userText(value: unknown): string {
 const reviewPrefix = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.";
 // The headless kernel projects a transient notice as a user message on the
 // bare route and as a system message on configured agents.
-function reviewNotice(message: unknown): boolean {
+export function reviewNotice(message: unknown): boolean {
   const { role, content } = object(message);
   const text = role === "system" && typeof content === "string" ? content : userText(message);
   return text.split("\n", 1)[0] === reviewPrefix;
 }
-const opening = "For requested files, save the first validated version at the authorized destination and check it there before experimenting on a copy. Check literal requirements separately from behavior. Prefer a public independent reference on identical inputs, then exhaustive small cases, boundaries or invariants. Samples and self-tests alone cannot prove completeness.";
-const delivery = "A receipt alone cannot confirm delivery. For requested files, keep the first passing version at the required path and verify it there before experimenting separately.";
 
 const utf8 = new TextEncoder();
 function lineCount(text: string): number {
@@ -112,9 +110,14 @@ type Observation = {
   // A public reference must not silently evolve with the candidate.
   reference?: { baseline?: string; written: boolean };
 };
-type Options = { elapsedFraction?: number; jobsPending?: boolean };
+type Options = { jobsPending?: boolean };
+export type ReviewInsertion = {
+  afterIndex: number;
+  message: { role: "system"; id: string; content: string };
+};
+
 function readOnly(tool: unknown): boolean {
-  return tool === "read" || tool === "grep" || tool === "todo" || tool === "skill";
+  return tool === "read" || tool === "grep" || tool === "ls" || tool === "glob" || tool === "find" || tool === "todo" || tool === "skill";
 }
 
 /** The owner limits this state to one offline run. Only read receipts supply evidence. */
@@ -123,11 +126,8 @@ export class Evidence {
   private files = new Map<string, Observation>();
   private reads = new Map<string, string>();
   private shown = new Map<Check, string>();
+  private reviews = new Map<string, { id: string; content: string }>();
   private opened = false;
-  private wrote = false;
-  private shell = false;
-  private reminded = false;
-  private reviewed = false;
 
   constructor(publicTask?: string) {
     if (publicTask) this.initialize(publicTask);
@@ -157,6 +157,40 @@ export class Evidence {
     }
   }
 
+  private collectDifferences(review: boolean): string[] {
+    const differences: string[] = [];
+    for (const check of this.checks) {
+      const file = this.files.get(check.path)!;
+      const ref = check.reference ? this.files.get(check.reference)! : undefined;
+      const unavailable = file.text === undefined || (ref && (ref.text === undefined || ref.absolute === file.absolute));
+      const changed = ref?.reference && (ref.reference.written || ref.reference.baseline !== ref.text);
+      const reason = unavailable ? (file.stale || ref?.stale ? "stale" : "unverified")
+        : changed ? "reference changed; independent comparison unverified"
+        : check.difference(file.text!, ref?.text ?? "");
+      const status = reason ?? "matched";
+      const prior = this.shown.get(check);
+      this.shown.set(check, status);
+      if ((review && reason) || (prior !== status && (!unavailable || (prior && prior !== "unverified")))) {
+        differences.push("L" + check.line + " " + check.method + ": " + status);
+      }
+    }
+    return differences;
+  }
+
+  private formatDiffNote(differences: string[], tagged: boolean): string | undefined {
+    if (!differences.length) return;
+    const body = "Public request vs full read receipts only. " + differences.join("; ") +
+      ". Keep matches. Fix confirmed gaps only and recheck affected requirements if authorized.";
+    return tagged ? `[oneshot] ${body}` : body;
+  }
+
+  observeTask(messages: unknown[]): void {
+    if (this.opened) return;
+    this.opened = true;
+    const task = userText(messages.find(m => object(m).role === "user"));
+    if (!this.checks.length && task && !task.startsWith(reviewPrefix)) this.initialize(task);
+  }
+
   before(params: unknown): void {
     const { tool, input, session, call } = object(params);
     const name = path(object(input).path);
@@ -167,15 +201,18 @@ export class Evidence {
     }
   }
 
-  after(params: unknown): void {
+  /**
+   * Observe a completed tool call. Any literal verification delta is returned
+   * so the caller can append it permanently to the tool result (never as an
+   * ephemeral chat.params message that disappears on the next turn).
+   */
+  after(params: unknown): string | undefined {
     const { tool, input, session, call, result } = object(params);
     const args = object(input), receipt = object(result);
     const data = receipt.status === "ok" ? object(receipt.output) : {};
     const meta = object(data.metadata), name = path(args.path), absolute = path(meta.path);
     if (tool && !readOnly(tool)) {
       this.invalidate(tool, name, absolute);
-      if ((tool === "write" && data.ok === true) || (tool === "edit" && data.replaced === 1)) this.wrote = true;
-      if (tool === "bash") this.shell = true;
       return;
     }
     if (tool !== "read") return;
@@ -194,58 +231,50 @@ export class Evidence {
         !(absolute === name || (!name.startsWith("/") && absolute.endsWith("/" + name)))) {
       if (file.text !== undefined) file.stale = true;
       delete file.text;
-      return;
+      return this.formatDiffNote(this.collectDifferences(false), true);
     }
     if (file.reference) file.reference.baseline ??= data.output;
     this.files.set(name, { text: data.output, absolute, reference: file.reference });
+    return this.formatDiffNote(this.collectDifferences(false), true);
   }
 
-  chat(request: unknown, options: Options = {}): string | undefined {
-    const { messages } = object(request);
-    const history = Array.isArray(messages) ? messages : [];
-    const review = !this.reviewed && reviewNotice(history.at(-1));
-    if (options.jobsPending) this.invalidate("job", "");
-    const notes: string[] = [];
-    if (!this.opened) {
-      this.opened = true;
-      const task = userText(history.find(m => object(m).role === "user"));
-      if (!this.checks.length && task && !task.startsWith(reviewPrefix)) this.initialize(task);
-      notes.push(opening);
-      if (/\b(?:latency|runtime|speedup|throughput|performance)\b|性能|耗时/i.test(task)) {
-        notes.push("For performance, measure the requested metric on comparable inputs and conditions.");
+  /**
+   * Build deterministic, non-retracting completion-check insertions anchored to
+   * the kernel's completion-check message ID. Once emitted for a given
+   * completion-check message, the exact same `{ id, content }` is re-inserted
+   * at the same position on every subsequent request, preserving 100% prefix
+   * cache stability.
+   */
+  reviewPatches(messages: unknown[], options: Options = {}): ReviewInsertion[] {
+    this.observeTask(messages);
+    const out: ReviewInsertion[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (!reviewNotice(msg)) continue;
+      const rawId = object(msg).id;
+      const key = typeof rawId === "string" && rawId ? rawId : `idx:${i}`;
+      let entry = this.reviews.get(key);
+      if (!entry) {
+        if (options.jobsPending) this.invalidate("job", "");
+        const differences = this.collectDifferences(true);
+        const notes: string[] = [];
+        const diffNote = this.formatDiffNote(differences, false);
+        if (diffNote) notes.push(diffNote);
+        if (options.jobsPending) {
+          notes.push("Required jobs may still be running. Account for them before finalizing.");
+        } else if (differences.length) {
+          notes.push("Reuse unchanged evidence. Limit further checks to unresolved requirements and mandatory checks.");
+        } else {
+          notes.push("Reuse unchanged evidence. After mandatory checks, if no concrete gaps or pending work remain, answer now without extra exploration. Disclose unverified claims where allowed.");
+        }
+        entry = { id: crypto.randomUUID(), content: notes.join(" ") };
+        this.reviews.set(key, entry);
       }
+      out.push({
+        afterIndex: i,
+        message: { role: "system", id: entry.id, content: entry.content },
+      });
     }
-    if (!this.reminded && !this.reviewed && !review &&
-        (this.wrote || (this.shell && (options.elapsedFraction ?? 0) >= 0.2))) {
-      this.reminded = true;
-      notes.push(delivery);
-    }
-    const differences: string[] = [];
-    for (const check of this.checks) {
-      const file = this.files.get(check.path)!;
-      const ref = check.reference ? this.files.get(check.reference)! : undefined;
-      const unavailable = file.text === undefined || (ref && (ref.text === undefined || ref.absolute === file.absolute));
-      const changed = ref?.reference && (ref.reference.written || ref.reference.baseline !== ref.text);
-      const reason = unavailable ? (file.stale || ref?.stale ? "stale" : "unverified")
-        : changed ? "reference changed; independent comparison unverified"
-        : check.difference(file.text!, ref?.text ?? "");
-      const status = reason ?? "matched";
-      const prior = this.shown.get(check);
-      this.shown.set(check, status);
-      if ((review && reason) || (prior !== status && (!unavailable || (prior && prior !== "unverified")))) {
-        differences.push("L" + check.line + " " + check.method + ": " + status);
-      }
-    }
-    if (differences.length) {
-      notes.push("Public request vs full read receipts only. " + differences.join("; ") +
-        ". Keep matches. Fix confirmed gaps only and recheck affected requirements if authorized.");
-    }
-    if (review) {
-      this.reviewed = true;
-      if (options.jobsPending) notes.push("Required jobs may still be running. Account for them before finalizing.");
-      else if (differences.length) notes.push("Reuse unchanged evidence. Limit further checks to unresolved requirements and mandatory checks.");
-      else notes.push("Reuse unchanged evidence. After mandatory checks, if no concrete gaps or pending work remain, answer now without extra exploration. Disclose unverified claims where allowed.");
-    }
-    return notes.join(" ") || undefined;
+    return out;
   }
 }

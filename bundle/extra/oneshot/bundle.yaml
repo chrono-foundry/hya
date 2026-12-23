@@ -24,3 +24,14 @@ resources:
     - { id: chat.params, path: oneshot.ts }
     - { id: tool.execute.before, path: oneshot.ts }
     - { id: tool.execute.after, path: oneshot.ts }
+mounts:
+  exports:
+    - point: hya.hook/chat.params
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/tool.execute.before
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/tool.execute.after
+      topology: pipeline
+      mode: scoped

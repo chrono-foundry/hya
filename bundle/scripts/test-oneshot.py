@@ -94,6 +94,12 @@ def exercise(hya, registry, root, server):
         # Providers cache by prompt prefix: one-off notes must not change the leading system message.
         heads = {json.dumps(call["messages"][0], sort_keys=True) for call in server.calls}
         assert len(heads) == 1, sorted(heads)
+        for prev, curr in zip(server.calls, server.calls[1:]):
+            assert curr["messages"][:len(prev["messages"])] == prev["messages"], (prev["messages"], curr["messages"])
+        if active:
+            events = [json.loads(line) for line in trace.read_text().splitlines()]
+            timing = [event["oneshot_timing"] for event in events if "oneshot_timing" in event][-1]
+            assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
         assert marker.exists() != active, (result.stdout[-500:], result.stderr[-500:])
 
     def check_receipts():
@@ -120,6 +126,9 @@ def exercise(hya, registry, root, server):
         assert record["shortened"] == 1 and record["early"] and record["difference"] and record["compacted"], result.stdout[-600:]
         heads = {json.dumps(call["messages"][0], sort_keys=True) for call in server.calls}
         assert len(heads) == 1, sorted(heads)
+        assert timing.get("prefixResetsTotal") == 0 and timing.get("systemStable") and timing.get("toolsStable"), timing
+        for prev, curr in zip(server.calls, server.calls[1:]):
+            assert curr["messages"][:len(prev["messages"])] == prev["messages"], (prev["messages"], curr["messages"])
 
     def check_job():
         server.calls = []

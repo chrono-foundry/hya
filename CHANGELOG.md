@@ -1,22 +1,21 @@
-# 0.67.2
+# 0.67.4
 
-## Editor integrations
+## Reasoning effort
 
-- **Keep each step of a turn separate in ACP editors (#627).** When one prompt runs several model calls, progress messages, tool calls and the final answer now appear in the order they happened instead of being merged into the first assistant message, with the tool calls left below it. Each assistant text and reasoning part has its own stable `messageId`, the same during streaming and after `session/load`.
+- **Lower an unsupported effort instead of failing (#654).** When a model does not list the requested effort, or its provider rejects it, Hya steps down `max` → `xhigh` → `high` → `medium` → `low` and continues the turn. `minimal` steps to `low`, and `none` never becomes an active effort. This also covers failover models and the model calls that bundles make through the host. An unknown effort label is still refused.
+- **Show every downgrade (#654).** The TUI shows a warning, `hya exec` prints it to stderr, and ACP editors that support notices receive one. Clients can read the `hya/engine` `effort_fallback` event. The session remembers a level the provider rejected and does not send it again. `/effort` saves the level the model lists. An effort already saved as a preference, or set by an agent, in `config.toml` or by a failover model, stays as you set it.
+- **Send effort labels unchanged (#654).** The built-in OpenAI adapter sends `max` as `max` instead of `xhigh`, and steps down only if the model refuses it.
+- **Accept `ultra` and `persistent` (#653).** `/effort`, `/model`, `--effort` and `#effort` suffixes accept both levels. They step down to `max` on models that do not support them.
 
-## Performance
+## Fixes
 
-In a 300-round headless stress run with a scripted provider, these changes cut Hya's CPU time by about 36% and wall time by about 28%, with no change in peak memory.
+- **Open ACP sessions when an MCP server is rate limited (#646).** An MCP server that is rate limited while a session opens, or an SSE server that cannot be connected, is skipped with a warning in the log. Before, it stopped the whole session from opening. Other startup failures, such as an HTTP server that cannot be reached, still do.
+- **Update running daemons before their bundles (#638).** Re-running the one-line installer switches every running daemon to the new release before it installs that release's bundles. Before, an old daemon could receive bundles it did not support, and starting subagents failed until `hya server restart`.
 
-- **Keep large session stores fast (#607, #608, #609, #618, #619, #626).** Session listings, session costs and usage reports, file lookups for @-mentions, file reads, LSP queries and TUI hydration no longer fold every session's full history. A session tree is read with one query instead of one per session. Cached sessions are updated in place after each write instead of being copied or re-read from disk. The first listing on a large database no longer blocks writes in other sessions. A session that keeps a removed or disabled bundle no longer holds up other sessions while that bundle's reducer runs.
-- **Run headless sessions without re-reading their logs (#621).** `hya exec` no longer re-reads the whole session log when it exits or falls behind, and `hya exec --continue` finds the newest session without paging through all of them.
-- **Spend less time between model rounds (#610, #611, #622, #623).** Hya no longer re-measures the transcript when a bundle only records its own state. Large tool outputs are trimmed off the async workers. Waiting for a background job to end no longer scans `/proc` every 15 ms. Background job output is split into lines in one pass.
-- **Watch workspaces per directory (#624).** A change in one workspace no longer invalidates the caches of sessions in other workspaces. One 3-second deadline now bounds the scan of a whole workspace. A workspace that cannot be watched falls back to checking the files Hya already knows about, with retries at growing intervals instead of every 30 seconds. Unreadable directories are skipped instead of failing the workspace every round.
-- **Keep the TUI responsive during long turns (#606, #615).** The transcript no longer pages back to the start of the turn on every refresh, and subagent transcripts are reloaded once per burst of events. Git branch and change status is read with one `git status` call, at most once per burst of finished messages.
-- **Serve remote and paired clients with less overhead (#613, #614, #616, #617).** A paired relay bridge reuses one relay connection for all of its streams instead of a full handshake per connection. Remote visitor streams reload their access scope only for sessions outside it. The terminal replay buffer is trimmed in 2 MiB steps instead of on every read.
-- **Start bundle commands faster (#612, #620).** Bundle CLI commands are listed from the bundle cache instead of re-verifying every installed bundle. ACP checks only retry events when it looks for retry notices.
-- **Read the end of the daemon log directly (#625).** `hya server logs` reads backward from the end of the file instead of reading the whole log.
+## Until the next official bundle release
 
-## Claude plugins
+The official bundles are released separately and do not change with this version. With the current bundles:
 
-- **Run matching hooks together (#605).** Hook commands that match the same event now start at the same time, as in Claude Code, and their output is parsed in one pass. Commands can no longer rely on running in order, and one failing command no longer stops the others. For `PreToolUse`, any command that fails or blocks still blocks the tool.
+- `ultra` and `persistent` always step down, also on ChatGPT models that offer them. Do not declare them in `models.toml` yet: the current bundles then send no effort and show no warning.
+- `xhigh` is lowered to `high` on Gemini, and on Grok models whose catalog lists no levels. To keep it, declare the levels in `models.toml`, for example `reasoning = { variants = ["low", "medium", "high", "xhigh"] }`.
+- The `task` tool still refuses an effort that the subagent's model does not list. It does not lower it.

@@ -16,6 +16,7 @@ path segment.
 - [AgentModels service](#service-agentmodels)
 - [Auth service](#service-auth)
 - [BundleApi service](#service-bundleapi)
+- [Bus service](#service-bus)
 - [Catalog service](#service-catalog)
 - [Events service](#service-events)
 - [Interactions service](#service-interactions)
@@ -184,6 +185,62 @@ gRPC call); only host-side failures are gRPC errors.
 
 Invoke one global bundle endpoint (not tied to a session); otherwise
 identical to `InvokeSessionBundleApi`.
+
+
+## Service `Bus`
+
+Control and invocation surface for the unified hya-bus mount table.
+Every bundle runtime (native ABI v3, JS ProcessBus v2, static resources,
+MCP servers, and host builtins) projects into one mount table addressed
+by system mount points (`hya.<kind>/<target>`) or extension contracts
+(`<namespace>/<operation>`).
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `ListMounts` | `GET /v2/bus/mounts` | `hya.v2.Bus.ListMounts` | `ListMountsRequest` | `ListMountsResponse` |
+| `InspectMount` | `GET /v2/bus/mounts/{point}` | `hya.v2.Bus.InspectMount` | `InspectMountRequest` | `InspectMountResponse` |
+| `ListConflicts` | `GET /v2/bus/conflicts` | `hya.v2.Bus.ListConflicts` | `ListConflictsRequest` | `ListConflictsResponse` |
+| `UpdateMountPolicy` | `POST /v2/bus/policy` | `hya.v2.Bus.UpdateMountPolicy` | `UpdateMountPolicyRequest` | `UpdateMountPolicyResponse` |
+| `InvokeGlobalLogicalApi` | `ANY /v2/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeGlobalLogicalApi` | `InvokeGlobalLogicalApiRequest` | `BundleApiResponse` |
+| `InvokeSessionLogicalApi` | `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeSessionLogicalApi` | `InvokeSessionLogicalApiRequest` | `BundleApiResponse` |
+
+### `Bus.ListMounts`
+
+List mounted points in the requested catalog scope (session scope, else
+directory scope, else global view), including active owners, shadowed
+stacks, pipeline order, routes, and diagnostics.
+
+
+### `Bus.InspectMount`
+
+Inspect one mount point in detail. Over HTTP `{point}` is percent-encoded
+as one path segment (for example `hya.tool%2Fread`).
+
+
+### `Bus.ListConflicts`
+
+List unresolved same-tier mount conflicts and pipeline diagnostics in
+the requested scope.
+
+
+### `Bus.UpdateMountPolicy`
+
+Update `[bus]` mount or route policy in user or project `config.toml`
+and trigger a live Tier-1 catalog reload.
+
+
+### `Bus.InvokeGlobalLogicalApi`
+
+Invoke one global logical API mounted at `hya.api/<service>`. Routes to
+the active stack owner unless `?provider=<bundle_id>` explicitly selects
+a candidate in the stack.
+
+
+### `Bus.InvokeSessionLogicalApi`
+
+Invoke one session-scoped logical API mounted at `hya.api/<service>`.
+Routes to the session snapshot's active stack owner unless
+`?provider=<bundle_id>` explicitly selects a candidate in the stack.
 
 
 ## Service `Catalog`
@@ -1112,6 +1169,7 @@ Turn admission and control surface.
 | `GetTurn` | `GET /v2/sessions/{session}/turns/{turn}` | `hya.v2.Turn.GetTurn` | `GetTurnRequest` | `TurnInfo` |
 | `WaitTurn` | `POST /v2/sessions/{session}/turns/{turn}/wait` | `hya.v2.Turn.WaitTurn` | `WaitTurnRequest` | `TurnInfo` |
 | `CancelTurn` | `POST /v2/sessions/{session}/turns/{turn}/cancel` | `hya.v2.Turn.CancelTurn` | `CancelTurnRequest` | `TurnInfo` |
+| `SteerTurn` | `POST /v2/sessions/{session}/turns/{turn}/steer` | `hya.v2.Turn.SteerTurn` | `SteerTurnRequest` | `SteerTurnResponse` |
 
 ### `Turn.CreateTurn`
 
@@ -1135,6 +1193,19 @@ Block until the turn reaches a terminal state or the timeout elapses.
 ### `Turn.CancelTurn`
 
 Request cancellation of a running turn (cooperative abort).
+
+
+### `Turn.SteerTurn`
+
+Deliver a user steer into one active prompt turn, or report why it cannot
+be accepted. The target is the public turn id (the admitted user message
+id). Never starts a new turn. While the session is being deleted or the
+daemon shuts down, the call fails with `session_busy` (HTTP 409), unless
+its `client_message_id` is already recorded: that replays its receipt, or
+fails with `invalid_argument` for other content or another target. A
+steer already injected keeps its `injected` answer. During a daemon
+handoff, a steer for a session whose turn still runs on a daemon from
+before steering support also fails with `session_busy`.
 
 
 ## Messages
@@ -1502,6 +1573,250 @@ with `status` as the HTTP status).
 | `content_type` (4) | `string` | Media type of `body`: `application/json`, or empty when there is no body. |
 | `body` (5) | `google.protobuf.Value` | Legacy JSON answer; numbers in this field are doubles. |
 | `body_json` (6) | `optional bytes` | UTF-8 JSON answer preserving exact integer values; absent for an empty body. |
+
+### `BusMountCandidate`
+
+One provider candidate attached to a mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Bundle identity id (for example `acme/semantic-read`) or `builtin`. |
+| `runtime_kind` (2) | `string` | Runtime backing this candidate: `builtin`, `native`, `process`, `static`, or `mcp`. |
+| `tier` (3) | `BusScopeTier` | Effective precedence tier. |
+| `mode` (4) | `BusExecutionMode` | Execution mode declared by this candidate. |
+| `effect_class` (5) | `string` | Maximum static effect class (for example `read_only`, `workspace_write`). |
+| `active` (6) | `bool` | Whether this candidate currently serves calls (stack top or active member). |
+| `shadowed` (7) | `bool` | Whether this candidate is shadowed beneath an active stack owner. |
+| `disabled` (8) | `bool` | Whether this candidate is disabled by policy or cycle isolation. |
+| `lazy` (9) | `bool` | Whether the provider runtime is still lazily unloaded. |
+| `instance_id` (10) | `string` | Physical runtime instance id when started; empty when lazy or virtual. |
+| `priority` (11) | `int32` | Configured target-level priority override; zero when unset. |
+| `replaces` (12) | `repeated string` | Explicit `replaces` targets declared by this candidate. |
+| `before` (13) | `repeated string` | Explicit `before` pipeline peers declared by this candidate. |
+| `after` (14) | `repeated string` | Explicit `after` pipeline peers declared by this candidate. |
+| `supports_stream` (15) | `bool` | Whether this candidate supports streaming conduits. |
+| `contract_major` (16) | `uint32` | Custom contract major version (0 for system mounts). |
+| `contract_revision` (17) | `uint32` | Custom contract revision (0 for system mounts). |
+| `schema_sha256` (18) | `string` | Custom contract schema SHA-256 hex digest (empty for system mounts). |
+
+### `BusMountEntry`
+
+Resolved mount state for one mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point (for example `hya.tool/read` or `loop.eval/verify`). |
+| `domain` (2) | `string` | Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace). |
+| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`. |
+| `topology` (4) | `BusMountTopology` | Topology governing resolution for this mount point. |
+| `status` (5) | `BusMountStatus` | Current resolution status. |
+| `active_owner` (6) | `string` | Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive. |
+| `pinned_owner` (7) | `string` | Explicitly pinned owner from policy; empty when unpinned. |
+| `candidates` (8) | `repeated BusMountCandidate` | Candidates in resolved stack or pipeline order. |
+| `pipeline_order` (9) | `repeated string` | Resolved execution order for `OrderedPipeline` mounts. |
+| `conflicting_providers` (10) | `repeated string` | Providers participating in an unresolved conflict, if any. |
+| `conflict_reason` (11) | `string` | Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`. |
+| `diagnostics` (12) | `repeated string` | Non-fatal diagnostic notes attached to this mount point. |
+
+### `BusMountConflict`
+
+Structured unresolved mount conflict.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Conflicting mount point. |
+| `topology` (2) | `BusMountTopology` | Topology of the conflicting mount point. |
+| `status` (3) | `BusMountStatus` | Effective status (`FALLBACK` when a lower layer serves, else `CONFLICT`). |
+| `tier` (4) | `BusScopeTier` | Scope tier where the undeclared tie occurred. |
+| `candidates` (5) | `repeated string` | Provider ids tied at the conflicting tier. |
+| `fallback_owner` (6) | `string` | Active lower-tier fallback owner if `status` is `FALLBACK`; empty when frozen. |
+| `reason` (7) | `string` | Human-readable explanation and remediation hint. |
+
+### `BusDiagnostic`
+
+Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_order`).
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Affected mount point. |
+| `code` (2) | `string` | Stable diagnostic code (for example `unlocked_pipeline_order`, `pipeline_cycle`, `replaces_cycle`, `effect_ceiling_downgrade`). |
+| `message` (3) | `string` | Human-readable diagnostic message. |
+| `providers` (4) | `repeated string` | Involved provider ids. |
+
+### `BusRouteRule`
+
+Effective cross-bundle route policy rule.
+
+| Field | Type | Description |
+|---|---|---|
+| `caller` (1) | `string` | Caller bundle id or glob pattern. |
+| `target` (2) | `string` | Target mount point or glob pattern. |
+| `action` (3) | `BusRouteAction` | Authorization decision. |
+| `source` (4) | `string` | Source layer: `manifest`, `config`, `profile`, `project`, or `admin_env`. |
+
+### `ListMountsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (2) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
+| `kind` (3) | `string` | Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`). |
+| `conflicts_only` (4) | `bool` | When true, return only mount points with conflicts or fallback conflicts. |
+
+### `ListMountsResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mounts` (1) | `repeated BusMountEntry` | Resolved mount entries sorted by mount point. |
+| `conflict_count` (2) | `uint32` | Total number of unresolved conflicts in the scope. |
+| `generation` (3) | `string` | Catalog generation identifier for this view. |
+| `routes` (4) | `repeated BusRouteRule` | Effective route rules in precedence order. |
+| `diagnostics` (5) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
+
+### `InspectMountRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point (HTTP: one percent-encoded path segment). |
+| `directory` (2) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (3) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
+
+### `InspectMountResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mount` (1) | `BusMountEntry` | Detailed mount entry for the requested point. |
+| `routes` (2) | `repeated BusRouteRule` | Route rules matching this mount point. |
+| `conflicts` (3) | `repeated BusMountConflict` | Conflicts associated with this mount point. |
+| `diagnostics` (4) | `repeated BusDiagnostic` | Diagnostics associated with this mount point. |
+
+### `ListConflictsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (2) | `string` | Inspect conflicts in this session's snapshot. Wins over `directory`. |
+
+### `ListConflictsResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `conflicts` (1) | `repeated BusMountConflict` | Unresolved mount conflicts sorted by mount point. |
+| `diagnostics` (2) | `repeated BusDiagnostic` | Pipeline and guard diagnostics sorted by mount point. |
+| `generation` (3) | `string` | Catalog generation identifier for this view. |
+
+### `PinOwnerAction`
+
+Pin an explicit owner at the top of an `ExclusiveStack` mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point. |
+| `owner` (2) | `string` | Provider id (`bundle/id` or `builtin`) to pin as active owner. |
+
+### `UnpinOwnerAction`
+
+Remove an explicit owner pin from a mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point. |
+
+### `SetOrderAction`
+
+Set the explicit execution order of an `OrderedPipeline` mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point. |
+| `order` (2) | `repeated string` | Ordered list of provider ids. |
+
+### `SetPriorityAction`
+
+Set target-level priority overrides for candidates on a mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point. |
+| `priority` (2) | `map<string, int32>` | Provider id to integer priority map. |
+
+### `SetDisabledAction`
+
+Set disabled providers for a mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point. |
+| `disable` (2) | `repeated string` | Provider ids to disable on this mount point. |
+
+### `UpsertRouteAction`
+
+Add or update a `[[bus.routes]]` rule.
+
+| Field | Type | Description |
+|---|---|---|
+| `caller` (1) | `string` | Caller bundle id or pattern. |
+| `target` (2) | `string` | Target mount point or pattern. |
+| `action` (3) | `BusRouteAction` | Route authorization action. |
+
+### `UpdateMountPolicyRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope (absolute), required when `project` is true. |
+| `project` (2) | `bool` | When true, write to `<directory>/.hya/config.toml`; otherwise user `config.toml`. |
+| `pin_owner` (3) | `oneof `action`: PinOwnerAction` | Policy mutation to apply. |
+| `unpin_owner` (4) | `oneof `action`: UnpinOwnerAction` |  |
+| `set_order` (5) | `oneof `action`: SetOrderAction` |  |
+| `set_priority` (6) | `oneof `action`: SetPriorityAction` |  |
+| `set_disabled` (7) | `oneof `action`: SetDisabledAction` |  |
+| `upsert_route` (8) | `oneof `action`: UpsertRouteAction` |  |
+
+### `UpdateMountPolicyResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `applied` (1) | `bool` | Whether the policy update was written and reloaded. |
+| `config_path` (2) | `string` | Path of the `config.toml` file updated. |
+| `generation` (3) | `string` | New catalog generation after live reload. |
+| `mount` (4) | `BusMountEntry` | Updated state of the affected mount point, when applicable. |
+| `conflicts` (5) | `repeated BusMountConflict` | Remaining unresolved conflicts after reload. |
+
+### `InvokeGlobalLogicalApiRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `service` (1) | `string` | Logical API service name corresponding to `hya.api/<service>`. |
+| `method` (2) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
+| `path` (3) | `string` | Request path below the service mount with a leading `/`. |
+| `query` (4) | `map<string, string>` | Query parameters forwarded verbatim (excluding host `provider` override). |
+| `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
+| `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
+| `provider` (7) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
+| `directory` (8) | `string` | Optional directory scope (absolute). |
+
+### `InvokeSessionLogicalApiRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` | Session id the logical API is invoked for (must exist). |
+| `service` (2) | `string` | Logical API service name corresponding to `hya.api/<service>`. |
+| `method` (3) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
+| `path` (4) | `string` | Request path below the service mount with a leading `/`. |
+| `query` (5) | `map<string, string>` | Query parameters forwarded verbatim (excluding host `provider` override). |
+| `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
+| `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
+| `provider` (8) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
 
 ### `ModelRef`
 
@@ -2285,7 +2600,8 @@ One curated projected event or live-only notification.
 ### `JobUpdated`
 
 A background job changed. A start carries every field of the job; an end
-carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+carries `id`, `status`, `exit_code`, `finished_at`, and when applicable
+`oom_killed`, `signal`, and `residual_processes`; a delivered notice
 carries `id` and `notified`. Fields left unset did not change.
 
 | Field | Type | Description |
@@ -3206,6 +3522,19 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
+| `oom_killed` (14) | `bool` | Whether the OS out-of-memory (OOM) killer terminated the job or a child process belonging to it. |
+| `signal` (15) | `optional int32` | Raw terminating signal number of the shell (for example 9 for SIGKILL); unset while running, on normal exit, or when unknown. |
+| `residual_processes` (16) | `repeated ResidualProcess` | Live processes still belonging to this job when its main shell exited, sorted by pid. |
+
+### `ResidualProcess`
+
+A live process still belonging to a background job when its main shell
+exited.
+
+| Field | Type | Description |
+|---|---|---|
+| `pid` (1) | `uint32` | Process id of the lingering process. |
+| `command` (2) | `string` | Single-line command line (or process name) of the lingering process. |
 
 ### `GetHealthRequest`
 
@@ -3223,6 +3552,7 @@ headless execution.
 | `generation` (3) | `uint64` | Current server-wide runtime generation (monotonic counter bumped on Tier 1 reloads). |
 | `instance_id` (4) | `string` | Unique per-process server instance id (distinguishes Tier 2 server processes even on the same port). |
 | `draining` (5) | `bool` | True while this server process is draining pinned active sessions after Tier 2 handoff. |
+| `capabilities` (6) | `repeated string` | Named capabilities this server implementation supports (for example `steering` for `Turn.SteerTurn`). An older daemon omits this field; clients must treat a missing or empty list as no optional capabilities. |
 
 ### `GetLocationRequest`
 
@@ -4407,6 +4737,7 @@ working directory still asks.
 | `command` (3) | `oneof `kind`: CommandTurn` | Admit a slash command. |
 | `shell` (4) | `oneof `kind`: ShellTurn` | Admit a direct shell execution. |
 | `await_background_work` (5) | `bool` | Prompt and command turns only. Keep the turn open after its last model round until the background work it leaves behind has finished and been reported: finite background jobs of the session (not `service` jobs), turns of its subagent sessions, and the wake-up turns that deliver their results to this session. `WaitTurn` then reports the outcome of the last of those turns, and the session stays busy for new turns until then. Cancelling the turn also cancels that work: it stops the session's finite jobs and subagent turns and cancels session service work such as title generation. Servers that predate the field reject it with `invalid_argument`. |
+| `client_message_id` (6) | `optional string` | Prompt turns only. Optional `SteerTurn` idempotency key: the prompt is recorded under this key (a `hya.steer` `opened` record, not a steer), so a later `SteerTurn` with the same key and content that targets this turn returns this turn as its receipt (`injected`, with `message_id` equal to `turn_id`) instead of delivering the input again. A key the session already recorded fails with `invalid_argument`. During a daemon handoff, a keyed prompt that the handoff forwards to a daemon from before steering support fails with `session_busy` (HTTP 409). |
 
 ### `CreateTurnResponse`
 
@@ -4458,6 +4789,25 @@ features return an empty id.
 | `only_if_current` (3) | `bool` | Cancel only the admitted turn identified by turn. A stale ID is a no-op. By default cancellation targets the current session execution. |
 | `session` (1) | `string` | Session identifier. |
 | `turn` (2) | `string` | Turn identifier. |
+
+### `SteerTurnRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` | Session identifier. The path is authoritative; a conflicting value is rejected with `invalid_argument`. |
+| `turn` (2) | `string` | Public target turn identifier (the path is authoritative; a conflicting value is rejected with `invalid_argument`). |
+| `prompt` (3) | `PromptTurn` | User content and attachments delivered as a real user message in the target turn. Validated like a `CreateTurn` prompt. |
+| `client_message_id` (4) | `optional string` | Optional client-chosen idempotency key. Repeating the same key in a session returns the original receipt; the same key with different content or target is rejected. |
+
+### `SteerTurnResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `outcome` (1) | `string` | `injected`, `noActiveTurn`, `turnMismatch`, or `notSteerable`. |
+| `turn_id` (2) | `string` | Public target turn identifier. |
+| `message_id` (3) | `string` | Admitted user message identifier when `injected`; empty otherwise. |
 
 ## Enums
 
@@ -4531,6 +4881,65 @@ How the flow waits once the person has the page.
 | `PROVIDER_LOGIN_WAIT_CALLBACK` | 1 | The browser returns to hya's loopback listener by itself. |
 | `PROVIDER_LOGIN_WAIT_POLL` | 2 | hya polls the provider until the person approves (device code). |
 | `PROVIDER_LOGIN_WAIT_ANSWER` | 3 | The person answers `fields` with `AnswerProviderLogin`. |
+
+### `BusMountTopology`
+
+Multi-mount topology of a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_MOUNT_TOPOLOGY_UNSPECIFIED` | 0 | Unspecified topology. |
+| `BUS_MOUNT_TOPOLOGY_EXCLUSIVE_STACK` | 1 | Single active owner at the top of an active fallback stack (`invoke_next`). |
+| `BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE` | 2 | Deterministic topologically ordered interception chain. |
+| `BUS_MOUNT_TOPOLOGY_FAN_OUT` | 3 | Parallel one-to-many broadcast to all active subscribers. |
+
+### `BusExecutionMode`
+
+Execution mode for calls dispatched through a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_EXECUTION_MODE_UNSPECIFIED` | 0 | Unspecified execution mode. |
+| `BUS_EXECUTION_MODE_PURE` | 1 | Pure execution (`EXECUTE_ONLY`, synchronous fast path where supported). |
+| `BUS_EXECUTION_MODE_SCOPED` | 2 | Session-scoped execution with host callbacks and write-set fences. |
+
+### `BusMountStatus`
+
+Resolution state of a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_MOUNT_STATUS_UNSPECIFIED` | 0 | Unspecified status. |
+| `BUS_MOUNT_STATUS_ACTIVE` | 1 | Resolved cleanly with no top-tier conflict. |
+| `BUS_MOUNT_STATUS_FALLBACK` | 2 | Undeclared same-tier conflict fell back deterministically to a lower tier. |
+| `BUS_MOUNT_STATUS_CONFLICT` | 3 | Undeclared conflict with no conflict-free lower tier; calls fail with `failed_precondition` until resolved by policy. |
+| `BUS_MOUNT_STATUS_EMPTY` | 4 | No active candidate remains (for example all providers are disabled). |
+
+### `BusScopeTier`
+
+Precedence tier of a mount candidate.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_SCOPE_TIER_UNSPECIFIED` | 0 | Unspecified tier. |
+| `BUS_SCOPE_TIER_BUILTIN` | 1 | Host builtin fallback node. |
+| `BUS_SCOPE_TIER_GLOBAL` | 2 | User global installed bundle. |
+| `BUS_SCOPE_TIER_PROFILE` | 3 | Active configuration profile override. |
+| `BUS_SCOPE_TIER_PROJECT` | 4 | Trusted project bundle (`.hya/bundles`). |
+| `BUS_SCOPE_TIER_SESSION` | 5 | Session-level override. |
+| `BUS_SCOPE_TIER_POLICY_PIN` | 6 | Explicit user policy pin (`[bus.mounts]`). |
+| `BUS_SCOPE_TIER_ADMIN_ENV_LOCK` | 7 | Administrator environment lock (`$HYA_BUS_POLICY`). |
+
+### `BusRouteAction`
+
+Route rule authorization outcome.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_ROUTE_ACTION_UNSPECIFIED` | 0 | Unspecified action. |
+| `BUS_ROUTE_ACTION_ALLOW` | 1 | Allow cross-bundle discovery and invocation. |
+| `BUS_ROUTE_ACTION_DENY` | 2 | Deny discovery and invocation immediately. |
+| `BUS_ROUTE_ACTION_DISCOVER_ONLY` | 3 | Allow discovery metadata only; deny invocation. |
 
 ### `AuthStatus`
 

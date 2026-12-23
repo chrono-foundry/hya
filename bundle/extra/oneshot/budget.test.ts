@@ -38,7 +38,7 @@ function read(budget: RunBudget, text: string, start: number, end: number, total
   expect(budget.after("read", { path }, raw)).toBe(raw);
 }
 
-describe("foreground wait budget", () => {
+describe("foreground wait and foreground bash budget", () => {
   test("keeps the host's implicit one-fifth cap and never extends a shorter wait", () => {
     const { budget } = clock(400);
     expect(budget.before("job", { op: "wait" }).input).toEqual({ op: "wait", timeout: 80 });
@@ -49,7 +49,20 @@ describe("foreground wait budget", () => {
     expect(budget.timing().shortenedWaits).toBe(2);
   });
 
-  test("subtracts startup exactly once and keeps a single delivery reserve", () => {
+  test("clamps foreground bash timeouts against the delivery reserve and bounds inside-reserve checks", () => {
+    const { budget, advance } = clock(1000);
+    // At t=0 (remaining=1000, reserve=120, host=400), timeout=600 is clamped to 400.
+    expect(budget.before("bash", { command: "train", timeout: 600 }).input).toEqual({ command: "train", timeout: 400 });
+    // At t=850s (remaining=150, reserve=120 -> 30s before reserve), default 120s is clamped to 30s.
+    advance(850_000);
+    expect(budget.before("bash", { command: "verify" }).input).toEqual({ command: "verify", timeout: 30 });
+    // Inside reserve (remaining=60s <= 120s), quick verification commands still run bounded to <= 30s.
+    advance(90_000);
+    expect(budget.before("bash", { command: "pytest", timeout: 300 }).input).toEqual({ command: "pytest", timeout: 30 });
+    expect(budget.timing().shortenedForegroundTimeouts).toBe(3);
+  });
+
+  test("subtracts startup exactly once and emits single delivery reserve warning on tool completion", () => {
     const { budget, advance } = clock(1000, 20000);
     expect(budget.checkpoint()).toBe("");
     advance(850000);
@@ -59,18 +72,20 @@ describe("foreground wait budget", () => {
     }
     advance(9001);
     expect(budget.before("job", wait).veto).toContain("No whole second");
-    expect(budget.checkpoint()).toContain("120s");
-    expect(budget.checkpoint()).toBe("");
+    const out = budget.after("bash", { command: "ls" }, { output: "ok", metadata: { cwd: "." } }) as { output: string };
+    expect(out.output).toContain("Only 120s remain");
+    const out2 = budget.after("bash", { command: "ls" }, { output: "ok", metadata: { cwd: "." } }) as { output: string };
+    expect(out2.output).toBe("ok");
     advance(200000);
     expect(budget.elapsedFraction()).toBe(1);
     expect(budget.timing()).toMatchObject({ budgetMs: 1000000, reserveMs: 120000, remainingMs: 0 });
     expect(budget.before("job", { op: "list" }).veto).toBeUndefined();
   });
 
-  test("does not modify shell lifetime, interaction, service, stop or invalid input", () => {
+  test("does not modify background shell lifetime, interaction, service, stop or invalid input", () => {
     const { budget } = clock(30, 29000);
     const calls: [string, unknown][] = [
-      ["bash", { command: "compute", timeout: 3600 }], ["bash", launch],
+      ["bash", launch],
       ["bash", { ...launch, tty: true }], ["bash", { command: "serve", background: true, service: true }],
       ["job", { ...wait, op: "input", text: "x" }], ["job", { op: "stop", ids: wait.ids }],
       ["job", { ...wait, ids: [1] }], ["job", { ...wait, timeout: 0 }],
@@ -86,7 +101,7 @@ describe("foreground wait budget", () => {
   });
 });
 
-describe("session-local background ownership", () => {
+describe("session-local background ownership and synced running_jobs", () => {
   test("deduplicates both pending launches and confirmed handles, and frees errors", () => {
     const { budget } = clock();
     expect(budget.before("bash", launch, "c1").input).toBe(launch);
@@ -96,20 +111,32 @@ describe("session-local background ownership", () => {
     expect(budget.jobsPending()).toBe(false);
     expect(budget.before("bash", launch, "c3").veto).toBeUndefined();
     const original = started();
-    const out = budget.after("bash", launch, original, "c3") as typeof original;
+    const out = budget.after("bash", launch, original, "c3", ["j000001"]) as typeof original;
     expect(out.output).toContain("j000001 read offset=1");
     expect(out.metadata).toBe(original.metadata);
     expect(original.output).toBe("started");
-    budget.checkpoint();
+    budget.onChat();
     expect(budget.before("bash", { ...launch, tty: false, notify: "" }).veto).toContain("j000001");
     expect(clock().budget.before("bash", launch).veto).toBeUndefined();
     expect(budget.timing().duplicateLaunchesAvoided).toBe(2);
   });
 
+  test("frees exited background jobs immediately via synced running_jobs without requiring job list", () => {
+    const { budget } = clock();
+    budget.after("bash", launch, started("j000001"), "c1", ["j000001"]);
+    expect(budget.jobsPending()).toBe(true);
+    expect(budget.before("bash", launch, "c2").veto).toContain("j000001");
+    // Next unrelated tool call reports running_jobs = [] after j000001 exited.
+    budget.after("read", { path: "notes.txt" }, { output: "hi", metadata: { path: "/w/notes.txt" } }, "c3", []);
+    expect(budget.jobsPending()).toBe(false);
+    expect(budget.timing().observedCompletions).toBe(1);
+    expect(budget.before("bash", launch, "c4").veto).toBeUndefined();
+  });
+
   test("a later veto without a result releases only unconfirmed reservations", () => {
     const { budget } = clock();
     budget.before("bash", launch, "c1");
-    budget.checkpoint();
+    budget.onChat();
     expect(budget.before("bash", launch, "c2").veto).toBeUndefined();
   });
 
@@ -130,7 +157,7 @@ describe("session-local background ownership", () => {
     budget.after("job", { op: "stop" }, { output: "still exiting", metadata: { jobs: [job()] } });
     expect(budget.before("bash", launch).veto).toContain("job list");
     const done = { output: "exited", metadata: { jobs: [job("j000001", false)] } };
-    for (const op of ["stop", "wait", "list"]) expect(budget.after("job", { op }, done)).toBe(done);
+    for (const op of ["stop", "wait", "list"]) expect(budget.after("job", { op }, done, undefined, [])).toBe(done);
     expect(budget.jobsPending()).toBe(false);
     expect(budget.timing().observedCompletions).toBe(1);
     expect(budget.before("bash", launch).veto).toBeUndefined();
@@ -182,7 +209,7 @@ describe("log and timing receipts", () => {
     const { budget, advance } = clock(1000, 15);
     expect(budget.timing().firstChatParamsMs).toBeUndefined();
     advance(5);
-    budget.checkpoint();
+    budget.onChat();
     advance(10);
     budget.before("job", wait, "private-id");
     advance(20);

@@ -42,14 +42,15 @@ for every trial.
   The host retains its completion review. The bundle summarizes open gaps
   and asks the model to avoid repeating work when evidence is unchanged.
 * The system prompt stays byte-identical for the whole run, so the
-  provider's prompt-prefix cache stays valid. One-off notes (delivery,
-  completion review, deadline and requirement differences) are sent as a
-  trailing system message on the request where they apply.
-* On the provider request only, a later large tool output in the same
-  assistant turn that is identical to an earlier one is replaced by a
-  reference to the earlier result. Output that was already sent is never
-  rewritten, and the stored transcript keeps its original contents. All calls
-  retain normal permission checks.
+  provider's prompt-prefix cache stays valid. Delivery reminders, reserve
+  warnings and literal requirement differences are appended permanently to
+  completed tool results, and completion-review guidance is anchored to the
+  completion-check message without retraction on subsequent turns.
+* On the provider request only, a later tool output (`>= 512` bytes) that is
+  identical to an earlier one (ignoring trailing clock/oneshot footers) is
+  replaced by a reference to the earlier result across turns. Output that was
+  already sent is never rewritten, and the stored transcript keeps its
+  original contents. All calls retain normal permission checks.
 * The package runs in the root session only. It receives full history over
   the local process protocol. It does not open task files independently,
   execute commands, call a second model, or contact a grading service.
@@ -91,7 +92,7 @@ on Ubuntu 22.04 for x86_64 and ARM64. The read-only workflow uploads
 candidates to CI after extracting each archive and testing both installation
 profiles against a loopback provider. Publication is a separate step after
 the distribution changes in #633 land. The candidate version is
-`0.67.3-rc.2` (rc.1 was the first candidate). Use that exact tag without a leading `v` to keep it outside
+`0.67.4-rc.1` (building on 0.67.4 + unified bus + cache-stable tools). Use that exact tag without a leading `v` to keep it outside
 the official release workflow. Publish as a prerelease with latest promotion
 disabled. The official registry and the regular version tags stay unchanged.
 

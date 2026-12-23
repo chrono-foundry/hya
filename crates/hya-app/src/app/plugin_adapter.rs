@@ -52,6 +52,10 @@ pub struct PluginHostAdapter {
 }
 
 impl PluginHostAdapter {
+    pub(crate) fn plugins(&self) -> &[PreparedPlugin] {
+        self.host.plugins()
+    }
+
     #[must_use]
     pub fn new(host: Arc<PluginHost>) -> Self {
         let (mut points, mut declared) = (Vec::new(), Vec::new());
@@ -284,6 +288,11 @@ impl HostHook for PluginToolHook {
             };
             let mut val = json!({"session": input.session, "message": input.message, "call": input.call, "tool": input.tool, "input": input.input, "result": result});
             if self.report_notices && let Some(o) = val.as_object_mut() { o.insert("notices".into(), json!(input.notices)); }
+            if let Some(jobs) = &input.running_jobs
+                && let Some(o) = val.as_object_mut()
+            {
+                o.insert("running_jobs".into(), json!(jobs));
+            }
             let p = self.attach(val);
             if self.observe {
                 self.conn.observe_hook(HookName::ToolExecuteAfter, p).await.map_err(HostError::Unavailable)?;

@@ -57,9 +57,11 @@ impl Directory {
         cancel: &CancellationToken,
     ) -> Result<Option<DriverReport>, HostError> {
         let mut ctx = BusContext {
-            session: request.session,
+            session: Some(request.session),
             deadline_mono_ns: 0,
             cancel: cancel.clone(),
+            stack_cursor: 0,
+            mount_point: None,
         };
         // The projection is optional, so a retired caller falls back to Run.
         let Some((client, encoding)) = self.activate_driver(peer, &mut ctx).await? else {
@@ -116,9 +118,11 @@ impl Directory {
             ));
         }
         let mut ctx = BusContext {
-            session: request.session,
+            session: Some(request.session),
             deadline_mono_ns: request.deadline_mono_ns,
             cancel,
+            stack_cursor: 0,
+            mount_point: None,
         };
         let (client, _) = self
             .activate_driver(peer, &mut ctx)

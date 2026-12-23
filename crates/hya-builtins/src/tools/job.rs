@@ -1,4 +1,4 @@
-//! Standard `job` tool: list, wait for, and stop background `bash` jobs.
+//! Session-scoped control of background processes and detached tool calls.
 
 use super::arguments::{args, cap, check_cancel, ensure};
 use crate::tool::jobs::{JobInfo, fmt_elapsed};
@@ -6,6 +6,7 @@ use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
 use hya_domain::domain::JobEndReason;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::tool::standard::DEFAULT_INPUT_SECS;
@@ -37,7 +38,7 @@ struct Args {
 fn row(i: &JobInfo) -> String {
     let cmd = i.command.lines().next().unwrap_or_default();
     let cmd: String = cmd.chars().take(120).collect();
-    format!(
+    let mut out = format!(
         "{}{}  {}  {}  `{}`  output: {}",
         i.id,
         if i.service { " [service]" } else { "" },
@@ -45,14 +46,34 @@ fn row(i: &JobInfo) -> String {
         fmt_elapsed(i.elapsed),
         cmd,
         display_path(&i.output_path)
-    )
+    );
+    if !i.residual_processes.is_empty() {
+        out.push_str("\n  residual processes:");
+        for p in &i.residual_processes {
+            let _ = write!(out, "\n    - pid {}: {}", p.pid, p.command);
+        }
+    }
+    out
 }
 
 fn rows(v: &[JobInfo]) -> Value {
     Value::Array(
         v.iter()
             .map(|i| {
-                json!({"id": i.id, "service": i.service, "status": i.status(), "running": i.running(), "exitCode": i.exit_code, "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX), "command": i.command, "outputPath": display_path(&i.output_path), "pgid": i.pgid})
+                json!({
+                    "id": i.id,
+                    "service": i.service,
+                    "status": i.status(),
+                    "running": i.running(),
+                    "exitCode": i.exit_code,
+                    "signal": i.signal,
+                    "oomKilled": i.oom_killed,
+                    "residualProcesses": i.residual_processes,
+                    "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "command": i.command,
+                    "outputPath": display_path(&i.output_path),
+                    "pgid": i.pgid
+                })
             })
             .collect(),
     )
@@ -85,10 +106,28 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     };
     let hub = &ctx.job_hub;
     let ids = ids.filter(|v| !v.is_empty());
+    let executions = hub.executions();
+    let detached = executions
+        .map(|c| c.list_detached(session))
+        .unwrap_or_default();
+    let execution_rows = |filter: Option<&[String]>| {
+        let mut lines = Vec::new();
+        let mut items = Vec::new();
+        if let Some(controls) = executions {
+            for e in controls.list_detached(session) {
+                if filter.is_some_and(|ids| !ids.contains(&e.id)) {
+                    continue;
+                }
+                lines.push(format!("{}  {}  {}", e.id, e.status, e.tool));
+                items.push(json!({"id": e.id, "status": e.status, "tool": e.tool, "running": e.status == "running"}));
+            }
+        }
+        (lines, items)
+    };
     if let Some(ids) = &ids {
         let unknown: Vec<&str> = ids
             .iter()
-            .filter(|id| !hub.owns(session, id))
+            .filter(|id| !hub.owns(session, id) && !detached.iter().any(|e| &e.id == *id))
             .map(String::as_str)
             .collect();
         ensure!(
@@ -96,10 +135,24 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             "unknown job id(s) {}; op `list` shows this session's jobs",
             unknown.join(", ")
         );
+        if ids.iter().any(|id| id.starts_with("exec-")) {
+            ensure!(op != Op::Input, "input requires a bash job with a terminal");
+            ensure!(
+                ids.iter().all(|id| id.starts_with("exec-")),
+                "address detached executions separately from bash jobs"
+            );
+        }
     }
     match op {
         Op::List => {
             let all = hub.list(session);
+            if !detached.is_empty() {
+                let (mut lines, items) = execution_rows(None);
+                lines.extend(all.iter().map(row));
+                return cap(
+                    json!({"title":"job list","output":lines.join("\n"),"metadata":{"jobs":rows(&all),"executions":items}}),
+                );
+            }
             let text = if all.is_empty() {
                 "No background jobs in this session.".to_owned()
             } else {
@@ -113,6 +166,16 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                     "op `stop` needs `ids`; op `list` shows this session's jobs".into(),
                 )
             })?;
+            if let Some(controls) = executions.filter(|_| ids[0].starts_with("exec-")) {
+                let requested = ids
+                    .iter()
+                    .filter(|id| controls.request_stop(session, id))
+                    .collect::<Vec<_>>();
+                let (lines, items) = execution_rows(Some(&ids));
+                return cap(
+                    json!({"title":"execution stop requested","output":lines.join("\n"),"metadata":{"requested":requested,"executions":items}}),
+                );
+            }
             let stopped = hub.stop(session, Some(&ids), JobEndReason::Stopped).await;
             let already: Vec<&str> = ids
                 .iter()
@@ -143,6 +206,20 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 }
                 None => requested,
             };
+            if let (Some(controls), Some(ids)) = (executions, ids.as_deref())
+                && ids[0].starts_with("exec-")
+            {
+                let waits = ids.iter().map(|id| controls.wait_detached(session, id));
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                    _ = tokio::time::sleep(limit) => {},
+                    _ = futures::future::select_all(waits) => {},
+                }
+                let (lines, items) = execution_rows(Some(ids));
+                return cap(
+                    json!({"title":"execution wait","output":lines.join("\n"),"metadata":{"executions":items}}),
+                );
+            }
             let (notices, finished, running) =
                 hub.wait(session, ids.as_deref(), limit, &ctx.cancel).await;
             check_cancel(ctx)?;
@@ -247,4 +324,50 @@ fn read_new(path: &std::path::Path, start: u64) -> std::io::Result<(String, u64)
     f.take(len - from.min(len)).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
     Ok((text, from.saturating_sub(start)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hya_domain::domain::ResidualProcess;
+    use std::path::PathBuf;
+
+    #[test]
+    fn row_and_rows_render_oom_and_residual_processes() {
+        let info = JobInfo {
+            id: "j000042".into(),
+            command: "python heavy.py".into(),
+            cwd: "/work".into(),
+            pgid: 1000,
+            output_path: PathBuf::from("/work/.hya/jobs/j000042.log"),
+            elapsed: Duration::from_secs(3),
+            exit_code: Some(137),
+            reason: Some(JobEndReason::Exited),
+            signal: Some(9),
+            oom_killed: true,
+            residual_processes: vec![ResidualProcess {
+                pid: 1001,
+                command: "sleep 30".into(),
+            }],
+            tty: false,
+            service: false,
+            notify: None,
+        };
+        let rendered = row(&info);
+        assert!(
+            rendered.contains("exited 137 (killed: out of memory)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("residual processes:"), "{rendered}");
+        assert!(rendered.contains("- pid 1001: sleep 30"), "{rendered}");
+
+        let meta = rows(std::slice::from_ref(&info));
+        assert_eq!(meta[0]["oomKilled"], true);
+        assert_eq!(meta[0]["signal"], 9);
+        assert_eq!(
+            meta[0]["residualProcesses"],
+            json!([{"pid": 1001, "command": "sleep 30"}])
+        );
+    }
 }

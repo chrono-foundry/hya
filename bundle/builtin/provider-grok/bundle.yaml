@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/provider-grok
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 runtime:
   kind: native
@@ -11,3 +11,12 @@ runtime:
   capabilities: [providers]
   required_interfaces:
     - { interface_id: 203, min_revision: 1 }
+mounts:
+  exports:
+    - point: hya.provider/grok-build
+      topology: exclusive
+      mode: scoped
+      streams: true
+    - point: hya.oauth/grok-build
+      topology: exclusive
+      mode: scoped

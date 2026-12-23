@@ -179,6 +179,7 @@ impl BundleAuthor for AgentChannels {
                 interface_id: hook_api::ID,
                 descriptor: Some(Descriptor::Hook(b::HookRegistration {
                     interests: vec![
+                        b::HookPoint::ToolVisibility,
                         b::HookPoint::ToolExecuteAfter,
                         b::HookPoint::TurnAdmit,
                         b::HookPoint::HeadlessRun,
@@ -216,7 +217,6 @@ impl BundleAuthor for AgentChannels {
                 "SessionStore",
                 "CatalogReader",
                 "TurnRunner",
-                "ExtensionRegistry",
                 "BundleStorage",
                 "EventBus",
             ]
@@ -225,7 +225,9 @@ impl BundleAuthor for AgentChannels {
                 min_revision: 1,
                 min_host_release: None,
             })
-            .into(),
+            .into_iter()
+            .chain([hya_bus::bus::requirement_v2()])
+            .collect(),
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Service".into(),
@@ -308,6 +310,33 @@ impl hook_api::Handler<CallContext<'_>, AttachmentData> for AgentChannels {
         req: Packet<b::InterceptRequest, AttachmentData>,
     ) -> Reply<b::InterceptResponse> {
         use b::intercept_request::Input;
+        if let Some(Input::Visibility(input)) = req.message.input.as_ref() {
+            let mut reply = Packet::<b::InterceptResponse, _>::default();
+            let tools: Vec<String> = ["send", "list_channel"]
+                .into_iter()
+                .filter(|name| input.candidate_tools.iter().any(|candidate| candidate == name))
+                .map(str::to_owned)
+                .collect();
+            if tools.is_empty() {
+                return Ok(reply);
+            }
+            let active = match req.message.session.as_deref().filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let session = rpc::parse_session(raw)?;
+                    AgentChannelsService::has_active_channels(host, session).await?
+                }
+                None => false,
+            };
+            if !active {
+                reply.message.outcome = Some(b::intercept_response::Outcome::Visibility(
+                    b::VisibilityOutcome {
+                        decision: b::VisibilityDecision::Hide as i32,
+                        tools,
+                    },
+                ));
+            }
+            return Ok(reply);
+        }
         let session = rpc::parse_session(
             req.message
                 .session

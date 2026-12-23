@@ -2,18 +2,17 @@ import { expect, test } from "bun:test";
 import { compactContext } from "./context";
 
 // Mirror hya-domain Message/Part/ToolPartState and built-in read/bash receipts.
-// A single assistant id spans multiple serialized batches in a single turn.
 const uuid = (n: number) => `01955d63-7f08-7725-81f9-${String(n).padStart(12, "0")}`;
 const content = "hello, 世界 👋\r\n".repeat(200);
 
-function receipt(n: number, text = content, name = "read") {
+function receipt(n: number, text = content, name = "read", suffix = "") {
   const lines = text.split("\n").length - Number(text.endsWith("\n"));
   const input = name === "read" ? { path: "notes" } : { command: "show" };
   const metadata = name === "read"
     ? { path: "/work/notes", lineStart: 1, lineEnd: lines, totalLines: lines, truncated: false, nextOffset: null }
     : { cwd: "/work", truncated: false };
-  const output = name === "read" ? { title: "notes", output: text, metadata }
-    : { title: "show", output: text + "[exit code: 0]", metadata, exit_code: 0 };
+  const output = name === "read" ? { title: "notes", output: text + suffix, metadata }
+    : { title: "show", output: text + "[exit code: 0]" + suffix, metadata, exit_code: 0 };
   return {
     type: "tool", name, id: uuid(n), call_id: uuid(n + 100),
     provider_data: { call_id: `upstream_${n}` },
@@ -52,6 +51,20 @@ test("compacts later identical receipts across wire batches and keeps the earlie
   expect(saved).toBe(2 * Buffer.byteLength(JSON.stringify(content))
     - Buffer.byteLength(JSON.stringify(marker)) - Buffer.byteLength(JSON.stringify(output(patched, 2))));
   expect(saved).toBeGreaterThan(8_000);
+});
+
+test("strips trailing HEADLESS RUN clock footers, compacts across assistant turn IDs, and lowers threshold to 512B", () => {
+  const medium = "line of output\n".repeat(45); // 675 bytes (>= 512, < 1024)
+  const first = receipt(1, medium, "bash", "\n\nHEADLESS RUN — clock: 120s of 900s used, 780s left.");
+  const second = receipt(2, medium, "bash", "\n\nHEADLESS RUN — clock: 240s of 900s used, 660s left.");
+  const turn1 = { ...assistant(first), id: uuid(601) };
+  const clockNotice = { role: "user", id: uuid(602), parts: [{ type: "text", text: "HEADLESS RUN — clock: 180s" }] };
+  const turn2 = { ...assistant(second), id: uuid(603) };
+  const patched = compactContext([turn1, clockNotice, turn2])!;
+  expect(patched[0]).toBe(turn1);
+  const replaced = output(patched, 2, 0);
+  expect(replaced).toContain("identical output to bash result 1 tool call(s) earlier");
+  expect(replaced).toContain("[exit code: 0]\n\nHEADLESS RUN — clock: 240s of 900s used, 660s left.");
 });
 
 test("appending history never rewrites an output that was already sent", () => {
@@ -115,14 +128,10 @@ test("errors, evictions, truncated pages, attachments, other tools and different
   expect(compactContext([assistant(a, receipt(3, "z".repeat(4000)))])).toBeUndefined();
 });
 
-test("no cross-turn or cross-request state and no unsafe JSON round-trips", () => {
+test("no cross-request state and no unsafe JSON round-trips", () => {
   const a = assistant(receipt(1)), b = assistant(receipt(2));
   expect(compactContext([a])).toBeUndefined();
   expect(compactContext([b])).toBeUndefined();
-  expect(compactContext([a, { ...b, id: uuid(503) }])).toBeUndefined();
-  for (const role of ["user", "system"]) {
-    expect(compactContext([a, { role, id: uuid(504), parts: [receipt(3)] }, b])).toBeUndefined();
-  }
   for (const provider_data of [2 ** 60, Number.POSITIVE_INFINITY, "x".repeat(2 ** 21),
     Array(33_000).fill(null), Array(65).fill(null).reduce((d) => [d], null)]) {
     expect(compactContext([{ ...a, provider_data }, b])).toBeUndefined();

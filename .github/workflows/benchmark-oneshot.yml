@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 90
     env:
       TARGET: ${{ matrix.target }}
-      CANDIDATE_VERSION: "0.67.3-rc.2"
+      CANDIDATE_VERSION: "0.67.4-rc.1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       HYA_DISABLE_MODELS_FETCH: "1"
       HYA_DISABLE_LOCAL_DISCOVERY: "1"
