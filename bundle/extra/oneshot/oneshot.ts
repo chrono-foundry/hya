@@ -31,6 +31,29 @@ function shortSha256(payload: string): string {
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
+// Project domain messages to their wire-projected part sequence so appending
+// steps or turn-end metadata (`finish`, `tokens`) to an in-progress Assistant
+// turn is recognized as a pure prefix extension, while any rewrite of an
+// already-projected part or message triggers `prefixReset`.
+function prefixUnitShas(messages: unknown[]): string[] {
+  const units: string[] = [];
+  for (const raw of messages) {
+    const m = obj(raw);
+    if ((m.role === "assistant" || m.role === "user") && Array.isArray(m.parts)) {
+      if (m.parts.length === 0) {
+        units.push(shortSha256(JSON.stringify([m.role, m.id])));
+      } else {
+        for (const part of m.parts) {
+          units.push(shortSha256(JSON.stringify([m.role, m.id, part])));
+        }
+      }
+    } else {
+      units.push(shortSha256(JSON.stringify(raw)));
+    }
+  }
+  return units;
+}
+
 // An unconfigured process (including protocol smoke checks and older hosts)
 // advertises the wire contract but is inert. Never infer mode from task text.
 export function offlineBudget(args: string[]): RunBudget | undefined {
@@ -74,7 +97,7 @@ export class Oneshot {
   private recordPrefix(system: string, tools: unknown, messages: unknown[]) {
     const systemSha = shortSha256(system);
     const toolsSha = shortSha256(JSON.stringify(Array.isArray(tools) ? tools : []));
-    const msgShas = messages.map(m => shortSha256(JSON.stringify(m)));
+    const msgShas = prefixUnitShas(messages);
     let unchanged = 0;
     const limit = Math.min(this.prevMessageShas.length, msgShas.length);
     while (unchanged < limit && this.prevMessageShas[unchanged] === msgShas[unchanged]) {

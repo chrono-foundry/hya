@@ -100,18 +100,33 @@ test("zero retroactive message mutation across turns, tool receipts, and complet
   }) as { result: { output: { output: string } } };
   expect(afterRead.result.output.output).toContain("expected 4, observed 2");
 
-  // Request 2: still zero transient messages, prefix diagnostics show 0 resets.
-  const second = call([user, reply1]).patch;
+  // Request 2: in-progress multi-step assistant turn (step 1 tool part completed, finish still null).
+  const step1Part = {
+    type: "tool",
+    id: "p1",
+    call_id: "r1",
+    name: "read",
+    state: { phase: "completed", input: { path: "out.txt" }, output: afterRead.result.output, time_ms: 3 },
+  };
+  const reply1InProgress = { ...reply1, parts: [step1Part], finish: null, tokens: { input: 100, output: 10 } };
+  const second = call([user, reply1InProgress]).patch;
   expect(second.system).toBe(first.system);
   expect(second.messages).toBeUndefined();
 
-  // Request 3 (completion check): advice inserted deterministically after `cc`.
-  const third = call([user, reply1, cc]).patch;
+  // Request 3 (completion check after turn 1 appended final text part + finish="stop" + updated tokens):
+  // wire-projected part sequence strictly extends Request 2 without triggering a false prefix reset!
+  const reply1Finished = {
+    ...reply1,
+    parts: [step1Part, { type: "text", id: "p2", text: "done" }],
+    finish: "stop",
+    tokens: { input: 200, output: 20 },
+  };
+  const third = call([user, reply1Finished, cc]).patch;
   expect(third.messages?.length).toBe(4);
   expect(third.messages?.[3]?.content).toContain("Limit further checks");
 
   // Request 4 (post-completion-check follow-up): advice remains at index 3 with identical id & content!
-  const fourth = call([user, reply1, cc, reply2]).patch;
+  const fourth = call([user, reply1Finished, cc, reply2]).patch;
   expect(fourth.messages?.slice(0, 4)).toEqual(third.messages);
   expect(run.prefixDiagnostics()).toMatchObject({
     chatCalls: 4,
@@ -119,5 +134,14 @@ test("zero retroactive message mutation across turns, tool receipts, and complet
     prefixResetsTotal: 0,
     systemStable: true,
     toolsStable: true,
+  });
+
+  // Request 5 (verify true retroactive mutation detection): mutating an earlier part MUST report prefixReset=true!
+  const mutatedReply1 = { ...reply1Finished, parts: [{ ...step1Part, state: { ...step1Part.state, output: "rewritten" } }, reply1Finished.parts[1]] };
+  call([user, mutatedReply1, cc, reply2]);
+  expect(run.prefixDiagnostics()).toMatchObject({
+    chatCalls: 5,
+    prefixReset: true,
+    prefixResetsTotal: 1,
   });
 });
