@@ -18,7 +18,10 @@ def stage(dest, version):
         subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, stdout=source, check=True)
         source.seek(0)
         with tarfile.open(fileobj=source) as archive:
-            archive.extractall(dest, filter="data")
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(dest, filter="data")
+            else:
+                archive.extractall(dest)
 
     # Clap uses the Cargo package version. The engine reads versions.toml.
     # Only the backend inherits the workspace version, not the SDK or bundles.
