@@ -510,7 +510,7 @@ export class TranscriptOverlay {
   constructor(lastSeq = "0") { this.seq = BigInt(lastSeq || "0") }
   get lastSeq() { return this.seq.toString() }
   reset(lastSeq = "0") { this.byId.clear(); this.seq = BigInt(lastSeq || "0") }
-  knows = (id: string) => this.byId.has(id); role = (id: string) => this.byId.get(id)?.role; error = (id: string) => this.byId.get(id)?.error
+  knows = (id: string) => this.byId.has(id); role = (id: string) => this.byId.get(id)?.role; error = (id: string) => this.byId.get(id)?.error; liveIds = () => this.byId.keys()
   apply(e: StreamEvent): OverlayEffect {
     const durable = Boolean(e.seq && e.seq !== "0"); if (durable) { const seq = BigInt(e.seq!); if (seq <= this.seq) return noneEffect; this.seq = seq }
     const base: OverlayEffect = { changed: false, durable }
@@ -744,6 +744,111 @@ const hasOffScreenHistoryMarker = (m: MessageInfo): boolean => {
   }
   return false
 }
+interface HistoryMarkerEntry {
+  readonly index: number
+  readonly id: string
+}
+interface TranscriptHistoryIndex {
+  readonly length: number
+  readonly historyMarkers: readonly HistoryMarkerEntry[]
+  hasBefore(id: string, limit: number): boolean
+}
+interface BaseHistoryIndex extends TranscriptHistoryIndex {
+  readonly idToFirstIndex: ReadonlyMap<string, number>
+}
+const emptyIdIndex: ReadonlyMap<string, number> = new Map()
+const emptyHistoryIndex: BaseHistoryIndex = {
+  length: 0,
+  historyMarkers: [],
+  idToFirstIndex: emptyIdIndex,
+  hasBefore: () => false,
+}
+function buildHistoryIndex(messages: readonly MessageInfo[]): BaseHistoryIndex {
+  const len = messages.length
+  if (len === 0) return emptyHistoryIndex
+  const markers: HistoryMarkerEntry[] = []
+  const idToFirstIndex = new Map<string, number>()
+  for (let i = 0; i < len; i++) {
+    const m = messages[i]!
+    if (!idToFirstIndex.has(m.id)) idToFirstIndex.set(m.id, i)
+    if (hasOffScreenHistoryMarker(m)) markers.push({ index: i, id: m.id })
+  }
+  return {
+    length: len,
+    historyMarkers: markers,
+    idToFirstIndex,
+    hasBefore(id: string, limit: number): boolean {
+      const idx = idToFirstIndex.get(id)
+      return idx !== undefined && idx < limit
+    },
+  }
+}
+function extendHistoryIndex(
+  baseIdx: BaseHistoryIndex,
+  base: readonly MessageInfo[],
+  merged: readonly MessageInfo[],
+  liveIds: Iterable<string>,
+): TranscriptHistoryIndex {
+  let appendedIds: Map<string, number> | undefined
+  if (merged.length > base.length) {
+    appendedIds = new Map()
+    for (let i = base.length; i < merged.length; i++) {
+      const id = merged[i]!.id
+      if (!baseIdx.idToFirstIndex.has(id) && !appendedIds.has(id)) appendedIds.set(id, i)
+    }
+  }
+  let changedIndices: Map<number, boolean> | undefined
+  for (const id of liveIds) {
+    const idx = baseIdx.idToFirstIndex.get(id) ?? appendedIds?.get(id)
+    if (idx === undefined) continue
+    const nowMarker = hasOffScreenHistoryMarker(merged[idx]!)
+    const wasMarker = idx < base.length ? hasOffScreenHistoryMarker(base[idx]!) : false
+    if (nowMarker !== wasMarker) (changedIndices ??= new Map()).set(idx, nowMarker)
+  }
+  let historyMarkers: readonly HistoryMarkerEntry[] = baseIdx.historyMarkers
+  if (changedIndices) {
+    const next: HistoryMarkerEntry[] = []
+    for (let i = 0; i < baseIdx.historyMarkers.length; i++) {
+      const entry = baseIdx.historyMarkers[i]!
+      if (changedIndices.get(entry.index) !== false) next.push(entry)
+    }
+    for (const [idx, isMarker] of changedIndices) {
+      if (isMarker) next.push({ index: idx, id: merged[idx]!.id })
+    }
+    next.sort((a, b) => a.index - b.index)
+    historyMarkers = next
+  }
+  return {
+    length: merged.length,
+    historyMarkers,
+    hasBefore(id: string, limit: number): boolean {
+      const basePos = baseIdx.idToFirstIndex.get(id)
+      if (basePos !== undefined && basePos < limit) return true
+      if (appendedIds) {
+        const appPos = appendedIds.get(id)
+        if (appPos !== undefined && appPos < limit) return true
+      }
+      return false
+    },
+  }
+}
+const historyIndexSymbol = Symbol("transcriptHistoryIndex")
+const transcriptHistoryIndices = new WeakMap<readonly MessageInfo[], TranscriptHistoryIndex>()
+function attachHistoryIndex(arr: readonly MessageInfo[], idx: TranscriptHistoryIndex): void {
+  transcriptHistoryIndices.set(arr, idx)
+  if (Object.isExtensible(arr)) {
+    Object.defineProperty(arr, historyIndexSymbol, { value: idx, configurable: true, writable: true })
+  }
+}
+function getHistoryIndex(messages: readonly MessageInfo[]): TranscriptHistoryIndex {
+  const fromMap = transcriptHistoryIndices.get(messages)
+  if (fromMap && fromMap.length === messages.length) return fromMap
+  const fromSym = (messages as readonly MessageInfo[] & { [historyIndexSymbol]?: TranscriptHistoryIndex })[historyIndexSymbol]
+  if (fromSym && fromSym.length === messages.length) return fromSym
+  const built = buildHistoryIndex(messages)
+  transcriptHistoryIndices.set(messages, built)
+  return built
+}
 export interface TranscriptEntry {
   readonly id: string
   readonly view: MessageView
@@ -785,10 +890,15 @@ export function transcriptWindow(state: AppState, windowSize: number, prev?: rea
     if (set) anchored = set
   }
 
+  const historyIndex = msgStart > 0 ? getHistoryIndex(messages) : undefined
   let offScreenHistoryCount = 0
-  for (let i = 0; i < msgStart; i++) {
-    const m = messages[i]!
-    if (hasOffScreenHistoryMarker(m) && !anchored.has(m.id)) offScreenHistoryCount++
+  if (historyIndex) {
+    const markers = historyIndex.historyMarkers
+    for (let i = 0; i < markers.length; i++) {
+      const entry = markers[i]!
+      if (entry.index >= msgStart) break
+      if (!anchored.has(entry.id)) offScreenHistoryCount++
+    }
   }
 
   let prevById: Map<string, TranscriptEntry> | undefined
@@ -889,23 +999,14 @@ export function transcriptWindow(state: AppState, windowSize: number, prev?: rea
         for (let i = msgStart; i < totalMessages; i++) windowIds.add(messages[i]!.id)
 
         let offScreenIds: Set<string> | undefined
-        if (msgStart > 0) {
-          let unresolved: Set<string> | undefined
+        if (historyIndex) {
           for (let i = 0; i < stateDividers.length; i++) {
             const d = stateDividers[i]!
-            if (d.beforeMessageId && !windowIds.has(d.beforeMessageId)) (unresolved ??= new Set()).add(d.beforeMessageId)
-            if (d.afterMessageId && !windowIds.has(d.afterMessageId)) (unresolved ??= new Set()).add(d.afterMessageId)
-          }
-          if (unresolved && unresolved.size > 0) {
-            offScreenIds = new Set<string>()
-            let remaining = unresolved.size
-            for (let i = 0; i < msgStart && remaining > 0; i++) {
-              const id = messages[i]!.id
-              if (unresolved.has(id)) {
-                offScreenIds.add(id)
-                unresolved.delete(id)
-                remaining--
-              }
+            if (d.beforeMessageId && !windowIds.has(d.beforeMessageId) && historyIndex.hasBefore(d.beforeMessageId, msgStart)) {
+              (offScreenIds ??= new Set()).add(d.beforeMessageId)
+            }
+            if (d.afterMessageId && !windowIds.has(d.afterMessageId) && historyIndex.hasBefore(d.afterMessageId, msgStart)) {
+              (offScreenIds ??= new Set()).add(d.afterMessageId)
             }
           }
         }
@@ -983,6 +1084,7 @@ export function transcriptWindow(state: AppState, windowSize: number, prev?: rea
     const prevEntry = findPrev(view.id, i)
     if (prevEntry && prevEntry.view === view && prevEntry.gap === gap && prevEntry.footer === footer) {
       entries[i] = prevEntry
+      if (allReused && prev![i] !== prevEntry) allReused = false
     } else {
       entries[i] = { id: view.id, view, gap, footer }
       allReused = false
@@ -1248,7 +1350,15 @@ export function createAppStore() {
     ;(signals[k][1] as (val: StateFields[K]) => void)(v)
   }
   const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
-  const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
+  const baseHistoryIndex = createMemo(() => buildHistoryIndex(signals.messages[0]()))
+  const mergedTranscript = createMemo(() => {
+    overlayRev()
+    const base = signals.messages[0]()
+    const baseIdx = baseHistoryIndex()
+    const merged = fold.messages(base)
+    attachHistoryIndex(merged, merged === base ? baseIdx : extendHistoryIndex(baseIdx, base, merged, fold.liveIds()))
+    return merged
+  }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
     const list = signals.interactions[0]()
     if (!list.length) return emptySet

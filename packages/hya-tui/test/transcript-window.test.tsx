@@ -307,4 +307,112 @@ describe("transcriptWindow", () => {
     )
     expect(windowedMs).toBeLessThan(baselineMs)
   })
+
+  test("returns updated display order after message reorder even when every entry object is reused", () => {
+    const store = createAppStore()
+    store.openSession({
+      id: "s",
+      agent: "hya-main",
+      workdir: "/workspace",
+      model: { providerId: "fake", modelId: "model-a" },
+    })
+
+    const u: MessageInfo = { id: "u", role: "ROLE_USER", finish: "FINISH_REASON_STOP", parts: [{ id: "pu", text: { text: "hello" } }] }
+    const a: MessageInfo = { id: "a", role: "ROLE_ASSISTANT", agent: "hya-main", model: "fake/model-a", finish: "FINISH_REASON_STOP", parts: [{ id: "pa", text: { text: "reply" } }] }
+    const m: MessageInfo = { id: "m", role: "ROLE_SYSTEM", finish: "FINISH_REASON_STOP", parts: [{ id: "pm", text: { text: `${compactedMarker}\nSummary` } }] }
+
+    store.setMessages("s", [u, a, m])
+    const prev = transcriptWindow(store.state, 40).entries
+    expect(prev.map((e) => e.id).join(",")).toBe("u,a,compaction-m,m")
+
+    store.setMessages("s", structuredClone([u, m, a]))
+    const fullIds = transcriptViews(store.state).map((v) => v.id).join(",")
+    const next = transcriptWindow(store.state, 40, prev).entries
+    expect(fullIds).toBe("u,compaction-m,m,a")
+    expect(next.map((e) => e.id).join(",")).toBe(fullIds)
+    expect(next).not.toBe(prev)
+    // Individual unchanged entry objects are still reused at their new positions
+    expect(next[0]).toBe(prev[0])
+    expect(next[1]).toBe(prev[2])
+    expect(next[2]).toBe(prev[3])
+    expect(next[3]).toBe(prev[1])
+  })
+
+  test("tail updates perform zero off-screen reads below length - 41 across 200, 2,000, and 20,000 rows (including with dividers)", () => {
+    for (const count of [200, 2_000, 20_000]) {
+      const store = createAppStore()
+      store.openSession({
+        id: "s1",
+        agent: "hya-main",
+        workdir: "/workspace",
+        model: { providerId: "fake", modelId: "model" },
+      })
+
+      const rows: MessageInfo[] = Array.from({ length: count }, (_, i) => ({
+        id: `m_${i}`,
+        role: i % 2 === 0 ? "ROLE_USER" : "ROLE_ASSISTANT",
+        agent: "hya-main",
+        model: "fake/model",
+        ...(i < count - 1 ? { finish: "FINISH_REASON_STOP" } : {}),
+        parts: [{ id: `p_${i}`, text: { text: `row ${i}` } }],
+      }))
+      store.set("messages", rows)
+      store.set("dividers", [
+        { id: "d-offscreen", text: "old notice", afterMessageId: "m_5" },
+        { id: "d-unanchored", text: "trailing notice", afterMessageId: "missing-id" },
+      ])
+
+      const tailId = `m_${count - 1}`
+      const tailPart = `p_${count - 1}`
+      store.applyEvent({ seq: "1", session: "s1", messageStarted: { message: tailId, role: "ROLE_ASSISTANT" } })
+      store.applyEvent({ seq: "2", session: "s1", partStarted: { message: tailId, part: tailPart, kind: "text" } })
+      store.flushOverlay()
+
+      let offScreenReads = 0
+      const proxiedState = new Proxy(store.state, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver)
+          if (prop === "mergedTranscript") {
+            const arr = val as MessageInfo[]
+            const cutoff = arr.length - 41
+            return new Proxy(arr, {
+              get(t, p, r) {
+                if (typeof p === "string" && /^\d+$/.test(p) && Number(p) < cutoff) offScreenReads++
+                return Reflect.get(t, p, r)
+              },
+            })
+          }
+          return val
+        },
+      })
+
+      // Warm window
+      const prev = transcriptWindow(proxiedState, 40)
+      expect(prev.total).toBe(count + 2)
+      expect(prev.entries).toHaveLength(40)
+      expect(prev.entries.at(-1)?.id).toBe("d-unanchored")
+
+      // Streaming tail delta via overlay flush
+      store.applyEvent({ session: "s1", partAppended: { message: tailId, part: tailPart, textDelta: " updated" } })
+      store.flushOverlay()
+      offScreenReads = 0
+      const next = transcriptWindow(proxiedState, 40, prev.entries)
+      expect(offScreenReads, `count=${count} streaming tail flush off-screen reads`).toBe(0)
+      expect(next.total).toBe(count + 2)
+      expect(next.hidden).toBe(count + 2 - 40)
+      expect(next.entries).toHaveLength(40)
+
+      // Direct tail replacement via setMessages
+      const replaced = [...rows]
+      replaced[count - 1] = {
+        ...replaced[count - 1]!,
+        parts: [{ id: tailPart, text: { text: "replaced tail" } }],
+      }
+      store.setMessages("s1", replaced)
+      offScreenReads = 0
+      const afterSet = transcriptWindow(proxiedState, 40, next.entries)
+      expect(offScreenReads, `count=${count} setMessages tail update off-screen reads`).toBe(0)
+      expect(afterSet.total).toBe(count + 2)
+    }
+  })
 })
