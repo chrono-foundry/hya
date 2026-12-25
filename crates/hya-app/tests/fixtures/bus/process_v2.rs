@@ -11,6 +11,7 @@ const JS_TOP: &str = "test/js-top";
 const JS_BASE: &str = "test/js-base";
 const JS_READER: &str = "test/js-reader";
 const CALC_SHA: &str = "0404040404040404040404040404040404040404040404040404040404040404";
+const PURE_CALC_SHA: &str = "0505050505050505050505050505050505050505050505050505050505050505";
 
 const PROCESS_TS: &str = include_str!("../../../../../bundle/shared/hya-bus-process/process.ts");
 
@@ -58,6 +59,9 @@ fn js_base_catalog() -> PreparedCatalog {
     path: /global
 mounts:
   exports:
+    - point: hya.api/js-base
+      topology: exclusive
+      mode: scoped
     - point: hya.api/base-api
       topology: exclusive
       mode: scoped
@@ -81,12 +85,22 @@ mounts:
         major: 1
         revision: 1
         schema_sha256: "{CALC_SHA}"
+    - point: demo.js/pure_calc
+      topology: exclusive
+      mode: pure
+      contract:
+        namespace: demo.js
+        operation: pure_calc
+        major: 1
+        revision: 1
+        schema_sha256: "{PURE_CALC_SHA}"
 "#
     );
     let script = format!(
         r#"import {{ BusRpcError, ProcessBus, declareMounts, sendFrame }} from "./process";
 const bus = new ProcessBus({{ defaultStreamCredit: 64, defaultStreamByteCredit: 4096 }});
 const mounts = declareMounts([
+  {{ point: "hya.api/js-base", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/base-api", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/global-api", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/js-stack", topology: "exclusive", mode: "scoped" }},
@@ -102,6 +116,18 @@ const mounts = declareMounts([
       major: 1,
       revision: 1,
       schema_sha256: "{CALC_SHA}",
+    }},
+  }},
+  {{
+    point: "demo.js/pure_calc",
+    topology: "exclusive",
+    mode: "pure",
+    contract: {{
+      namespace: "demo.js",
+      operation: "pure_calc",
+      major: 1,
+      revision: 1,
+      schema_sha256: "{PURE_CALC_SHA}",
     }},
   }},
 ]);
@@ -120,7 +146,11 @@ async function handleApi(id: unknown, params: any) {{
 
 await bus.serve({{
   invoke: async (params) => {{
-    if (params.mount_point === "hya.api/base-api" || params.mount_point === "hya.api/global-api") {{
+    if (
+      params.mount_point === "hya.api/js-base" ||
+      params.mount_point === "hya.api/base-api" ||
+      params.mount_point === "hya.api/global-api"
+    ) {{
       // Let these fall back to api/request by returning -32601.
       throw new BusRpcError(-32601, "serve via api/request");
     }}
@@ -129,6 +159,32 @@ await bus.serve({{
       return {{ payload_base64: params.payload_base64 }};
     }}
     const body = (params.payload ?? {{}}) as Record<string, any>;
+    if (params.mount_point === "demo.js/pure_calc") {{
+      let nestedStatus: number | null = null;
+      try {{
+        await bus.invoke({{
+          mount_point: "demo.js/calc",
+          preferred_provider: "test/js-base",
+          payload: {{ n: 1 }},
+        }});
+      }} catch (err: any) {{
+        nestedStatus = err instanceof BusRpcError ? (err.busStatus ?? null) : null;
+      }}
+      return {{
+        payload: {{
+          provider: "js-base",
+          mode: "pure",
+          tripled: (body.n ?? 0) * 3,
+          session: params.session ?? null,
+          hasSession: params.session !== undefined && params.session !== null,
+          nestedStatus,
+        }},
+      }};
+    }}
+    if (typeof body.slow_ms === "number") {{
+      await new Promise((r) => setTimeout(r, body.slow_ms));
+      return {{ payload: {{ provider: "js-base", slow: true }} }};
+    }}
     if (typeof body.fail_status === "number") {{
       throw BusRpcError.fromBusStatus(body.fail_status, `js-status-${{body.fail_status}}`);
     }}
@@ -237,6 +293,9 @@ fn js_top_catalog() -> PreparedCatalog {
     path: /global-run
 mounts:
   exports:
+    - point: hya.api/js-top
+      topology: exclusive
+      mode: scoped
     - point: hya.api/driver
       topology: exclusive
       mode: scoped
@@ -269,6 +328,13 @@ const CALC_SPEC = {{
   revision: 1,
   schema_sha256: "{CALC_SHA}",
 }};
+const PURE_CALC_SPEC = {{
+  namespace: "demo.js",
+  operation: "pure_calc",
+  major: 1,
+  revision: 1,
+  schema_sha256: "{PURE_CALC_SHA}",
+}};
 const NATIVE_NORM_SPEC = {{
   namespace: "test/text",
   operation: "normalize",
@@ -277,6 +343,7 @@ const NATIVE_NORM_SPEC = {{
   schema_sha256: "{native_norm_sha}",
 }};
 const mounts = declareMounts([
+  {{ point: "hya.api/js-top", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/driver", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/global-driver", topology: "exclusive", mode: "scoped" }},
   {{ point: "hya.api/js-stack", topology: "exclusive", mode: "scoped", replaces: ["test/js-base"] }},
@@ -335,6 +402,64 @@ async function runAction(params: any): Promise<any> {{
       payload: {{ method: "POST", path: "/base", session: params.session, body: {{ hi: 7 }} }},
     }});
     return res;
+  }}
+  if (action === "invoke_pure_contract") {{
+    const res = await bus.invoke({{
+      exact: PURE_CALC_SPEC,
+      payload: {{ n: body.n ?? 7 }},
+    }});
+    return res;
+  }}
+  if (action === "session_binding_checks") {{
+    const captureStatus = async (fn: () => Promise<unknown>): Promise<number | null> => {{
+      try {{
+        await fn();
+        return null;
+      }} catch (err: any) {{
+        return err instanceof BusRpcError ? (err.busStatus ?? null) : null;
+      }}
+    }};
+    const targetSession = body.target_session;
+    const spoofApiStatus = await captureStatus(() =>
+      bus.invoke({{
+        mount_point: "hya.api/base-api",
+        payload: {{ method: "POST", path: "/base", session: targetSession, body: {{ spoof: true }} }},
+      }}),
+    );
+    const spoofCanonicalApiStatus = await captureStatus(() =>
+      bus.invoke({{
+        mount_point: "hya.api/js-base",
+        payload: {{ method: "POST", path: "/base", session: targetSession, body: {{ spoof: true }} }},
+      }}),
+    );
+    const spoofHookStatus = await captureStatus(() =>
+      bus.invoke({{
+        mount_point: "hya.hook/tool.execute.before",
+        payload: {{ session: targetSession, input: {{ spoof: true }} }},
+      }}),
+    );
+    if (body.sessionless === true) {{
+      const globalApi = await bus.invoke({{
+        mount_point: "hya.api/global-api",
+        payload: {{ method: "GET", path: "/global" }},
+      }});
+      return {{ spoofApiStatus, spoofCanonicalApiStatus, spoofHookStatus, globalApi }};
+    }}
+    const inheritedSessionApi = await bus.invoke({{
+      mount_point: "hya.api/base-api",
+      payload: {{ method: "POST", path: "/base", body: {{ inherited: true }} }},
+    }});
+    const omittedGlobalApi = await bus.invoke({{
+      mount_point: "hya.api/global-api",
+      payload: {{ method: "GET", path: "/global" }},
+    }});
+    return {{
+      spoofApiStatus,
+      spoofCanonicalApiStatus,
+      spoofHookStatus,
+      inheritedSessionApi,
+      omittedGlobalApi,
+    }};
   }}
   if (action === "invoke_error_roundtrip") {{
     const results: Array<[number, number | undefined]> = [];
@@ -528,7 +653,11 @@ async function runAction(params: any): Promise<any> {{
 
 await bus.serve({{
   invoke: async (params) => {{
-    if (params.mount_point === "hya.api/driver" || params.mount_point === "hya.api/global-driver") {{
+    if (
+      params.mount_point === "hya.api/js-top" ||
+      params.mount_point === "hya.api/driver" ||
+      params.mount_point === "hya.api/global-driver"
+    ) {{
       throw new BusRpcError(-32601, "serve via api/request");
     }}
     const body = (params.payload ?? {{}}) as Record<string, any>;
@@ -618,15 +747,47 @@ assets:
     "properties": {
       "pattern": { "type": "string" },
       "lower": { "type": "object" },
-      "on": { "type": "string" }
+      "on": { "type": "string" },
+      "detached": { "type": "boolean" },
+      "check_detached": { "type": "boolean" }
     }
   }
 }"#;
     let script = r#"import { BusRpcError, ProcessBus, sendFrame } from "./process";
 const bus = new ProcessBus();
+let detachedPromise: Promise<{ status: number | string }> | null = null;
 
 async function handleTool(id: unknown, params: any) {
   const input = params.input ?? {};
+  if (input.detached === true) {
+    detachedPromise = bus
+      .invoke({
+        mount_point: "demo.js/calc",
+        preferred_provider: "test/js-base",
+        payload: { slow_ms: 15000 },
+      })
+      .then(
+        () => ({ status: "ok" }),
+        (err: any) => ({ status: err instanceof BusRpcError ? (err.busStatus ?? err.code) : String(err) }),
+      );
+    // Give the reverse bus/invoke a moment to be accepted by the host before returning.
+    await new Promise((r) => setTimeout(r, 100));
+    sendFrame({
+      jsonrpc: "2.0",
+      id,
+      result: { ok: true, output: { below: { launched: true } } },
+    });
+    return;
+  }
+  if (input.check_detached === true) {
+    const outcome = detachedPromise ? await detachedPromise : { status: "missing" };
+    sendFrame({
+      jsonrpc: "2.0",
+      id,
+      result: { ok: true, output: { below: outcome } },
+    });
+    return;
+  }
   const nextInput = input.lower ?? { pattern: input.pattern };
   try {
     const res = await bus.invokeNext({
@@ -965,6 +1126,131 @@ async fn hya_bus_process_v2_bidirectional_rpc_contracts_errors_and_cycles() {
     );
     assert_eq!(contract_inner["lower"]["doubled"], 42, "{contract_inner}");
 
+    // 12) mode: pure JS contract mount (`demo.js/pure_calc`) invoked from both JS and Native:
+    //     params.session is omitted/null, payload succeeds, and nested session-bound bus.invoke is denied.
+    let js_pure = call_driver(&f, Some(f.root), "invoke_pure_contract", json!({ "n": 7 })).await;
+    assert_eq!(js_pure["served_by"]["provider"], JS_BASE, "{js_pure}");
+    assert_eq!(js_pure["payload"]["mode"], "pure", "{js_pure}");
+    assert_eq!(js_pure["payload"]["tripled"], 21, "{js_pure}");
+    assert_eq!(js_pure["payload"]["session"], Value::Null, "{js_pure}");
+    assert_eq!(js_pure["payload"]["hasSession"], json!(false), "{js_pure}");
+    assert_eq!(
+        js_pure["payload"]["nestedStatus"], STATUS_PERMISSION_DENIED,
+        "{js_pure}"
+    );
+
+    let native_pure_report = native_driver
+        .run(
+            DriverRequest {
+                session: f.root,
+                agent: None,
+                model: None,
+                workdir: f._dir.path().into(),
+                args: json!({
+                    "point": "demo.js/pure_calc",
+                    "payload": { "n": 9 }
+                }),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let native_pure_reply: Value = serde_json::from_str(&native_pure_report.stdout).unwrap();
+    assert_eq!(
+        native_pure_reply["provider"], JS_BASE,
+        "{native_pure_reply}"
+    );
+    let native_pure_inner: Value =
+        serde_json::from_str(native_pure_reply["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(native_pure_inner["mode"], "pure", "{native_pure_inner}");
+    assert_eq!(native_pure_inner["tripled"], 27, "{native_pure_inner}");
+    assert_eq!(
+        native_pure_inner["session"],
+        Value::Null,
+        "{native_pure_inner}"
+    );
+    assert_eq!(
+        native_pure_inner["hasSession"],
+        json!(false),
+        "{native_pure_inner}"
+    );
+    assert_eq!(
+        native_pure_inner["nestedStatus"], STATUS_PERMISSION_DENIED,
+        "{native_pure_inner}"
+    );
+
+    // 13) Embedded payload.session binding on hya.api/* and hya.hook/* (Finding 7):
+    let other_session = SessionId::new();
+    let scoped_bind = call_driver(
+        &f,
+        Some(f.root),
+        "session_binding_checks",
+        json!({ "target_session": other_session }),
+    )
+    .await;
+    assert_eq!(
+        scoped_bind["spoofApiStatus"], STATUS_PERMISSION_DENIED,
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["spoofCanonicalApiStatus"], STATUS_PERMISSION_DENIED,
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["spoofHookStatus"], STATUS_PERMISSION_DENIED,
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["inheritedSessionApi"]["payload"]["status"], 200,
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["inheritedSessionApi"]["payload"]["body"]["session"],
+        json!(f.root),
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["omittedGlobalApi"]["payload"]["status"], 200,
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["omittedGlobalApi"]["payload"]["body"]["kind"], "global",
+        "{scoped_bind}"
+    );
+    assert_eq!(
+        scoped_bind["omittedGlobalApi"]["payload"]["body"]["session"],
+        Value::Null,
+        "{scoped_bind}"
+    );
+
+    let sessionless_bind = call_driver(
+        &f,
+        None,
+        "session_binding_checks",
+        json!({ "target_session": f.root, "sessionless": true }),
+    )
+    .await;
+    assert_eq!(
+        sessionless_bind["spoofApiStatus"], STATUS_PERMISSION_DENIED,
+        "{sessionless_bind}"
+    );
+    assert_eq!(
+        sessionless_bind["spoofCanonicalApiStatus"], STATUS_PERMISSION_DENIED,
+        "{sessionless_bind}"
+    );
+    assert_eq!(
+        sessionless_bind["spoofHookStatus"], STATUS_PERMISSION_DENIED,
+        "{sessionless_bind}"
+    );
+    assert_eq!(
+        sessionless_bind["globalApi"]["payload"]["status"], 200,
+        "{sessionless_bind}"
+    );
+    assert_eq!(
+        sessionless_bind["globalApi"]["payload"]["body"]["kind"], "global",
+        "{sessionless_bind}"
+    );
+
     f.engine.runtime_registry().shutdown_sources().await;
 }
 
@@ -984,6 +1270,8 @@ async fn hya_bus_process_v2_tool_invoke_next_and_multi_session_als() {
                 "lower": { "pattern": "secret", "path": outside_dir.path() }
             })),
             call(json!({ "pattern": "fixture", "on": "hya.api/js-stack" })),
+            call(json!({ "detached": true })),
+            call(json!({ "check_detached": true })),
             FakeStep::text_round("done"),
         ],
     )
@@ -1015,7 +1303,7 @@ async fn hya_bus_process_v2_tool_invoke_next_and_multi_session_als() {
             _ => None,
         })
         .collect();
-    assert_eq!(results.len(), 3, "{results:?}");
+    assert_eq!(results.len(), 5, "{results:?}");
     assert_eq!(results[0]["provider"], "builtin", "{results:?}");
     assert!(
         results[0]["payload"].to_string().contains("fixture"),
@@ -1024,6 +1312,8 @@ async fn hya_bus_process_v2_tool_invoke_next_and_multi_session_als() {
     assert_eq!(results[1]["error"], STATUS_PERMISSION_DENIED, "{results:?}");
     assert!(!results[1].to_string().contains("secret"), "{results:?}");
     assert_eq!(results[2]["error"], STATUS_PERMISSION_DENIED, "{results:?}");
+    assert_eq!(results[3]["launched"], json!(true), "{results:?}");
+    assert_eq!(results[4]["status"], STATUS_CANCELLED, "{results:?}");
 
     // 2) Concurrent multi-session AsyncLocalStorage isolation on a single JS sidecar.
     let sess_b = f
