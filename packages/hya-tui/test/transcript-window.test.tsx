@@ -227,87 +227,6 @@ describe("transcriptWindow", () => {
     }
   })
 
-  test("200-message streaming benchmark confirms faster per-flush derivation than full transcriptViews", () => {
-    const store = createAppStore()
-    store.openSession({
-      id: "s1",
-      agent: "hya-main",
-      workdir: "/workspace",
-      model: { providerId: "fake", modelId: "model" },
-    })
-
-    const count = 200
-    const messages: MessageInfo[] = Array.from({ length: count }, (_, i) => ({
-      id: `m_${i}`,
-      role: i % 2 === 0 ? "ROLE_USER" : "ROLE_ASSISTANT",
-      agent: "hya-main",
-      model: "fake/model",
-      ...(i < count - 1 ? { finish: "FINISH_REASON_STOP" } : {}),
-      parts: [{ id: `p_${i}`, text: { text: `Message ${i} content with enough text to represent a real turn.` } }],
-    }))
-    store.set("messages", messages)
-    store.set("dividers", [
-      { id: "d1", text: "mode switched", afterMessageId: "m_10" },
-      { id: "d2", text: "compacted", beforeMessageId: "m_60" },
-      { id: "d3", text: "notice", afterMessageId: "m_120" },
-      { id: "d4", text: "recent notice", afterMessageId: "m_185" },
-    ])
-
-    const tailId = `m_${count - 1}`
-    const tailPart = `p_${count - 1}`
-    store.applyEvent({ seq: "1", session: "s1", messageStarted: { message: tailId, role: "ROLE_ASSISTANT" } })
-    store.applyEvent({ seq: "2", session: "s1", partStarted: { message: tailId, part: tailPart, kind: "text" } })
-    store.flushOverlay()
-
-    const warmup = 20
-    const iterations = 150
-    const windowCap = 40
-
-    // Warmup both paths
-    let prev = transcriptWindow(store.state, windowCap).entries
-    for (let i = 0; i < warmup; i++) {
-      store.applyEvent({ session: "s1", partAppended: { message: tailId, part: tailPart, textDelta: " w" } })
-      store.flushOverlay()
-      const all = transcriptViews(store.state)
-      const sliced = all.slice(all.length - windowCap)
-      for (let j = 0; j < sliced.length; j++) {
-        void (j > 0 && !sameRun(sliced[j - 1]!, sliced[j]!))
-        void (j === sliced.length - 1 || !sameRun(sliced[j]!, sliced[j + 1]!))
-      }
-      prev = transcriptWindow(store.state, windowCap, prev).entries
-    }
-
-    // Measure baseline: full transcriptViews + slice + per-item sameRun
-    const baseStart = Bun.nanoseconds()
-    for (let i = 0; i < iterations; i++) {
-      store.applyEvent({ session: "s1", partAppended: { message: tailId, part: tailPart, textDelta: " b" } })
-      store.flushOverlay()
-      const all = transcriptViews(store.state)
-      const sliced = all.slice(all.length - windowCap)
-      for (let j = 0; j < sliced.length; j++) {
-        void (j > 0 && !sameRun(sliced[j - 1]!, sliced[j]!))
-        void (j === sliced.length - 1 || !sameRun(sliced[j]!, sliced[j + 1]!))
-      }
-    }
-    const baselineMs = (Bun.nanoseconds() - baseStart) / 1_000_000
-
-    // Measure post-fix: windowed transcriptWindow with prev entry reuse
-    const optStart = Bun.nanoseconds()
-    for (let i = 0; i < iterations; i++) {
-      store.applyEvent({ session: "s1", partAppended: { message: tailId, part: tailPart, textDelta: " o" } })
-      store.flushOverlay()
-      prev = transcriptWindow(store.state, windowCap, prev).entries
-    }
-    const windowedMs = (Bun.nanoseconds() - optStart) / 1_000_000
-
-    const baselinePerFlushUs = (baselineMs * 1000) / iterations
-    const windowedPerFlushUs = (windowedMs * 1000) / iterations
-    console.log(
-      `[transcriptWindow 200-msg bench] baseline=${baselinePerFlushUs.toFixed(1)}µs/flush, windowed=${windowedPerFlushUs.toFixed(1)}µs/flush (${(baselineMs / windowedMs).toFixed(2)}x faster)`,
-    )
-    expect(windowedMs).toBeLessThan(baselineMs)
-  })
-
   test("returns updated display order after message reorder even when every entry object is reused", () => {
     const store = createAppStore()
     store.openSession({
@@ -336,6 +255,71 @@ describe("transcriptWindow", () => {
     expect(next[1]).toBe(prev[2])
     expect(next[2]).toBe(prev[3])
     expect(next[3]).toBe(prev[1])
+  })
+
+  test("the hidden count follows live changes to a system marker and its divider anchor", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s1", agent: "a", workdir: "/" })
+    store.setMessages("s1", [
+      { id: "sys", role: "ROLE_SYSTEM", parts: [{ id: "summary", text: { text: "draft" } }] },
+      { id: "a", role: "ROLE_ASSISTANT" },
+    ])
+    store.applyEvent({ seq: "1", partStarted: { message: "sys", part: "summary", kind: "text" } })
+    for (const text of [compactedMarker, "draft"]) {
+      store.applyEvent({ partReplaced: { message: "sys", part: "summary", text } })
+      store.flushOverlay()
+      for (const dividers of [[], [{ id: "d", text: "context", beforeMessageId: "sys" }]]) {
+        store.set("dividers", dividers)
+        expect(transcriptWindow(store.state, 1)).toEqual(fullSliceReference(store.state, 1))
+      }
+    }
+  })
+
+  test("streaming on the tail reads no row before the window and matches the full transcript across dividers", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s1", agent: "hya-main", workdir: "/workspace", model: { providerId: "fake", modelId: "model" } })
+    const count = 20_000, cap = 40
+    let reads = 0
+    const rows: MessageInfo[] = Array.from({ length: count }, (_, i) => {
+      const m: MessageInfo = {
+        id: `m_${i}`, role: i % 500 === 7 ? "ROLE_SYSTEM" : i % 2 === 0 ? "ROLE_USER" : "ROLE_ASSISTANT",
+        ...(i < count - 1 ? { finish: "FINISH_REASON_STOP" } : {}),
+        parts: [{ id: `p_${i}`, text: { text: i % 500 === 7 ? `${compactedMarker}\nSummary ${i}` : `Message ${i}` } }],
+      }
+      // Observe both the overlay merge and window derivation without replacing the store's snapshots.
+      return i < count - cap ? new Proxy(m, { get(t, k, r) { reads++; return Reflect.get(t, k, r) } }) : m
+    })
+    store.setMessages("s1", rows)
+    store.set("dividers", [
+      { id: "d-leading", text: "leading", afterMessageId: "" },
+      { id: "d-old", text: "old notice", afterMessageId: "m_10" },
+      { id: "d-anchored", text: "anchored compaction", beforeMessageId: "m_507" },
+      { id: "d-edge", text: "after the last hidden row", afterMessageId: `m_${count - cap - 1}` },
+      { id: "d-recent", text: "recent notice", afterMessageId: `m_${count - 5}` },
+      { id: "d-missing", text: "unanchored", afterMessageId: "gone" },
+    ])
+    const tailId = `m_${count - 1}`, tailPart = `p_${count - 1}`
+    store.applyEvent({ seq: "1", session: "s1", messageStarted: { message: tailId, role: "ROLE_ASSISTANT" } })
+    store.applyEvent({ seq: "2", session: "s1", partStarted: { message: tailId, part: tailPart, kind: "text" } })
+    store.applyEvent({ seq: "3", session: "s1", messageStarted: { message: "live-only", role: "ROLE_ASSISTANT" } })
+    store.flushOverlay()
+
+    let prev = transcriptWindow(store.state, cap).entries
+    for (let tick = 1; tick <= 5; tick++) {
+      reads = 0
+      store.applyEvent({ session: "s1", partAppended: { message: tailId, part: tailPart, textDelta: ` chunk-${tick}` } })
+      store.flushOverlay()
+      const win = transcriptWindow(store.state, cap, prev)
+      expect(reads, `tick ${tick} reads before the window`).toBe(0)
+      expect(win).toEqual(fullSliceReference(store.state, cap))
+      expect(win.entries.map((e) => e.id)).toEqual(prev.map((e) => e.id))
+      for (let i = 0; i < win.entries.length; i++) {
+        if (win.entries[i]!.id === tailId) expect(win.entries[i]).not.toBe(prev[i])
+        else expect(win.entries[i]).toBe(prev[i])
+      }
+      prev = win.entries
+    }
+    for (const size of [0, 1, 3, 25, 120, 2_000]) expect(transcriptWindow(store.state, size)).toEqual(fullSliceReference(store.state, size))
   })
 
   test("tail updates perform zero off-screen reads below length - 41 across 200, 2,000, and 20,000 rows (including with dividers)", () => {
