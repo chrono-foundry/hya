@@ -1091,7 +1091,7 @@ impl NativeHook for Hook {
         compaction_after(i: NativeCompactionAfterInput) -> () { self.selected(HookPoint::CompactionAfter, Some(i.session), None, &i); Ok(()) }
         session_start(i: NativeSessionLifecycleInput) -> () { self.selected(HookPoint::SessionStart, Some(i.session), None, &json!({"session": i.session})); Ok(()) }
         session_end(i: NativeSessionLifecycleInput) -> () {
-            lock(&self.decisions).remove(&i.session);
+            self.evict_session(i.session);
             self.selected(HookPoint::SessionEnd, Some(i.session), None, &json!({"session": i.session}));
             Ok(())
         }

@@ -374,7 +374,7 @@ impl RuntimeSnapshot {
     #[must_use]
     pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
         let mount_table = Arc::new(build_mount_table(
-            tool_nodes(&tools, &BTreeMap::new(), &SnapshotDirectory::default()),
+            tool_nodes(&tools, &BTreeMap::new(), &HashSet::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
         ));
@@ -1317,7 +1317,7 @@ impl RuntimeCandidate {
             tools,
             skills,
             configure_tools,
-            sources,
+            mut sources,
             isolated_sources,
             schemes,
             tool_priority,
@@ -1326,13 +1326,16 @@ impl RuntimeCandidate {
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
         let basic = ToolRegistry::from_snapshot(&base_tools);
-        let directory = SnapshotDirectory::build(
-            &catalog,
-            sources.values().filter_map(RuntimeSource::directory_slot),
-        );
+        let agentless: HashSet<&str> = catalog
+            .bundles()
+            .bundles()
+            .iter()
+            .filter(|b| b.agents().is_empty())
+            .map(|b| b.identity().id.as_str())
+            .collect();
         // The table, the name masks and the registered tools all follow from
         // these nodes, so they agree on who serves a name.
-        let mut nodes = tool_nodes(&source_tools, &sources, &directory);
+        let mut nodes = tool_nodes(&source_tools, &sources, &agentless);
         for src in unavailable.iter().filter_map(|id| sources.get(id)) {
             let label = src.provider_label();
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
@@ -1350,6 +1353,35 @@ impl RuntimeCandidate {
         }
         .with_extra_diagnostics(extra_diags);
         let mount_table = Arc::new(mount_table);
+        let gen_num = generation.get();
+        for src in sources.values_mut() {
+            let ctx = crate::hooks::HookMountContext {
+                provider_id: Arc::from(src.provider_label()),
+                mount_table: Arc::clone(&mount_table),
+                generation: gen_num,
+                explicit_mounts: src.explicit_mounts,
+            };
+            if !src.hooks.is_empty() {
+                src.hooks = src
+                    .hooks
+                    .iter()
+                    .cloned()
+                    .map(|e| e.with_mount_context(ctx.clone()))
+                    .collect();
+            }
+            if !src.native_hooks.is_empty() {
+                src.native_hooks = src
+                    .native_hooks
+                    .iter()
+                    .cloned()
+                    .map(|e| e.with_mount_context(ctx.clone()))
+                    .collect();
+            }
+        }
+        let directory = SnapshotDirectory::build(
+            &catalog,
+            sources.values().filter_map(RuntimeSource::directory_slot),
+        );
         let masks = tool_masks(&mount_table);
         let sources_by_label: HashMap<String, &RuntimeSource> = sources
             .values()
@@ -1455,7 +1487,7 @@ impl RuntimeCandidate {
             {
                 for alias in &ex.aliases {
                     // A private tool never takes a name from a public one.
-                    let taken = is_private(src, &directory) && reg.resolve(alias).is_some();
+                    let taken = is_private(src, &agentless) && reg.resolve(alias).is_some();
                     if !masks.contains_key(alias) && !taken {
                         reg.set_alias(alias, &ex.canonical_name);
                     }
@@ -2700,14 +2732,14 @@ impl RuntimeRegistry {
         retired: &mut Vec<Arc<RuntimeSnapshot>>,
         before_pub: impl FnOnce() -> RefRes<()>,
     ) -> RefRes<Arc<RuntimeSnapshot>> {
-        let ghooks: Vec<_> = cand
+        let next = last_gen.checked_next().ok_or(RRE::GenerationExhausted)?;
+        let mut snap = cand.into_snapshot(next, cur.base_tools.clone())?;
+        let ghooks: Vec<_> = snap
             .sources
             .values()
             .filter(|s| s.id.kind == RuntimeSourceKind::Plugin)
             .flat_map(|s| s.hooks.iter().cloned())
             .collect();
-        let next = last_gen.checked_next().ok_or(RRE::GenerationExhausted)?;
-        let mut snap = cand.into_snapshot(next, cur.base_tools.clone())?;
         snap.global_plugin_hooks = (!ghooks.is_empty()).then(|| Arc::new(HookChain::new(ghooks)));
         let snap = Arc::new(snap);
         {
@@ -4915,8 +4947,8 @@ fn permission_effect_class(permission: ToolPermission) -> EffectClass {
 }
 
 /// Whether only the agents of the bundle itself see what it exports.
-fn is_private(src: &RuntimeSource, directory: &SnapshotDirectory) -> bool {
-    src.id.kind == RuntimeSourceKind::Bundle && !directory.agentless(src.id.configured_id())
+fn is_private(src: &RuntimeSource, agentless: &HashSet<&str>) -> bool {
+    src.id.kind == RuntimeSourceKind::Bundle && !agentless.contains(src.id.configured_id())
 }
 
 /// Whether the builtin `name` stays. Only a tool that declares it as such
@@ -4932,7 +4964,7 @@ fn keeps_protected(tools: &ToolRegistrySnapshot, name: &str, declared: Option<&s
 fn tool_nodes(
     registered: &ToolRegistrySnapshot,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    directory: &SnapshotDirectory,
+    agentless: &HashSet<&str>,
 ) -> Vec<MountNode> {
     let mut nodes = Vec::new();
     let exports = sources.values().flat_map(|s| &s.exports);
@@ -4962,7 +4994,7 @@ fn tool_nodes(
     }
     for src in sources.values() {
         for ex in &src.exports {
-            let aliases = ex.aliases.iter().filter(|_| !is_private(src, directory));
+            let aliases = ex.aliases.iter().filter(|_| !is_private(src, agentless));
             for name in std::iter::once(&ex.canonical_name).chain(aliases) {
                 let effect = Some(effect_class_for_export(ex));
                 nodes.push(src.tool_node(name, &ex.canonical_name, effect));
@@ -6749,5 +6781,1233 @@ mod tests {
                 "missing SourceIsolated diagnostic for {provider} at {point}: {diags:?}"
             );
         }
+    }
+
+    use crate::hooks::HookPoint;
+
+    struct RecordingHook {
+        id: &'static str,
+        label: &'static str,
+        points: Vec<HookPoint>,
+        declared: Vec<String>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NativeHook for RecordingHook {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn hook_points(&self) -> &[HookPoint] {
+            &self.points
+        }
+        fn declared_points(&self) -> &[String] {
+            &self.declared
+        }
+        fn message_user_before<'a>(
+            &'a self,
+            input: crate::hooks::NativeMessageUserBeforeInput,
+        ) -> BoxFuture<'a, Result<String, HostError>> {
+            Box::pin(async move {
+                lock(&self.log).push(format!("user:{}", self.label));
+                Ok(format!("{}>{}", input.text, self.label))
+            })
+        }
+        fn tool_execute_before<'a>(
+            &'a self,
+            input: crate::hooks::NativeToolBeforeInput,
+        ) -> BoxFuture<'a, Result<crate::hooks::NativeToolBeforeOutcome, HostError>> {
+            Box::pin(async move {
+                lock(&self.log).push(format!("tool:{}", self.label));
+                Ok(crate::hooks::NativeToolBeforeOutcome::Continue { input: input.input })
+            })
+        }
+        fn invoke_declared<'a>(
+            &'a self,
+            point: &'a str,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+            Box::pin(async move {
+                lock(&self.log).push(format!("decl:{point}:{}", self.label));
+                Ok(Some(json!(self.label)))
+            })
+        }
+    }
+
+    struct RecordingRewriter {
+        label: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Rewriter for RecordingRewriter {
+        fn before_round<'a>(
+            &'a self,
+            _cx: crate::tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async move {
+                lock(&self.log).push(self.label.to_owned());
+                Ok(false)
+            })
+        }
+        fn rewrite_now<'a>(
+            &'a self,
+            _cx: crate::tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async move {
+                lock(&self.log).push(self.label.to_owned());
+                Ok(false)
+            })
+        }
+    }
+
+    struct RecordingNormalizer {
+        label: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PostWriteNormalizer for RecordingNormalizer {
+        fn normalize<'a>(
+            &'a self,
+            _wd: &'a Path,
+            _p: &'a Path,
+        ) -> BoxFuture<'a, crate::tool::PostWriteOutcome> {
+            Box::pin(async move {
+                lock(&self.log).push(self.label.to_owned());
+                crate::tool::PostWriteOutcome::default()
+            })
+        }
+    }
+
+    struct DummySessionLog;
+    impl crate::tool::rewrite::SessionLog for DummySessionLog {
+        fn projection<'a>(
+            &'a self,
+            _s: SessionId,
+        ) -> BoxFuture<'a, Result<Arc<hya_domain::domain::Projection>, ToolError>> {
+            Box::pin(async { Ok(Arc::new(hya_domain::domain::Projection::default())) })
+        }
+        fn append<'a>(
+            &'a self,
+            _s: SessionId,
+            _e: Vec<hya_domain::domain::Event>,
+        ) -> BoxFuture<'a, Result<(), ToolError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct DummyTranscript;
+    impl crate::tool::rewrite::Transcript for DummyTranscript {
+        fn messages<'a>(
+            &'a self,
+            _p: &'a hya_domain::domain::Projection,
+        ) -> BoxFuture<'a, Result<Vec<hya_domain::domain::Message>, ToolError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn pipeline_node(
+        point: &str,
+        provider: &str,
+        tier: ScopeTier,
+        before: &[&str],
+        after: &[&str],
+    ) -> MountNode {
+        let mut node = MountNode::new(
+            point,
+            provider,
+            MountTopology::OrderedPipeline,
+            ExecutionMode::Scoped,
+            tier,
+        );
+        node.mutable = true;
+        node.before = before.iter().map(|s| (*s).to_owned()).collect();
+        node.after = after.iter().map(|s| (*s).to_owned()).collect();
+        node
+    }
+
+    fn make_test_bundle(
+        id: &str,
+        agents: Vec<hya_domain::domain::bundle::PreparedAgent>,
+    ) -> hya_domain::domain::bundle::Bundle {
+        use hya_domain::domain::bundle::{Bundle, BundleIdentity, BundleToolPlane};
+        Bundle {
+            format_version: 5,
+            identity: BundleIdentity {
+                id: id.into(),
+                version: "1.0.0".into(),
+                publisher: "acme".into(),
+            },
+            check: None,
+            namespace: Some(id.rsplit_once('/').map_or(id, |(_, n)| n).into()),
+            overrides: None,
+            requires: Vec::new(),
+            default_agent: None,
+            tool_plane: BundleToolPlane::Full,
+            profile: None,
+            services: None,
+            mounts: None,
+            digest: "0".repeat(64),
+            agents,
+            tools: Vec::new(),
+            skills: Vec::new(),
+            commands: Vec::new(),
+            mcp: Vec::new(),
+            hooks: Vec::new(),
+            extensions: Vec::new(),
+            process: None,
+            apis: Vec::new(),
+            schemas: Vec::new(),
+            cli: Vec::new(),
+            runtime: None,
+            permission_modes: Vec::new(),
+            tui: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_pipeline_forbids_synthetic_mounts_and_enforces_explicit_binary_rule() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let compaction = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/compaction"),
+            [1; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "compaction",
+                label: "compaction",
+                points: vec![HookPoint::CompactionBefore, HookPoint::CompactionAfter],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            vec![(
+                "compaction".into(),
+                Arc::new(RecordingRewriter {
+                    label: "compaction",
+                    log: Arc::clone(&log),
+                }),
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let coding_extras = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/coding-extras"),
+            [2; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "coding-extras",
+                label: "coding-extras",
+                points: vec![HookPoint::ToolExecuteBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            vec![(
+                "formatter".into(),
+                Arc::new(RecordingNormalizer {
+                    label: "formatter",
+                    log: Arc::clone(&log),
+                }),
+            )],
+            Vec::new(),
+        );
+        let explicit_bundle = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/explicit"),
+            [3; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/message.user.before",
+                "acme/explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            pipeline_node(
+                "hya.rewriter/declared-rw",
+                "acme/explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "explicit",
+                label: "explicit",
+                points: vec![HookPoint::MessageUserBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            vec![(
+                "declared-rw".into(),
+                Arc::new(RecordingRewriter {
+                    label: "explicit:declared-rw",
+                    log: Arc::clone(&log),
+                }),
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let incomplete_explicit = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/incomplete-explicit"),
+            [4; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/message.user.before",
+                "acme/incomplete-explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            pipeline_node(
+                "hya.rewriter/declared-rw",
+                "acme/incomplete-explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "incomplete-explicit",
+                label: "incomplete-explicit",
+                points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            vec![
+                (
+                    "declared-rw".into(),
+                    Arc::new(RecordingRewriter {
+                        label: "incomplete-explicit:declared-rw",
+                        log: Arc::clone(&log),
+                    }),
+                ),
+                (
+                    "undeclared-rw".into(),
+                    Arc::new(RecordingRewriter {
+                        label: "incomplete-explicit:undeclared-rw",
+                        log: Arc::clone(&log),
+                    }),
+                ),
+            ],
+            vec![(
+                "undeclared-norm".into(),
+                Arc::new(RecordingNormalizer {
+                    label: "incomplete-explicit:undeclared-norm",
+                    log: Arc::clone(&log),
+                }),
+            )],
+            Vec::new(),
+        );
+
+        let reg = registry();
+        // Strict `upsert_sources` rejects incomplete explicit mounts outright.
+        assert!(
+            reg.refresh(|c| c.upsert_sources(vec![incomplete_explicit.clone()]))
+                .is_err()
+        );
+        // `upsert_sources_isolating` isolates the incomplete explicit source as a whole while
+        // keeping valid legacy and explicit sources active.
+        let mut isolated = Vec::new();
+        reg.refresh(|c| {
+            isolated = c.upsert_sources_isolating(vec![
+                compaction,
+                coding_extras,
+                explicit_bundle,
+                incomplete_explicit,
+            ]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].provider_id, "acme/incomplete-explicit");
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        let table = binding.mount_table();
+
+        for forbidden in [
+            "hya.hook/native",
+            "hya.rewriter/default",
+            "hya.post_write/default",
+            "hya.rewriter/undeclared-rw",
+            "hya.post_write/undeclared-norm",
+        ] {
+            assert!(
+                table.get(forbidden).is_none(),
+                "forbidden or undeclared mount point `{forbidden}` must not exist in BusMountTable"
+            );
+        }
+
+        assert!(table.pipeline("hya.rewriter/compaction").is_some());
+        assert!(table.pipeline("hya.rewriter/declared-rw").is_some());
+        assert!(table.pipeline("hya.post_write/formatter").is_some());
+        assert!(table.pipeline("hya.hook/compaction.before").is_some());
+        assert!(table.fan_out("hya.hook/compaction.after").is_some());
+        assert!(table.pipeline("hya.hook/message.user.before").is_some());
+
+        // Only `hya/coding-extras` is mounted on `hya.hook/tool.execute.before`.
+        let tool_before = table.pipeline("hya.hook/tool.execute.before").unwrap();
+        assert_eq!(
+            tool_before
+                .chain
+                .iter()
+                .map(|n| n.provider_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hya/coding-extras"]
+        );
+
+        // Runtime dispatch respects explicit_mounts: declared hook & rewriter run, undeclared ones do not.
+        let chain = HookChain::new(binding.bundle_hooks_for_agent(crate::BARE_AGENT_ID));
+        let text = chain
+            .message_user_before(crate::hooks::NativeMessageUserBeforeInput {
+                session: SessionId::new(),
+                text: "hi".into(),
+            })
+            .await;
+        assert_eq!(text, "hi>explicit");
+        let _ = chain
+            .tool_execute_before(crate::hooks::NativeToolBeforeInput {
+                session: SessionId::new(),
+                message: hya_domain::domain::MessageId::new(),
+                call: hya_domain::domain::ToolCallId::new(),
+                tool: "read".into(),
+                input: json!({}),
+            })
+            .await;
+        let _ = binding
+            .post_write()
+            .normalize(Path::new("."), Path::new("a.rs"))
+            .await;
+        let model = ModelRef::new("test/model");
+        let proj = hya_domain::domain::Projection::default();
+        let cx = crate::tool::rewrite::RewriteCtx {
+            session: SessionId::new(),
+            message: hya_domain::domain::MessageId::new(),
+            model: &model,
+            projection: &proj,
+            window: None,
+            overhead_tokens: 0,
+            pressure: None,
+            workdir: Path::new("."),
+            token_accounting: hya_domain::domain::context_tokens::TokenAccountingMode::default(),
+            log: &DummySessionLog,
+            transcript: &DummyTranscript,
+            models: None,
+            hooks: None,
+            todo_offered: false,
+        };
+        for rw in binding.rewriters() {
+            let _ = rw.before_round(cx).await;
+        }
+        assert_eq!(
+            *lock(&log),
+            vec![
+                "user:explicit",
+                "tool:coding-extras",
+                "formatter",
+                "compaction",
+                "explicit:declared-rw",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_pipeline_dispatches_hooks_across_native_plugin_and_owner_and_skips_cycles() {
+        use hya_domain::domain::AgentName;
+        use hya_domain::domain::bundle::{
+            AgentRole, HandoffPolicy, ModelPolicy, PreparedAgent, PreparedResource,
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let owner_agent = PreparedAgent {
+            private: false,
+            id: AgentName::new("owned-agent"),
+            role: AgentRole::Main,
+            description: Some("owned".into()),
+            color: None,
+            prompt: None,
+            prompt_source: None,
+            prompt_digest: None,
+            model_policy: ModelPolicy::default(),
+            workdir: None,
+            resource_view: ResourceView::default(),
+            can_spawn: Vec::new(),
+            hook_refs: vec![
+                "bundle:acme/owner/hook/message.user.before".into(),
+                "bundle:acme/owner/hook/tool.execute.before".into(),
+            ],
+            advertise: Vec::new(),
+            handoff: HandoffPolicy::Model,
+        };
+        let mut owner_bundle = make_test_bundle("acme/owner", vec![owner_agent]);
+        owner_bundle.hooks = vec![
+            PreparedResource {
+                local_id: "message.user.before".into(),
+                stable_id: "bundle:acme/owner/hook/message.user.before".into(),
+                source_path: "h1.json".into(),
+                digest: "0".repeat(64),
+                content: "{}".into(),
+                binary_base64: None,
+                aliases: Vec::new(),
+                overrides: None,
+            },
+            PreparedResource {
+                local_id: "tool.execute.before".into(),
+                stable_id: "bundle:acme/owner/hook/tool.execute.before".into(),
+                source_path: "h2.json".into(),
+                digest: "0".repeat(64),
+                content: "{}".into(),
+                binary_base64: None,
+                aliases: Vec::new(),
+                overrides: None,
+            },
+        ];
+        let catalog = Arc::new(
+            AgentCatalog::new(Arc::new(
+                BundleCatalog::from_prepared(&[
+                    make_test_bundle("acme/native-guard", vec![]),
+                    make_test_bundle("acme/cycle-a", vec![]),
+                    make_test_bundle("acme/cycle-b", vec![]),
+                    make_test_bundle("acme/decl-owner", vec![]),
+                    make_test_bundle("acme/decl-first", vec![]),
+                    owner_bundle,
+                ])
+                .unwrap(),
+            ))
+            .unwrap(),
+        );
+        let reg = RuntimeRegistry::new(ToolRegistry::default(), Arc::clone(&catalog));
+
+        // On `message.user.before`:
+        //   Project: `plugin:proj-first`
+        //   Global: `plugin:js-enrich` (before `acme/owner`) -> `acme/owner` (before `acme/native-guard`) -> `acme/native-guard`
+        //   and `acme/cycle-a` (before `acme/cycle-b`, after `acme/native-guard`) -> `acme/cycle-b` (acyclic on this point!).
+        // On `tool.execute.before`:
+        //   `acme/cycle-a` <-> `acme/cycle-b` form a cycle and MUST be skipped, while `acme/native-guard` and `acme/owner` still run!
+        let native_guard = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/native-guard"),
+            [1; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "native-guard",
+                label: "native-guard",
+                points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let js_enrich = RuntimeSource::new(
+            RuntimeSourceId::plugin("js-enrich"),
+            [2; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_hooks(Arc::new(RecordingHook {
+            id: "js-enrich",
+            label: "js-enrich",
+            points: vec![HookPoint::MessageUserBefore],
+            declared: Vec::new(),
+            log: Arc::clone(&log),
+        }))
+        .with_mount_nodes(vec![pipeline_node(
+            "hya.hook/message.user.before",
+            "plugin:js-enrich",
+            ScopeTier::Global,
+            &["acme/owner"],
+            &[],
+        )]);
+        let owner_src = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/owner"),
+            [3; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_hooks(Arc::new(RecordingHook {
+            id: "owner",
+            label: "owner",
+            points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
+            declared: Vec::new(),
+            log: Arc::clone(&log),
+        }))
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/message.user.before",
+                "acme/owner",
+                ScopeTier::Global,
+                &["acme/native-guard"],
+                &[],
+            ),
+            pipeline_node(
+                "hya.hook/tool.execute.before",
+                "acme/owner",
+                ScopeTier::Global,
+                &["acme/native-guard"],
+                &[],
+            ),
+        ]);
+        let cycle_a = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/cycle-a"),
+            [4; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "cycle-a",
+                label: "cycle-a",
+                points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
+                declared: vec!["acme/decl-owner:cyc".into()],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/message.user.before",
+                "acme/cycle-a",
+                ScopeTier::Global,
+                &["acme/cycle-b"],
+                &["acme/native-guard"],
+            ),
+            pipeline_node(
+                "hya.hook/tool.execute.before",
+                "acme/cycle-a",
+                ScopeTier::Global,
+                &[],
+                &["acme/cycle-b"],
+            ),
+            pipeline_node(
+                "hya.hook/acme/decl-owner:cyc",
+                "acme/cycle-a",
+                ScopeTier::Global,
+                &[],
+                &["acme/cycle-b"],
+            ),
+        ]);
+        let cycle_b = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/cycle-b"),
+            [5; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "cycle-b",
+                label: "cycle-b",
+                points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
+                declared: vec!["acme/decl-owner:cyc".into()],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/tool.execute.before",
+                "acme/cycle-b",
+                ScopeTier::Global,
+                &[],
+                &["acme/cycle-a"],
+            ),
+            pipeline_node(
+                "hya.hook/acme/decl-owner:cyc",
+                "acme/cycle-b",
+                ScopeTier::Global,
+                &[],
+                &["acme/cycle-a"],
+            ),
+        ]);
+        let decl_owner = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/decl-owner"),
+            [6; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_hooks(Arc::new(RecordingHook {
+            id: "decl-owner",
+            label: "decl-owner",
+            points: Vec::new(),
+            declared: vec!["acme/decl-owner:check".into()],
+            log: Arc::clone(&log),
+        }));
+        let decl_first = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/decl-first"),
+            [7; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_hooks(Arc::new(RecordingHook {
+            id: "decl-first",
+            label: "decl-first",
+            points: Vec::new(),
+            declared: vec!["acme/decl-owner:check".into()],
+            log: Arc::clone(&log),
+        }))
+        .with_mount_nodes(vec![pipeline_node(
+            "hya.hook/acme/decl-owner:check",
+            "acme/decl-first",
+            ScopeTier::Global,
+            &["acme/decl-owner"],
+            &[],
+        )]);
+
+        reg.refresh(|c| {
+            c.upsert_sources(vec![
+                native_guard,
+                js_enrich,
+                owner_src,
+                cycle_a,
+                cycle_b,
+                decl_owner,
+                decl_first,
+            ])
+        })
+        .unwrap();
+
+        // Add a project-tier plugin via ScopeOverlay (ScopeTier::Project > ScopeTier::Global).
+        let scope = CatalogScope::Directory("/proj".into());
+        let mut overlay = ScopeOverlay::new(Arc::clone(&catalog));
+        overlay.plugin_sources = vec![
+            RuntimeSource::new(
+                RuntimeSourceId::plugin("proj-first"),
+                [8; 32],
+                Arc::new(()),
+                Vec::new(),
+            )
+            .with_hooks(Arc::new(RecordingHook {
+                id: "proj-first",
+                label: "proj-first",
+                points: vec![HookPoint::MessageUserBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            })),
+        ];
+        reg.publish_scope_inheriting_base(scope.key(), overlay)
+            .unwrap();
+        let binding = reg.bind_scoped(&scope, Path::new("/proj")).unwrap();
+
+        let chain = HookChain::new(binding.bundle_hooks_for_agent("owned-agent"));
+        let out = chain
+            .message_user_before(crate::hooks::NativeMessageUserBeforeInput {
+                session: SessionId::new(),
+                text: "start".into(),
+            })
+            .await;
+        assert_eq!(
+            out,
+            "start>proj-first>js-enrich>owner>native-guard>cycle-a>cycle-b"
+        );
+
+        lock(&log).clear();
+        let _ = chain
+            .tool_execute_before(crate::hooks::NativeToolBeforeInput {
+                session: SessionId::new(),
+                message: hya_domain::domain::MessageId::new(),
+                call: hya_domain::domain::ToolCallId::new(),
+                tool: "bash".into(),
+                input: json!({}),
+            })
+            .await;
+        // `acme/cycle-a` and `acme/cycle-b` are cyclic on `tool.execute.before` and skipped;
+        // `acme/owner` runs BEFORE `acme/native-guard` per `before` constraint!
+        assert_eq!(*lock(&log), vec!["tool:owner", "tool:native-guard"]);
+
+        // `declared_hook_chain` + `invoke_declared_in`: `decl-first` runs before `decl-owner`,
+        // and cyclic declared point returns None and reports declares() == false.
+        let decl_chain = binding.declared_hook_chain(
+            &HookChain::default(),
+            "owned-agent",
+            "acme/decl-owner:check",
+        );
+        assert!(decl_chain.declares("acme/decl-owner:check"));
+        assert_eq!(
+            decl_chain
+                .invoke_declared_in(None, "acme/decl-owner:check", Value::Null)
+                .await,
+            Some(json!("decl-first"))
+        );
+        let cyc_decl = binding.declared_hook_chain(
+            &HookChain::default(),
+            "owned-agent",
+            "acme/decl-owner:cyc",
+        );
+        assert!(!cyc_decl.declares("acme/decl-owner:cyc"));
+        assert_eq!(
+            cyc_decl
+                .invoke_declared_in(None, "acme/decl-owner:cyc", Value::Null)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_pipeline_dispatches_named_rewriters_and_post_write_normalizers_lexicographically_and_skips_cycles()
+     {
+        let rw_log = Arc::new(Mutex::new(Vec::new()));
+        let pw_log = Arc::new(Mutex::new(Vec::new()));
+
+        let mk_src = |id: &str,
+                      digest: u8,
+                      tier: ScopeTier,
+                      rw_name: &str,
+                      rw_label: &'static str,
+                      pw_name: &str,
+                      pw_label: &'static str,
+                      nodes: Vec<MountNode>| {
+            RuntimeSource::new(
+                RuntimeSourceId::bundle(id),
+                [digest; 32],
+                Arc::new(()),
+                Vec::new(),
+            )
+            .with_scope_tier(tier)
+            .with_mount_nodes(nodes)
+            .with_native_integrations(
+                Vec::new(),
+                vec![(
+                    rw_name.into(),
+                    Arc::new(RecordingRewriter {
+                        label: rw_label,
+                        log: Arc::clone(&rw_log),
+                    }),
+                )],
+                vec![(
+                    pw_name.into(),
+                    Arc::new(RecordingNormalizer {
+                        label: pw_label,
+                        log: Arc::clone(&pw_log),
+                    }),
+                )],
+                Vec::new(),
+            )
+        };
+
+        let p_global = mk_src(
+            "acme/p-global",
+            1,
+            ScopeTier::Global,
+            "alpha",
+            "alpha:p-global",
+            "alpha",
+            "alpha:p-global",
+            vec![
+                pipeline_node(
+                    "hya.rewriter/alpha",
+                    "acme/p-global",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/q-global"],
+                ),
+                pipeline_node(
+                    "hya.post_write/alpha",
+                    "acme/p-global",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/q-global"],
+                ),
+            ],
+        );
+        let q_global = mk_src(
+            "acme/q-global",
+            2,
+            ScopeTier::Global,
+            "alpha",
+            "alpha:q-global",
+            "alpha",
+            "alpha:q-global",
+            Vec::new(),
+        );
+        let r_project = mk_src(
+            "acme/r-project",
+            3,
+            ScopeTier::Project,
+            "alpha",
+            "alpha:r-project",
+            "alpha",
+            "alpha:r-project",
+            Vec::new(),
+        );
+        let cyc_1 = mk_src(
+            "acme/cyc-1",
+            4,
+            ScopeTier::Global,
+            "alpha",
+            "alpha:cyc-1",
+            "alpha",
+            "alpha:cyc-1",
+            vec![
+                pipeline_node(
+                    "hya.rewriter/alpha",
+                    "acme/cyc-1",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/cyc-2"],
+                ),
+                pipeline_node(
+                    "hya.post_write/alpha",
+                    "acme/cyc-1",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/cyc-2"],
+                ),
+            ],
+        );
+        let cyc_2 = mk_src(
+            "acme/cyc-2",
+            5,
+            ScopeTier::Global,
+            "alpha",
+            "alpha:cyc-2",
+            "alpha",
+            "alpha:cyc-2",
+            vec![
+                pipeline_node(
+                    "hya.rewriter/alpha",
+                    "acme/cyc-2",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/cyc-1"],
+                ),
+                pipeline_node(
+                    "hya.post_write/alpha",
+                    "acme/cyc-2",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/cyc-1"],
+                ),
+            ],
+        );
+        let b_two = mk_src(
+            "acme/b-two",
+            6,
+            ScopeTier::Global,
+            "beta",
+            "beta:b-two",
+            "beta",
+            "beta:b-two",
+            vec![
+                pipeline_node(
+                    "hya.rewriter/beta",
+                    "acme/b-two",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/b-one"],
+                ),
+                pipeline_node(
+                    "hya.post_write/beta",
+                    "acme/b-two",
+                    ScopeTier::Global,
+                    &[],
+                    &["acme/b-one"],
+                ),
+            ],
+        );
+        let b_one = mk_src(
+            "acme/b-one",
+            7,
+            ScopeTier::Global,
+            "beta",
+            "beta:b-one",
+            "beta",
+            "beta:b-one",
+            Vec::new(),
+        );
+
+        let reg = registry();
+        reg.refresh(|c| {
+            c.upsert_sources(vec![
+                b_two, b_one, p_global, q_global, r_project, cyc_1, cyc_2,
+            ])
+        })
+        .unwrap();
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+
+        assert!(binding.mount_table().get("hya.rewriter/default").is_none());
+        assert!(
+            binding
+                .mount_table()
+                .get("hya.post_write/default")
+                .is_none()
+        );
+        assert!(
+            binding
+                .mount_table()
+                .diagnostics()
+                .iter()
+                .any(|d| matches!(d, MountDiagnostic::PipelineCycle { point, .. } if point == "hya.rewriter/alpha"))
+        );
+        assert!(
+            binding
+                .mount_table()
+                .diagnostics()
+                .iter()
+                .any(|d| matches!(d, MountDiagnostic::PipelineCycle { point, .. } if point == "hya.post_write/alpha"))
+        );
+
+        let model = ModelRef::new("test/model");
+        let proj = hya_domain::domain::Projection::default();
+        let cx = crate::tool::rewrite::RewriteCtx {
+            session: SessionId::new(),
+            message: hya_domain::domain::MessageId::new(),
+            model: &model,
+            projection: &proj,
+            window: None,
+            overhead_tokens: 0,
+            pressure: None,
+            workdir: Path::new("."),
+            token_accounting: hya_domain::domain::context_tokens::TokenAccountingMode::default(),
+            log: &DummySessionLog,
+            transcript: &DummyTranscript,
+            models: None,
+            hooks: None,
+            todo_offered: false,
+        };
+        for rw in binding.rewriters() {
+            let _ = rw.before_round(cx).await;
+        }
+        let _ = binding
+            .post_write()
+            .normalize(Path::new("."), Path::new("lib.rs"))
+            .await;
+
+        let expected = vec![
+            "alpha:r-project",
+            "alpha:q-global",
+            "alpha:p-global",
+            "beta:b-one",
+            "beta:b-two",
+        ];
+        assert_eq!(*lock(&rw_log), expected);
+        assert_eq!(*lock(&pw_log), expected);
+    }
+
+    #[tokio::test]
+    async fn explicit_mounts_dispatch_canonical_event_close_headless_and_evict_session() {
+        struct LifecycleHook {
+            id: &'static str,
+            points: Vec<HookPoint>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+        impl NativeHook for LifecycleHook {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &self.points
+            }
+            fn on_event(&self, _env: &hya_domain::domain::Envelope) {
+                lock(&self.log).push(format!("event:{}", self.id));
+            }
+            fn evict_session(&self, _session: SessionId) {
+                lock(&self.log).push(format!("evict:{}", self.id));
+            }
+            fn session_end<'a>(
+                &'a self,
+                _i: crate::hooks::NativeSessionLifecycleInput,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("session_end:{}", self.id));
+                    Ok(())
+                })
+            }
+            fn session_close<'a>(
+                &'a self,
+                _i: crate::hooks::NativeSessionCloseInput,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("session_close:{}", self.id));
+                    Ok(())
+                })
+            }
+            fn headless_run<'a>(
+                &'a self,
+                _i: crate::hooks::NativeHeadlessRunInput,
+            ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("headless:{}", self.id));
+                    Ok(Some(self.id.to_owned()))
+                })
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let event_node = MountNode::new(
+            "hya.hook/event",
+            "hya/session-title",
+            MountTopology::FanOut,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        );
+        let end_node = MountNode::new(
+            "hya.hook/session.end",
+            "hya/multi-agent",
+            MountTopology::FanOut,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        );
+        let title = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/session-title"),
+            [1; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            event_node,
+            pipeline_node(
+                "hya.hook/run.headless",
+                "hya/session-title",
+                ScopeTier::Global,
+                &[],
+                &["hya/multi-agent"],
+            ),
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "session-title",
+                points: vec![HookPoint::EventObserve, HookPoint::HeadlessRun],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let multi = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/multi-agent"),
+            [2; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/session.close.before",
+                "hya/multi-agent",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            pipeline_node(
+                "hya.hook/run.headless",
+                "hya/multi-agent",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            end_node,
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "multi-agent",
+                points: vec![
+                    HookPoint::SessionClose,
+                    HookPoint::HeadlessRun,
+                    HookPoint::SessionEnd,
+                ],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        // Permission-only bundle with explicit_mounts = true (does NOT mount hya.hook/session.end):
+        // its `evict_session` MUST still run on `session_end` without leaking, while its
+        // `session_end` callback is NOT invoked and no phantom `hya.hook/session.end` is projected.
+        let perm_only = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/workspace-files"),
+            [3; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![pipeline_node(
+            "hya.hook/permission.ask",
+            "hya/workspace-files",
+            ScopeTier::Global,
+            &[],
+            &[],
+        )])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "workspace-files",
+                points: vec![HookPoint::PermissionAsk],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let reg = registry();
+        reg.refresh(|c| c.upsert_sources(vec![title, multi, perm_only]))
+            .unwrap();
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        let table = binding.mount_table();
+
+        // Only `hya/multi-agent` is on `hya.hook/session.end` — no phantom entry for `workspace-files`.
+        let end_providers: Vec<&str> = table
+            .fan_out("hya.hook/session.end")
+            .unwrap()
+            .providers
+            .iter()
+            .map(|n| n.provider_id.as_str())
+            .collect();
+        assert_eq!(end_providers, vec!["hya/multi-agent"]);
+        assert!(table.fan_out("hya.hook/event").is_some());
+        assert!(table.pipeline("hya.hook/session.close.before").is_some());
+        assert!(table.pipeline("hya.hook/run.headless").is_some());
+
+        let chain = HookChain::new(binding.bundle_hooks_for_agent(crate::BARE_AGENT_ID));
+        let session = SessionId::new();
+        assert!(chain.observes(false));
+        chain.dispatch_legacy_event(&hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(1),
+            ts_millis: 0,
+            event: hya_domain::domain::Event::SessionUnreverted {
+                session,
+                files: Vec::new(),
+            },
+        });
+        chain
+            .session_close(crate::hooks::NativeSessionCloseInput { session })
+            .await
+            .unwrap();
+        let headless = chain
+            .headless_run(crate::hooks::NativeHeadlessRunInput {
+                session,
+                phase: crate::hooks::HeadlessRunPhase::End,
+            })
+            .await;
+        assert_eq!(headless, vec!["multi-agent", "session-title"]);
+
+        chain.session_end(session).await;
+
+        let events = lock(&log).clone();
+        assert!(events.contains(&"event:session-title".to_owned()));
+        assert!(events.contains(&"session_close:multi-agent".to_owned()));
+        assert!(events.contains(&"evict:workspace-files".to_owned()));
+        assert!(events.contains(&"evict:multi-agent".to_owned()));
+        assert!(events.contains(&"evict:session-title".to_owned()));
+        assert!(events.contains(&"session_end:multi-agent".to_owned()));
+        assert!(!events.contains(&"session_end:workspace-files".to_owned()));
     }
 }
