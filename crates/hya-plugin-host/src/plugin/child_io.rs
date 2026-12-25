@@ -755,7 +755,9 @@ impl<E: RpcError> Closer<E> {
         }
     }
     pub(crate) fn complete(&self, r: JsonRpcResponse, null_ok: bool) {
-        if let Some(tx) = self.pending.take(r.id) {
+        if let Some(id) = r.id.as_u64()
+            && let Some(tx) = self.pending.take(id)
+        {
             let _ = tx.send(response_result(r, null_ok));
         }
     }

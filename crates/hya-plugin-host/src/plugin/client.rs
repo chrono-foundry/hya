@@ -488,10 +488,13 @@ impl PluginClient {
                         return Ok(Some(Box::pin(async move {
                             let handler = lock(&bhandler).clone();
                             let resp = match handler {
-                                Some(h) => match h.handle_bus(&r.method, r.params).await {
-                                    Ok(val) => JsonRpcResponse::ok(r.id, val),
-                                    Err(err) => JsonRpcResponse::err(r.id, err.code, err.message),
-                                },
+                                Some(h) => {
+                                    match scope_reverse_rpc(h.handle_bus(&r.method, r.params)).await
+                                    {
+                                        Ok(val) => JsonRpcResponse::ok(r.id, val),
+                                        Err(err) => JsonRpcResponse::from_error(r.id, err),
+                                    }
+                                }
                                 None => JsonRpcResponse::err(
                                     r.id,
                                     codes::METHOD_NOT_FOUND,
@@ -2432,6 +2435,72 @@ for line in sys.stdin:
             "transport must close on unroutable oversized notification"
         );
         server.await.unwrap();
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reverse_bus_requests_accept_string_ids_and_preserve_error_data() {
+        use crate::plugin::bus_stream::BusReverseHandler;
+        use crate::plugin::protocol::{JsonRpcError, JsonRpcResponse};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct EchoBus;
+        #[async_trait::async_trait]
+        impl BusReverseHandler for EchoBus {
+            async fn handle_bus(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<serde_json::Value, JsonRpcError> {
+                if params.get("fail").is_some() {
+                    return Err(JsonRpcError {
+                        code: -32002,
+                        message: "denied".into(),
+                        data: Some(json!({ "bus_status": 7, "status_name": "PERMISSION_DENIED" })),
+                    });
+                }
+                Ok(json!({ "method": method, "echo": params }))
+            }
+        }
+
+        let (client_io, server_io) = duplex(4096);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        client.set_bus_handler(Arc::new(EchoBus));
+        let (peer_read, mut peer_write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        peer_write
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":"bus:1","method":"bus/invoke","params":{"ok":true}}
+{"jsonrpc":"2.0","id":"bus:2","method":"bus/discover","params":{"fail":true}}
+"#,
+            )
+            .await
+            .unwrap();
+        peer_write.flush().await.unwrap();
+
+        let mut replies = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let resp: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+            replies.insert(resp.id.as_str().unwrap().to_owned(), resp);
+        }
+        assert_eq!(
+            replies["bus:1"].result,
+            Some(json!({ "method": "bus/invoke", "echo": { "ok": true } }))
+        );
+        let err = replies["bus:2"].error.as_ref().unwrap();
+        assert_eq!(err.code, -32002);
+        assert_eq!(
+            err.data,
+            Some(json!({ "bus_status": 7, "status_name": "PERMISSION_DENIED" }))
+        );
         client.shutdown().await;
     }
 }
