@@ -1,3 +1,23 @@
+# 4.0.2 (patch)
+
+Fixes duplicate text/reasoning delta replay in `hya_api::sdk::SessionMirror`. No
+Rust declaration, protocol message, hook payload, manifest field or stored event
+format changes.
+
+- `SessionMirror::from_messages` now records seeded non-empty `Text` and
+  `Reasoning` parts so replayed durable `PartAppended` deltas for those parts
+  are skipped instead of appending duplicated text during session load catch-up.
+  `PartReplaced` and `PartDeleted` clear the seeded marker, and ephemeral
+  streaming as well as durable appends to empty or newly started parts are
+  unchanged.
+
+Impact: `hya-api` clients using `SessionMirror::from_messages` followed by
+`apply_event` catch-up no longer duplicate text for parts that already had
+non-empty text in the seeded snapshot.
+
+Migration: none. Bundles and clients built with SDK 4.0.0 or 4.0.1 need no
+rebuild.
+
 # 4.0.1 (patch)
 
 Corrects how the host treats bundles that answer approvals. No Rust declaration,
