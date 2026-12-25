@@ -99,6 +99,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/skill:<name> [<request>]` | Load and invoke `<name>` for this turn. |
 | `/mcp` | Open **MCP Servers** (`Enter` inspect tools, `c` connect, `x` disconnect, `a` OAuth login, `r` refresh). |
 | `/bundles` | Open **Bundles** (`i` install, `x` uninstall, `e` enable/disable, `t` trust TUI extension, `r` refresh). |
+| `/bus [<filter>]` | Open **Bus Mounts** (mounts by domain, active owner, provider and pipeline order, unavailable providers, conflict banner, `Enter` inspect, `u`/`d` move the selected provider of a tool, `a` default order, `p` save changes for you or for the fully trusted Project, `c` only conflicts and tools with several providers, `r` refresh). |
 | `/extensions ...` | Manage TUI extensions (`enable`, `disable`, `reload`, `trust`, `untrust`, `sandbox`). |
 | `/init` / `/review` | Built-in slash templates from `hya/core-commands`: generate `AGENTS.md` or review uncommitted Git changes. |
 
@@ -108,7 +109,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | --- | --- |
 | `/diff` | Open side-by-side Git working tree diff (`n`/`p` next/prev file, `r` reload). |
 | `/todos` | Open the active session's todo checklist in the main view. |
-| `/jobs` | Open the active session's background jobs (status, runtime, command, and output file) in the main view. See [Background jobs](tools-and-bundles.md#background-jobs). |
+| `/jobs` | Open the active session's background jobs (status including OOM kills, runtime, command, output file, and any residual processes) in the main view. See [Background jobs](tools-and-bundles.md#background-jobs). |
 | `/status` | Show daemon URL/PID/DB/uptime, runtime generation and server instance (including draining/update status), WebUI URL, Project, agent, model, effort, permission mode, and known session cost in USD (including subagents). |
 | `/copy` / `/paste` | Copy the last assistant reply to the clipboard / paste text or image from the clipboard. |
 | `/editor` | Edit the current composer draft in `$VISUAL` or `$EDITOR`. |

@@ -3,6 +3,19 @@
 Keep enforceable rules in `xtask` (`cargo test -p xtask --all-features`),
 workspace Clippy lints and the docs link check.
 
+## Development workflow (Tier 1)
+
+Follow the [dev-workflow skill](.agents/skills/dev-workflow/SKILL.md) for all
+development in this repository. Read it before you start, resume or hand off
+work. The rest of this file states what a change must satisfy.
+
+- Work with several tasks, sessions or agents gets an iteration in `.plan/`.
+  A change that fits in one commit does not need one.
+- A task is done only after its verification step has run and its evidence is
+  recorded.
+- The Featured section of `.forum/` holds Knowledge, which is what the project
+  has settled, and Sessions, which are the iterations in progress.
+
 ## Design invariants
 
 - State is event-sourced: append an `Event` (or `Event::Extension`) and read it
@@ -88,7 +101,8 @@ or removing a crate, update its role, the crate map and affected tests together.
   Put UI tests in `packages/hya-tui/test` (`testRender`); real-PTY specs in
   `packages/hya-tui-web/e2e` only for terminal, daemon, transport, or bundle seams.
 - For SDK changes, bump the SDK version and its mirror and prepend a
-  `sdk/CHANGELOG.md` entry per `docs/developers/contributing.md#sdk-releases`.
+  `sdk/CHANGELOG.md` entry, or extend the entry of a version that has no tag
+  yet, per `docs/developers/contributing.md#sdk-releases`.
   Do not bump host versions or edit root `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
 

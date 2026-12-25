@@ -26,7 +26,7 @@ Four core invariants hold the workspace together:
 
 ## Workspace & Crate Map
 
-First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles) and publish to [`chrono-foundry/hya-registry`](https://github.com/chrono-foundry/hya-registry). This repository contains the core host, wire contracts, SDKs, frontend, and test harnesses:
+This repository contains the core host, wire contracts, SDKs, frontend, first-party bundles, and test harnesses. The bundles live in [`bundle/`](../../bundle/README.md), a separate Cargo workspace that builds against the host and SDK in the same checkout:
 
 | Path | Ring / Role | What lives here |
 | --- | --- | --- |
@@ -67,6 +67,10 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 | `crates/hya-bus` | Bundle SDK | [Public plugin interface](hya-bus.md) for registration, discovery and typed calls. Re-exports the standalone SDK without depending on host crates. |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
+| `bundle/builtin` | Bundles | First-party `hya/*` bundles. `bundle/profiles.json` lists the ones in the `default` profile. |
+| `bundle/extra` | Bundles | Optional first-party bundles, installed individually. |
+| `bundle/examples` | Bundles | Reference bundles for authors. |
+| `bundle/shared`, `bundle/crates` | Bundles | Code shared by several bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
 | `crates/xtask` | Tooling | Workspace automation: `gen-api`, `gen-native`, `gen-relay`, `gen-plugin`, `check-abi-v3`, `check-native`, `matrix-check`, `package-abi-v3-sdk`, and `prune-target`. |
 | `packages/hya-tui` | Client | Interactive Bun + `@opentui/solid` terminal frontend (`hya.v2` HTTP/SSE & gRPC clients, core panes, overlays). |
@@ -213,6 +217,7 @@ a fresh grant for a retry.
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
 | `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-bundle-package/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-bundle-trust/src/bundle_trust` |
+| A first-party bundle's behavior, tools, or TUI panes | `bundle/builtin/<name>` or `bundle/extra/<name>`. Follow [Building the Native ABI v3 workspace](../../bundle/README.md#building-the-native-abi-v3-workspace) to build and test. |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 
 ---
@@ -358,8 +363,15 @@ Hya SDK has one release number, independent of the host and of bundle versions.
 Change `crates/hya-bundle-sdk/Cargo.toml`, mirror it in `crates/hya-bus/Cargo.toml`,
 refresh `Cargo.lock`, and prepend one `# X.Y.Z (patch|minor|major)` section to
 `sdk/CHANGELOG.md` for every SDK change. Include the impact, migration steps and
-replacement for deprecated APIs. Never rewrite previous entries. Rebase before
-merging if another SDK change landed first.
+replacement for deprecated APIs. Rebase before merging if another SDK change
+landed first.
+
+While the version on `main` has no `sdk-vX.Y.Z` tag, a change that fits its level
+joins it: keep the version and add the change to its entry. Keep the list items of
+earlier changes; CI rejects an entry that loses items and warns about reworded
+items and changed or removed paragraphs. When you revert a change, restore its
+item and say that it was reverted. A change that needs a higher level takes the next version. Once a version
+is tagged, its entry is final. Never rewrite earlier entries.
 
 - **Patch**: fixes only, with no interface or observable behavior change.
 - **Minor**: add features or mark APIs deprecated without removing them. An
@@ -380,7 +392,9 @@ against its HTTP/SSE fixtures and type-check and import the packaged TUI SDK.
 Reviewers must verify behavior
 with regression tests; a source comparison alone cannot establish equivalence.
 
-Only tag a green main commit `sdk-vX.Y.Z`. The SDK jobs in the release workflow
+Only tag a green main commit `sdk-vX.Y.Z`, and tag the latest one with SDK
+changes for that version: publishing fails if `main` has newer SDK changes under
+the same version, also after `main` moved on to the next one. The SDK jobs in the release workflow
 publish target-specific Native and tools archives plus portable TUI and Rust
 client archives. Each archive, the release manifest and the checksum list get a
 Sigstore proof. The tag never promotes host `latest`; never reuse an SDK tag.

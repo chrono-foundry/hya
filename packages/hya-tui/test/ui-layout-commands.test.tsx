@@ -131,6 +131,7 @@ describe("UI Commands, Pickers, Layout Tree, Config, Help, and Keybindings", () 
 
   test("/theme switches live theme and /api displays catalog & executes live request", async () => {
     app = await renderApp({
+      height: 60,
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
     })
     await runCmd(app, "/theme")
@@ -141,7 +142,7 @@ describe("UI Commands, Pickers, Layout Tree, Config, Help, and Keybindings", () 
     app.controller.ui.command?.open("/api")
     await app.render()
     await app.press("RETURN")
-    await app.waitForText("/v2/health")
+    await app.waitForText("Auth.RemoveProviderAuth")
     app.controller.ui.command?.open("/api GET /v2/health")
     await app.render()
     await app.press("RETURN")

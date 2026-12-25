@@ -163,7 +163,7 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
     expect(init.id).toBe(1);
     expect(init.result).toEqual({
       protocol_version: 1,
-      plugin: { id: "provider-anthropic", version: "0.4.4", kind: "bun" },
+      plugin: { id: "provider-anthropic", version: "0.4.5", kind: "bun" },
       hooks: [],
       tools: [],
       providers: [
@@ -187,6 +187,19 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
             loopback_path: "/callback",
             authorize_origins: ["https://claude.ai"],
           },
+        },
+      ],
+      mounts: [
+        {
+          point: "hya.provider/anthropic",
+          topology: "exclusive",
+          mode: "scoped",
+          supports_stream: true,
+        },
+        {
+          point: "hya.oauth/claude-plan",
+          topology: "exclusive",
+          mode: "scoped",
         },
       ],
     });
