@@ -1203,7 +1203,6 @@ impl RuntimeCandidate {
             .catalog
             .bundles()
             .entries()
-            .into_iter()
             .filter(|e| !isolated_bundle_ids.contains(&e.bundle().identity().id))
             .collect();
         if entries.len() == self.catalog.bundles().bundles().len() {

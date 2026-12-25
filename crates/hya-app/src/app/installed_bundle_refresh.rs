@@ -1307,7 +1307,6 @@ impl InstalledBundleRefresh {
                             let kept: Vec<_> = composition
                                 .bundles
                                 .entries()
-                                .into_iter()
                                 .filter(|e| !isolated_ids.contains(&e.bundle().identity().id))
                                 .collect();
                             Arc::new(BundleCatalog::from_entries(kept).map_err(|e| pub_err(&e))?)
