@@ -5,7 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-import yaml
+
+def _load_yaml(data):
+    import yaml
+
+    return yaml.safe_load(data)
 
 
 SYSTEM_MOUNT_KINDS = {
@@ -28,6 +32,10 @@ MOUNT_TOPOLOGIES = {"exclusive", "pipeline", "fan_out"}
 MOUNT_MODES = {"pure", "scoped"}
 RESERVED_TOOL_MOUNTS = {"hya.tool/todo", "hya.tool/rewrite"}
 PROTECTED_TOOL_ALIASES = {"todo", "rewrite", "read"}
+MAX_MOUNT_POINT_BYTES = 256
+_ASCII_ALNUM = set(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_CONTRACT_TOKEN_BYTES = _ASCII_ALNUM | set(b"._-")
+_SYSTEM_TARGET_BYTES = _ASCII_ALNUM | set(b"._-:")
 
 
 def require(ok, subject, message):
@@ -35,23 +43,92 @@ def require(ok, subject, message):
         raise ValueError(f"{subject}: {message}")
 
 
+def _is_valid_contract_token(seg):
+    if not seg or seg in {".", ".."} or ".." in seg:
+        return False
+    raw = seg.encode("utf-8")
+    return raw[0] in _ASCII_ALNUM and all(b in _CONTRACT_TOKEN_BYTES for b in raw)
+
+
+def _is_valid_contract_namespace(ns):
+    return bool(ns) and all(_is_valid_contract_token(seg) for seg in ns.split("/"))
+
+
+def _is_valid_system_target(target):
+    if not target or target.startswith("/") or target.endswith("/"):
+        return False
+    for seg in target.split("/"):
+        if not seg or seg in {".", ".."} or ".." in seg:
+            return False
+        raw = seg.encode("utf-8")
+        if not all(b in _SYSTEM_TARGET_BYTES for b in raw):
+            return False
+    return True
+
+
 def validate_mount_point(subject, point):
-    require(isinstance(point, str) and "/" in point, subject, f"invalid mount point {point!r}")
-    prefix, _, target = point.partition("/")
-    require(bool(prefix) and bool(target), subject, f"empty segment in mount point {point!r}")
-    if prefix.startswith("hya."):
-        kind = prefix.removeprefix("hya.")
-        require(kind in SYSTEM_MOUNT_KINDS, subject, f"unknown system mount kind {kind!r} in {point!r}")
-    else:
-        require(prefix not in {"hya", "host"} and not prefix.startswith("host."),
-                subject, f"reserved mount prefix in {point!r}")
+    require(isinstance(point, str), subject, f"invalid mount point {point!r}")
+    raw = point.encode("utf-8")
+    require(
+        1 <= len(raw) <= MAX_MOUNT_POINT_BYTES,
+        subject,
+        f"mount point must be 1..={MAX_MOUNT_POINT_BYTES} bytes: {point!r}",
+    )
+    require(
+        not any(b == 0 or b <= 0x1F or b == 0x7F or b == 0x20 for b in raw),
+        subject,
+        f"mount point must not contain whitespace or control characters: {point!r}",
+    )
+    if point.startswith("hya."):
+        rest = point.removeprefix("hya.")
+        require("/" in rest, subject, f"system mount must have `hya.<kind>/<target>` form: {point!r}")
+        kind, _, target = rest.partition("/")
+        require(
+            kind in SYSTEM_MOUNT_KINDS,
+            subject,
+            f"unknown system mount kind {kind!r} in {point!r}",
+        )
+        require(
+            _is_valid_system_target(target),
+            subject,
+            f"invalid system mount target in {point!r}",
+        )
+        return
+    require(
+        point not in {"hya", "host"}
+        and not point.startswith("hya/")
+        and not point.startswith("host/")
+        and not point.startswith("host."),
+        subject,
+        f"reserved mount prefix in {point!r}",
+    )
+    require("/" in point, subject, f"mount point must contain `/`: {point!r}")
+    namespace, _, operation = point.rpartition("/")
+    first_seg = namespace.split("/", 1)[0]
+    require(
+        first_seg not in {"hya", "host"}
+        and not first_seg.startswith("hya.")
+        and not first_seg.startswith("host."),
+        subject,
+        f"contract namespace cannot begin with `hya` or `host` in {point!r}",
+    )
+    require(
+        _is_valid_contract_namespace(namespace),
+        subject,
+        f"invalid contract namespace in {point!r}",
+    )
+    require(
+        _is_valid_contract_token(operation),
+        subject,
+        f"invalid contract operation in {point!r}",
+    )
 
 
 def _extract_descriptor_aliases(path, tool_id):
     suffix = path.suffix.lower()
     if suffix not in {".json", ".yaml", ".yml"} or not path.is_file():
         return []
-    raw = json.loads(path.read_bytes()) if suffix == ".json" else yaml.safe_load(path.read_bytes())
+    raw = json.loads(path.read_bytes()) if suffix == ".json" else _load_yaml(path.read_bytes())
     if not isinstance(raw, dict):
         return []
     if "tools" in raw and isinstance(raw["tools"], list):
@@ -80,7 +157,7 @@ def _agent_id(root, spec):
     if text.startswith("---\n") or text.startswith("---\r\n"):
         body = text[4:] if text.startswith("---\n") else text[5:]
         fm_raw = body.split("\n---", 1)[0]
-        fm = yaml.safe_load(fm_raw) or {}
+        fm = _load_yaml(fm_raw) or {}
         if isinstance(fm, dict):
             return fm.get("id") or fm.get("name") or path.stem
     return path.stem
@@ -111,7 +188,7 @@ def check_tool_aliases(name, bundle, root=None):
 
 def required_explicit_mounts(bundle, root=None):
     bid = bundle["identity"]["id"]
-    namespace = bundle.get("namespace") or bid.rsplit("/", 1)[-1]
+    service = bid.split("/", 1)[1] if "/" in bid else bid
     required = set()
     resources = bundle.get("resources") or {}
     for tool in resources.get("tools") or []:
@@ -136,7 +213,7 @@ def required_explicit_mounts(bundle, root=None):
     runtime = bundle.get("runtime") or {}
     caps = runtime.get("capabilities") or []
     if (bundle.get("apis") or []) or "apis" in caps:
-        required.add(f"hya.api/{namespace}")
+        required.add(f"hya.api/{service}")
     return required
 
 
@@ -209,7 +286,7 @@ def main(dist):
     authors = native_authors()
     expected = {}
     for path in sorted(Path(".").glob("*/*/bundle.yaml")):
-        bundle = yaml.safe_load(path.read_bytes())
+        bundle = _load_yaml(path.read_bytes())
         root, identity = path.parent, bundle["identity"]
         name = identity["id"]
         if name == "hya/hashline":

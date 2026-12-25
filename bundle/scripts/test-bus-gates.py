@@ -24,6 +24,64 @@ class MountGate(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_mount_point("test", "hya.unknown/target")
 
+    def test_validate_mount_point_matches_bus_mount_rules(self):
+        for valid in [
+            "hya.tool/read",
+            "hya.hook/tool.execute.before",
+            "hya.driver/hya.workspace.v1",
+            "hya.tool/a:b",
+            "loop.eval/verify",
+            "acme/sub/op_1-2.3",
+        ]:
+            with self.subTest(valid=valid):
+                validate_mount_point("test", valid)
+
+        for invalid in [
+            "",
+            "a" * 257,
+            "no-slash",
+            "acme/../op",
+            "acme//op",
+            "acme/./op",
+            "acme/.",
+            "acme/..",
+            "acme/a..b",
+            "hya.tool/../read",
+            "hya.tool/./read",
+            "hya.tool/a..b",
+            "hya.tool//read",
+            "hya.tool/read/",
+            "hya.tool/op name",
+            "acme/op\n",
+            "acme/op\t",
+            "acme/op\x00",
+            "hya/op",
+            "host/op",
+            "host.sys/op",
+            "-bad/op",
+            "acme/-bad",
+            "acme/é",
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_mount_point("test", invalid)
+
+    def test_explicit_api_mount_uses_identity_basename_not_namespace(self):
+        bad_api = {
+            "identity": {"id": "acme/foo"},
+            "namespace": "bar",
+            "runtime": {"capabilities": ["apis"]},
+            "apis": [{"id": "status", "method": "GET", "scope": "global", "path": "/status"}],
+            "mounts": {"exports": [{"point": "hya.api/bar", "topology": "exclusive", "mode": "scoped"}]},
+        }
+        with self.assertRaisesRegex(ValueError, "hya.api/foo"):
+            check_mounts("acme/foo", bad_api, bad_api["runtime"])
+
+        good_api = {
+            **bad_api,
+            "mounts": {"exports": [{"point": "hya.api/foo", "topology": "exclusive", "mode": "scoped"}]},
+        }
+        check_mounts("acme/foo", good_api, good_api["runtime"])
+
     def test_rejects_protected_tool_aliases_and_incomplete_explicit_mounts(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
