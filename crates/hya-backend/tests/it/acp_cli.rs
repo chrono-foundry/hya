@@ -1011,12 +1011,13 @@ mod steering_tests {
 
     #[test]
     fn a_steered_turn_is_recovered_after_a_restart() -> ConvResult<()> {
-        let (gate, reached) = (Gate::new(), Gate::new());
-        let (held, mark) = (gate.clone(), reached.clone());
+        let (gate, reached, restored) = (Gate::new(), Gate::new(), Gate::new());
+        let (held, mark, release) = (gate.clone(), reached.clone(), restored.clone());
         let model = ModelServer::start(move |req, reply| {
             if req.is_title() {
                 reply.text("Recovery", None);
             } else if req.has_user_text("interrupted by a restart") {
+                release.wait(Duration::from_secs(40));
                 reply.text("RECOVERED", None);
             } else if req.has_user_text("STEER-ME") {
                 let _ = reply.delta(json!({"role":"assistant", "content":"STEERED"}), None, None);
@@ -1045,6 +1046,8 @@ mod steering_tests {
         assert_interrupted(&conv.wait_response(first, RECOVER)?);
         let _server = rig.serve()?;
         let retry = prompt(&mut conv, &session, "do not submit")?;
+        wait_chunk(&mut conv, "Reconnected to the restored turn")?;
+        restored.open();
         let retry = conv.wait_response(retry, RECOVER)?;
         assert_eq!(retry["result"]["stopReason"], "end_turn", "{retry}");
         std::fs::write(rig.work.join("steer.release"), "")?;
@@ -1053,12 +1056,13 @@ mod steering_tests {
 
     #[test]
     fn a_wake_up_turn_of_the_prompt_is_recovered_after_a_restart() -> ConvResult<()> {
-        let gate = Gate::new();
-        let held = gate.clone();
+        let (gate, restored) = (Gate::new(), Gate::new());
+        let (held, release) = (gate.clone(), restored.clone());
         let model = ModelServer::start(move |req, reply| {
             if req.is_title() {
                 reply.text("Recovery", None);
             } else if req.has_user_text("interrupted by a restart") {
+                release.wait(Duration::from_secs(40));
                 reply.text("RECOVERED", None);
             } else if has_runtime_notice(req) {
                 let _ = reply.delta(json!({"role":"assistant", "content":"WOKEN"}), None, None);
@@ -1080,8 +1084,58 @@ mod steering_tests {
         assert_interrupted(&conv.wait_response(first, RECOVER)?);
         let _server = rig.serve()?;
         let retry = prompt(&mut conv, &session, "do not submit")?;
+        wait_chunk(&mut conv, "Reconnected to the restored turn")?;
+        restored.open();
         let retry = conv.wait_response(retry, RECOVER)?;
         assert_eq!(retry["result"]["stopReason"], "end_turn", "{retry}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_prompt_after_the_restored_turn_ended_is_submitted() -> ConvResult<()> {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.has_user_text("new work") {
+                reply.text("NEW-DONE", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                reply.text("RECOVERED", None);
+            } else {
+                let _ = reply.delta(json!({"role":"assistant", "content":"WORKING"}), None, None);
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let rig = Rig::new("hya-acp-restore-ended", model, "bypass")?;
+        let mut server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let first = prompt(&mut conv, &session, "original task")?;
+        wait_chunk(&mut conv, "WORKING")?;
+        assert!(server.terminate()?.success());
+        gate.open();
+        assert_interrupted(&conv.wait_response(first, RECOVER)?);
+        let server = rig.serve()?;
+        crate::common::wait_until("the restored turn ends", RECOVER, || {
+            session_messages(&server.url, &session)
+                .is_ok_and(|m| m.to_string().contains("RECOVERED"))
+                && http_json(&server.url, "GET", &format!("/v2/sessions/{session}"), None)
+                    .is_ok_and(|(_, info)| info["busy"] != true)
+        })?;
+        let next = prompt(&mut conv, &session, "new work")?;
+        let next = conv.wait_response(next, RECOVER)?;
+        assert_eq!(next["result"]["stopReason"], "end_turn", "{next}");
+        let chunk = |text: &str| {
+            conv.frames.iter().position(|f| {
+                f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                    && f.to_string().contains(text)
+            })
+        };
+        let (restored, answer) = (chunk("RECOVERED"), chunk("NEW-DONE"));
+        assert!(restored.is_some() && restored < answer, "{:?}", conv.frames);
+        assert!(chunk("Reconnected").is_none());
+        let transcript = session_messages(&server.url, &session)?.to_string();
+        assert_eq!(transcript.matches("new work").count(), 1);
         Ok(())
     }
 

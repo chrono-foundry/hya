@@ -637,7 +637,7 @@ enum SteerTarget {
 struct ActivePrompt {
     cancel: CancellationToken,
     stopping: AtomicBool,
-    steerable: bool,
+    steerable: AtomicBool,
     target: tokio::sync::watch::Sender<SteerTarget>,
 }
 impl ActivePrompt {
@@ -646,7 +646,7 @@ impl ActivePrompt {
         Arc::new(Self {
             cancel,
             stopping: AtomicBool::default(),
-            steerable,
+            steerable: AtomicBool::new(steerable),
             target,
         })
     }
@@ -2174,7 +2174,7 @@ async fn steer_request(
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
             }
-            if !p.steerable {
+            if !p.steerable.load(Relaxed) {
                 // The target is compared first: only a steer for this prompt's turn is notSteerable.
                 let named = match (&input.expected_turn_id, &*p.target.borrow()) {
                     (None, _) => true,
@@ -2326,7 +2326,7 @@ fn lost_turn(result: &Result<StopReason>, stopping: bool, unreachable: bool) -> 
 fn turn_interrupted() -> Error {
     failed_turn(
         "turn_interrupted".into(),
-        "Connection to the turn was interrupted. Hya may restore it. The next prompt here checks for recovery without submitting new work.".into(),
+        "Connection to the turn was interrupted. Hya may restore it. If the restored turn is still running, the next prompt here reconnects to it and is not submitted.".into(),
     )
 }
 
@@ -2394,6 +2394,45 @@ async fn restored_turn(
     Ok(found)
 }
 
+/// Follow a restored turn that is still running, for a prompt that is not submitted.
+async fn reattach(
+    session: &Session,
+    client: Editor,
+    wants: u8,
+    cancel: &CancellationToken,
+    prompt: &ActivePrompt,
+    wm: u64,
+    restored: Restored,
+) -> Result<PromptResponse> {
+    let Restored {
+        turn,
+        streamed,
+        usage,
+    } = restored;
+    let (sdk, sid) = (session.sdk(), &session.id);
+    prompt.bind(&turn);
+    let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut out = Output::new(session, client, turn, wm, wants);
+    (out.3, out.10, out.18) = (streamed, usage, true);
+    session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
+        "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
+    )))?;
+    // The stream carries no history: read what the turn did before it opened.
+    let result = async {
+        out.replay().await?;
+        out.drive(live, cancel).await
+    }
+    .await;
+    // The restored turn is not cancelled on an error, so the next prompt can
+    // reattach to it, or to its own restore after another restart.
+    let user_stop = cancel.is_cancelled() && result.is_ok();
+    if !user_stop && lost_turn(&result, session.stopping.load(Relaxed), true) {
+        return Err(turn_interrupted());
+    }
+    lock(&session.interrupted).take();
+    result.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
 async fn run_turn(
     session: &Session,
     client: Editor,
@@ -2413,37 +2452,26 @@ async fn run_turn(
             () = cancel.cancelled() => return cancelled(),
             result = restored_turn(&sdk, sid, &interrupted, wm) => result?,
         };
-        let Some(Restored {
-            turn,
-            streamed,
-            usage,
-        }) = recovered
-        else {
+        let Some(recovered) = recovered else {
             lock(&session.interrupted).take();
             return Err(failed_turn("restore_unavailable".into(),
                 "No matching restored turn was found. This prompt was not submitted. Check the session in Hya before sending new work.".into()));
         };
-        prompt.bind(&turn);
-        let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
-        let mut out = Output::new(session, client, turn, wm, wants);
-        (out.3, out.10, out.18) = (streamed, usage, true);
-        session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
-        )))?;
-        // The stream carries no history: read what the turn did before it opened.
-        let result = async {
-            out.replay().await?;
-            out.drive(live, cancel).await
+        let turn = &recovered.turn;
+        let state =
+            ok(read_during_turn(|| sdk.wait_turn(sid, turn, Duration::from_millis(1))).await)?
+                .state();
+        if !matches!(
+            state,
+            TurnState::Finished | TurnState::Cancelled | TurnState::Failed
+        ) {
+            return reattach(session, client, wants, cancel, prompt, wm, recovered).await;
         }
-        .await;
-        // The restored turn is not cancelled on an error, so the next prompt can
-        // reattach to it, or to its own restore after another restart.
-        let user_stop = cancel.is_cancelled() && result.is_ok();
-        if !user_stop && lost_turn(&result, session.stopping.load(Relaxed), true) {
-            return Err(turn_interrupted());
-        }
+        // Nothing is left to reconnect to: this prompt runs as usual, after the
+        // rest of the restored turn's output.
         lock(&session.interrupted).take();
-        return result.map(|reason| PromptResponse::new(reason).usage(out.10));
+        let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
+        prompt.steerable.store(steerable, Relaxed);
     }
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
