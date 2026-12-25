@@ -1,3 +1,25 @@
+# 4.0.1 (patch)
+
+Corrects how the host treats bundles that answer approvals. No Rust declaration,
+protocol message, hook payload, manifest field or stored event format changes.
+
+- A selected bundle mode (`permission_modes:`) now also replaces a `dont_ask`
+  default, as it already replaced `bypass`. Before, the host rejected every
+  action that needed approval without calling `permission.approve`. Actions the
+  approver defers go to the user, and an unattended run declines them.
+- The session journal records an approval by `permission.approve` or
+  `permission.ask` with the source `mode`, or `rule` when a permission rule
+  matched. Before, it named the `user`, who had not answered. Approvals by a
+  person keep the source `user`.
+
+Impact: sessions in a bundle mode under `default_mode = "dont_ask"` can now run
+actions that the approver allows. Code that reads `source` in the journal sees
+the existing value `mode` or `rule` for approvals by a bundle. Events written
+earlier do not change.
+
+Migration: none. Bundles built with SDK 4.0.0 need no rebuild. To keep rejecting
+everything that needs approval, select the `dont_ask` mode for the session.
+
 # 4.0.0 (major)
 
 Adds the order of tool providers of a Project to the `hya.v2` protocol and the

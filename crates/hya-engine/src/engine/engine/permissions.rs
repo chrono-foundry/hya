@@ -245,6 +245,14 @@ impl ToolPermission {
             void,
         );
     }
+    /// Whether `consent` rests on a person's answer, now or in an "Always" approval.
+    pub(super) fn consented_by_user(&self, consent: &CallConsent) -> bool {
+        let approver = &self.approver;
+        consent.is_from_user(|a, r| {
+            let key = ApprovalGroupKey::exact(a, r);
+            approver.modes.grants.allows_exact(approver.session, &key)
+        })
+    }
     /// The live approvals of single calls and of this step.
     pub(super) fn one_time_grants(&self) -> Vec<GrantId> {
         let approver = &self.approver;
