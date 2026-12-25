@@ -11,20 +11,25 @@
 //! provider, which may still reply although nobody reads it. That time does not
 //! keep the session busy. Everything else is discarded, and so are all records
 //! when either generation retires or the session's work is cancelled.
+#[cfg(all(unix, feature = "native-v3"))]
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::plugin::{
-    BusStreamEvent, BusStreamFrame, BusStreamHandle, BusStreamReceiver, BusStreamSender,
-    PluginError,
-};
+use crate::plugin::{BusStreamEvent, BusStreamHandle, BusStreamReceiver, BusStreamSender};
+#[cfg(all(unix, feature = "native-v3"))]
+use crate::plugin::{BusStreamFrame, PluginError};
+#[cfg(all(unix, feature = "native-v3"))]
 use crate::tool_loader::{Conduit, ConduitEnd, ConduitItem, Slab};
+#[cfg(all(unix, feature = "native-v3"))]
 use hya_native_v3_wire::ffi::{
     CONDUIT_RECORD_DATA, ConduitRecordHeader, MEDIA_OPAQUE, STATUS_CLOSED, STATUS_OK, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 
 /// Host ends of one bundle's conduits.
+#[cfg(all(unix, feature = "native-v3"))]
 pub(crate) struct NativeSide {
     /// Records for the bundle.
     pub(crate) to_bundle: Conduit,
@@ -34,6 +39,7 @@ pub(crate) struct NativeSide {
 
 /// The side of a provider that accepted the stream.
 pub(crate) enum Provider {
+    #[cfg(all(unix, feature = "native-v3"))]
     Native {
         side: NativeSide,
         retired: CancellationToken,
@@ -46,6 +52,7 @@ impl Provider {
     /// stream itself, because its connection closes.
     pub(crate) fn retired(&self) -> CancellationToken {
         match self {
+            #[cfg(all(unix, feature = "native-v3"))]
             Self::Native { retired, .. } => retired.clone(),
             Self::Process(_) => CancellationToken::new(),
         }
@@ -76,9 +83,10 @@ async fn ended(
     }
 }
 
-/// Carry records both ways until both directions have closed, the caller's
-/// `call` has ended or `revoked` resolves with a reason. Every conduit is
-/// closed on return.
+/// Carry records both ways for a native caller until both directions have
+/// closed, the caller's `call` has ended or `revoked` resolves with a reason.
+/// Every conduit is closed on return.
+#[cfg(all(unix, feature = "native-v3"))]
 pub(crate) async fn run(
     stream_id: u64,
     caller: NativeSide,
@@ -128,11 +136,185 @@ pub(crate) async fn run(
     }
 }
 
+/// Carry records both ways for a JS `ProcessBus` v2 caller (`Process <-> Process`
+/// and `Process <-> Native`).
+pub(crate) async fn run_process_caller(
+    stream_id: u64,
+    caller: BusStreamHandle,
+    provider: Provider,
+    call: CancellationToken,
+    revoked: impl Future<Output = &'static str>,
+) {
+    let caller_sent_end = Arc::new(AtomicBool::new(false));
+    let ended = ended(call, revoked, || caller_sent_end.load(Ordering::Acquire));
+    let (caller_tx, mut caller_rx) = caller.split();
+    match provider {
+        Provider::Process(prov) => {
+            let (prov_tx, mut prov_rx) = prov.split();
+            let reason = tokio::select! {
+                biased;
+                reason = ended => Some(reason),
+                _ = async {
+                    let (_c_rx, _p_rx) = tokio::join!(
+                        forward_process_direction(&mut caller_rx, &prov_tx, Some(&caller_sent_end)),
+                        forward_process_direction(&mut prov_rx, &caller_tx, None),
+                    );
+                } => None,
+            };
+            if let Some(reason) = reason {
+                caller_tx.close(0, Some(reason));
+                prov_tx.close(0, Some(reason));
+            }
+        }
+        #[cfg(all(unix, feature = "native-v3"))]
+        Provider::Native { side, .. } => {
+            let reason = tokio::select! {
+                biased;
+                reason = ended => Some(reason),
+                _ = async {
+                    tokio::join!(
+                        forward_process_to_native(
+                            stream_id,
+                            &mut caller_rx,
+                            &side,
+                            &caller_sent_end,
+                        ),
+                        forward_native_to_process(&side, &caller_tx, &caller_sent_end),
+                    )
+                } => None,
+            };
+            side.to_bundle.close();
+            side.from_bundle.close();
+            if let Some(reason) = reason {
+                caller_tx.close(0, Some(reason));
+            }
+        }
+    }
+    let _ = stream_id;
+}
+
+async fn forward_process_direction(
+    rx: &mut BusStreamReceiver,
+    tx: &BusStreamSender,
+    mark_end: Option<&AtomicBool>,
+) {
+    let mut last_seq = 0u64;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            BusStreamEvent::Data(frame) => {
+                last_seq = last_seq.max(frame.seq);
+                if tx.send(&frame).await.is_err() {
+                    break;
+                }
+            }
+            BusStreamEvent::End => {
+                if let Some(flag) = mark_end {
+                    flag.store(true, Ordering::Release);
+                }
+                let _ = tx.end(last_seq.saturating_add(1)).await;
+                break;
+            }
+            BusStreamEvent::Closed(end) => {
+                tx.close(end.code, end.reason.as_deref());
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "native-v3"))]
+async fn forward_process_to_native(
+    stream_id: u64,
+    caller_rx: &mut BusStreamReceiver,
+    provider: &NativeSide,
+    caller_sent_end: &AtomicBool,
+) {
+    while let Some(ev) = caller_rx.recv().await {
+        match ev {
+            BusStreamEvent::Data(frame) => {
+                if deliver(stream_id, &provider.to_bundle, frame)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            BusStreamEvent::End => {
+                caller_sent_end.store(true, Ordering::Release);
+                provider.to_bundle.wait_drained().await;
+                provider.to_bundle.close();
+                break;
+            }
+            BusStreamEvent::Closed(_) => {
+                provider.to_bundle.close();
+                provider.from_bundle.close();
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "native-v3"))]
+async fn forward_native_to_process(
+    provider: &NativeSide,
+    caller_tx: &BusStreamSender,
+    caller_sent_end: &AtomicBool,
+) {
+    let mut last = 0u64;
+    let mut caller_closed = false;
+    let finished = loop {
+        let Ok(item) = next(&provider.from_bundle).await else {
+            break provider.from_bundle.is_finished();
+        };
+        let header = item.header;
+        last = last.max(header.seq);
+        if header.kind != CONDUIT_RECORD_DATA {
+            fail(
+                caller_tx,
+                &format!("a process stream cannot carry record kind {}", header.kind),
+            );
+            break false;
+        }
+        let frame = BusStreamFrame {
+            seq: header.seq,
+            flags: header.flags,
+            payload: item.payload.map(Slab::into_bytes).unwrap_or_default(),
+        };
+        match caller_tx.send(&frame).await {
+            Ok(()) => {}
+            Err(PluginError::Closed) => {
+                caller_closed = true;
+                break false;
+            }
+            Err(err) => {
+                fail(caller_tx, &err.to_string());
+                break false;
+            }
+        }
+    };
+    if finished {
+        let _ = caller_tx.end(last.saturating_add(1)).await;
+    } else if caller_closed && caller_sent_end.load(Ordering::Acquire) {
+        let replies = &provider.from_bundle;
+        let discard = async {
+            while replies.wait_readable(0).await.is_ok() && replies.drain_batch(0, 64).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = provider.to_bundle.wait_closed() => {}
+            () = discard => {}
+        }
+    }
+    provider.from_bundle.close();
+}
+
 /// The provider's direction. A caller may stop reading once it has sent its
 /// last record (or return from its call, entering the drain window). Replies
 /// are then discarded—even after the provider's input conduit closes on
 /// EOF—until the provider closes its sending direction or the stream lifetime
 /// ends.
+#[cfg(all(unix, feature = "native-v3"))]
 async fn forward_replies(replies: &Conduit, caller: &NativeSide) {
     let end = replies.forward_to(&caller.to_bundle).await;
     if end == ConduitEnd::Target && caller.from_bundle.is_finished() {
@@ -145,10 +327,12 @@ async fn forward_replies(replies: &Conduit, caller: &NativeSide) {
 
 /// One direction between native peers. The reader still gets the records
 /// already in its queue after the writer closes.
+#[cfg(all(unix, feature = "native-v3"))]
 async fn forward(from: &Conduit, to: &Conduit) {
     finish(from.forward_to(to).await, from, to).await;
 }
 
+#[cfg(all(unix, feature = "native-v3"))]
 async fn finish(end: ConduitEnd, from: &Conduit, to: &Conduit) {
     match end {
         ConduitEnd::Source => {
@@ -161,6 +345,7 @@ async fn finish(end: ConduitEnd, from: &Conduit, to: &Conduit) {
     }
 }
 
+#[cfg(all(unix, feature = "native-v3"))]
 async fn next(conduit: &Conduit) -> Result<ConduitItem, StatusCode> {
     loop {
         conduit.wait_readable(0).await?;
@@ -174,6 +359,7 @@ async fn next(conduit: &Conduit) -> Result<ConduitItem, StatusCode> {
 /// The child then hears that its input ends.
 /// A frame has no session, kind or conflation key. The first and last are lost,
 /// but the child would misread a record of another kind.
+#[cfg(all(unix, feature = "native-v3"))]
 async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
     let mut last = 0;
     let finished = loop {
@@ -215,6 +401,7 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
 
 /// Ends when the child closes, on a failure, or when both directions have
 /// ended. `sent` tells that the caller sends no more.
+#[cfg(all(unix, feature = "native-v3"))]
 async fn receive_frames(
     stream_id: u64,
     caller: &NativeSide,
@@ -278,6 +465,7 @@ async fn receive_frames(
     caller.to_bundle.close();
 }
 
+#[cfg(all(unix, feature = "native-v3"))]
 fn fail(sender: &BusStreamSender, reason: &str) {
     tracing::warn!(stream_id = sender.stream_id(), reason, "bus stream failed");
     let code = crate::plugin::protocol::codes::INTERNAL_ERROR;
@@ -285,6 +473,7 @@ fn fail(sender: &BusStreamSender, reason: &str) {
 }
 
 /// A frame names no session, so it goes to the one the caller reads.
+#[cfg(all(unix, feature = "native-v3"))]
 async fn deliver(
     stream_id: u64,
     conduit: &Conduit,
@@ -314,7 +503,7 @@ async fn deliver(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "native-v3"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
 

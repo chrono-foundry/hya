@@ -23,6 +23,11 @@ Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
   `before`/`after` order, skips cyclic pipeline members while running acyclic
   peers, and orders distinct named points lexicographically without synthetic
   default IDs.
+- JS `mode: process` bundles now support full bidirectional `ProcessBus` v2 over
+  stdio JSON-RPC (per-call scoped `host_capability` tokens with
+  `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
+  `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
+  stream flow control).
 
 # 4.0.1 (patch)
 

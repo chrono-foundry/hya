@@ -255,19 +255,23 @@ async fn stream_eval(ctx: &CallContext<'_>, upload: Vec<Vec<u8>>) -> Result<Vec<
 
 ### JS sidecar `ProcessBus` v2
 
-JS `mode: process` bundles speak `ProcessBus` v2 over stdio JSON-RPC. They declare mounts in their `initialize` reply and serve streams that the host opens (`bus/stream_open`, `bus/stream_frame`, `bus/stream_credit` and `bus/stream_close`, with a sliding credit window). When a Native bundle streams to or from a JS bundle, `hya-app` bridges host Slab Conduits (`conduit_*_batch`) to JSON-RPC frames transparently.
+JS `mode: process` bundles speak full bidirectional `ProcessBus` v2 over stdio JSON-RPC (accepting both numeric `u64` and string `"bus:<n>"` JSON-RPC request IDs). They declare mounts in their `initialize` reply, serve inbound `bus/invoke` and `bus/stream_open` calls, and call back into the host bus via `bus/discover`, `bus/invoke`, `bus/invoke_next`, and `bus/stream_open` across JS <-> Native, JS <-> JS, `hya.api/*`, `hya.hook/*`, and `hya.tool/*` stacks. Mounts cannot change after `initialize`.
 
-The host does not yet accept bus calls from a JS bundle. `bus/discover`, `bus/invoke`, `bus/invoke_next` and a `bus/stream_open` sent by the bundle all fail with `-32601`, and so do the adapter's `discover`, `invoke`, `invokeNext` and `openStream`. Mounts cannot change after `initialize`.
+- **Per-call scoped tokens & `AsyncLocalStorage`:** For every inbound call (`tool/call`, `api/request`, `hook/*`, `bus/invoke`, and `bus/stream_open`), the host mints a single-call (or stream-lifetime) `host_capability` token bound to `(session, call_chain, stack_layer, deadline_mono_ns, cancel)` and revokes it on completion. The shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/README.md) binds this context with `AsyncLocalStorage` so concurrent sessions on one sidecar automatically attach their own token to `bus.discover`, `bus.invoke`, `bus.invokeNext`, and `bus.openStream`. Forged or expired tokens fail with `PERMISSION_DENIED`; sessionless calls allow only sessionless `hya.api/*` JSON bundle APIs and `hya.hook/*`.
+- **Symmetric `invokeNext`:** JS layers delegate down `ExclusiveStack` identically to Native bundles—inside `tool/call` on `hya.tool/<name>` (with the lower tool's own permissions, effect reservation, effect-ceiling guard, and hooks), inside `api/request` or `bus/invoke` on `hya.api/<service>`, and inside `bus/invoke` on `<ns>/<op>` contracts or exclusive system mounts.
+- **Payloads & prepared events:** `payload_base64` carries arbitrary binary bytes losslessly; valid UTF-8 JSON populates `payload`. Calling a Native provider that returns non-empty `prepared_events` fails with `FAILED_PRECONDITION`.
+- **Error fidelity (`1..16`):** Host errors attach `data: { bus_status, status_name }` exposed on `BusRpcError.busStatus`. Throwing `BusRpcError.fromBusStatus(N, message)` (for `N` in `1..16`) from `invoke` or `streamOpen` restores `Error::Provider(N)` unchanged to Native and JS callers.
 
-With the shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/README.md), a bundle serves streams in `streamOpen(stream, params)`:
+With the shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/README.md), a bundle serves unary calls in `invoke(params)` and streams in `streamOpen(stream, params)`:
 
-- **Refuse:** Throw or reject before accepting. A `BusRpcError` sets the error reply, except that code `-32601` means that the bundle does not support streams.
-- **Accept:** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
+- **Unary (`invoke`):** Runs non-blocking inside `AsyncLocalStorage` and returns `{ payload?, payload_base64? }`. Omitting `invoke` replies `-32601`, keeping `api/request` fallback seamless for `hya.api/*` bundles.
+- **Refuse (`streamOpen`):** Throw or reject before accepting. A `BusRpcError` sets the error reply (`data.bus_status` preserves `1..16`; `-32601` means unsupported).
+- **Accept (`streamOpen`):** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
 - **End:** `for await (const frame of stream)` ends when the peer has sent its last frame. `await stream.end()` ends only the bundle's own direction, and `stream.close()` ends both.
 
 On the wire, a `bus/stream_frame` with `"end": true` ends its sender's direction. It carries no payload, has a `seq` one above the highest that its sender has used, and neither uses nor earns credit. A later frame from that sender fails only that stream. `bus/stream_close` ends both directions, and a child that never sends `end` keeps working. Once both directions have ended, the host also sends `bus/stream_close` with code 0. The shared adapter ignores it.
 
-Each side grants the other its credit in frames. The adapter lets the host send 64 frames ahead. The host lets a child send `global_byte_cap` divided by the largest record size, between 1 and 64 frames, so that unread records stay within the stream's byte limit. With the default limits that is 2 frames. To let a child send more small records ahead, lower `session_byte_cap` or raise `global_byte_cap`.
+Streams use **dual byte + frame flow control**: each direction allows up to 64 frames in flight (`initial_credit`) while bounding in-flight bytes by `global_byte_cap` (`initial_byte_credit`, 2 MiB default, replenished via `byte_credit` on `bus/stream_credit`). Up to 64 small frames send without round-trip stalls while large frames respect byte backpressure. Raw peers that omit `initial_byte_credit` remain supported with frame-only credit.
 
 ### Payload sizes & fast-path drivers
 
