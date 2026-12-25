@@ -704,9 +704,9 @@ struct Session {
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
-    /// Only this open editor admitted the interrupted turn. Its ID and replay
-    /// position let the next prompt check the daemon's restore before admission.
-    interrupted: Mutex<Option<(String, u64)>>,
+    /// The turn that this open editor admitted and lost with the daemon. The
+    /// next prompt looks for its restore before anything is admitted.
+    interrupted: Mutex<Option<Interrupted>>,
     /// Written and read under `active`: set once a handler has removed this
     /// session from `Agent::sessions`. No prompt starts on it afterwards.
     closed: AtomicBool,
@@ -2295,26 +2295,103 @@ async fn steer_request(
     }
 }
 
-/// Follow only the restart link for our admitted turn. Another user turn,
-/// even one with identical text, ends ownership.
-async fn restored_turn(sdk: &Sdk, sid: &str, original: &str) -> Result<Option<String>> {
-    let mut since = 0;
+/// A turn whose daemon went away while its prompt was open.
+#[derive(Clone)]
+struct Interrupted {
+    /// The admitted turn and the user messages that belong to its prompt
+    /// (steers and wake-up turns).
+    turns: HashSet<String>,
+    /// Event position before the turn; its restore comes later.
+    since: u64,
+}
+
+/// The latest restore of an interrupted turn.
+struct Restored {
+    turn: String,
+    /// Whether it started at or before the session's stream position.
+    streamed: bool,
+    /// Usage of its assistant messages up to the session's stream position.
+    usage: Option<Usage>,
+}
+
+/// Whether `result` means that the daemon went away with the turn, so a restart
+/// may restore it. A live daemon that fails a request keeps its own error.
+fn lost_turn(result: &Result<StopReason>, stopping: bool, unreachable: bool) -> bool {
+    match result {
+        Ok(reason) => *reason == StopReason::Cancelled && stopping,
+        Err(e) => e.code == Error::internal_error().code && (stopping || unreachable),
+    }
+}
+
+fn turn_interrupted() -> Error {
+    failed_turn(
+        "turn_interrupted".into(),
+        "Connection to the turn was interrupted. Hya may restore it. The next prompt here checks for recovery without submitting new work.".into(),
+    )
+}
+
+/// Follow only the restart links from our admitted turn, through every restart
+/// since. Another user turn, even one with identical text, is not ours.
+async fn restored_turn(
+    sdk: &Sdk,
+    sid: &str,
+    interrupted: &Interrupted,
+    streamed: u64,
+) -> Result<Option<Restored>> {
+    let mut since = interrupted.since;
+    let mut turns = interrupted.turns.clone();
+    let mut found: Option<Restored> = None;
+    // Whether the events being read answer the latest restore.
+    let mut own = false;
+    let mut assistants = HashSet::new();
     while let Some((next, events)) = ok(read_during_turn(|| next_events(sdk, sid, since)).await)? {
         for ev in events {
-            if let Some(P::ExtensionEvent(x)) = ev.payload
-                && x.bundle == "hya.restart"
-                && x.kind == "restored"
-            {
-                let payload =
-                    serde_json::to_value(x.payload).map_err(Error::into_internal_error)?;
-                if payload["interruptedTurnId"].as_str() == Some(original) {
-                    return Ok(payload["turnId"].as_str().map(str::to_owned));
+            match ev.payload {
+                Some(P::ExtensionEvent(x)) if x.bundle == "hya.restart" && x.kind == "restored" => {
+                    let link =
+                        serde_json::to_value(x.payload).map_err(Error::into_internal_error)?;
+                    if link["interruptedTurnId"]
+                        .as_str()
+                        .is_some_and(|id| turns.contains(id))
+                        && let Some(turn) = link["turnId"].as_str()
+                    {
+                        turns.insert(turn.to_owned());
+                        found = Some(Restored {
+                            turn: turn.to_owned(),
+                            streamed: false,
+                            usage: None,
+                        });
+                    }
                 }
+                Some(P::ExtensionEvent(x)) => {
+                    if let Some(r) = &found
+                        && let Some(message) = steer_applied_message(&x, &r.turn)
+                    {
+                        turns.insert(message);
+                    }
+                }
+                Some(P::MessageStarted(m)) if m.role == Role::User as i32 => {
+                    own = found.is_some() && turns.contains(&m.message);
+                    if let Some(r) = found.as_mut().filter(|r| r.turn == m.message) {
+                        r.streamed = ev.seq <= streamed;
+                    }
+                }
+                Some(P::MessageStarted(m)) if own && m.role == Role::Assistant as i32 => {
+                    assistants.insert(m.message);
+                }
+                Some(P::TokensRecorded(t))
+                    if ev.seq <= streamed && assistants.contains(&t.message) =>
+                {
+                    if let Some(r) = &mut found {
+                        record_turn_usage(&mut r.usage, &t.message, &t);
+                    }
+                }
+                _ => {}
             }
         }
         since = next;
     }
-    Ok(None)
+    Ok(found)
 }
 
 async fn run_turn(
@@ -2328,33 +2405,44 @@ async fn run_turn(
     let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
     let sdk = session.sdk();
     let (sid, wm) = (&session.id, session.wm());
+    // The daemon answered the rebind, so a stop notice belongs to its predecessor.
+    session.stopping.store(false, Relaxed);
     let interrupted = lock(&session.interrupted).clone();
-    if let Some((original, _since)) = interrupted {
+    if let Some(interrupted) = interrupted {
         let recovered = tokio::select! {
             () = cancel.cancelled() => return cancelled(),
-            result = restored_turn(&sdk, sid, &original) => result?,
+            result = restored_turn(&sdk, sid, &interrupted, wm) => result?,
         };
-        let Some(turn) = recovered else {
+        let Some(Restored {
+            turn,
+            streamed,
+            usage,
+        }) = recovered
+        else {
             lock(&session.interrupted).take();
             return Err(failed_turn("restore_unavailable".into(),
                 "No matching restored turn was found. This prompt was not submitted. Check the session in Hya before sending new work.".into()));
         };
         prompt.bind(&turn);
         let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
-        let mut out = Output::new(session, client, turn.clone(), wm, wants);
-        out.18 = true;
-        out.3 = true;
+        let mut out = Output::new(session, client, turn, wm, wants);
+        (out.3, out.10, out.18) = (streamed, usage, true);
         session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
             "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
         )))?;
-        let result = out.drive(live, cancel).await;
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|e| e.code != Error::internal_error().code)
-        {
-            lock(&session.interrupted).take();
+        // The stream carries no history: read what the turn did before it opened.
+        let result = async {
+            out.replay().await?;
+            out.drive(live, cancel).await
         }
+        .await;
+        // The restored turn is not cancelled on an error, so the next prompt can
+        // reattach to it, or to its own restore after another restart.
+        let user_stop = cancel.is_cancelled() && result.is_ok();
+        if !user_stop && lost_turn(&result, session.stopping.load(Relaxed), true) {
+            return Err(turn_interrupted());
+        }
+        lock(&session.interrupted).take();
         return result.map(|reason| PromptResponse::new(reason).usage(out.10));
     }
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
@@ -2432,6 +2520,7 @@ async fn run_turn(
     .await;
     // Withdraw before any further RPC on the error path, too.
     out.8.clear();
+    let mut unreachable = false;
     if let Err(error) = &res {
         let (status, detail) = if cancel.is_cancelled() {
             (CompactionStatus::Cancelled, None)
@@ -2439,18 +2528,22 @@ async fn run_turn(
             (CompactionStatus::Failed, Some(error.message.to_string()))
         };
         let _ = out.finish_compaction(status, detail);
-        let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
+        // A user cancel would replace the shutdown cause that a restart restores.
+        if cancel.is_cancelled() || !session.stopping.load(Relaxed) {
+            unreachable = matches!(
+                read_during_turn(|| sdk.cancel_matching_turn(sid, &turn.id)).await,
+                Err(SdkError::Http(_))
+            );
+        }
     }
     if !cancel.is_cancelled()
         && !turn.id.is_empty()
-        && (res
-            .as_ref()
-            .is_err_and(|e| e.code == Error::internal_error().code)
-            || matches!(res, Ok(StopReason::Cancelled)) && session.stopping.load(Relaxed))
+        && lost_turn(&res, session.stopping.load(Relaxed), unreachable)
     {
-        *lock(&session.interrupted) = Some((turn.id.clone(), wm));
-        return Err(failed_turn("turn_interrupted".into(),
-            "Connection to the turn was interrupted. Hya may restore it. The next prompt here checks for recovery without submitting new work.".into()));
+        let mut turns = std::mem::take(&mut out.17);
+        turns.insert(turn.id);
+        *lock(&session.interrupted) = Some(Interrupted { turns, since: wm });
+        return Err(turn_interrupted());
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
 }
@@ -2646,8 +2739,8 @@ struct Output<'a>(
     Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
     HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
     bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
-    HashSet<String>,      // Steered user message IDs (`hya.steer` applied) inside this turn.
-    bool,                 // Reattached to a restore already streamed by the idle watcher.
+    HashSet<String>, // User messages inside this turn: steers (`hya.steer` applied) and wake-ups.
+    bool,            // Reattached to a restore already streamed by the idle watcher.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -2802,26 +2895,26 @@ impl<'a> Output<'a> {
                 live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
                 self.replay().await?;
             }
-            if self.18 && !cancelling {
-                let pending = ok(read_during_turn(|| sdk.list_session_interactions(&sid)).await)?;
+            if self.3 && !cancelling {
+                let mut pending = Vec::new();
+                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
+                    if self.9.belongs(&sdk, &a.session).await {
+                        pending.push(a);
+                    }
+                }
                 // A later turn could have started between WaitTurn and the list.
-                // Validate the target *after* taking the snapshot before asking.
-                if !pending.is_empty() {
+                // Validate a restored turn *after* taking the snapshot before asking.
+                if self.18 && !pending.is_empty() {
                     let state = ok(read_during_turn(|| {
                         sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
                     })
                     .await)?;
-                    if state.state() == TurnState::Running {
-                        for a in pending {
-                            self.ask(a);
-                        }
+                    if state.state() != TurnState::Running {
+                        continue;
                     }
                 }
-            } else if self.3 && !cancelling {
-                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
-                    if self.9.belongs(&sdk, &a.session).await {
-                        self.ask(a);
-                    }
+                for a in pending {
+                    self.ask(a);
                 }
             }
         }
@@ -2892,6 +2985,12 @@ impl<'a> Output<'a> {
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
+            // Keep the wake-up turns of this prompt: a restart can interrupt one.
+            Some(P::MessageStarted(m))
+                if own && !manual && self.3 && self.16 && m.role == Role::User as i32 =>
+            {
+                self.17.insert(m.message.clone());
+            }
             // A later user message starts another turn unless it is a steer
             // already attributed to this turn by `hya.steer` applied, or a
             // wake-up turn under `await_background_work` (a job notice or
@@ -2945,16 +3044,14 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
-        if self.18 {
+        if !manual && !self.3 {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
             return self.0.observe(&self.1, ev);
         }
-        if manual {
-            // Compaction needs its own summary mirror, but does not own the running turn.
+        if manual || self.18 {
+            // The session mirror renders the messages: compaction does not own the
+            // running turn, and the idle watcher already streamed part of a restored one.
             self.0.observe(&self.1, ev.clone())?;
-        } else if !self.3 {
-            self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return self.0.observe(&self.1, ev);
         } else {
             self.0.publish(&self.1, &ev)?;
         }
@@ -2962,7 +3059,8 @@ impl<'a> Output<'a> {
             && own
             && !t.message.is_empty()
         {
-            if self.15.contains(&t.message) {
+            // The first message of a restored turn may have started before the reattach.
+            if self.18 || self.15.contains(&t.message) {
                 record_turn_usage(&mut self.10, &t.message, t);
             }
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
@@ -2997,7 +3095,7 @@ impl<'a> Output<'a> {
                 completed_compaction(id, self.4.message(&c.message)),
             )?;
         }
-        if manual {
+        if manual || self.18 {
             return Ok(());
         }
         if let Some(msg) = updated_message(&self.4, ev)
@@ -5905,6 +6003,113 @@ mod tests {
         out.event(ev(6, started("U3", Role::User))).await.unwrap();
         assert!(!out.3, "an unrelated user message still ends the segment");
         drop(peer);
+    }
+
+    #[test]
+    fn only_a_daemon_that_went_away_loses_the_turn() {
+        let internal = || Err(Error::internal_error());
+        assert!(lost_turn(&internal(), true, false));
+        assert!(lost_turn(&internal(), false, true));
+        assert!(!lost_turn(&internal(), false, false));
+        assert!(lost_turn(&Ok(StopReason::Cancelled), true, false));
+        assert!(!lost_turn(&Ok(StopReason::Cancelled), false, false));
+        assert!(!lost_turn(&Ok(StopReason::EndTurn), true, false));
+        let failed = Err(failed_turn("provider_error".into(), String::new()));
+        assert!(!lost_turn(&failed, true, true));
+    }
+
+    #[tokio::test]
+    async fn a_reattached_turn_completes_its_compaction() {
+        let (client, mut peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new("http://127.0.0.1:1".into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon("http://127.0.0.1:1", "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new(("http://127.0.0.1:1".into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        (out.3, out.18) = (true, true);
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let applied = P::CompactionApplied(pb::CompactionApplied {
+            message: "C".into(),
+            ..Default::default()
+        });
+        let next = P::MessageStarted(pb::MessageStarted {
+            message: "A2".into(),
+            role: Role::Assistant as i32,
+            ..Default::default()
+        });
+        for (seq, payload) in [
+            (0, progress(true)),
+            (5, applied),
+            (0, progress(false)),
+            (6, next),
+        ] {
+            let ev = pb::StreamEvent {
+                seq,
+                session: "S".into(),
+                payload: Some(payload),
+                ..Default::default()
+            };
+            out.event(ev).await.unwrap();
+        }
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed"]);
     }
 }
 
