@@ -7742,4 +7742,215 @@ mod tests {
         assert_eq!(*lock(&rw_log), expected);
         assert_eq!(*lock(&pw_log), expected);
     }
+
+    #[tokio::test]
+    async fn explicit_mounts_dispatch_canonical_event_close_headless_and_evict_session() {
+        struct LifecycleHook {
+            id: &'static str,
+            points: Vec<HookPoint>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+        impl NativeHook for LifecycleHook {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &self.points
+            }
+            fn on_event(&self, _env: &hya_domain::domain::Envelope) {
+                lock(&self.log).push(format!("event:{}", self.id));
+            }
+            fn evict_session(&self, _session: SessionId) {
+                lock(&self.log).push(format!("evict:{}", self.id));
+            }
+            fn session_end<'a>(
+                &'a self,
+                _i: crate::hooks::NativeSessionLifecycleInput,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("session_end:{}", self.id));
+                    Ok(())
+                })
+            }
+            fn session_close<'a>(
+                &'a self,
+                _i: crate::hooks::NativeSessionCloseInput,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("session_close:{}", self.id));
+                    Ok(())
+                })
+            }
+            fn headless_run<'a>(
+                &'a self,
+                _i: crate::hooks::NativeHeadlessRunInput,
+            ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+                Box::pin(async move {
+                    lock(&self.log).push(format!("headless:{}", self.id));
+                    Ok(Some(self.id.to_owned()))
+                })
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let event_node = MountNode::new(
+            "hya.hook/event",
+            "hya/session-title",
+            MountTopology::FanOut,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        );
+        let end_node = MountNode::new(
+            "hya.hook/session.end",
+            "hya/multi-agent",
+            MountTopology::FanOut,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        );
+        let title = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/session-title"),
+            [1; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            event_node,
+            pipeline_node(
+                "hya.hook/run.headless",
+                "hya/session-title",
+                ScopeTier::Global,
+                &[],
+                &["hya/multi-agent"],
+            ),
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "session-title",
+                points: vec![HookPoint::EventObserve, HookPoint::HeadlessRun],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let multi = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/multi-agent"),
+            [2; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/session.close.before",
+                "hya/multi-agent",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            pipeline_node(
+                "hya.hook/run.headless",
+                "hya/multi-agent",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            end_node,
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "multi-agent",
+                points: vec![
+                    HookPoint::SessionClose,
+                    HookPoint::HeadlessRun,
+                    HookPoint::SessionEnd,
+                ],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        // Permission-only bundle with explicit_mounts = true (does NOT mount hya.hook/session.end):
+        // its `evict_session` MUST still run on `session_end` without leaking, while its
+        // `session_end` callback is NOT invoked and no phantom `hya.hook/session.end` is projected.
+        let perm_only = RuntimeSource::new(
+            RuntimeSourceId::bundle("hya/workspace-files"),
+            [3; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![pipeline_node(
+            "hya.hook/permission.ask",
+            "hya/workspace-files",
+            ScopeTier::Global,
+            &[],
+            &[],
+        )])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(LifecycleHook {
+                id: "workspace-files",
+                points: vec![HookPoint::PermissionAsk],
+                log: Arc::clone(&log),
+            }))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let reg = registry();
+        reg.refresh(|c| c.upsert_sources(vec![title, multi, perm_only]))
+            .unwrap();
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        let table = binding.mount_table();
+
+        // Only `hya/multi-agent` is on `hya.hook/session.end` — no phantom entry for `workspace-files`.
+        let end_providers: Vec<&str> = table
+            .fan_out("hya.hook/session.end")
+            .expect("session.end fan_out")
+            .providers
+            .iter()
+            .map(|n| n.provider_id.as_str())
+            .collect();
+        assert_eq!(end_providers, vec!["hya/multi-agent"]);
+        assert!(table.fan_out("hya.hook/event").is_some());
+        assert!(table.pipeline("hya.hook/session.close.before").is_some());
+        assert!(table.pipeline("hya.hook/run.headless").is_some());
+
+        let chain = HookChain::new(binding.bundle_hooks_for_agent(crate::BARE_AGENT_ID));
+        let session = SessionId::new();
+        assert!(chain.observes(false));
+        chain.dispatch_legacy_event(&hya_domain::domain::Envelope {
+            seq: hya_domain::domain::EventSeq(1),
+            ts_millis: 0,
+            event: hya_domain::domain::Event::SessionUnreverted {
+                session,
+                files: Vec::new(),
+            },
+        });
+        chain
+            .session_close(crate::hooks::NativeSessionCloseInput { session })
+            .await
+            .unwrap();
+        let headless = chain
+            .headless_run(crate::hooks::NativeHeadlessRunInput {
+                session,
+                phase: crate::hooks::HeadlessRunPhase::End,
+            })
+            .await;
+        assert_eq!(headless, vec!["multi-agent", "session-title"]);
+
+        chain.session_end(session).await;
+
+        let events = lock(&log).clone();
+        assert!(events.contains(&"event:session-title".to_owned()));
+        assert!(events.contains(&"session_close:multi-agent".to_owned()));
+        assert!(events.contains(&"evict:workspace-files".to_owned()));
+        assert!(events.contains(&"evict:multi-agent".to_owned()));
+        assert!(events.contains(&"evict:session-title".to_owned()));
+        assert!(events.contains(&"session_end:multi-agent".to_owned()));
+        assert!(!events.contains(&"session_end:workspace-files".to_owned()));
+    }
 }
