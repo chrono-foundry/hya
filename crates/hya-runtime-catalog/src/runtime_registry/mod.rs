@@ -7041,6 +7041,47 @@ mod tests {
             vec![HookEntry::new(Arc::new(RecordingHook {
                 id: "explicit",
                 label: "explicit",
+                points: vec![HookPoint::MessageUserBefore],
+                declared: Vec::new(),
+                log: Arc::clone(&log),
+            }))],
+            vec![(
+                "declared-rw".into(),
+                Arc::new(RecordingRewriter {
+                    label: "explicit:declared-rw",
+                    log: Arc::clone(&log),
+                }),
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let incomplete_explicit = RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/incomplete-explicit"),
+            [4; 32],
+            Arc::new(()),
+            Vec::new(),
+        )
+        .with_explicit_mounts(true)
+        .with_mount_nodes(vec![
+            pipeline_node(
+                "hya.hook/message.user.before",
+                "acme/incomplete-explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+            pipeline_node(
+                "hya.rewriter/declared-rw",
+                "acme/incomplete-explicit",
+                ScopeTier::Global,
+                &[],
+                &[],
+            ),
+        ])
+        .with_native_integrations(
+            vec![HookEntry::new(Arc::new(RecordingHook {
+                id: "incomplete-explicit",
+                label: "incomplete-explicit",
                 points: vec![HookPoint::MessageUserBefore, HookPoint::ToolExecuteBefore],
                 declared: Vec::new(),
                 log: Arc::clone(&log),
@@ -7049,14 +7090,14 @@ mod tests {
                 (
                     "declared-rw".into(),
                     Arc::new(RecordingRewriter {
-                        label: "explicit:declared-rw",
+                        label: "incomplete-explicit:declared-rw",
                         log: Arc::clone(&log),
                     }),
                 ),
                 (
                     "undeclared-rw".into(),
                     Arc::new(RecordingRewriter {
-                        label: "explicit:undeclared-rw",
+                        label: "incomplete-explicit:undeclared-rw",
                         log: Arc::clone(&log),
                     }),
                 ),
@@ -7064,7 +7105,7 @@ mod tests {
             vec![(
                 "undeclared-norm".into(),
                 Arc::new(RecordingNormalizer {
-                    label: "explicit:undeclared-norm",
+                    label: "incomplete-explicit:undeclared-norm",
                     log: Arc::clone(&log),
                 }),
             )],
@@ -7072,8 +7113,26 @@ mod tests {
         );
 
         let reg = registry();
-        reg.refresh(|c| c.upsert_sources(vec![compaction, coding_extras, explicit_bundle]))
-            .unwrap();
+        // Strict `upsert_sources` rejects incomplete explicit mounts outright.
+        assert!(
+            reg.refresh(|c| c.upsert_sources(vec![incomplete_explicit.clone()]))
+                .is_err()
+        );
+        // `upsert_sources_isolating` isolates the incomplete explicit source as a whole while
+        // keeping valid legacy and explicit sources active.
+        let mut isolated = Vec::new();
+        reg.refresh(|c| {
+            isolated = c.upsert_sources_isolating(vec![
+                compaction,
+                coding_extras,
+                explicit_bundle,
+                incomplete_explicit,
+            ]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].provider_id, "acme/incomplete-explicit");
         let binding = reg.bind_turn(Path::new(".")).unwrap();
         let table = binding.mount_table();
 
@@ -7097,10 +7156,8 @@ mod tests {
         assert!(table.fan_out("hya.hook/compaction.after").is_some());
         assert!(table.pipeline("hya.hook/message.user.before").is_some());
 
-        // `acme/explicit` did NOT declare `hya.hook/tool.execute.before`, so only `hya/coding-extras` is mounted.
-        let tool_before = table
-            .pipeline("hya.hook/tool.execute.before")
-            .expect("tool.execute.before pipeline");
+        // Only `hya/coding-extras` is mounted on `hya.hook/tool.execute.before`.
+        let tool_before = table.pipeline("hya.hook/tool.execute.before").unwrap();
         assert_eq!(
             tool_before
                 .chain
@@ -7909,7 +7966,7 @@ mod tests {
         // Only `hya/multi-agent` is on `hya.hook/session.end` — no phantom entry for `workspace-files`.
         let end_providers: Vec<&str> = table
             .fan_out("hya.hook/session.end")
-            .expect("session.end fan_out")
+            .unwrap()
             .providers
             .iter()
             .map(|n| n.provider_id.as_str())
