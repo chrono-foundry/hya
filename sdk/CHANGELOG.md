@@ -1,22 +1,44 @@
 # 4.0.2 (patch)
 
-Fixes duplicate text/reasoning delta replay in `hya_api::sdk::SessionMirror`. No
-Rust declaration, protocol message, hook payload, manifest field or stored event
+Updates host `hya-bus` runtime behavior and documentation, and fixes duplicate
+text/reasoning delta replay in `hya_api::sdk::SessionMirror`. No Rust
+declaration, protocol message, hook payload, manifest field, or stored event
 format changes.
 
+Impact: host-side `hya-bus` behavior and documentation updates, and `hya-api`
+clients using `SessionMirror::from_messages` followed by `apply_event` catch-up
+no longer duplicate text for parts that already had non-empty text in the seeded
+snapshot; no Rust SDK, Native ABI v3, or TUI SDK declarations change.
+
+Migration: none. Bundles and clients built with SDK 4.0.0 or 4.0.1 need no
+rebuild.
+
+- Native-to-native `hya-bus` streams now keep discarding replies written by a
+  native provider after reading input EOF (`STATUS_CLOSED`) during half-close
+  and the 2-second drain window, until the provider closes its send conduit or
+  the stream lifetime ends.
+- Protected tools (`todo`, `rewrite`, `read`, and `protected: true` tools) can
+  no longer be aliased; bundles with explicit `mounts` must list every declared
+  capability without implicit fallback; invalid runtime sources are isolated as
+  a whole with `source_isolated` diagnostics instead of failing startup or
+  reload.
+- `OrderedPipeline` dispatch now executes intercept hooks (`hya.hook/<point>`),
+  named context rewriters (`hya.rewriter/<id>`), and named post-write
+  normalizers (`hya.post_write/<id>`) in resolved `ScopeTier` and topological
+  `before`/`after` order, skips cyclic pipeline members while running acyclic
+  peers, and orders distinct named points lexicographically without synthetic
+  default IDs.
+- JS `mode: process` bundles now support full bidirectional `ProcessBus` v2 over
+  stdio JSON-RPC (per-call scoped `host_capability` tokens with
+  `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
+  `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
+  stream flow control).
 - `SessionMirror::from_messages` now records seeded non-empty `Text` and
   `Reasoning` parts so replayed durable `PartAppended` deltas for those parts
   are skipped instead of appending duplicated text during session load catch-up.
   `PartReplaced` and `PartDeleted` clear the seeded marker, and ephemeral
   streaming as well as durable appends to empty or newly started parts are
   unchanged.
-
-Impact: `hya-api` clients using `SessionMirror::from_messages` followed by
-`apply_event` catch-up no longer duplicate text for parts that already had
-non-empty text in the seeded snapshot.
-
-Migration: none. Bundles and clients built with SDK 4.0.0 or 4.0.1 need no
-rebuild.
 
 # 4.0.1 (patch)
 
