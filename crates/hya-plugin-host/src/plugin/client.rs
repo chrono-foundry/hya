@@ -13,11 +13,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::plugin::bus_stream::{
-    BUS_STREAM_RECORD_BYTES, BusCallScope, BusReverseHandler, BusScopeLease, BusScopes,
-    BusStreamHandle, BusStreams, METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT,
-    METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT, METHOD_BUS_STREAM_FRAME,
-    METHOD_BUS_STREAM_OPEN, OVERSIZED_RECORD, decode_frame, fail_stream, frame_line_bytes,
-    register_stream,
+    BUS_STREAM_RECORD_BYTES, BusCallScope, BusScopeLease, BusScopes, BusStreamHandle, BusStreams,
+    METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE,
+    METHOD_BUS_STREAM_CREDIT, METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, OVERSIZED_RECORD,
+    decode_frame, fail_stream, frame_line_bytes, register_stream,
 };
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
@@ -46,6 +45,18 @@ use hya_plugin_wire::PluginError;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
+#[async_trait]
+pub trait BusReverseHandler: Send + Sync {
+    async fn handle_bus(
+        &self,
+        method: &str,
+        params: Value,
+        scope: Option<BusCallScope>,
+        client: &PluginClient,
+    ) -> Result<Value, JsonRpcError>;
+}
 
 /// The child's reader must not wait for the child's input pipe.
 fn notify_later(writer: &WriterLane, notice: JsonRpcNotification) -> Option<SpawnedHandler> {
@@ -2696,7 +2707,8 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn reverse_bus_requests_accept_string_ids_and_preserve_error_data() {
-        use crate::plugin::bus_stream::{BusCallScope, BusReverseHandler};
+        use crate::plugin::bus_stream::BusCallScope;
+        use crate::plugin::client::BusReverseHandler;
         use crate::plugin::protocol::{JsonRpcError, JsonRpcResponse};
         use crate::tool::call_chain::CallChain;
         use std::sync::Arc;

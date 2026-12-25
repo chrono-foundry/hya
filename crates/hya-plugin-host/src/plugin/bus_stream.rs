@@ -7,16 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use hya_domain::domain::SessionId;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::plugin::child_io::{StdioTransport, codec::FrameError, lock};
-use crate::plugin::client::PluginClient;
 use crate::plugin::messages::BusSpecWire;
-use crate::plugin::protocol::{JsonRpcError, JsonRpcNotification, codes};
+use crate::plugin::protocol::{JsonRpcNotification, codes};
 pub use crate::tool::host_runtime::BusStreamFrame;
 use crate::tool::{NestedToolPlane, call_chain::CallChain};
 use hya_plugin_wire::PluginError;
@@ -175,18 +173,6 @@ impl ProcessBusFrame {
     pub fn current() -> Option<Self> {
         PROCESS_BUS_FRAME.try_with(Clone::clone).ok()
     }
-}
-
-/// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
-#[async_trait]
-pub trait BusReverseHandler: Send + Sync {
-    async fn handle_bus(
-        &self,
-        method: &str,
-        params: Value,
-        scope: Option<BusCallScope>,
-        client: &PluginClient,
-    ) -> Result<Value, JsonRpcError>;
 }
 
 /// One event delivered over a JS `ProcessBus` stream.

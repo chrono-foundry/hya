@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::plugin::bus_stream::{
-    BusCallLayer, BusCallScope, BusReverseHandler, BusStreamHandle, ProcessBusFrame,
-    current_deadline_mono_ns,
+    BusCallLayer, BusCallScope, BusStreamHandle, ProcessBusFrame, current_deadline_mono_ns,
 };
 use crate::plugin::child_io::{io_tasks, lock};
 use crate::plugin::client::{
-    ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
+    BusReverseHandler, ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient,
+    ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
 use crate::plugin::messages::{
