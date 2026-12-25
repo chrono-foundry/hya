@@ -242,7 +242,7 @@ impl HookEntry {
         pub fn with_tool_hooks(v: Arc<[HostToolHook]>) { tool_hooks = Some(v) }
         pub fn with_scoped_hook(v: Arc<dyn ScopedHook>) { scoped_hook = Some(v) }
     }
-    fn admits(&self, n: &str) -> bool {
+    pub(crate) fn admits(&self, n: &str) -> bool {
         self.admits.as_ref().is_none_or(|s| s.contains(n))
     }
     fn handles(&self, pt: HookPoint) -> bool {
@@ -443,8 +443,17 @@ impl HookChain {
     chain_dispatch! { notify
         pub async fn compaction_after(input: NativeCompactionAfterInput) [CompactionAfter, "compaction.after"] |h| h.compaction_after(input.clone());
         pub async fn session_start(session: SessionId) [SessionStart, "session.start"] |h| h.session_start(NativeSessionLifecycleInput { session });
-        pub async fn session_end(session: SessionId) [SessionEnd, "session.end"] |h| h.session_end(NativeSessionLifecycleInput { session });
         pub async fn provider_attempt(input: NativeProviderAttemptObservation) [ProviderAttempt, "provider.attempt"] |h| h.provider_attempt(input.clone());
+    }
+    pub async fn session_end(&self, session: SessionId) {
+        for entry in &self.entries {
+            entry.hook.evict_session(session);
+        }
+        for h in self.matching(HookPoint::SessionEnd) {
+            if let Err(e) = h.session_end(NativeSessionLifecycleInput { session }).await {
+                warn_id(h.id(), "session.end", &e);
+            }
+        }
     }
     chain_dispatch! { collect_some
         pub async fn headless_run(input: NativeHeadlessRunInput) -> Vec<String> [HeadlessRun, "run.headless"] |h| h.headless_run(input.clone());

@@ -1049,6 +1049,7 @@ pub(crate) async fn prepare_source(
             owner._root = root_guard;
         }
     }
+    let explicit_mounts = bundle.mounts().is_some();
     let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
         .exports
         .iter()
@@ -1087,6 +1088,10 @@ pub(crate) async fn prepare_source(
                     existing.supports_stream |= offer.supports_stream;
                     continue;
                 }
+                ensure_inv!(
+                    !explicit_mounts,
+                    "bundle `{id}` process offered undeclared mount `{point}` not listed in explicit `mounts.exports`"
+                );
                 let topology = offer
                     .topology
                     .unwrap_or_else(|| offer.point.default_topology());
@@ -1137,6 +1142,11 @@ pub(crate) async fn prepare_source(
                 existing.mode = mode;
                 continue;
             }
+            ensure_inv!(
+                !explicit_mounts,
+                "bundle `{id}` native runtime offered undeclared mount `{}` not listed in explicit `mounts.exports`",
+                offer.point
+            );
             let mut node = crate::engine::mount_table::MountNode::new(
                 offer.point.clone(),
                 id,
@@ -1172,7 +1182,8 @@ pub(crate) async fn prepare_source(
     .with_schemas(claims)
     .with_stateful(stateful)
     .with_commands(commands)
-    .with_mount_nodes(mount_nodes);
+    .with_mount_nodes(mount_nodes)
+    .with_explicit_mounts(explicit_mounts);
     let publishes_modes = hooks.is_some();
     #[cfg(all(unix, feature = "native-v3"))]
     let publishes_modes = publishes_modes || !native_hooks.is_empty();
