@@ -641,6 +641,54 @@ async fn hya_bus_streams_drain_after_the_callers_call_has_ended() {
     });
     assert_eq!(left["pushed"], Value::Null);
 
+    // A native provider that reads uploads until input EOF (`STATUS_CLOSED`)
+    // and only then writes summary replies (> window) must not hit
+    // `STATUS_CLOSED` either during half-close (`leave`) or during the 2s
+    // `DRAIN` window (`upload`).
+    let half_close_marker = dir.join("collect-leave");
+    let left_collect = s
+        .run(json!({
+            "stream": POINT, "then": "leave", "window": 16, "count": 40,
+            "metadata": {
+                "mode": "collect",
+                "reply_count": 40,
+                "delay_ms": 50,
+                "marker": half_close_marker,
+            },
+        }))
+        .await;
+    assert_eq!(left_collect["pushed"], Value::Null);
+    appears(&half_close_marker).await;
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(&half_close_marker).unwrap()).unwrap();
+    assert_eq!(
+        report,
+        json!({ "received": 40, "reply_error": null }),
+        "post-EOF reply during half-close must not fail with STATUS_CLOSED"
+    );
+
+    let drain_marker = dir.join("collect-drain");
+    let drain_collect = s
+        .run(json!({
+            "stream": POINT, "then": "upload", "window": 16, "count": 40,
+            "metadata": {
+                "mode": "collect",
+                "reply_count": 40,
+                "delay_ms": 100,
+                "marker": drain_marker,
+            },
+        }))
+        .await;
+    assert_eq!(drain_collect["pushed"], Value::Null);
+    appears(&drain_marker).await;
+    let report: Value = serde_json::from_slice(&std::fs::read(&drain_marker).unwrap()).unwrap();
+    assert_eq!(
+        report,
+        json!({ "received": 40, "reply_error": null }),
+        "post-EOF reply during 2s DRAIN must not fail with STATUS_CLOSED"
+    );
+    assert_eq!(s.settled().await["received"], 230);
+
     let marker = async |name: &str, args: Value| {
         let marker = dir.join(name);
         let mut args = args;
