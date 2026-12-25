@@ -909,6 +909,46 @@ impl RuntimeSource {
                 ));
             }
         }
+        for cmd in &self.commands {
+            let point = format!("hya.command/{}", cmd.name);
+            if !declared.contains(point.as_str()) {
+                return Err((
+                    point.clone(),
+                    format!(
+                        "source {}: command `{}` is missing explicit mount `{point}`",
+                        self.id, cmd.name
+                    ),
+                ));
+            }
+        }
+        for entry in self.hooks.iter().chain(self.native_hooks.iter()) {
+            let hook = entry.hook();
+            for hp in hook.hook_points() {
+                let point = format!("hya.hook/{}", hp.name());
+                if !declared.contains(point.as_str()) {
+                    return Err((
+                        point.clone(),
+                        format!(
+                            "source {}: runtime hook `{}` is missing explicit mount `{point}`",
+                            self.id,
+                            hp.name()
+                        ),
+                    ));
+                }
+            }
+            for dp in hook.declared_points() {
+                let point = format!("hya.hook/{dp}");
+                if !declared.contains(point.as_str()) {
+                    return Err((
+                        point.clone(),
+                        format!(
+                            "source {}: declared hook `{dp}` is missing explicit mount `{point}`",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
         for sc in &self.schemas {
             let point = format!("hya.uri/{}", sc.scheme);
             if !declared.contains(point.as_str()) {
@@ -6248,6 +6288,57 @@ mod tests {
             vec![export("undeclared", "bad_explicit__undeclared", &[])],
         )
         .with_explicit_mounts(true);
+        // Explicit mounts bundle missing `hya.command/deploy`.
+        let bad_explicit_cmd = bundle_src("acme/bad-cmd", ScopeTier::Global, 300, vec![])
+            .with_commands(vec![BundleCommandTemplate {
+                name: "deploy".into(),
+                description: "Deploy".into(),
+                template: "run deploy".into(),
+                hints: Vec::new(),
+                subtask: None,
+            }])
+            .with_explicit_mounts(true);
+        // Explicit mounts bundle missing `hya.hook/run.headless`.
+        struct HeadlessHook;
+        impl NativeHook for HeadlessHook {
+            fn id(&self) -> &str {
+                "headless-hook"
+            }
+            fn hook_points(&self) -> &[crate::hooks::HookPoint] {
+                &[crate::hooks::HookPoint::HeadlessRun]
+            }
+        }
+        let bad_explicit_hook = bundle_src("acme/bad-hook", ScopeTier::Global, 300, vec![])
+            .with_hooks(Arc::new(HeadlessHook))
+            .with_explicit_mounts(true);
+        // Explicit mounts bundle WITH declared `hya.command/init` and `hya.hook/run.headless` passes.
+        let good_explicit_cmd_hook =
+            bundle_src("acme/good-explicit", ScopeTier::Global, 300, vec![])
+                .with_commands(vec![BundleCommandTemplate {
+                    name: "init".into(),
+                    description: "Init".into(),
+                    template: "run init".into(),
+                    hints: Vec::new(),
+                    subtask: None,
+                }])
+                .with_hooks(Arc::new(HeadlessHook))
+                .with_mount_nodes(vec![
+                    MountNode::new(
+                        "hya.command/init",
+                        "acme/good-explicit",
+                        MountTopology::ExclusiveStack,
+                        ExecutionMode::Pure,
+                        ScopeTier::Global,
+                    ),
+                    MountNode::new(
+                        "hya.hook/run.headless",
+                        "acme/good-explicit",
+                        MountTopology::OrderedPipeline,
+                        ExecutionMode::Scoped,
+                        ScopeTier::Global,
+                    ),
+                ])
+                .with_explicit_mounts(true);
         // Project tier wins over Global tier even with older installed_at.
         let proj_winner = bundle_src(
             "acme/proj-win",
@@ -6271,6 +6362,9 @@ mod tests {
                     bad_read,
                     bad_dyn,
                     bad_explicit,
+                    bad_explicit_cmd,
+                    bad_explicit_hook,
+                    good_explicit_cmd_hook,
                     global_loser,
                     winner,
                     proj_winner,
@@ -6283,6 +6377,8 @@ mod tests {
         let snap = reg.active_snapshot();
         assert!(snap.tools().resolve("shared__op").is_some());
         assert!(snap.tools().resolve("tier_clash__run").is_some());
+        assert!(snap.bundle_commands().iter().any(|c| c.name == "init"));
+        assert!(!snap.bundle_commands().iter().any(|c| c.name == "deploy"));
         // Whole-bundle exclusion: secondary tools of isolated bundles must not leak in.
         assert!(snap.tools().resolve("loser__extra").is_none());
         assert!(snap.tools().resolve("bad_read__ok").is_none());
@@ -6294,8 +6390,10 @@ mod tests {
         assert_eq!(
             isolated_providers,
             BTreeSet::from([
+                "acme/bad-cmd",
                 "acme/bad-dyn",
                 "acme/bad-explicit",
+                "acme/bad-hook",
                 "acme/bad-read",
                 "acme/global-lose",
                 "acme/loser",
@@ -6306,6 +6404,8 @@ mod tests {
             ("acme/bad-read", "hya.tool/read"),
             ("acme/bad-dyn", "hya.tool/vault_op"),
             ("acme/bad-explicit", "hya.tool/undeclared"),
+            ("acme/bad-cmd", "hya.command/deploy"),
+            ("acme/bad-hook", "hya.hook/run.headless"),
             ("acme/loser", "hya.tool/shared__op"),
             ("acme/global-lose", "hya.tool/tier_clash__run"),
         ] {

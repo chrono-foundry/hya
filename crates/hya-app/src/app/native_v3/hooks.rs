@@ -527,15 +527,6 @@ impl Hook {
                 hook.points.push(hp);
             }
         }
-        if hook.points.iter().any(|p| {
-            matches!(
-                p,
-                HookPoint::PermissionAsk | HookPoint::PermissionApprove | HookPoint::ToolVisibility
-            )
-        }) && !hook.points.contains(&HookPoint::SessionEnd)
-        {
-            hook.points.push(HookPoint::SessionEnd);
-        }
         Ok(hook)
     }
 
@@ -914,6 +905,9 @@ impl NativeHook for Hook {
     }
     fn permission_identity(&self) -> Option<[u8; 32]> {
         self.permission_identity
+    }
+    fn evict_session(&self, session: SessionId) {
+        lock(&self.decisions).remove(&session);
     }
 
     hook_fn! { self;
