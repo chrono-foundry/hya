@@ -319,8 +319,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use hya_native_v3_transport::conduit::{Conduits, raw as conduit_raw};
-    use hya_native_v3_transport::payload::Slabs;
+    use crate::tool_loader::{Conduits, Slabs, conduit_raw};
     use hya_native_v3_wire::ffi::{
         BUNDLE_TO_HOST, BundleTable, Bytes, ConduitCloseResult, ConduitConfig, ConduitHandle,
         ConduitPushBatchResult, ConduitRead, DELIVERY_LOSSLESS_ORDERED, HOST_TO_BUNDLE,

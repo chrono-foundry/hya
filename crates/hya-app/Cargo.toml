@@ -72,7 +72,6 @@ tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 hya-bundle-registry.workspace = true
-hya-native-v3-transport.workspace = true
 hya-store = { workspace = true }
 axum = { workspace = true }
 http-body-util = { workspace = true }
