@@ -2343,6 +2343,7 @@ async fn run_turn(
     let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let mut waited = false;
+    let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
     let turn = 'admit: loop {
         for delay in backoff.iter().map(Some).chain([None]) {
@@ -2369,6 +2370,23 @@ async fn run_turn(
                         session.send(&client, waiting_for_turn(wants))?;
                         waited = true;
                     }
+                    // Subscribe first, then fill the gap before a newer live event
+                    // can advance the watermark past a missed tool completion.
+                    if needs_replay {
+                        loop {
+                            let page = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return cancelled(),
+                                r = read_during_turn(|| next_events(&sdk, sid, seen)) => ok(r)?,
+                            };
+                            let Some((next, events)) = page else { break };
+                            for ev in events {
+                                session.observe_event(&client, 0, ev, true)?;
+                            }
+                            seen = next;
+                        }
+                        needs_replay = false;
+                    }
                     // The idle watcher pauses for this prompt. Drain queued updates
                     // at the short retries too, without adding a wait or resetting
                     // the backoff. The poll loop below handles longer waits.
@@ -2382,11 +2400,13 @@ async fn run_turn(
                                 live = futures::stream::empty().boxed();
                                 break;
                             };
-                            if let Some(ev) = ev_of(frame) {
-                                session.observe_event(&client, 0, ev, true)?;
-                            }
+                            let Some(ev) = ev_of(frame) else {
+                                needs_replay = true;
+                                break;
+                            };
+                            seen = seen.max(ev.seq);
+                            session.observe_event(&client, 0, ev, true)?;
                         }
-                        seen = session.wm();
                     }
                 }
                 Err(e) => return Err(api(e)),
@@ -2407,6 +2427,7 @@ async fn run_turn(
                     None
                 }
             }) else {
+                needs_replay = true;
                 break;
             };
             seen = seen.max(ev.seq);
@@ -5803,8 +5824,7 @@ mod tests {
         assert_eq!(steer_applied_message(&other, "U1"), None);
     }
 
-    #[tokio::test]
-    async fn steered_user_message_stays_inside_the_prompt_segment() {
+    async fn capture_editor() -> (Editor, Channel) {
         let (client, peer) = Channel::duplex();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let _agent = tokio::spawn(async move {
@@ -5822,7 +5842,84 @@ mod tests {
                 .await
         });
         rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
-        let editor: Editor = rx.recv().await.unwrap();
+        (rx.recv().await.unwrap(), peer)
+    }
+
+    #[tokio::test]
+    async fn waiting_replays_tool_completion_before_later_live_events() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+
+        // The tool finished between load and subscribe. Only the later title
+        // change reaches the live stream, and also marks the end of the test.
+        let title = json!({"seq":"5","session":"S","sessionUpdated":{"title":"later"}});
+        let stream = format!("data: {}\n\n", json!({"event":title}));
+        let completion = json!({"seq":"4","session":"S","toolStateChanged":{
+            "message":"A","part":"P","state":"TOOL_EXECUTION_STATE_OK",
+            "outputJson":r#"{"output":"private"}"#
+        }});
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(|| async move { stream }),
+            )
+            .route(
+                "/v2/sessions/S/turns",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        Json(json!({"error":{"code":"session_busy","message":"busy"}})),
+                    )
+                }),
+            )
+            .route("/v2/interactions", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/sessions/S/events",
+                get(|| async move { Json(json!({"nextSeq":"4","events":[completion]})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = steering_session(&agent, "S", None);
+        let (editor, mut peer) = capture_editor().await;
+        for event in [
+            json!({"seq":"1","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+            json!({"seq":"2","partStarted":{"message":"A","part":"P","kind":"tool_call","callId":"C","tool":"bash"}}),
+            json!({"seq":"3","toolStateChanged":{"message":"A","part":"P","state":"TOOL_EXECUTION_STATE_RUNNING"}}),
+        ] {
+            session
+                .observe(&editor, serde_json::from_value(event).unwrap())
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let prompt = ActivePrompt::new(cancel.clone(), true);
+        let kind = pb::create_turn_request::Kind::Prompt(Default::default());
+        let mut completed = 0;
+        tokio::select! {
+            result = run_turn(&session, editor, kind, 4, &cancel, &prompt) => panic!("{result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing title update"),
+            () = async {
+                while let Some(TransportFrame::Single(frame)) = peer.rx.next().await {
+                    let wire = serde_json::to_value(frame).unwrap();
+                    let update = &wire["params"]["update"];
+                    if update["title"] == "later" { break; }
+                    if update["status"] == "completed" {
+                        assert_eq!(update["sessionUpdate"], "tool_call_update");
+                        assert_eq!(update["toolCallId"], "C");
+                        assert!(!update.to_string().contains("private"));
+                        completed += 1;
+                    }
+                }
+            } => {}
+        }
+        assert_eq!(completed, 1);
+    }
+
+    #[tokio::test]
+    async fn steered_user_message_stays_inside_the_prompt_segment() {
+        let (editor, peer) = capture_editor().await;
         let backend = Arc::new(Backend {
             spec: None,
             url: Mutex::new("http://127.0.0.1:1".into()),
