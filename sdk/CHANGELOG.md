@@ -1,3 +1,18 @@
+# 4.1.0 (minor)
+
+Adds tail-paginated session message listing to the Rust `hya-api` client.
+Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the `hya.v2` wire protocol, and the
+TUI SDK are unchanged from 4.0.1.
+
+- `hya_api::sdk::Sdk::list_messages_tail(id, tail, before)` queries the
+  existing `GET /v2/sessions/{id}/messages` endpoint with `tail` and optional
+  `before` cursor parameters.
+
+Impact: additive Rust API in `hya-api`. Existing callers, built bundles, TUI
+extensions, and wire clients continue to work unchanged.
+
+Migration: none.
+
 # 4.0.1 (patch)
 
 Corrects how the host treats bundles that answer approvals. No Rust declaration,
